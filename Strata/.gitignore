@@ -1,0 +1,71 @@
+# Generated, not source: deterministic build products of tools/ (see docs/).
+# tiny-qwen4exp.gguf is ~113 MB, over GitHub's 100 MB file limit -- regenerate with
+#   python tools/make_tiny_model.py
+bench/tiny-*.gguf
+bench/wide-*.gguf
+bench/micro/*.exe
+bench/micro/*.obj
+bench/micro/*.bin
+bench/micro/*.dll
+bench/micro/*.txt
+*.log
+build*/
+pack/
+logs/
+__pycache__/
+.pytest_cache/
+*.pyc
+
+# plan v0.3 P1 (repository hygiene, review E1): profiler captures and large diagnostic dumps stay out of git.
+*.nsys-rep
+
+# Pi harness metadata (local session state, not project source)
+*.sqlite
+*.npz
+*.occ1
+td.log
+
+# created by setup.py on the user's machine
+/.venv/
+/build/
+/third_party/llama.cpp
+/models/
+/packs/
+/mtp/
+/run-*.bat
+/run-*.sh
+/strata-*.json
+/strata-*.log
+/build-strata.bat
+/.strata-mcp/
+
+# image encoder (setup.py --vision): build output and the generated build script
+build-vision*/
+build-vision.bat
+
+# setup.py outputs (engine, downloads) and release builds
+/engine/
+/build-release*/
+/dist/
+*.done
+/third_party/*.zip
+
+/.rocm-win/
+
+# --- 本 pod 的部署件（SSE 分支）：产物与含密钥的本地配置不入库 ---
+engine/
+data/
+.venv/
+strata-iq3_xxs.json
+*.json.pre-*
+# 配置备份同样含字面 api_key（已扫描确认），一并挡住
+strata-iq3_xxs.json.bak*
+strata-iq3_xxs.json.orig
+*.orig
+*.bak
+*.bak-*
+bench/runs/
+bench/venv/
+.deploy-local/
+# 编译产物（tools/crash_trace.so 等）
+*.so
