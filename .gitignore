@@ -44,9 +44,14 @@ bench/answers/
 *.tar.gz
 
 # 平台软链（指向 /shared，仓库里无意义）
-/README.md
 /CLAUDE.md
 /AGENTS.md
+
+# 个人 shell / git 配置（非项目内容）
+.bashrc
+.bash_logout
+.profile
+.gitconfig
 
 # 系统缓存目录与杂项
 .cache/

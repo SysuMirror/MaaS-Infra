@@ -1,0 +1,249 @@
+--- /tmp/pr559/Strata-bd400f772ab0334e28a5786c41ebe8e7051bcbec/serve/server.py	2026-10-04 08:12:10.037026803 +0000
++++ serve/server.py	2026-10-04 08:38:39.209250982 +0000
+@@ -393,6 +393,9 @@
+         self.waiting = 0                                # requests waiting for the control lines (ctl)
+         self.ctl = threading.Lock()                     # one admission or solo request on the control lines at a time
+         self.wlock = threading.Lock()                   # stdin writes from several request threads
++        # Local hardening (PR #559 review): restart() replaces every queue/lock above; a request still in flight
++        # when that happens must fail with EngineDied instead of reading the new engine's lines or freeing its slots.
++        self.epoch = getattr(self, "epoch", 0) + 1
+         self.pump = threading.Thread(target=self._pump, daemon=True)
+         self.pump.start()
+ 
+@@ -532,7 +535,9 @@
+         on = sampling.get("experimental_speed_projection")
+         return f" cvec={int(on)}" if isinstance(on, bool) else ""
+ 
+-    def _send(self, text: str):
++    def _send(self, text: str, epoch: int | None = None):
++        if epoch is not None and self.epoch != epoch:    # local hardening: never command a restarted engine
++            raise EngineDied("the engine was restarted while this request was in flight")
+         btrace("send>", text[:60])
+         try:
+             with self.wlock:
+@@ -541,17 +546,18 @@
+         except OSError:                                  # the pipe is gone: the engine died (not the client)
+             raise EngineDied(f"the engine stopped unexpectedly (exit code {self.exit_code()})") from None
+ 
+-    def _control(self, cancel, on_token, stop_when=None):
++    def _control(self, cancel, on_token, stop_when=None, epoch=None):
+         """Reads the control lines of the request on them (GEN / BGEN), yielding None heartbeats.  Calls on_token(id)
+         for each `T`; returns ("done", None) at DONE, or ("badm", continues) at BADM (after DONE).  `stop_when()`
+         true sends STOP once (the request is then read to its DONE)."""
++        lines = self.lines          # local hardening: captured, so a restart ends this request at its None
+         stopped = False
+         while True:
+             try:
+-                line = self.lines.get(timeout=10.0)
++                line = lines.get(timeout=10.0)
+             except queue.Empty:
+                 if cancel.is_set() and not stopped:
+-                    self._send("STOP")
++                    self._send("STOP", epoch=epoch)
+                     stopped = True
+                 yield None
+                 continue
+@@ -562,7 +568,7 @@
+             if line.startswith("T "):
+                 on_token(int(line[2:]))
+                 if not stopped and (cancel.is_set() or (stop_when is not None and stop_when())):
+-                    self._send("STOP")
++                    self._send("STOP", epoch=epoch)
+                     stopped = True
+                 yield False                              # a token is pending (not a heartbeat)
+             elif line.startswith("PP "):
+@@ -587,10 +593,11 @@
+     def _drain_control(self, until: str, timeout: float = 300.0):
+         """After a consumer left early: read the control lines up to the next `until` line (DONE or BADM) so the next
+         request does not read this one's leftovers.  Returns that line (None: the engine ended or never answered)."""
++        lines = self.lines          # local hardening: captured, so a restart ends this drain at its None
+         end = time.monotonic() + timeout
+         while time.monotonic() < end:
+             try:
+-                line = self.lines.get(timeout=max(0.1, end - time.monotonic()))
++                line = lines.get(timeout=max(0.1, end - time.monotonic()))
+             except queue.Empty:
+                 break
+             if line is None:
+@@ -601,21 +608,26 @@
+                 return line
+         return None
+ 
+-    def _release_slot_when_done(self, slot: int):
+-        """A slot whose consumer left: BSTOP it and free it once the engine says BDONE (in the background)."""
++    def _release_slot_when_done(self, slot: int, epoch: int):
++        """A slot whose consumer left: BSTOP it and free it once the engine says BDONE (in the background).
++        Local hardening: `epoch` pins this to the engine generation that owned the slot - after a restart the slot
++        belongs to the new engine's arrays, and freeing it here would release a slot another request may hold."""
+         try:
+-            self._send(f"BSTOP {slot}")
++            self._send(f"BSTOP {slot}", epoch=epoch)
+         except EngineDied:
+             pass
++        sq = self.slot_q[slot]      # captured: a restart replaces self.slot_q with the new engine's queues
+         def wait():
+             end = time.monotonic() + 600.0
+             while time.monotonic() < end:
+                 try:
+-                    line = self.slot_q[slot].get(timeout=5.0)
++                    line = sq.get(timeout=5.0)
+                 except queue.Empty:
+                     continue
+                 if line is None or line.startswith("BDONE "):
+                     break
++            if self.epoch != epoch:
++                return
+             with self.slot_cv:
+                 self.slot_busy[slot] = False
+                 self.slot_cv.notify_all()
+@@ -628,20 +640,28 @@
+         slot's own BT lines until BDONE.  Several requests run at once; the control lines (prompt reading, admission)
+         are taken one request at a time.  A consumer that stops early leaves the engine in step: the solo request is
+         STOPped and read to its DONE, an admission to its BADM, a slot is BSTOPped and freed at its BDONE."""
++        epoch0 = self.epoch         # local hardening: the engine generation this request belongs to
+         self.progress = None
+         keys = self.sampling_keys(sampling or {})
+         out: list[int] = []
+         pending: list[int] = []
++        my_ctl = self.ctl           # captured: a restart replaces self.ctl, and we must release the lock we took
+         with self.slot_cv:
+             self.waiting += 1
+         try:
+-            while not self.ctl.acquire(timeout=10.0):
++            while not my_ctl.acquire(timeout=10.0):
+                 if cancel.is_set():
+                     return
++                if self.epoch != epoch0:
++                    raise EngineDied("the engine was restarted while this request was waiting")
+                 yield None
+         finally:
+-            with self.slot_cv:
+-                self.waiting -= 1
++            if self.epoch == epoch0:                     # after a restart this counter belongs to the new engine
++                with self.slot_cv:
++                    self.waiting -= 1
++        if self.epoch != epoch0:                         # took the (old) lock just as the engine was replaced
++            my_ctl.release()
++            raise EngineDied("the engine was restarted while this request was waiting")
+         holding = True
+         btrace("ctl acquired")
+         slot = None
+@@ -653,13 +673,15 @@
+             prompt, left = list(ids), int(max_new)
+             if alone and left > 1:
+                 head = f"GENI {left}{keys} {embeddings}" if embeddings else f"GEN {left}{keys}"
+-                self._send(f"{head} {','.join(str(int(t)) for t in prompt)}")
++                self._send(f"{head} {','.join(str(int(t)) for t in prompt)}", epoch=epoch0)
+                 phase = "solo"
+                 self._ctl_mode, self._ctl_result = "solo", None
+                 def others():
++                    if self.epoch != epoch0:
++                        return True                          # the engine was replaced: stop instead of reading on
+                     with self.slot_cv:
+                         return self.waiting > 0
+-                for x in self._control(cancel, pending.append, stop_when=others):
++                for x in self._control(cancel, pending.append, stop_when=others, epoch=epoch0):
+                     while pending:
+                         t = pending.pop(0)
+                         out.append(t)
+@@ -686,13 +708,16 @@
+                     self.slot_cv.wait(timeout=10.0)
+                     if cancel.is_set():
+                         return
+-            while not self.slot_q[slot].empty():
+-                self.slot_q[slot].get_nowait()
++                    if self.epoch != epoch0:
++                        raise EngineDied("the engine was restarted while this request waited for a slot")
++            sq = self.slot_q[slot]                       # captured: after a restart its None (old pump) ends us
++            while not sq.empty():
++                sq.get_nowait()
+             head = f"BGENI {slot} {left}{keys} {embeddings}" if embeddings else f"BGEN {slot} {left}{keys}"
+-            self._send(f"{head} {','.join(str(int(t)) for t in prompt)}")
++            self._send(f"{head} {','.join(str(int(t)) for t in prompt)}", epoch=epoch0)
+             phase = "admit"
+             self._ctl_mode, self._ctl_result = "batch", None
+-            for x in self._control(cancel, pending.append):
++            for x in self._control(cancel, pending.append, epoch=epoch0):
+                 while pending:
+                     yield pending.pop(0)
+                 if x is None:
+@@ -701,17 +726,19 @@
+             phase = "slot" if cont else "none"
+             while pending:
+                 yield pending.pop(0)
+-            self.ctl.release()
++            my_ctl.release()
+             holding = False
+             if not cont:
+                 return
+             while True:
+                 try:
+-                    line = self.slot_q[slot].get(timeout=10.0)
++                    line = sq.get(timeout=10.0)
+                 except queue.Empty:
+                     if cancel.is_set() and not stop_sent:
+-                        self._send(f"BSTOP {slot}")
++                        self._send(f"BSTOP {slot}", epoch=epoch0)
+                         stop_sent = True
++                    if self.epoch != epoch0:
++                        raise EngineDied("the engine was restarted while this request was decoding in a slot")
+                     yield None
+                     continue
+                 if line is None:
+@@ -720,7 +747,7 @@
+                 if line.startswith("BT "):
+                     if cancel.is_set():
+                         if not stop_sent:
+-                            self._send(f"BSTOP {slot}")
++                            self._send(f"BSTOP {slot}", epoch=epoch0)
+                             stop_sent = True
+                         continue
+                     yield int(line.split()[2])
+@@ -735,7 +762,7 @@
+             btrace("finally phase", phase, "slot", slot, "holding", holding)
+             try:
+                 if phase == "solo":
+-                    self._send("STOP")
++                    self._send("STOP", epoch=epoch0)
+                     self._drain_control("DONE")
+                 elif phase == "admit":
+                     line = self._drain_control("BADM")
+@@ -744,10 +771,10 @@
+             except EngineDied:
+                 pass
+             if holding:
+-                self.ctl.release()
+-            if slot is not None:
++                my_ctl.release()
++            if slot is not None and self.epoch == epoch0:    # local hardening: never touch a restarted engine's slots
+                 if phase == "slot":
+-                    self._release_slot_when_done(slot)    # freed at its BDONE
++                    self._release_slot_when_done(slot, epoch0)    # freed at its BDONE
+                 else:
+                     with self.slot_cv:
+                         self.slot_busy[slot] = False
+@@ -1384,6 +1411,12 @@
+         if not self.fifo.acquire(blocking=False):
+             return "busy"
+         try:
++            engine = self.engine
++            # Local hardening (PR #559 review): in --batch mode requests do not take the fifo, so the status flags
++            # alone can miss one that is waiting for the control lines, reading a prompt, or decoding in a slot.
++            if getattr(engine, "batch", 0) and (
++                    engine.waiting > 0 or engine.ctl.locked() or any(engine.slot_busy)):
++                return "busy"
+             if not self.engine.alive():
+                 return "not loaded"
+             with self.status_lock:
+--- /tmp/pr559/Strata-bd400f772ab0334e28a5786c41ebe8e7051bcbec/tools/batch_test.py	2026-10-04 08:12:10.079874556 +0000
++++ tools/batch_test.py	2026-10-04 08:43:10.862167049 +0000
+@@ -37,7 +37,8 @@
+ class Engine:
+     def __init__(self, exe, cfg, batch, extra_env, extra_args):
+         args = list(cfg["args"])
+-        if len(cfg.get("gpu") or []) > 1:
++        gpu = cfg.get("gpu")                       # local fix: setup writes a single --gpu as an int, not a list
++        if isinstance(gpu, (list, tuple)) and len(gpu) > 1:
+             args += ["--layer-split", str(cfg.get("layer_split") or "auto")]
+         if batch:
+             args += ["--batch", str(batch)]

@@ -1,0 +1,18 @@
+# PR559 覆盖的 17 个文件（回滚：git checkout -- <modified 的 13 个>; 删除 4 个新增文件）
+docs/BATCHING.md
+docs/DETAILS.md
+docs/MULTI_GPU.md
+include/strata/core/conversation_cache.hpp
+include/strata/core/conversation_snapshot.hpp
+include/strata/core/native_dense.hpp
+include/strata/core/verify.hpp
+serve/server.py
+src/core/conversation_cache_test.cpp
+src/core/conversation_snapshot_test.cpp
+src/core/conversation_state.cpp
+src/core/native_dense.cpp
+src/core/verify.cpp
+src/program/generate.cpp
+tools/batch_test.py
+tools/early_close_test.py
+tools/parking_test.py
