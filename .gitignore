@@ -25,9 +25,6 @@ rag-proxy/thinking-guard-reqs.jsonl
 # 大文件：模型权重与数据（~8G）
 Strata-data/
 
-# 嵌套独立仓库（Strata 自带 .git，单独推送）
-Strata/
-
 # Python / 虚拟环境 / 缓存
 __pycache__/
 *.py[cod]
