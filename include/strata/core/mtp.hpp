@@ -27,6 +27,7 @@
 
 #include <cstdint>
 #include <string>
+#include <map>
 #include <vector>
 
 namespace strata::core {
@@ -44,13 +45,29 @@ public:
     /// Call before the VRAM expert tier is sized: this takes ~0.9 GB.
     bool load(const std::string& rt_dir, const ModelGeometry& g, SessionState& ss, int max_t, std::string& err,
               int64_t window = 32768);
-    /// The prompt's length: prefill() skips the cells the attention window can never reach again.
-    void set_prompt_len(int64_t n) { prompt_len_ = n; }
+    /// The prompt's length: prefill() skips the cells the attention window can never reach again.  The engine sets
+    /// it before load() too (the value load() keeps), so this must not touch an unallocated vector.
+    void set_prompt_len(int64_t n) {
+        if (prompt_len_.empty()) prompt_len_.resize(1, 0);
+        prompt_len_[(size_t) cur_] = n;
+    }
+
+    // ---- batch chains: one draft state per slot.  Index 0 is the session's (the solo path); 1..N are the slots'.
+    // Each carries its own K/V, its own prompt length and its own captured round/step graphs (the K/V pointers are
+    // baked into them); the layer's weights, experts and scratch are shared.  allocate_slots() once after load.
+    bool allocate_slots(int n_slots, std::string& err);
+    void select(int slot) { cur_ = slot; }
+    /// A slot's R staging (max_t rows of hc*n_embd floats): the caller copies the window's accepted rows in before
+    /// a draft round.  Slot 0 (the session) has none - it reads the verifier's own R.
+    float* row_stage(int slot) { return r_owned_[(size_t) slot]; }
+    int slot() const { return cur_; }
+    /// Copy one state onto another (device-to-device): a slot inherits the session's drafting context at admission.
+    bool copy_state(int from, int to, std::string& err);
     /// At most this many drafts per round (below max_t - 1): a window longer than the MTP's comes from elsewhere.
     void set_max_drafts(int k) { max_drafts_ = k; }
     uint64_t vram_bytes() const { return vram_; }
     /// The draft layer's K/V state (read-only: --serve's STRATA_STATE_HASH check hashes it)
-    const QsaState& kv_state() const { return st_; }
+    const QsaState& kv_state() const { return states_[0]; }
     /// KV streaming: refill the ring of the drafter's window from its host copy for a sequence that continues at
     /// `upto` (a conversation-cache resume). No-op unless the drafter's K/V is a ring.
     void kv_restore(int64_t upto);
@@ -67,10 +84,24 @@ public:
     /// One round: catch-up over T cells from `p` (rows = the window's final residuals, `tokens` = the window's
     /// argmaxes: row t pairs R_{p+t} with the token at p+t+1), then the draft chain from row `a` (the last
     /// accepted row) for T-1 drafts at cells p+a+1 ...  `drafts` gets T-1 tokens.
+    /// `drafts` and `probs`, when given, MUST hold kVerifyMaxT entries (this call clears the whole round, and its
+    /// chain length is capped by max_t_ and set_max_drafts(), not by the caller's T).
     bool draft(int T, const int32_t* tokens, int64_t p, int a, int32_t* drafts, std::string& err,
                float* probs = nullptr, float min_p = 0.0f, int* n_drafts = nullptr);
 
-    /// The first round: one cell (`cell`) from `R_row` (device) and `token` -> T-1 drafts.
+    /// BATCH CHAINS: the S slots' whole rounds as ONE captured graph (the same arithmetic as `draft()` per slot,
+    /// batched over the rows - one forward launch per stage instead of one per slot, which is what makes --batch-mtp
+    /// pay).  Row layout per (S, L): the catch-up's S*L rows (row k*L + j = slot k's cell pos[k*L + j], R from the
+    /// slot's own stage), then one full row per slot (its accepted row `accept[k]`, cell pos[k*L + accept[k]]),
+    /// then the chain steps j = 1 .. L-2 for every slot.  `tokens` (S*L) are the window's rows as `draft()`'s
+    /// `tokens` are (accepted rows; rows past accept[k] are speculative and only their K/V cells are written),
+    /// `pos` (S*L) the window's first cells, `accept[k]` in [0, L).  `drafts` gets S*L tokens, `n_drafts` per slot
+    /// (trimmed at `min_p` like the solo rule, capped at max_drafts_ + 1 drafts).
+    bool draft_batch(int S, int L, const int32_t* tokens, const int64_t* pos, const int* accept, int32_t* drafts,
+                     float min_p, int* n_drafts, std::string& err);
+
+    /// The first round: one cell (`cell`) from `R_row` (device) and `token` -> T-1 drafts.  Same buffer contract
+    /// as draft().
     bool draft_first(int T, const float* R_row, int32_t token, int64_t cell, int32_t* drafts, std::string& err,
                      float* probs = nullptr, float min_p = 0.0f, int* n_drafts = nullptr);
 
@@ -92,8 +123,11 @@ public:
     const float* tensor_f32(const char* name) const { return f32(name); }
     const uint16_t* tensor_bf16(const char* name) const { return bf16(name); }
     const void* tensor_q8(const char* name) const { return q8(name); }
-    QsaState& kv_state_rw() { return st_; }
-    int64_t first_needed() const { return (window_ > 0 && prompt_len_ > 0) ? prompt_len_ - window_ - 64 : 0; }
+    QsaState& kv_state_rw() { return states_[0]; }   ///< the session's state: the engine's hashing/checkpoints
+    int64_t first_needed() const {
+        const int64_t pl = prompt_len_.empty() ? 0 : prompt_len_[(size_t) cur_];
+        return (window_ > 0 && pl > 0) ? pl - window_ - 64 : 0;
+    }
     int device() const { return device_; }
     bool idle(std::string& err) {
         if (cs_ && cudaStreamSynchronize(cs_) != cudaSuccess) { err = "mtp: its stream failed"; return false; }
@@ -106,12 +140,20 @@ private:
     bool capture_prefill_dev(int T, std::string& err);   ///< E-4: without the mapped staging (inputs copied on device)
     bool capture_round(int T, bool coupled, std::string& err);
     bool capture_step(int j, bool coupled, std::string& err);
+    /// The whole batched chain (round + steps) as one graph: key S * 16 + L.
+    bool capture_batch_chain(int S, int L, std::string& err);
+    std::map<int, cudaGraphExec_t> batch_chain_;
+    /// record_forward with rows from different slots: row t belongs to states_[1 + row_slots_[t]] (empty = `st()`).
+    std::vector<int> row_slots_;
     cudaGraphExec_t step_exec_[9] = {};
+    // per-slot round/step graphs for the batch chains (key slot * 16 + T); slot 0's are the session's
+    std::map<int, cudaGraphExec_t> round_chain_, step_chain_;
     // coupled draft sampling: its own round/step graphs (the argmax ones stay as they were), the request's
     // parameters and the penalty ring (mapped staging + device copies), the split scratch, token id -> subset index
     bool setup_coupled(std::string& err);
     cudaGraphExec_t round_exec_c_[9] = {};
     cudaGraphExec_t step_exec_c_[9] = {};
+    std::map<int, cudaGraphExec_t> round_chain_c_, step_chain_c_;
     bool coupled_ok_ = false, coupled_active_ = false;
     bool coupled_rec_ = false;   ///< record_forward: the full layer ends in the coupled sampler (draft coupled_j_)
     int coupled_j_ = 0;
@@ -126,7 +168,22 @@ private:
     SessionState* ss_ = nullptr;
     const WeightTable* wt_ = nullptr;
     const NativeHead* head_ = nullptr;
-    const float* window_R_ = nullptr;
+    const float* window_R_ = nullptr;   ///< the session's (slot 0); select_slot rebinds it
+    std::vector<const float*> window_R_v_;
+    std::vector<QsaState> states_;
+    std::vector<int64_t> prompt_len_;
+    std::vector<void*> state_arenas_;
+    std::vector<uint64_t> arena_bytes_;
+    std::vector<float*> r_owned_;        ///< the slots' own R staging (the session's window_R_ is the verifier's)
+    int64_t window_param_ = 0;           ///< the `window` load() was called with, for the slots' states
+    bool alloc_state(int idx, int64_t window, std::string& err);
+    int cur_ = 0;
+    QsaState& st() { return states_[(size_t) cur_]; }
+    const QsaState& st() const { return states_[(size_t) cur_]; }
+    /// record_forward: the state a row's K/V and attention belong to (row_slots_ + 1, or `st()`).
+    const QsaState& row_st(int t) const {
+        return row_slots_.empty() ? st() : states_[(size_t) (1 + row_slots_[(size_t) t])];
+    }
     int max_t_ = 0;
     int device_ = -1;   ///< the device `load` ran on: the public calls switch to it (layer split)
     int max_drafts_ = 1 << 30;
@@ -143,8 +200,6 @@ private:
     std::vector<Tensor> tensors_;
     uint8_t* dense_ = nullptr;
     uint8_t* experts_ = nullptr;
-    void* state_arena_ = nullptr;
-    QsaState st_;
     void* arena_ = nullptr;
 
     // mapped staging: tokens, step records (2*max_t rows), positions per head (2*max_t rows), the selected row,
@@ -153,13 +208,16 @@ private:
     int32_t *h_pos_ = nullptr, *m_pos_ = nullptr, *h_row_ = nullptr, *m_row_ = nullptr;
     int32_t *h_out_ = nullptr, *m_out_ = nullptr;
     float *h_prob_ = nullptr, *m_prob_ = nullptr;   // each draft's probability under the draft layer
+    // the batched chain's per-slot row indices, staged from mapped memory: bidx_[k] = the slot's accepted row,
+    // bidx_[S + k] = k (the row the full/step calls and selects read by device index)
+    int32_t* bidx_ = nullptr;
+    int32_t *h_bidx_ = nullptr, *m_bidx_ = nullptr;
     // the draft head: the main head's rows for a token subset (rt/draft_vocab.bin), or the whole head
     uint8_t* dhead_ = nullptr;
     int32_t* dvocab_ = nullptr;
     int64_t n_dvocab_ = 0;
     std::string rt_dir_;
     int64_t window_ = 0;        // attention over the last window_ cells (0 = every cell)
-    int64_t prompt_len_ = 0;
     float* probs_ = nullptr;
     // device
     int32_t *tok_ = nullptr, *step_ = nullptr, *pos_ = nullptr, *row_ = nullptr, *ident_ = nullptr;

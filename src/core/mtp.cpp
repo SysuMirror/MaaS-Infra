@@ -1,5 +1,6 @@
 // src/core/mtp.cpp - see include/strata/core/mtp.hpp.
 #include "strata/core/mtp.hpp"
+#include "strata/core/conversation_snapshot.hpp"
 #include "strata/core/coupled_draft.hpp"
 #include "strata/core/on_device.hpp"
 
@@ -110,6 +111,10 @@ MtpDrafter::~MtpDrafter() {
     for (auto& e : step_exec_) if (e) cudaGraphExecDestroy(e);
     for (auto& e : round_exec_c_) if (e) cudaGraphExecDestroy(e);
     for (auto& e : step_exec_c_) if (e) cudaGraphExecDestroy(e);
+    for (auto& kv : round_chain_) if (kv.second) cudaGraphExecDestroy(kv.second);
+    for (auto& kv : step_chain_) if (kv.second) cudaGraphExecDestroy(kv.second);
+    for (auto& kv : round_chain_c_) if (kv.second) cudaGraphExecDestroy(kv.second);
+    for (auto& kv : step_chain_c_) if (kv.second) cudaGraphExecDestroy(kv.second);
     if (cparams_) cudaFree(cparams_);
     if (cring_) cudaFree(cring_);
     if (dinv_) cudaFree(dinv_);
@@ -119,7 +124,8 @@ MtpDrafter::~MtpDrafter() {
     if (cs_) cudaStreamDestroy(cs_);
     if (dense_) cudaFree(dense_);
     if (experts_) cudaFree(experts_);
-    if (state_arena_) cudaFree(state_arena_);
+    for (void* a : state_arenas_) if (a) cudaFree(a);
+    for (float* r : r_owned_) if (r) cudaFree(r);
     if (arena_) cudaFree(arena_);
     if (head_logits_) cudaFree(head_logits_);
     if (dhead_) cudaFree(dhead_);
@@ -205,39 +211,21 @@ bool MtpDrafter::load(const std::string& rt_dir, const ModelGeometry& g, Session
                               "mlp.shared_expert.up_proj.weight", "mlp.shared_expert.down_proj.weight"};
     for (const char* n : required) if (!q8(n)) { err = std::string("mtp: ") + n + " is missing (q8_0)"; return false; }
 
-    // ---- the layer's own K/V (dense attention: no indexer state is read)
+    // ---- the layer's own K/V (dense attention: no indexer state is read).  One state per sequence: index 0 is the
+    // session's (the solo path); allocate_slots() adds one per batch slot afterwards.
     const strata::kernels::QsaShapes s = shapes_of(g);
-    const int64_t max_cells = ss.qsa_states[ss.qsa_primary()].max_cells;
-    // KV streaming: the drafter only reads its last `window` cells, so with streaming on its K/V is a ring of the
-    // window (plus the cells a round writes ahead of its queries) over a host copy, refilled on a resume. The host copy
-    // is pinned after the expert arena has pinned what it could: if it does not fit, the K/V stays whole in VRAM.
-    int64_t ring = (window > 0 && window < max_cells) ? window + 4 * (int64_t) max_t + 64 : 0;
-    // K8V4 never applies to the drafter: its own attention paths (below, and verify.cpp) handle whole formats
-    // only, whatever ring shape it takes (0, a window, or the -1 fully-resident fallback).
-    const bool kv_hybrid_was = qsa_kv_hybrid();
-    const bool kv_int8_was = qsa_kv_int8();
-    qsa_set_kv_hybrid(false);
-    if (kv_hybrid_was) qsa_set_kv_int8(true);   // the drafter under --kv k8v4: plain INT8
-    uint64_t sb = qsa_state_bytes(g, max_cells, false, ring);
-    if (cudaMalloc(&state_arena_, sb) != cudaSuccess) { err = "mtp: the K/V state does not fit"; return false; }
-    if (qsa_state_init(g, max_cells, state_arena_, st_, &ss.qsa_states[ss.qsa_primary()], ring) == 0) {
-        if (st_.kv_mode == 0) { err = "mtp: state init failed"; return false; }
-        std::fprintf(stderr, "strata mtp: no pinned RAM left for the draft layer's K/V copy; keeping it in VRAM\n");
-        cudaGetLastError();
-        cudaFree(state_arena_);
-        st_ = QsaState{};
-        ring = -1;   // fully resident
-        sb = qsa_state_bytes(g, max_cells, false, ring);
-        if (cudaMalloc(&state_arena_, sb) != cudaSuccess) { err = "mtp: the K/V state does not fit"; return false; }
-        if (qsa_state_init(g, max_cells, state_arena_, st_, &ss.qsa_states[ss.qsa_primary()], ring) == 0) { err = "mtp: state init failed"; return false; }
-    }
-    qsa_set_kv_int8(kv_int8_was);
-    qsa_set_kv_hybrid(kv_hybrid_was);
-    qsa_state_zero(st_, g, nullptr);
-    cudaDeviceSynchronize();
-    vram_ += sb;
+    window_param_ = window;
+    const int64_t pl0 = prompt_len_.empty() ? 0 : prompt_len_[0];   // set_prompt_len may have run before load()
+    states_.assign(1, QsaState{});
+    state_arenas_.assign(1, nullptr);
+    arena_bytes_.assign(1, 0);
+    prompt_len_.assign(1, pl0);
+    window_R_v_.assign(1, nullptr);
+    r_owned_.assign(1, nullptr);
+    if (!alloc_state(0, window, err)) return false;
 
     // ---- buffers
+    const int64_t max_cells = ss.qsa_states[ss.qsa_primary()].max_cells;
     window_ = (window > 0 && window < max_cells) ? window : 0;
     cap_ = (((window_ > 0 ? window_ : max_cells) + 63) / 64) * 64;
     attn_scratch_floats_ = (int64_t) strata::kernels::qsa_decode_attn_scratch_floats(cap_, s);
@@ -249,7 +237,8 @@ bool MtpDrafter::load(const std::string& rt_dir, const ModelGeometry& g, Session
               mapped(R2 * NH * 4 + 64, (void**) &h_pos_, (void**) &m_pos_) &&
               mapped(64, (void**) &h_row_, (void**) &m_row_) &&
               mapped(T * 4 + 64, (void**) &h_out_, (void**) &m_out_) &&
-              mapped(T * 4 + 64, (void**) &h_prob_, (void**) &m_prob_);
+              mapped(T * 4 + 64, (void**) &h_prob_, (void**) &m_prob_) &&
+              mapped(2 * T * 4 + 64, (void**) &h_bidx_, (void**) &m_bidx_);
     if (!ok) { err = "mtp: mapped staging failed"; return false; }
     auto carve = [&](Bump& b) {
         tok_ = b.take<int32_t>(T); step_ = b.take<int32_t>(R2 * 4); pos_ = b.take<int32_t>(R2 * NH); row_ = b.take<int32_t>(4);
@@ -264,7 +253,7 @@ bool MtpDrafter::load(const std::string& rt_dir, const ModelGeometry& g, Session
         qfull_ = b.take<float>(T * NH * 2 * HD); qcur_ = b.take<float>(T * NH * HD);
         kcur_ = b.take<float>(T * NKV * HD); vcur_ = b.take<float>(T * NKV * HD);
         attn_ = b.take<float>(T * NH * HD); attn32_ = b.take<float>(T * NH * HD);
-        attn_scratch_ = b.take<float>((uint64_t) attn_scratch_floats_);   // the full layer runs one row at a time
+        attn_scratch_ = b.take<float>((uint64_t) attn_scratch_floats_ * T);   // one slice per row (batched chains)
         logits_ = b.take<float>(T * (uint64_t) g.n_expert); w_ = b.take<float>(T * K); ids_ = b.take<int32_t>(T * K);
         shared_ = b.take<float>(T * N); parts_ = b.take<float>(T * K * N); y_ = b.take<float>(T * N);
         sample_ = b.take<float>(T * N);
@@ -278,6 +267,7 @@ bool MtpDrafter::load(const std::string& rt_dir, const ModelGeometry& g, Session
         out_ids_ = b.take<int32_t>(T + 4);
         probs_ = b.take<float>(T + 4);
         dummy_inj_ = b.take<float>(HC);
+        bidx_ = b.take<int32_t>(2 * T);   // the batched chain's per-slot row indices (mapped staging)
     };
     Bump count;
     carve(count);
@@ -417,7 +407,7 @@ bool MtpDrafter::bind(const WeightTable& wt, const NativeHead* head, const float
     const OnDevice on_device(device_);
     wt_ = &wt;
     head_ = head;
-    window_R_ = window_R;
+    window_R_v_[0] = window_R;   // the session's rows are the verifier's R
     const WeightRef* wo = wt.find("output.weight");
     if (!wo) { err = "mtp: output.weight is missing"; return false; }
     n_vocab_ = wo->ne1;
@@ -459,7 +449,10 @@ bool MtpDrafter::record_forward(int T, int step_row0, cudaStream_t cs, std::stri
     // step_row0 >= 0: the full layer on step rows [step_row0, +T); step_row0 < 0: K/V only on rows [-1 - step_row0, +T)
     const bool full = step_row0 >= 0;
     const int row0 = full ? step_row0 : -1 - step_row0;
-    if (full && T != 1) { err = "mtp: the full layer runs one row at a time (its attention scratch is sized for one)"; return false; }
+    if (full && T != 1 && row_slots_.empty()) {
+        err = "mtp: the full layer runs one row at a time outside a batched chain";
+        return false;
+    }
     const int64_t N = g.n_embd, HC = g.hc, K = ss.k, NH = g.n_head, HD = g.head_dim, NKV = g.n_head_kv;
     const QsaShapes s = shapes_of(g);
     const GrShapes gs{g.n_embd, g.hc, g.hc_lr};
@@ -506,27 +499,28 @@ bool MtpDrafter::record_forward(int T, int step_row0, cudaStream_t cs, std::stri
         auto norm_rope = [&](float* data, const float* gamma, int rows, int cols, const int32_t* p) {
             native_qsa_rms_norm_weighted(data, gamma, data, cols, rows, EPS, cs);
             if (native_rope_enabled()) native_rope_apply(data, data, rows, cols, (int) s.n_rot, rope_scaling(), p, cs);
-            else rope_neox_apply(data, data, rows, cols, (int) s.n_rot, st_.cos_tab, st_.sin_tab, p, cs);
+            else rope_neox_apply(data, data, rows, cols, (int) s.n_rot, st().cos_tab, st().sin_tab, p, cs);
         };
         native_quantize_q8_1(mixed_, xq_, (int) N, T, cs);
         native_mmvq(GGML_Q8_0, q8("self_attn.k_proj.weight"), xq_, kcur_, (int) N, (int) (NKV * HD), T, cs);
         native_mmvq(GGML_Q8_0, q8("self_attn.v_proj.weight"), xq_, vcur_, (int) N, (int) (NKV * HD), T, cs);
         for (int t = 0; t < T; ++t) {
+            const QsaState& sx = row_st(t);   // a batched chain's row belongs to its own slot
             norm_rope(kcur_ + t * NKV * HD, f32("self_attn.k_norm.weight"), (int) NKV, (int) HD, pos + t * NH);
-            if (st_.kv_rot) {   // rotated K and V (kv_q4.hpp): Q4_0, and INT8 with STRATA_KV_ROT=1
+            if (sx.kv_rot) {   // rotated K and V (kv_q4.hpp): Q4_0, and INT8 with STRATA_KV_ROT=1
                 fwht256_inplace_cuda(kcur_ + t * NKV * HD, NKV, cs);
                 fwht256_inplace_cuda(vcur_ + t * NKV * HD, NKV, cs);
             }
             // stored in the state's own format (#293 appended rotated INT8 K/V as Q4_0, into pools INT8 never has)
-            if (st_.kv_q4)
-                kv_append_q4_step(st_.k_q4, st_.v_q4, st_.page_table, step + t * 4, kcur_ + t * NKV * HD,
-                                  vcur_ + t * NKV * HD, s, cs, &st_.host);
-            else if (st_.kv_int8)
-                kv_append_q8_step(st_.k_q, st_.v_q, st_.k_scale, st_.v_scale, st_.page_table, step + t * 4,
-                                  kcur_ + t * NKV * HD, vcur_ + t * NKV * HD, s, cs, &st_.host);
+            if (sx.kv_q4)
+                kv_append_q4_step(sx.k_q4, sx.v_q4, sx.page_table, step + t * 4, kcur_ + t * NKV * HD,
+                                  vcur_ + t * NKV * HD, s, cs, &sx.host);
+            else if (sx.kv_int8)
+                kv_append_q8_step(sx.k_q, sx.v_q, sx.k_scale, sx.v_scale, sx.page_table, step + t * 4,
+                                  kcur_ + t * NKV * HD, vcur_ + t * NKV * HD, s, cs, &sx.host);
             else
-                kv_append_step(st_.k_pool, st_.v_pool, st_.page_table, step + t * 4, kcur_ + t * NKV * HD,
-                               vcur_ + t * NKV * HD, s, cs, &st_.host);
+                kv_append_step(sx.k_pool, sx.v_pool, sx.page_table, step + t * 4, kcur_ + t * NKV * HD,
+                               vcur_ + t * NKV * HD, s, cs, &sx.host);
         }
         if (!full) return true;
         native_mmvq(GGML_Q8_0, q8("self_attn.q_proj.weight"), xq_, qfull_, (int) N, (int) (NH * 2 * HD), T, cs);
@@ -538,12 +532,23 @@ bool MtpDrafter::record_forward(int T, int step_row0, cudaStream_t cs, std::stri
                 return false;
             }
             norm_rope(qc, f32("self_attn.q_norm.weight"), (int) NH, (int) HD, pos + t * NH);
-            if (st_.kv_rot) fwht256_inplace_cuda(qc, NH, cs);
+            if (st().kv_rot) fwht256_inplace_cuda(qc, NH, cs);
         }
-        const QsaAttnPools pools = qsa_attn_pools(st_);
         if (window_ > 0) window_ids(const_cast<int32_t*>(step), T, (int) window_, ident_, cap_, cs);
-        qsa_decode_attn_batch(qcur_, pools, ident_, step, cap_, s, attn_scratch_, attn_, T, cs);
-        if (st_.kv_rot) fwht256_inplace_cuda(attn_, (int64_t) T * NH, cs);
+        if (row_slots_.empty()) {
+            const QsaAttnPools pools = qsa_attn_pools(st());
+            qsa_decode_attn_batch(qcur_, pools, ident_, step, cap_, s, attn_scratch_, attn_, T, cs);
+        } else {
+            // a batched chain: each row attends over its own slot's K/V - one small launch a row, inside the graph
+            // (the verifier's batch windows do the same per-row bookkeeping)
+            for (int t = 0; t < T; ++t) {
+                const QsaAttnPools px = qsa_attn_pools(row_st(t));
+                qsa_decode_attn_batch(qcur_ + (size_t) t * NH * HD, px, ident_ + (size_t) t * cap_, step + t * 4, cap_,
+                                      s, attn_scratch_ + (size_t) t * attn_scratch_floats_, attn_ + (size_t) t * NH * HD,
+                                      1, cs);
+            }
+        }
+        if (st().kv_rot) fwht256_inplace_cuda(attn_, (int64_t) T * NH, cs);
         for (int t = 0; t < T; ++t)
             native_qsa_gate_apply(attn_ + t * NH * HD, qfull_ + t * NH * 2 * HD, attn32_ + t * NH * HD, (int) NH, (int) HD, cs);
         native_quantize_q8_1(attn32_, xq_, (int) (NH * HD), T, cs);
@@ -661,7 +666,7 @@ bool MtpDrafter::capture_prefill_dev(int T, std::string& err) {
 }
 
 bool MtpDrafter::capture_round(int T, bool coupled, std::string& err) {
-    cudaGraphExec_t& exec = coupled ? round_exec_c_[T] : round_exec_[T];
+    cudaGraphExec_t& exec = coupled ? round_chain_c_[cur_ * 16 + T] : round_chain_[cur_ * 16 + T];
     if (exec) return true;
     using namespace strata::kernels;
     const int64_t HCN = g_->hc * g_->n_embd;
@@ -673,7 +678,7 @@ bool MtpDrafter::capture_round(int T, bool coupled, std::string& err) {
     copy_i32_from_mapped(step_, m_step_, (int64_t) 2 * T * 4, cs_);
     copy_i32_from_mapped(pos_, m_pos_, (int64_t) 2 * T * g_->n_head, cs_);
     copy_i32_from_mapped(row_, m_row_, 2, cs_);
-    copy_from_mapped(Rin_, window_R_, (int64_t) T * HCN, cs_);
+    copy_from_mapped(Rin_, window_R_v_[(size_t) cur_], (int64_t) T * HCN, cs_);
     // the catch-up: K/V for the window's T cells, then the full layer for row a only (its cell's K/V is written
     // again, identically), staged by the host in step row 2*max_t - 1; the draft chain is one graph per step
     // (`capture_step`) so the host can stop it when a draft is unlikely
@@ -695,7 +700,7 @@ bool MtpDrafter::capture_round(int T, bool coupled, std::string& err) {
 // Chain step j (1..max_t-2): one row at the cell staged in step row `max_t + j - 1`, from the previous step's
 // residual and token (left in Rin_[0] / tok_[0] by mtp_select); draft j and its probability to the mapped outputs.
 bool MtpDrafter::capture_step(int j, bool coupled, std::string& err) {
-    cudaGraphExec_t& exec = coupled ? step_exec_c_[j] : step_exec_[j];
+    cudaGraphExec_t& exec = coupled ? step_chain_c_[cur_ * 16 + j] : step_chain_[cur_ * 16 + j];
     if (exec) return true;
     using namespace strata::kernels;
     const int64_t HCN = g_->hc * g_->n_embd;
@@ -711,13 +716,187 @@ bool MtpDrafter::capture_step(int j, bool coupled, std::string& err) {
     return finish_capture(cs_, ok, exec, coupled ? "step (coupled)" : "step", err);
 }
 
+// ---- BATCH CHAINS (draft_batch): the S slots' whole rounds as ONE graph, the same per-row arithmetic the
+// per-slot draft() calls run.  Row layout per (S, L):
+//   * the catch-up's S*L rows: row k*L + j = slot k's cell pos[k*L + j], K/V into the slot's own state, R from
+//     the slot's own stage (rows past its accepted row are its stage's stale tail - they write only cells at or
+//     beyond the accepted row, and every later call that reads such a cell writes it first, exactly the way the
+//     solo path's speculative rows behave);
+//   * one full row a slot: its accepted row (the device-side index bidx_[k]), gathered out of the catch-up's
+//     block into row k, its cell written again (identically, like the solo round);
+//   * the chain steps j = 1 .. L-2: a row a slot at cell (its accepted row's cell + j), the previous step's
+//     residual and draft token left in row k by its select.
+// The catch-up's rows are dead once its call has run, so the full rows reuse rows 0..S-1 (both their staging and
+// their records): the writes go to rows < S <= L <= the rows any later read touches.
+bool MtpDrafter::capture_batch_chain(int S, int L, std::string& err) {
+    cudaGraphExec_t& exec = batch_chain_[S * 16 + L];
+    if (exec) return true;
+    using namespace strata::kernels;
+    if (S < 1 || L < 2 || (int64_t) S * L > max_t_ || (size_t) (S + 1) > states_.size() ||
+        (size_t) (S + 1) > r_owned_.size()) {
+        err = "mtp: batch chain size out of range";
+        return false;
+    }
+    const OnDevice on_device(device_);
+    const int64_t HCN = (int64_t) g_->hc * g_->n_embd, NH = g_->n_head;
+    const int RL = S * L;
+    if (cudaStreamBeginCapture(cs_, cudaStreamCaptureModeThreadLocal) != cudaSuccess) { err = "mtp: begin capture"; return false; }
+    bool ok = true;
+    // ---- the catch-up over every slot's L rows (its tokens/records from the mapped staging)
+    copy_i32_from_mapped(tok_, m_tok_, RL, cs_);
+    copy_i32_from_mapped(step_, m_step_, (int64_t) RL * 4, cs_);
+    copy_i32_from_mapped(pos_, m_pos_, (int64_t) RL * NH, cs_);
+    for (int k = 0; k < S && ok; ++k)
+        ok = cudaMemcpyAsync(Rin_ + (size_t) k * L * HCN, r_owned_[(size_t) (k + 1)], (size_t) L * HCN * sizeof(float),
+                             cudaMemcpyDeviceToDevice, cs_) == cudaSuccess;
+    if (ok) {
+        row_slots_.resize((size_t) RL);
+        for (int t = 0; t < RL; ++t) row_slots_[(size_t) t] = t / L;
+        ok = record_forward(RL, -1, cs_, err);
+    }
+    // ---- the accepted row a slot: its R gathered by device index (the token comes from the mapped staging, the
+    // kernel's own token output goes to the unused row_ scratch)
+    if (ok) copy_i32_from_mapped(bidx_, m_bidx_, 2 * S, cs_);
+    for (int k = 0; k < S && ok; ++k)
+        mtp_select(Rin_ + (size_t) k * L * HCN, HCN, tok_ + (size_t) k * L, bidx_ + k, Rin_ + (size_t) k * HCN,
+                   row_, nullptr, 0, cs_);
+    if (ok) {
+        // the full rows' own tokens and records (rows 0..S-1 of the call), then the full layer for every slot
+        copy_i32_from_mapped(tok_, m_tok_ + RL, S, cs_);
+        copy_i32_from_mapped(step_ + (size_t) RL * 4, m_step_ + (size_t) RL * 4, (int64_t) S * 4, cs_);
+        copy_i32_from_mapped(pos_ + (size_t) RL * NH, m_pos_ + (size_t) RL * NH, (int64_t) S * NH, cs_);
+        row_slots_.resize((size_t) S);
+        for (int t = 0; t < S; ++t) row_slots_[(size_t) t] = t;
+        ok = record_forward(S, RL, cs_, err);
+    }
+    // draft 0 a slot to the mapped outputs, its residual and token staged in row k for the chain
+    for (int k = 0; k < S && ok; ++k)
+        mtp_select(R_, HCN, out_ids_, bidx_ + S + k, Rin_ + (size_t) k * HCN, tok_ + k, m_out_, k, cs_, probs_,
+                   m_prob_);
+    for (int j = 1; j <= L - 2 && ok; ++j) {
+        const int64_t rb = (int64_t) (RL + S + (j - 1) * S);
+        copy_i32_from_mapped(step_ + rb * 4, m_step_ + rb * 4, (int64_t) S * 4, cs_);
+        copy_i32_from_mapped(pos_ + rb * NH, m_pos_ + rb * NH, (int64_t) S * NH, cs_);
+        row_slots_.resize((size_t) S);
+        for (int t = 0; t < S; ++t) row_slots_[(size_t) t] = t;
+        ok = record_forward(S, (int) rb, cs_, err);
+        for (int k = 0; k < S && ok; ++k)
+            mtp_select(R_, HCN, out_ids_, bidx_ + S + k, Rin_ + (size_t) k * HCN, tok_ + k,
+                       m_out_ + (size_t) j * S, k, cs_, probs_, m_prob_ + (size_t) j * S);
+    }
+    row_slots_.clear();
+    return finish_capture(cs_, ok, exec, "batch chain", err);
+}
+
+bool MtpDrafter::alloc_state(int idx, int64_t window, std::string& err) {
+    const OnDevice on_device(device_);
+    const ModelGeometry& g = *g_;
+    const int64_t max_cells = ss_->qsa_states[ss_->qsa_primary()].max_cells;
+    // KV streaming: the drafter only reads its last `window` cells, so with streaming on its K/V is a ring of the
+    // window (plus the cells a round writes ahead of its queries) over a host copy, refilled on a resume. The host
+    // copy is pinned after the expert arena has pinned what it could: if it does not fit, the K/V stays whole in VRAM.
+    int64_t ring = (window > 0 && window < max_cells) ? window + 4 * (int64_t) max_t_ + 64 : 0;
+    // K8V4 never applies to the drafter: its own attention paths handle whole formats only, whatever ring shape it
+    // takes (0, a window, or the -1 fully-resident fallback).
+    const bool kv_hybrid_was = qsa_kv_hybrid();
+    const bool kv_int8_was = qsa_kv_int8();
+    qsa_set_kv_hybrid(false);
+    if (kv_hybrid_was) qsa_set_kv_int8(true);   // the drafter under --kv k8v4: plain INT8
+    QsaState& stx = states_[(size_t) idx];
+    uint64_t sb = qsa_state_bytes(g, max_cells, false, ring);
+    if (cudaMalloc(&state_arenas_[(size_t) idx], sb) != cudaSuccess) {
+        err = "mtp: the K/V state does not fit";
+        return false;
+    }
+    if (qsa_state_init(g, max_cells, state_arenas_[(size_t) idx], stx, &ss_->qsa_states[ss_->qsa_primary()], ring) == 0) {
+        if (stx.kv_mode == 0) { err = "mtp: state init failed"; return false; }
+        std::fprintf(stderr, "strata mtp: no pinned RAM left for the draft layer's K/V copy; keeping it in VRAM\n");
+        cudaGetLastError();
+        cudaFree(state_arenas_[(size_t) idx]);
+        stx = QsaState{};
+        ring = -1;   // fully resident
+        sb = qsa_state_bytes(g, max_cells, false, ring);
+        if (cudaMalloc(&state_arenas_[(size_t) idx], sb) != cudaSuccess) { err = "mtp: the K/V state does not fit"; return false; }
+        if (qsa_state_init(g, max_cells, state_arenas_[(size_t) idx], stx, &ss_->qsa_states[ss_->qsa_primary()], ring) == 0) {
+            err = "mtp: state init failed";
+            return false;
+        }
+    }
+    qsa_set_kv_int8(kv_int8_was);
+    qsa_set_kv_hybrid(kv_hybrid_was);
+    qsa_state_zero(stx, g, nullptr);
+    cudaDeviceSynchronize();
+    vram_ += sb;
+    arena_bytes_[(size_t) idx] = sb;
+    if (idx > 0) prompt_len_[(size_t) idx] = 0;
+    // a slot's own R staging (the session's window_R_ is the verifier's R, set by bind)
+    if (idx > 0) {
+        float* rbuf = nullptr;
+        if (cudaMalloc(&rbuf, (size_t) max_t_ * g.hc * g.n_embd * sizeof(float)) != cudaSuccess) {
+            err = "mtp: the slot's R staging does not fit";
+            return false;
+        }
+        r_owned_[(size_t) idx] = rbuf;
+        window_R_v_[(size_t) idx] = rbuf;
+    }
+    return true;
+}
+
+bool MtpDrafter::allocate_slots(int n_slots, std::string& err) {
+    const OnDevice on_device(device_);
+    if (g_ == nullptr || wt_ == nullptr || states_.empty()) { err = "mtp: allocate_slots before load"; return false; }
+    for (int i = 0; i < n_slots; ++i) {
+        states_.push_back(QsaState{});
+        state_arenas_.push_back(nullptr);
+        arena_bytes_.push_back(0);
+        prompt_len_.push_back(0);
+        window_R_v_.push_back(nullptr);
+        r_owned_.push_back(nullptr);
+        std::fprintf(stderr, "strata mtp: allocating draft slot %d...\n", i + 1);
+        std::fflush(stderr);
+        if (!alloc_state((int) states_.size() - 1, window_param_, err)) return false;
+        std::fprintf(stderr, "strata mtp: draft slot %d allocated\n", i + 1);
+        std::fflush(stderr);
+    }
+    std::fprintf(stderr, "strata mtp: %d draft slots allocated (%lld cells of K/V window each)\n", n_slots,
+                 (long long) window_);
+    return true;
+}
+
+bool MtpDrafter::copy_state(int from, int to, std::string& err) {
+    const OnDevice on_device(device_);
+    if (from < 0 || to < 0 || from >= (int) states_.size() || to >= (int) states_.size()) {
+        err = "mtp: copy_state slots out of range";
+        return false;
+    }
+    if (from == to) return true;
+    // The states are clones of one another (same init, same ring), so the whole arena - the K/V pools, the page
+    // table, the step/pos staging and the tiny indexer state - copies as one block; the host pool is left to the
+    // destination (slots never resume from the parking cache, the only reader of it).
+    const QsaState& src = states_[(size_t) from];
+    const QsaState& dst = states_[(size_t) to];
+    if (src.kv_mode != dst.kv_mode || src.max_cells != dst.max_cells || src.n_slots != dst.n_slots ||
+        src.kv_int8 != dst.kv_int8 || src.kv_q4 != dst.kv_q4 || src.kv_hybrid != dst.kv_hybrid ||
+        arena_bytes_[(size_t) from] != arena_bytes_[(size_t) to]) {
+        err = "mtp: copy_state between differently laid-out draft states";
+        return false;
+    }
+    if (cudaMemcpy(state_arenas_[(size_t) to], state_arenas_[(size_t) from], arena_bytes_[(size_t) from],
+                   cudaMemcpyDeviceToDevice) != cudaSuccess) {
+        err = std::string("mtp: copy_state: ") + cudaGetErrorString(cudaGetLastError());
+        return false;
+    }
+    prompt_len_[(size_t) to] = prompt_len_[(size_t) from];
+    return true;
+}
+
 void MtpDrafter::kv_restore(int64_t upto) {
     const OnDevice on_device(device_);
-    if (st_.kv_mode != 2 || upto <= 0) return;
+    if (st().kv_mode != 2 || upto <= 0) return;
     // the ring's blocks below `upto`, from the host copy: a checkpoint resume may have left later cells in them
     const strata::kernels::QsaShapes s = shapes_of(*g_);
-    const int64_t b1 = (upto + s.page_size - 1) / s.page_size, b0 = std::max<int64_t>(0, b1 - st_.n_slots);
-    strata::kernels::kv_ring_restore(qsa_attn_pools(st_), st_.host, qsa_kv_format(st_), b0, b1, st_.n_slots, s, cs_);
+    const int64_t b1 = (upto + s.page_size - 1) / s.page_size, b0 = std::max<int64_t>(0, b1 - st().n_slots);
+    strata::kernels::kv_ring_restore(qsa_attn_pools(st()), st().host, qsa_kv_format(st()), b0, b1, st().n_slots, s, cs_);
     cudaStreamSynchronize(cs_);
 }
 
@@ -726,7 +905,8 @@ bool MtpDrafter::prefill(const float* R_rows, const int32_t* next_tokens, int64_
     const Clock::time_point t0 = Clock::now();
     const int64_t HCN = g_->hc * g_->n_embd;
     // cells the window can never reach again need no K/V
-    const int64_t first_needed = (window_ > 0 && prompt_len_ > 0) ? prompt_len_ - window_ - 64 : 0;
+    const int64_t first_needed =
+        (window_ > 0 && prompt_len_[(size_t) cur_] > 0) ? prompt_len_[(size_t) cur_] - window_ - 64 : 0;
     // E-4: every group's token / step / position records uploaded at once; each group is then device copies and a
     // graph on the one stream, with a single sync at the end (a group of <= max_t rows used to be staged in mapped
     // memory and synced before the next: ~5,500 host round trips on a 32K prompt).  The same work in the same
@@ -846,7 +1026,7 @@ bool MtpDrafter::draft(int T, const int32_t* tokens, int64_t p, int a, int32_t* 
     h_row_[0] = a;
     h_row_[1] = 0;
     std::atomic_thread_fence(std::memory_order_seq_cst);
-    if (cudaGraphLaunch(cp ? round_exec_c_[T] : round_exec_[T], cs_) != cudaSuccess ||
+    if (cudaGraphLaunch(cp ? round_chain_c_[cur_ * 16 + T] : round_chain_[cur_ * 16 + T], cs_) != cudaSuccess ||
         cudaStreamSynchronize(cs_) != cudaSuccess) {
         err = std::string("mtp draft: ") + cudaGetErrorString(cudaGetLastError());
         return false;
@@ -860,7 +1040,7 @@ bool MtpDrafter::draft(int T, const int32_t* tokens, int64_t p, int a, int32_t* 
         if (!capture_step(j, cp, err)) return false;
         put(max_t_ + j - 1, coupled_draft_cell(p, a, j));   // p + a + j; coupled: drawn at counter cell + 1
         std::atomic_thread_fence(std::memory_order_seq_cst);
-        if (cudaGraphLaunch(cp ? step_exec_c_[j] : step_exec_[j], cs_) != cudaSuccess ||
+        if (cudaGraphLaunch(cp ? step_chain_c_[cur_ * 16 + j] : step_chain_[cur_ * 16 + j], cs_) != cudaSuccess ||
             cudaStreamSynchronize(cs_) != cudaSuccess) {
             err = std::string("mtp draft step: ") + cudaGetErrorString(cudaGetLastError());
             return false;
@@ -877,13 +1057,66 @@ bool MtpDrafter::draft(int T, const int32_t* tokens, int64_t p, int a, int32_t* 
     return true;
 }
 
+bool MtpDrafter::draft_batch(int S, int L, const int32_t* tokens, const int64_t* pos, const int* accept,
+                             int32_t* drafts, float min_p, int* n_drafts, std::string& err) {
+    const OnDevice on_device(device_);
+    if (S < 1 || L < 2 || (int64_t) S * L > max_t_ || S > max_t_) {
+        err = "mtp: draft_batch arguments out of range";
+        return false;
+    }
+    const int RL = S * L;
+    if (!capture_batch_chain(S, L, err)) return false;   // the first call captures the graph (a one-off)
+    const Clock::time_point t0 = Clock::now();
+    const int64_t NH = g_->n_head;
+    auto put = [&](int row, int64_t cell) {
+        h_step_[row * 4 + 0] = (int32_t) cell;
+        h_step_[row * 4 + 1] = (int32_t) (cell + 1);
+        h_step_[row * 4 + 2] = (int32_t) ((cell + 1) / 4);
+        h_step_[row * 4 + 3] = (int32_t) (cell + 1);
+        for (int64_t h = 0; h < NH; ++h) h_pos_[row * NH + h] = (int32_t) cell;
+    };
+    // the catch-up's rows: row k*L + j = slot k, the window's cell and token (the accepted rows' tokens are the
+    // window's own; rows past a slot's accepted row only write cells the next rounds overwrite)
+    for (int i = 0; i < RL; ++i) {
+        h_tok_[i] = tokens[i];
+        put(i, pos[i]);
+    }
+    // the full rows and the chain steps: slot k's accepted cell c = its window row accept[k]
+    for (int k = 0; k < S; ++k) {
+        const int a = (accept[k] >= 0 && accept[k] < L) ? accept[k] : 0;
+        const int64_t c = pos[k * L + a];
+        h_tok_[RL + k] = tokens[k * L + a];
+        put(RL + k, c);
+        for (int j = 1; j <= L - 2; ++j) put(RL + S + (j - 1) * S + k, c + j);
+        h_bidx_[k] = a;
+        h_bidx_[S + k] = k;
+    }
+    std::atomic_thread_fence(std::memory_order_seq_cst);
+    if (cudaGraphLaunch(batch_chain_[S * 16 + L], cs_) != cudaSuccess || cudaStreamSynchronize(cs_) != cudaSuccess) {
+        err = std::string("mtp draft_batch: ") + cudaGetErrorString(cudaGetLastError());
+        return false;
+    }
+    // per slot, the solo rule: draft 0 always, step j while the draft before it holds up (and inside the caps)
+    const int max_n = std::min(std::min(L, max_t_ - 1), max_drafts_);
+    for (int k = 0; k < S; ++k) {
+        int n = 1;
+        while (n < max_n && ((volatile float*) h_prob_)[(size_t) (n - 1) * S + k] >= min_p) ++n;
+        for (int j = 0; j < n; ++j) drafts[k * L + j] = ((volatile int32_t*) h_out_)[(size_t) j * S + k];
+        for (int j = n; j < L; ++j) drafts[k * L + j] = 0;
+        if (n_drafts) n_drafts[k] = n;
+    }
+    ms_draft += ms_since(t0);
+    ++rounds;
+    return true;
+}
+
 bool MtpDrafter::draft_first(int T, const float* R_row, int32_t token, int64_t cell, int32_t* drafts, std::string& err,
                              float* probs, float min_p, int* n_drafts) {
     const OnDevice on_device(device_);
     // row 0 is the real pair; rows 1.. repeat it and only write cells the next round overwrites
     const int64_t HCN = g_->hc * g_->n_embd;
     for (int t = 0; t < T; ++t)
-        if (cudaMemcpy((void*) (window_R_ + (size_t) t * HCN), R_row, (size_t) HCN * sizeof(float),
+        if (cudaMemcpy((void*) (window_R_v_[(size_t) cur_] + (size_t) t * HCN), R_row, (size_t) HCN * sizeof(float),
                        cudaMemcpyDeviceToDevice) != cudaSuccess) {
             err = "mtp: staging the first residual failed";
             return false;

@@ -452,11 +452,18 @@ __global__ void resident_plan_kernel(const int32_t* __restrict__ ids, int n, int
         for (int j = 0; j < i0; ++j) if (ids[j] == ids[i0]) { first = false; break; }
         if (!first) continue;
         const int32_t slot = res[ids[i0]];
-        ptr[groups] = (unsigned long long) (cache_base + (slot_off ? (size_t) slot_off[slot] : (size_t) slot * (size_t) blob));
+        const unsigned long long gp = (unsigned long long) (cache_base + (slot_off ? (size_t) slot_off[slot]
+                                                                                   : (size_t) slot * (size_t) blob));
+        ptr[groups] = gp;
         start[groups] = entries;
         for (int i = i0; i < n; ++i)
             if (ids[i] == ids[i0]) {
-                // an entry belongs to i0's group when its first occurrence is i0: the same expert id
+                // an entry belongs to i0's group when its first occurrence is i0: the same expert id.  A run longer
+                // than GMAX (s2_expert_grouped.cu's per-group staging, = kVerifyMaxT) spills into a further group.
+                if (entries - start[groups] == kVerifyMaxT) {
+                    start[++groups] = entries;
+                    ptr[groups] = gp;
+                }
                 dst[entries] = i;
                 tok[entries] = i / k;
                 ++entries;

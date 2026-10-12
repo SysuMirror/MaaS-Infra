@@ -51,3 +51,21 @@ build-vision.bat
 /third_party/*.zip
 
 /.rocm-win/
+
+# --- 本 pod 的部署件（SSE 分支）：产物与含密钥的本地配置不入库 ---
+engine/
+data/
+.venv/
+strata-iq3_xxs.json
+*.json.pre-*
+# 配置备份同样含字面 api_key（已扫描确认），一并挡住
+strata-iq3_xxs.json.bak*
+strata-iq3_xxs.json.orig
+*.orig
+*.bak
+*.bak-*
+bench/runs/
+bench/venv/
+.deploy-local/
+# 编译产物（tools/crash_trace.so 等）
+*.so

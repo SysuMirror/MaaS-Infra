@@ -1849,6 +1849,10 @@ namespace {
 // are fixed arrays of this many entries: MAXT tokens of the model's 10 routed experts must fit, and a larger k is
 // refused at run time rather than written past them.
 constexpr int64_t kMaxWindowEntries = 128;
+// GMAX in kernels/cuda/s2_expert_grouped.cu: the grouped kernels keep at most this many entries per group (their
+// shared staging is sized for it).  A window longer than GMAX rows can put more than GMAX entries of one expert in
+// the plan, so the planner spills the run into further groups - same blob, the next slice of entries.
+constexpr int64_t kPlanGroupEntries = 8;
 static_assert(strata::kernels::cpu::MAXT * 10 <= kMaxWindowEntries, "a verify window's entries overflow the tables");
 }  // namespace
 
@@ -1943,6 +1947,10 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
             P.start[groups] = entries;
             for (int64_t i = i0; i < n; ++i)
                 if (first_of[i] == i0) {
+                    if (entries - P.start[groups] == kPlanGroupEntries) {   // GMAX: spill into a further group
+                        P.start[++groups] = entries;
+                        P.ptr[groups] = ptr;
+                    }
                     P.dst[entries] = (int32_t) i;
                     P.tok[entries] = (int32_t) (i / k);
                     ++entries;
@@ -1951,23 +1959,30 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
         }
         P.start[groups] = entries;
         const uint64_t bb = lay.blob_bytes(d.layers);
-        for (int q = 0; q < fetches; ++q) {       // the PCIe groups: staging slot q, entries after the VRAM ones
+        int64_t pg = 0;                            // the PCIe groups (several per expert when its run exceeds GMAX)
+        for (int q = 0; q < fetches; ++q) {       // staging slot q, entries after the VRAM ones
             const int64_t i0 = pcie_i0[q];
-            P.ptr2[q] = P.pcie_mode != 0 ? (unsigned long long) d.src->device_alias(d.layers, ids[i0])
-                                 : P.staging + (unsigned long long) q * (unsigned long long) bb;
-            P.start2[q] = entries;
+            const unsigned long long p2 = P.pcie_mode != 0 ? (unsigned long long) d.src->device_alias(d.layers, ids[i0])
+                                                           : P.staging + (unsigned long long) q * (unsigned long long) bb;
+            P.ptr2[pg] = p2;
+            P.start2[pg] = entries;
             for (int64_t i = i0; i < n; ++i)
                 if (first_of[i] == i0) {
+                    if (entries - P.start2[pg] == kPlanGroupEntries) {
+                        P.start2[++pg] = entries;
+                        P.ptr2[pg] = p2;
+                    }
                     P.dst[entries] = (int32_t) i;
                     P.tok[entries] = (int32_t) (i / k);
                     ++entries;
                 }
+            ++pg;
             ++d.pcie_experts;
         }
-        P.start2[fetches] = entries;
+        P.start2[pg] = entries;
         P.counts[0] = groups;
         P.counts[1] = entries;
-        P.counts[2] = fetches;
+        P.counts[2] = (int32_t) pg;
         std::atomic_thread_fence(std::memory_order_seq_cst);
         pt("publish", fetches);
         if (P.publish) P.publish(P.ctx);

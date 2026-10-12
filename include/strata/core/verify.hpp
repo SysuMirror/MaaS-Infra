@@ -27,10 +27,13 @@
 #include "strata/core/layer.hpp"
 #include "strata/core/session.hpp"
 #include "strata/kernels/sampler.hpp"
+#include "strata/kernels/verify_kernels.hpp"   // kVerifyMaxT: the row caps below are sized by it
 
 #include <cuda_runtime.h>
 
 #include <atomic>
+#include <chrono>
+#include <map>
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -119,6 +122,64 @@ public:
 
     /// Keep the first `n_keep` (1..T) tokens of the last window; advances `ss.ple_prev` by them.
     bool commit(int n_keep, std::string& err);
+
+    // ================================ SEVERAL SEQUENCES IN ONE WINDOW ================================
+    //
+    // A batch window holds S INDEPENDENT sequences, one token each: row s is slot s, at slot s's own position,
+    // reading and writing slot s's own state (GDN recurrence and conv history, QSA K/V and indexer, PLE history),
+    // which lives in `slots[s]` - a session carved like this verifier's own (same layer range, same max_cells).
+    // Everything that is per row already (hyper-connections, dense projections, router, shared expert, the
+    // routed experts on the GPU and the CPU, the head) runs once over the S rows, so the weights are read once
+    // per window for all the sequences.  Row s's arithmetic is the single-token window's, so a slot's greedy
+    // tokens are its solo greedy tokens (modulo the multi-token CPU kernel choice: STRATA_IQ_MT_MIN=1).
+    //
+    // Greedy only, no drafts (MTP) in a batch window.  `init_slots` once after `init` (S <= max_t); a layer
+    // split's stages each get their own sessions, and run_slots/commit_slots continue into the next stage.
+    bool init_slots(const std::vector<SessionState*>& slots, std::string& err);
+    int n_slots() const { return (int) slots_.size(); }
+    /// One batch window over slots [0, S): tokens[s] at positions pos[s]; out[s] = the greedy pick after it.
+    bool run_slots(int S, const int32_t* tokens, const int64_t* pos, PoolMultiFn pool, void* user, int32_t* out,
+                   std::string& err);
+    /// Keep every row of the last batch window: each slot's state advances by its one token.
+    bool commit_slots(std::string& err);
+
+    // ---- CHAIN WINDOWS (MTP drafts in a batch window).  A group of S slots carries L tokens each: row r (slot-major,
+    // r = s * L + l) is slot s's l-th token at position pos[r].  Rows of one slot are contiguous and in order, so the
+    // per-row state updates (GDN, K/V, indexer, PLE) chain exactly as the solo window's do; the dense work runs once
+    // over all S * L rows.  `out_rows[r]` = the greedy pick after row r.  Requires S * L <= max_t().
+    int max_rows() const { return max_t_; }
+    bool run_slots_chain(int base, int S, int L, const int32_t* tokens, const int64_t* pos, PoolMultiFn pool,
+                         void* user, int32_t* out_rows, std::string& err);
+    /// Pipeline form: launch the group's chain window (stage-local).  The commit is NOT launched behind it: the host
+    /// keeps what each slot accepts and calls commit_chain_slot / release (see generate.cpp's batch loop).
+    bool batch_launch_chain(int base, int S, int L, const int32_t* tokens, const int64_t* pos, std::string& err);
+    /// Keep `keeps[s]` rows of each slot of the last chain window (1..L), the rest is dropped and overwritten.
+    bool commit_chain(const int32_t* keeps, std::string& err);
+    /// The last chain window's rows per slot and its token/position staging (for the serve loop's acceptance).
+    int last_rows() const { return last_batch_ ? last_t_ : 0; }
+    int last_l() const { return last_l_; }
+    const int32_t* last_row_tokens() const { return last_tokens_.data(); }
+    const int64_t* last_row_pos() const { return last_pos_rows_.data(); }
+
+    // ---- The stages of a layer split as a PIPELINE.  A batch window over the slot GROUP
+    // [base, base + S) is launched on ONE stage with its commit right behind it on the stage's stream (a batch window
+    // keeps every row, so the commit needs no host decision), and the host serves the rings of every stage that has
+    // a window in flight from one thread (batch_poll does not block).  Stage k can then run group g while stage k+1
+    // runs group g-1.  Rows of group `base` use hand-off rows [base, base + S), so groups never share a hand-off row.
+    bool batch_launch(int base, int S, const int32_t* tokens, const int64_t* pos, std::string& err);
+    /// 1 = this stage's window and commit are done (the last stage's picks are in batch_out), 0 = still running,
+    /// -1 = an error (err).  Serves every layer that has rung so far.
+    int batch_poll(PoolMultiFn pool, void* user, std::string& err);
+    bool batch_busy() const { return b_running_; }
+    /// A slot's sampling (temperature / top_p / top_k / min_p / seed; penalties are not applied in batch windows):
+    /// its row is drawn again on the last stage with Philox(seed, position), as a solo window draws it.  Greedy by
+    /// default.  Set on the first stage, it reaches the last.
+    void set_slot_sampling(int slot, const strata::kernels::SamplerParams& sp) {
+        if (slot >= 0 && slot < (int) slot_sp_.size()) slot_sp_[(size_t) slot] = sp;
+        if (next_) next_->set_slot_sampling(slot, sp);
+    }
+    const int32_t* batch_out() const { return b_out_.data(); }
+    bool last_stage() const { return g_ != nullptr && le_ == g_->n_layers; }
     /// commit() returns without waiting for its graph (a single-GPU session sets it): the next window follows it on
     /// the same stream and the drafter reads nothing it writes, so it overlaps the draft. Whoever reads or writes
     /// the session from another stream or the host afterwards (a new request, a checkpoint, a snapshot, the prompt
@@ -162,6 +223,36 @@ public:
 
 private:
     bool capture(int T, std::string& err);
+    // batch windows (see init_slots)
+    std::vector<SessionState*> slots_;
+    bool batch_rec_ = false;               ///< record_window is capturing a batch window
+    int row_base_ = 0;                     ///< ... over slots [row_base_, row_base_ + T)
+    bool last_batch_ = false;              ///< the last run was a batch window (set_plan_slot: one group)
+    std::map<int, cudaGraphExec_t> exec_bm_, commit_bm_;   ///< key (base * 16 + S) * 16 + L
+    static int bm_key(int base, int S, int L) { return (base * 16 + S) * 16 + L; }
+    int last_base_ = 0;
+    int last_l_ = 1;                      ///< rows per slot of the last (chain) window
+    int rows_per_slot_ = 1;               ///< set while a chain window is recorded
+    // batch_launch / batch_poll
+    bool b_running_ = false;
+    int64_t b_k_ = 0, b_steps_ = 0;
+    std::chrono::steady_clock::time_point b_last_;
+    std::vector<int32_t> b_out_;          ///< max_t_ rows (a chain window's picks, row-major)
+    std::vector<strata::kernels::SamplerParams> slot_sp_;
+    bool sample_rows(int base, int S, std::string& err);   ///< the sampled slots' rows of the last batch window
+    int32_t* h_commitb_ = nullptr; int32_t* m_commitb_ = nullptr;   // per slot [n_keep, snap_row, pos..., -1 ..]
+    int32_t* commitb_ = nullptr;
+    float* tail_snap_b_ = nullptr;         ///< per (slot, QSA layer) indexer tail snapshot
+    void* arena_b_ = nullptr;
+    int64_t last_pos_b_[8] = {};          ///< per slot (the one-token batch path)
+    std::vector<int64_t> last_pos_rows_;  ///< per row of the last chain window
+    bool capture_batch(int base, int S, int L, std::string& err);
+    void collect_profile();   ///< STRATA_VERIFY_PROFILE: add the last window's stamps to prof_sum_
+    bool capture_commit_batch(int base, int S, int L, std::string& err);
+    bool stage_batch(int base, int S, const int32_t* tokens, const int64_t* pos, std::string& err);
+    /// The general form: S slots x L rows (slot-major), tokens/pos with S * L entries.
+    bool stage_batch_rows(int base, int S, int L, const int32_t* tokens, const int64_t* pos, std::string& err);
+    int batch_steps(int S, int L, int64_t& steps_out) const;  ///< shared layer-walk bookkeeping for chain windows
     strata::kernels::SamplerParams sampling_ = [] {
         strata::kernels::SamplerParams s;
         s.greedy = true;
@@ -200,10 +291,10 @@ private:
     int max_t_ = 0;
     int last_t_ = 0;
     int64_t last_pos0_ = 0;
-    int32_t last_tokens_[8] = {};
+    std::vector<int32_t> last_tokens_;   ///< max_t_ rows: the last window's tokens (a chain window's rows)
     int64_t n_vocab_ = 0;
     cudaStream_t cs_ = nullptr;
-    cudaGraphExec_t exec_[9] = {};
+    cudaGraphExec_t exec_[strata::kernels::kVerifyMaxT + 1] = {};
     cudaGraphExec_t commit_exec_ = nullptr;
 
     // mapped staging (host pointer, device alias)
@@ -234,7 +325,7 @@ private:
     static void publish_plan(void* ctx);
     void set_plan_slot(int grp);
     bool split_ = false;   // opt-in (--spec-split): exact but slower, see the overlap study
-    int groups_[9] = {};
+    int groups_[strata::kernels::kVerifyMaxT + 1] = {};
     float* h_ymiss_ = nullptr;   float* m_ymiss_ = nullptr;     // T * k * n_embd
 
     // device
