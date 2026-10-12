@@ -1,0 +1,64 @@
+# 密钥与凭据（绝不提交）：
+#   logs/ 含 strata-api-key.txt；docs/notes/ 含明文 GitHub 账密与 API key；
+#   .claude/ 的 settings.json 含 ANTHROPIC_AUTH_TOKEN；deploy/context.json 含平台凭证
+logs/
+docs/notes/
+.claude/
+.claude.json
+.ssh/
+.bash_history
+.lesshst
+.config/
+deploy/context.json
+
+# 运行时状态与日志
+deploy/logs/
+deploy/*.sock
+deploy/*.pid
+deploy/supervisord.boot.log
+deploy/layout.mode
+*.log
+*.out.log
+rag-proxy/test-logs-1008/
+rag-proxy/thinking-guard-reqs.jsonl
+
+# 大文件：模型权重与数据（~8G）
+Strata-data/
+
+# 嵌套独立仓库（Strata 自带 .git，单独推送）
+Strata/
+
+# Python / 虚拟环境 / 缓存
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# 测试原始数据与生成产物（可重跑再生）
+bench/runs/
+bench/data/
+bench/answers/
+
+# 二进制归档
+*.tgz
+*.tar.gz
+
+# 平台软链（指向 /shared，仓库里无意义）
+/README.md
+/CLAUDE.md
+/AGENTS.md
+
+# 系统缓存目录与杂项
+.cache/
+.local/
+.npm/
+.nv/
+.dotnet/
+.vscode-server/
+.wget-hsts
+.sudo_as_admin_successful
+
+# 备份与临时文件
+*.bak
+*.bak-*
+*.tmp
