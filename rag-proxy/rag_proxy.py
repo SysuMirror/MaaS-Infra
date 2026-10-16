@@ -30,6 +30,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import hmac
 import json
 import os
 import queue
@@ -38,9 +39,14 @@ import sys
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
+from collections import deque
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+
+import ssecho_auth                      # 集市 OAuth 登录 + 会话 Cookie（同目录，见 ssecho_auth.py）
+import infer_store                      # 推理记录：元信息 + 全部内容留档（对象存储为主，本机做缓存）
 
 import numpy as np
 
@@ -108,6 +114,9 @@ DEFAULTS = {
     "count_timeout_s": 10,
     "max_sessions": 64,
     "debug": False,
+    # 并发监控（GET /concurrency，见本文件"并发监控"段）：通道显示名与状态轮询间隔
+    "lane_poll_s": 2,
+    "lane_labels": {},
 }
 
 
@@ -120,6 +129,7 @@ def load_config(path: str | None) -> dict:
 
 CFG: dict = {}
 API_KEY = ""
+OAUTH: "ssecho_auth.OAuth | None" = None      # 集市登录（main 里按配置初始化）
 START_TS = time.time()
 
 # ----------------------------------------------------------------------------- 统计与日志
@@ -791,6 +801,7 @@ class Session:
         self.vectors: dict[str, np.ndarray] = {}
         self.stable_block: str | None = None       # 稳定的“检索块”（前缀缓存友好）
         self.stable_chunks: list[Chunk] = []       # 同一批块（优先级序）：复核超预算时按整块砍
+        self.stable_detail: dict | None = None     # 建这批块时的检索明细（复用路径要报同一份）
         self.stable_block_query = ""
         self.stable_block_at = 0.0
         self.assemblies = 0
@@ -805,6 +816,7 @@ class Session:
         self.chunks, self.hashes, self.vectors = [], set(), {}
         self.stable_block, self.stable_block_query, self.stable_block_at = None, "", 0.0
         self.stable_chunks = []
+        self.stable_detail = None
         self.count_hashes, self.count_total = [], 0
         self.hist_hashes = []
         self.created = time.time()
@@ -1042,7 +1054,7 @@ def build_memory_block(sess: Session, messages: list, query: str, budget_tokens:
     t0 = time.time()
     sess.refresh_vectors()
     if EMB_DIM == 0:
-        return "", 0, 0.0, []
+        return "", 0, 0.0, [], {}          # 第 5 项是"检索明细"：没有就是空 dict（不是空 list）
     # 查询向量先入队：和本会话的块嵌入一起排队，等待期间它先算完
     qh = sha1("Q\x00" + query)
     # 入队必须在 EMB_LOCK 内、并与 EMB_SEEN 去重（2026-10-08）：两个并发同查询请求原本会各入队一次，
@@ -1076,7 +1088,7 @@ def build_memory_block(sess: Session, messages: list, query: str, budget_tokens:
     if dt >= 2.0:
         log(f"embed wait: {len(sess.chunks) - (last_missing or 0)}/{len(sess.chunks)} blocks in {dt:.1f}s")
     if not sess.vectors:
-        return "", 0, 0.0, []
+        return "", 0, 0.0, [], {}          # 第 5 项是"检索明细"：没有就是空 dict（不是空 list）
     if qv is None:                              # 极端情况：块好了查询还没好（有界等待）
         deadline = time.time() + 10.0
         while qv is None and time.time() < deadline:
@@ -1085,7 +1097,7 @@ def build_memory_block(sess: Session, messages: list, query: str, budget_tokens:
                 qv = EMB_CACHE.get(qh)
         if qv is None:
             dbg("query embedding not ready - degrading")
-            return "", 0, 0.0, []
+            return "", 0, 0.0, [], {}          # 第 5 项是"检索明细"：没有就是空 dict（不是空 list）
     # 排除"已经在最近窗口里逐字保留"的内容：按**回合**排除（旧版按消息排除，回合被窗口从中间
     # 劈开时会把同一回合的另外半截又检索一遍——重复内容既费预算又诱导模型答两遍）。
     # 旧分块（structure_chunking=false）的块没有回合号（turn=-1），退回按消息序号排除。
@@ -1094,12 +1106,17 @@ def build_memory_block(sess: Session, messages: list, query: str, budget_tokens:
     else:                                   # 旧分块没有回合号，退回按消息序号排除
         cands = [(c, s) for c, s in cosine_matrix(sess, qv) if c.msg_idx not in recent_msg_idx]
     if not cands:
-        return "", 0, 0.0, []
+        return "", 0, 0.0, [], {}          # 第 5 项是"检索明细"：没有就是空 dict（不是空 list）
     cands.sort(key=lambda x: -x[1])
     cands = cands[: CFG["retrieve_candidates"]]
     top = cands[: CFG["rerank_candidates"]]
     rr = rerank(query, [c.text for c, _ in top])
+    rerank_live = rr is not None
     if rr is None:
+        # 重排器不可用 → 没有重排分（这里保持原行为：置 0 而不是拿余弦顶替）。
+        # ⚠ 这会让总分退化成"最近优先"：早期事实即使余弦明显更高（实测 0.73 vs 0.43）也选不上。
+        # 这是**行为选择**，不是记录功能的一部分，所以没有擅自改；现象与判定办法写在
+        # ~/docs/services/rag-config-testing.md §7，记录页的「检索回来的块」能直接看出来。
         rr = [0.0] * len(top)
     n = len(sess.chunks)
     scored = []
@@ -1139,12 +1156,26 @@ def build_memory_block(sess: Session, messages: list, query: str, budget_tokens:
         chosen.append(c)
         used += t
     if not chosen:
-        return "", 0, 0.0, []
+        return "", 0, 0.0, [], {}          # 第 5 项是"检索明细"：没有就是空 dict（不是空 list）
     added = expand_context(chosen, sess, budget_tokens, used)
     used += sum(est_tokens(c.text) + 24 for c in added)
     if added:
         dbg(f"context expand: +{len(added)} sibling/anchor blocks ({used} tok)")
-    return render_block(chosen), used, time.time() - t0, chosen
+    # 每块一行的"检索结果明细"（**只给元信息**：哪一段历史、多长、各阶段分数；正文不在这里）。
+    # 用途：出了事要能回答"这次到底把哪些历史喂进去了、为什么是这几块"。
+    smap = {id(c): (s, cos, r) for c, s, cos, r in picked}
+    chunks = []
+    for c in list(chosen) + list(added):
+        s, cos, r = smap.get(id(c), (None, None, None))
+        chunks.append({"idx": c.idx, "turn": c.turn, "turn_label": c.turn_label, "role": c.role,
+                       "kind": c.kind, "chars": len(c.text), "tokens": c.tokens,
+                       "part": c.part, "n_parts": c.n_parts, "expanded": id(c) not in smap,
+                       "score": round(s, 4) if s is not None else None,
+                       "cos": round(cos, 4) if cos is not None else None,
+                       "rerank": round(r, 4) if r is not None else None})
+    detail = {"chunks": chunks, "candidates": len(top), "pool": len(sess.chunks),
+              "reranked": bool(rerank_live and any(rr))}
+    return render_block(chosen), used, time.time() - t0, chosen, detail
 
 
 def assemble(sess: Session, body: dict, messages: list, total_tokens: int, up: str | None = None) -> tuple[dict, dict]:
@@ -1171,7 +1202,12 @@ def assemble(sess: Session, body: dict, messages: list, total_tokens: int, up: s
     q = query_text(messages)
     info = {"budget": budget, "recent_tokens": recent_tokens, "memory_budget": memory_budget,
             "memory_tokens": 0, "retrieve_ms": 0.0, "reused_block": False,
-            "turns_total": len(turns), "turns_recent": len(recent_turns)}
+            "turns_total": len(turns), "turns_recent": len(recent_turns),
+            # 检索那边用的**查询串**本身：记录里只留长度 + 指纹（正文属于用户输入，不留在这儿），
+            # 指纹用来判断"两次组装是不是同一个问题"。
+            "query_chars": len(q or ""), "query_sha": sha1(q or "")[:12],
+            "candidates": None, "pool": None, "reranked": None, "chosen_detail": None,
+            "need_compact": None, "block_cov": None}
 
     # 3) 检索块：TTL 内且未压缩就复用（前缀缓存友好）
     fresh = (sess.stable_block and sess.stable_block_at
@@ -1197,21 +1233,28 @@ def assemble(sess: Session, body: dict, messages: list, total_tokens: int, up: s
                 fresh = False
                 COUNTERS["block_rebuilds"] += 1
                 dbg(f"block rebuild: best relevance in block = {best:.4f}")
+    info["need_compact"] = need_compact
     if fresh and not need_compact and est_tokens(sess.stable_block) <= memory_budget:
         block, bt = sess.stable_block, est_tokens(sess.stable_block)
         chosen = list(sess.stable_chunks)
         info["reused_block"] = True
+        info["chosen_detail"] = sess.stable_detail       # 复用这一次，明细沿用建块那次的
         COUNTERS["assembly_reused"] += 1
     else:
-        block, bt, ms, chosen = build_memory_block(sess, messages, q, memory_budget,
-                                                   recent_turns, recent_msg_idx)
+        block, bt, ms, chosen, det = build_memory_block(sess, messages, q, memory_budget,
+                                                       recent_turns, recent_msg_idx)
         info["retrieve_ms"] = ms
+        info["chosen_detail"] = det
+        if det:
+            info["candidates"], info["pool"], info["reranked"] = det["candidates"], det["pool"], det["reranked"]
         if block:
             sess.stable_block, sess.stable_block_query, sess.stable_block_at = block, q, time.time()
             sess.stable_chunks = list(chosen)
+            sess.stable_detail = det                       # 复用路径要能报出同一份明细
         COUNTERS["assembly_rebuilt"] += 1
     info["memory_tokens"] = bt
     info["memory_blocks"] = len(chosen)
+    info["block_chars"] = len(block or "")
     sess.assemblies += 1
 
     # 4) 组装 messages：系统提示词 + 检索块 + 最近窗口（顺序即语义顺序）
@@ -1298,6 +1341,81 @@ def assemble(sess: Session, body: dict, messages: list, total_tokens: int, up: s
 
 # ----------------------------------------------------------------------------- HTTP 服务
 
+
+# ------------------------------------------------------------------ 对话云端同步
+#
+# 登录之后对话跟着**账号**走：换设备 / 换浏览器打开同一个服务，看到的是同一批会话。
+# 存哪儿：优先 MinIO（跨 Pod 重建也在），没配置凭证就落到本机持久盘 /home/cloud/logs/chats/
+#          —— 两者都是**服务端**，所以「多端同步」这件事本身不依赖 MinIO 是否配置好。
+CHAT_STORE_DIR = os.environ.get("CHAT_STORE_DIR") or os.path.join(
+    os.path.expanduser("~"), "logs", "chats")
+CHAT_MAX_BYTES = 4 * 1024 * 1024          # 单账号上限：会话多了也不至于把桶塞爆
+
+
+def _minio_client():
+    """有 MinIO 凭证就返回客户端，否则 (None, None)。
+
+    凭证来源统一走 infer_store.credentials()：先环境变量，再退回 ~/.minio.env —— 这个进程是被
+    `su -l` 的登录 shell 链条拉起来的，平台注入的环境变量常常到不了它这儿（实测：日志里
+    「minio 不可用」一次都没打过，因为压根没走到 import）。文件里那份是用户给的，稳定。
+    """
+    cli, bucket = infer_store.minio_client()
+    if cli is None:
+        return None, None
+    try:
+        if not cli.bucket_exists(bucket):
+            cli.make_bucket(bucket)
+    except Exception as e:
+        log("minio 桶不可用，对话同步退回本机盘:", repr(e))
+        return None, None
+    return cli, bucket
+
+
+def _chat_key(uid: str) -> str:
+    return "chats/%s.json" % re.sub(r"[^A-Za-z0-9_.-]", "_", str(uid))
+
+
+def chats_load(uid: str):
+    """读这个账号的对话；没有就返回 {"chats": [], "activeId": None}。"""
+    cli, bucket = _minio_client()
+    if cli is not None:
+        try:
+            r = cli.get_object(bucket, _chat_key(uid))
+            try:
+                return json.loads(r.read().decode("utf-8"))
+            finally:
+                r.close()
+                r.release_conn()
+        except Exception:
+            return {"chats": [], "activeId": None, "store": "minio"}
+    path = os.path.join(CHAT_STORE_DIR, "%s.json" % _chat_key(uid).replace("chats/", ""))
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            return json.load(f)
+    except Exception:
+        return {"chats": [], "activeId": None, "store": "local"}
+
+
+def chats_save(uid: str, data) -> str:
+    """写回；返回实际用的存储（minio / local），界面上可以如实标出来。"""
+    raw = json.dumps(data, ensure_ascii=False).encode("utf-8")
+    if len(raw) > CHAT_MAX_BYTES:
+        raise ValueError("对话数据过大（上限 %d MB）" % (CHAT_MAX_BYTES // 1024 // 1024))
+    cli, bucket = _minio_client()
+    if cli is not None:
+        from io import BytesIO
+        cli.put_object(bucket, _chat_key(uid), BytesIO(raw), len(raw),
+                       content_type="application/json")
+        return "minio"
+    os.makedirs(CHAT_STORE_DIR, exist_ok=True)
+    tmp = os.path.join(CHAT_STORE_DIR, "%s.json.tmp" % uid)
+    path = os.path.join(CHAT_STORE_DIR, "%s.json" % _chat_key(uid).replace("chats/", ""))
+    with open(tmp, "wb") as f:                    # 先写临时文件再原子改名：写到一半断电不会留半截 JSON
+        f.write(raw)
+    os.replace(tmp, path)
+    return "local"
+
+
 class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     server_version = "strata-rag-proxy/0.1"
@@ -1318,17 +1436,188 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(data)
 
+    def _send_html(self, code: int, title: str, detail: str, extra_headers: dict | None = None):
+        body = (f"<!doctype html><meta charset=utf-8><title>{title}</title>"
+                f"<div style=\"font:16px/1.6 system-ui;max-width:520px;margin:18vh auto;text-align:center\">"
+                f"<h2 style=\"margin:0 0 12px\">{title}</h2><p style=\"color:#666\">{detail}</p>"
+                f"<p><a href=\"/\" style=\"color:#1a7cf8\">返回</a></p></div>").encode("utf-8")
+        self.send_response(code)
+        self.send_header("Content-Type", "text/html; charset=utf-8")
+        for k, v in (extra_headers or {}).items():
+            self.send_header(k, v)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _query(self) -> dict:
+        """查询串 → 单值 dict。
+
+        别把 parse_qs 的结果直接交给处理函数：它的值是**列表**，于是 state 成了 ['xxx']，
+        进 set/dict 一查就 `TypeError: unhashable type: 'list'`，回调直接 502。
+        OAuth 的参数本来就是单值，取第一个就行。（这个坑踩过。）
+        """
+        return {k: v[0] for k, v in urllib.parse.parse_qs(
+            urllib.parse.urlsplit(self.path).query, keep_blank_values=True).items()}
+
+    def _send_redirect(self, location: str, cookies: list[str] | None = None):
+        self.send_response(302)
+        self.send_header("Location", location)
+        for c in cookies or []:
+            self.send_header("Set-Cookie", c)
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+
+    # ---- 鉴权（**只管 AI 对话**）
+    #
+    # 规则由用户定：除了 AI 对话，其余功能**不登录就能用**；对话要么自带 token，要么登录。
+    # 所以这里只拦真正会跑模型的那两个端点，别的路径一律放行。
+    #
+    # 但「放行」不等于不补 key：引擎的 /metrics 这些读接口自己也要鉴权，
+    # 而监控页要求不登录可看 —— 于是读类端点由代理**代持 key**（见 _upstream_key）。
+    # 这样既满足了需求，也没把 key 发到浏览器。
+    _ALWAYS_OPEN = {"/", "/index.html", "/api-monitor", "/health", "/rag/health", "/rag/status",
+                    "/favicon.ico", "/logo.svg", "/sprite.svg", "/tokens.css", "/components.css", "/app.css"}
+    _ALWAYS_OPEN_PREFIX = ("/web/", "/fonts/")
+    # 只读、不含用户输入、前端界面要用到的引擎端点：代持 key 放行
+    _READ_OPEN = ("/metrics", "/props", "/slots", "/status", "/v1/status", "/mcp", "/settings",
+                  "/v1/models", "/concurrency")
+
+    # 回调路径。集市约定是 `/<产品>/oauth/callback`（iWiki、图床、sdpy 都这样），
+    # 注册到 oauth2_apps 里的就是这条，所以它必须被拦下来、不能落到引擎上。
+    OAUTH_CALLBACK = "/oauth/callback"
+
+    def _is_auth_path(self, path: str) -> bool:
+        return path.startswith("/auth/") or path == self.OAUTH_CALLBACK
+
+    def _is_open(self, path: str) -> bool:
+        return (path in self._ALWAYS_OPEN or path.startswith(self._ALWAYS_OPEN_PREFIX)
+                or self._is_auth_path(path))
+
+    def _needs_credential(self, path: str) -> bool:
+        """唯一要凭据的就是「会跑模型」的那两个端点（和并发表登记的集合是同一个）。"""
+        return path in _INFER_PATHS
+
+    def _session(self) -> dict | None:
+        """从 Cookie 里解出会话，没有/过期/签名不对都返回 None。"""
+        if OAUTH is None:
+            return None
+        raw = ssecho_auth.session_cookie_value(self.headers.get("Cookie"))
+        return OAUTH.session.verify(raw) if raw else None
+
+    def _gate(self, path: str) -> bool:
+        """放行返回 True；不放行就回 401 并返回 False，调用方必须直接 return。"""
+        if OAUTH is None or self._is_open(path) or not self._needs_credential(path):
+            return True
+        if self._session() is not None or _authorized(self.headers):
+            return True
+        self._send_json(401, {"error": {"type": "not_logged_in", "code": "NOT_LOGGED_IN",
+                                        "message": "对话需要先登录（或用 API token）"}})
+        return False
+
+    def _upstream_key(self, path: str) -> str:
+        """转发时要补的引擎 key。返回空串表示不补、原样透传客户端的凭据。
+
+        · 读类端点（监控页要用）→ 一律代持，这样不登录也能看监控；
+        · 对话端点 → 只有**带会话**才代持 —— 这正是本次改动的目的：不再把 key 分发出去；
+        · 其它路径（/load、/unload 这类）→ 不补，交给引擎自己按客户端的 key 判。
+        """
+        if OAUTH is not None and self._session() is not None:
+            return API_KEY
+        if path.split("?")[0] in self._READ_OPEN:
+            return API_KEY
+        return ""
+
+    # ---- /auth/* 路由
+    def _auth_get(self, path: str, query: dict):
+        if OAUTH is None:
+            self._send_json(503, {"error": {"message": "登录未配置"}})
+            return
+        if path == "/auth/config":
+            if not OAUTH.cfg.configured():
+                self._send_json(200, {"configured": False, "missing": OAUTH.cfg.missing()})
+                return
+            info, err = OAUTH.check_app()
+            self._send_json(200, {"configured": True, "app_name": info.get("app_name") or "软工集市",
+                                  "app_icon": info.get("app_icon") or "", "error": err or None})
+            return
+        if path == "/auth/me":
+            claims = self._session()
+            if claims is None:
+                self._send_json(401, {"error": {"code": "NOT_LOGGED_IN", "message": "未登录"}})
+                return
+            self._send_json(200, {"user": {"id": claims.get("sub"), "name": claims.get("name"),
+                                           "email": claims.get("email"), "avatar": claims.get("avatar")}})
+            return
+        if path == "/auth/login":
+            if not OAUTH.cfg.configured():
+                self._send_html(503, "登录未配置",
+                                "服务端还没登记 OAuth 应用（缺 " + "、".join(OAUTH.cfg.missing()) + "）。"
+                                "在管理员把应用登记进 oauth2_apps 之前，可以先在「关于 → 设置」里填 API token。")
+                return
+            self._send_redirect(OAUTH.authorize_url(OAUTH.create_state()))
+            return
+        if path in ("/auth/callback", self.OAUTH_CALLBACK):
+            self._auth_callback(query)
+            return
+        if path == "/auth/logout":
+            self._send_redirect("/", cookies=[OAUTH.clear_cookie()])
+            return
+        self._send_json(404, {"error": {"message": "not found"}})
+
+    def _auth_callback(self, query: dict):
+        """IdP 跳回来：校验 state → code 换 token → 拉用户信息 → 签发会话 Cookie → 回首页。"""
+        def fail(code, title, detail):
+            log(f"oauth callback failed: {title} {detail}")
+            self._send_html(code, title, detail)
+
+        if query.get("error"):
+            return fail(400, "授权被拒绝", str(query.get("error_description") or query["error"]))
+        code, state = query.get("code"), query.get("state")
+        if not code or not state:
+            return fail(400, "回调参数不完整", "没拿到 code 或 state，请重新发起登录。")
+        if not OAUTH.consume_state(state):          # 一次性消费 + HMAC 校验，防 CSRF
+            return fail(400, "登录状态无效", "state 校验失败或已过期，请重新登录。")
+        token, err = OAUTH.exchange_code(code)
+        if err:
+            return fail(401, "换取登录凭证失败", err)
+        profile, err = OAUTH.userinfo(token)
+        if err:
+            return fail(401, "获取用户信息失败", err)
+        claims = OAUTH.claims_of(profile)
+        jwt = OAUTH.session.issue(claims)
+        log(f"oauth login ok: {claims.get('name')} (id={claims.get('sub')})")
+        self._send_redirect("/", cookies=[OAUTH.cookie(jwt)])
+
+
     def _proxy(self, method: str, path: str, body: bytes | None, extra_headers: dict | None = None,
                stream_back: bool = True, new_body: bytes | None = None, up: str | None = None,
-               fitted: bool = False):
-        """转发到上游并（默认）原样流回响应。多实例时 up 指定落哪一台（会话粘性）。"""
+               fitted: bool = False, model: str | None = None, entry: dict | None = None):
+        """转发到上游并（默认）原样流回响应。多实例时 up 指定落哪一台（会话粘性）。
+
+        推理请求（/v1/chat/completions、/v1/messages）在这里登记进并发表：**一处登记**，
+        RAG 与直通两条路径都覆盖、超窗重试复用同一条目（entry 透传），不重复计数。"""
         url = (up or CFG["upstream"]) + path
+        if entry is None and method == "POST" and path.split("?")[0] in _INFER_PATHS:
+            entry = reg_open(path.split("?")[0], up or CFG["upstream"], model, self.headers)
+        rec = getattr(self, "_rec", None)          # 推理记录（没有就是没开记录，全部是空操作）
+        exc = None
         req = urllib.request.Request(url, data=new_body if new_body is not None else body, method=method)
+        inject_key = self._upstream_key(path)
         for k, v in self.headers.items():
-            if k.lower() in ("host", "content-length", "connection", "x-strata-session"):
+            if k.lower() in ("host", "content-length", "connection", "x-strata-session",
+                             "cookie"):                      # Cookie 是本机会话，不往上游泄
                 continue
+            if inject_key and k.lower() in ("authorization", "x-api-key"):
+                continue                                        # 会话优先：丢掉客户端自带的 key，用账号的
             req.add_header(k, v)
-        # 鉴权严格透传：不替客户端补 key（8080 是外部唯一入口，补 key 等于绕过引擎鉴权）。
+        if inject_key:
+            req.add_header("x-api-key", inject_key)
+        # 鉴权策略（本次改动）：
+        #   · 带有效会话（集市登录）→ **由代理代持引擎 key**。这正是这个功能的目的：
+        #     不再把 key 分发给所有人，普通用户登录即可用。
+        #   · 没会话但自带 key → 原样透传（开发者直连、脚本压测都还能用）。
+        #   · 两者都没有 → 上面的 _gate 已经拦掉了，走不到这里。
         # 代理自身的内部调用（count_tokens 等）在各自函数里显式带 key，不走这里。
         if new_body is not None:
             req.add_header("Content-Length", str(len(new_body)))
@@ -1337,6 +1626,13 @@ class Handler(BaseHTTPRequestHandler):
         try:
             t_fwd = time.perf_counter()
             with urllib.request.urlopen(req, timeout=600) as r:
+                if entry is not None:
+                    entry["forward_at"] = time.time()
+                    entry["state"] = "forwarding"
+                    entry["stream"] = "event-stream" in (r.headers.get("Content-Type") or "")
+                if rec:
+                    infer_store.note_route(rec, stream="event-stream" in (r.headers.get("Content-Type") or ""),
+                                           http_status=r.status)
                 self.send_response(r.status)
                 for k, v in r.headers.items():
                     if k.lower() in ("transfer-encoding", "connection", "content-length"):
@@ -1361,10 +1657,27 @@ class Handler(BaseHTTPRequestHandler):
                         dbg(f"timing: forward {(t_fwd - t0) * 1000:.0f}ms, upstream headers "
                             f"{(time.perf_counter() - t_fwd) * 1000:.0f}ms, first chunk "
                             f"{(time.perf_counter() - t0) * 1000:.0f}ms after request")
+                        if entry is not None:
+                            entry["first_chunk_at"] = entry["first_chunk_at"] or time.time()
+                            entry["state"] = "streaming"
+                        if rec and not rec["first_chunk_at"]:
+                            rec["first_chunk_at"] = entry["first_chunk_at"] if entry else time.time()
                         first = False
                     self.wfile.write(chunk)
                     self.wfile.flush()
+                    if rec:
+                        infer_store.capture(rec, chunk)   # 只是 memcpy 进缓冲；解析留到后台
+                    if entry is not None:          # 并发监控：只做字节计数，不解析响应体
+                        entry["bytes_out"] += len(chunk)
+                        # 流式：一个 `data:` 事件 ≈ 一个 token（实测 28 块 ≈ 24 token 的回答），
+                        # 比按字节估准得多（后者把 SSE 的 JSON 开销也算成内容，短回答能差百倍）；
+                        # 非流式：拿不到事件数，仍按字节 / tok 估。
+                        entry["events"] += chunk.count(b"data:")
+                        entry["est_tokens"] = entry["events"] if entry["stream"] else \
+                            int(entry["bytes_out"] / max(1.0, CFG["chars_per_token"]))
+                        entry["last_activity"] = time.time()
         except urllib.error.HTTPError as e:
+            exc = e
             payload = e.read()
             # 窗口守卫的最后一道网：网关的计数与引擎自己数到的 prompt 长度之间总有残差（图片展开、
             # 缓存里的旧计数、Anthropic/OpenAI 模板差）。残差把请求放到窗口外时，引擎报的 400 里
@@ -1376,11 +1689,16 @@ class Handler(BaseHTTPRequestHandler):
                     patched = patch_max_tokens(sent, room)
                     if patched is not None:
                         COUNTERS["overfit_retries"] += 1
+                        infer_store.note_retry(rec)
                         log(f"引擎 400 超窗：按引擎报的余量 {room} 压 max_tokens 后重试一次")
-                        return self._proxy(method, path, body, extra_headers, stream_back, patched, up, True)
+                        return self._proxy(method, path, body, extra_headers, stream_back, patched, up, True,
+                                           model=model, entry=entry)
             if fitted:
                 COUNTERS["overfit_failures"] += 1
                 log("引擎重试后仍报超窗：提示词本身就超出窗口，压 max_tokens 救不了")
+            if rec:                                # 引擎给的那段错误正文也要留档（错误分析主要看它）
+                infer_store.capture(rec, payload)
+                infer_store.note_route(rec, http_status=e.code)
             self.send_response(e.code)
             self.send_header("Content-Type", e.headers.get("Content-Type", "application/json"))
             self.send_header("Content-Length", str(len(payload)))
@@ -1388,9 +1706,24 @@ class Handler(BaseHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(payload)
         except Exception as e:
+            exc = e
             COUNTERS["upstream_errors"] += 1
             log("upstream error:", repr(e))
             self._send_json(502, {"error": {"message": f"rag proxy: upstream failed: {e!r}"}})
+        finally:
+            # 并发监控：把条目结掉（客户端断开 vs 上游出错分开记）。重试路径已结过 → 幂等跳过。
+            if entry is not None:
+                if exc is None:
+                    reg_close(entry, "completed")
+                    state = "completed"
+                elif isinstance(exc, (BrokenPipeError, ConnectionResetError)):
+                    reg_close(entry, "disconnected")
+                    state = "disconnected"
+                else:
+                    reg_close(entry, "error", repr(exc))
+                    state = "error"
+                # 推理记录的状态跟着并发登记走（同一个事实，不重复判定）
+                infer_store.note_route(rec, state=state, error=(repr(exc) if exc else None))
 
     def _guard_body(self, body: bytes | None) -> bytes | None:
         """RAG 逻辑没跑成时的最低守卫：用上界估算压一次 max_tokens。压不动（装得下）就返回 None 原样转发。"""
@@ -1413,8 +1746,37 @@ class Handler(BaseHTTPRequestHandler):
 
     # ---- routes
     def do_GET(self):
+        # HTTP/1.1 keep-alive 下同一个 Handler 实例会连着服务多个请求，而 self._rec 是实例属性 ——
+        # 不在这里清掉，上一条对话的记录会被后面的（比如 /metrics）继续写进去。必须按请求复位。
+        self._rec = None
+        path0 = self.path.split("?")[0]
+        if self._is_auth_path(path0):
+            self._auth_get(path0, self._query())
+            return
+        if not self._gate(path0):
+            return
         if self.path.split("?")[0] in ("/health", "/rag/health", "/rag/status"):
             self._send_json(200, health())
+            return
+        if self.path.split("?")[0] == "/concurrency":
+            # 并发监控数据（前端 Monitor 页）：各通道引擎状态 + 代理侧在途/最近请求。
+            # 必须在这里拦截、绝不落到引擎——引擎只有单路视角，而且按路径哈希会落到另一条通道。
+            # 鉴权不在这里再判一次：上面 _gate 已经保证了「有会话或有 key」。
+            # （原来这里还有一层只认 key 的检查，那会把登录用户挡在外面——他们本来就不带 key。）
+            self._send_json(200, concurrency())
+            return
+        if self.path.split("?")[0] == "/chats":
+            # 对话同步：只认**登录会话**（没有账号就谈不上「多端」），没登录就明说
+            claims = self._session()
+            if claims is None:
+                self._send_json(401, {"error": {"code": "NOT_LOGGED_IN", "message": "对话同步需要登录"}})
+                return
+            data = chats_load(str(claims.get("sub") or "anon"))
+            self._send_json(200, data)
+            return
+        if self.path.split("?")[0].startswith("/infer/"):
+            # 推理记录（前端「记录」页）。必须在这里拦下——落到引擎上就是 404。
+            self._infer_get(self.path.split("?")[0], self._query())
             return
         if self.path.split("?")[0] == "/v1/models":
             routes = CFG.get("model_routes") or {}
@@ -1426,18 +1788,96 @@ class Handler(BaseHTTPRequestHandler):
             return
         self._proxy("GET", self.path, None, up=pick_upstream(self.headers.get("X-Strata-Session") or self.path))
 
+    # ---- 推理记录（只读）
+    #
+    # 元信息列表/统计：登录会话**或** API token 都能看（脚本做实验要能拉数据）。
+    # **内容**（/infer/raw）多一道：只认登录会话 —— 它是用户输入与模型回复的原文，
+    # 界面上不展示，只为错误分析留的口子。
+    def _infer_get(self, path: str, q: dict):
+        def need_login():
+            self._send_json(401, {"error": {"code": "NOT_LOGGED_IN",
+                                            "message": "推理记录需要登录（或用 API token）"}})
+
+        if path == "/infer/raw":
+            if self._session() is None:
+                need_login()
+                return
+            d = infer_store.raw(q.get("id") or "")
+            self._send_json(200 if d else 404, d or {"error": {"message": "没有这条记录"}})
+            return
+        if self._session() is None and not _authorized(self.headers):
+            need_login()
+            return
+        if path == "/infer/list":
+            st = q.get("stream")
+            f = {"model": q.get("model") or None, "state": q.get("state") or None,
+                 "lane": q.get("lane") or None, "mode": q.get("mode") or None,
+                 "q": q.get("q") or None, "limit": q.get("limit"), "offset": q.get("offset"),
+                 "stream": None if st in (None, "", "all") else (1 if st in ("1", "true") else 0),
+                 "since": float(q["since"]) if q.get("since") else None,
+                 "until": float(q["until"]) if q.get("until") else None,
+                 "min_ms": float(q["min_ms"]) if q.get("min_ms") else None}
+            out = infer_store.query(**f)
+            out["live"] = infer_store.hot()[-10:]     # L1 内存里的最新若干条，给页面「实时」用
+            self._send_json(200, out)
+            return
+        if path == "/infer/stats":
+            self._send_json(200, infer_store.stats(int(q.get("days") or 7)))
+            return
+        if path == "/infer/item":
+            d = infer_store.detail(q.get("id") or "")
+            self._send_json(200 if d else 404, d or {"error": {"message": "没有这条记录"}})
+            return
+        if path == "/infer/rag":
+            # RAG 的"前后对照"元信息（哪几段历史被检索回来、多长、多少分）——**不含正文**，
+            # 所以和 list/item 同档：登录或 API token 就能看。正文那条口子仍然是 /infer/raw。
+            d = infer_store.rag_meta(q.get("id") or "")
+            self._send_json(200 if d else 404, d or {"error": {"message": "没有这条记录"}})
+            return
+        self._send_json(404, {"error": {"message": "未知的记录端点"}})
+
     def do_POST(self):
+        self._rec = None                      # 见 do_GET 里的说明：连接复用时要按请求复位
         path = self.path.split("?")[0]
+        if self._is_auth_path(path):
+            self._auth_get(path, self._query())
+            return
+        if not self._gate(path):
+            return
         body = self._read_body()
+        if path == "/chats":
+            claims = self._session()
+            if claims is None:
+                self._send_json(401, {"error": {"code": "NOT_LOGGED_IN", "message": "对话同步需要登录"}})
+                return
+            try:
+                data = json.loads(body.decode("utf-8") or "{}")
+                if not isinstance(data, dict) or not isinstance(data.get("chats"), list):
+                    raise ValueError("格式不对：需要 {chats: [...], activeId}")
+                store_used = chats_save(str(claims.get("sub") or "anon"), data)
+            except Exception as e:
+                self._send_json(400, {"error": {"message": str(e)}})
+                return
+            self._send_json(200, {"ok": True, "store": store_used,
+                                  "count": len(data.get("chats") or [])})
+            return
         if path in ("/v1/chat/completions", "/v1/messages"):
+            # 推理记录：**在这里开一条**（不是在 _rag_request 里）——降级、透传、组装三条路都要留档。
+            # 与转发并行：热路径只做字段赋值，收尾只是一次非阻塞入队，落盘/上传在后台线程。
+            self._rec = infer_store.begin(path, body, self.headers)
             try:
                 self._rag_request(path, body)
             except Exception as e:                 # RAG 自身出错 -> 透传，但**不是原样**：先按上界估算压 max_tokens
                 log("rag path failed, passing through:", repr(e))
                 COUNTERS["degraded"] += 1
+                infer_store.note_route(self._rec, mode="degraded")
                 # 降级不等于放弃窗口守卫：原样转发一个必然超窗的请求，就是把 400 交回客户端。
                 self._proxy("POST", self.path, body, new_body=self._guard_body(body),
                             up=getattr(self, "_up", None))
+            finally:
+                _r = getattr(self, "_rec", None) or {}
+                infer_store.finish(_r, _r.get("state") or "completed",
+                                   http_status=_r.get("http_status"))
             return
         self._proxy("POST", self.path, body,
                     up=pick_upstream(self.headers.get("X-Strata-Session") or self.path))
@@ -1446,18 +1886,23 @@ class Handler(BaseHTTPRequestHandler):
     def _rag_request(self, path: str, body: bytes):
         COUNTERS["requests"] += 1
         self._t0 = time.perf_counter()          # debug timing: request -> upstream forward
+        rec = getattr(self, "_rec", None)
         try:
             req = json.loads(body.decode("utf-8"))
         except Exception:
+            infer_store.note_route(rec, mode="direct")
             self._proxy("POST", self.path, body)
             return
         messages = req.get("messages") or []
         if not messages:
+            infer_store.note_route(rec, mode="direct")
             self._proxy("POST", self.path, body)
             return
         sess = get_session(session_key(self.headers, req))
         up = route_upstream(req.get("model"), sess.key)   # 模型 ID 定通道；没登记的模型走默认通道
         self._up = up
+        infer_store.note_route(rec, model=req.get("model"), lane=up, lane_label=lane_label(up),
+                               session=sess.key[:24])
         t_parse = time.perf_counter()
         # 思考预算守卫：客户端没表达过思考偏好时，给"答复"留一份预算（见 thinking_guard 的说明）
         req, tj_injected = thinking_guard(req)
@@ -1494,6 +1939,7 @@ class Handler(BaseHTTPRequestHandler):
             est = est_prompt_tokens(messages, extra_text, imgs)
             if est + count_margin(est) <= budget:
                 COUNTERS["passthrough"] += 1
+                infer_store.note_route(rec, mode="est", est=est)
                 log_ctx(req, est, "透传(快通道·上界估算)")
                 # 只有真的注入了思考预算才重编码；否则一个字节都不动（保住"短请求原样透传"）
                 if tj_injected:
@@ -1532,6 +1978,7 @@ class Handler(BaseHTTPRequestHandler):
                 margin = count_margin(total)
                 if total + margin <= budget:
                     COUNTERS["passthrough"] += 1
+                    infer_store.note_route(rec, mode="exact", est=total)
                     req2, clamped = clamp_max_tokens(req, total)
                     if clamped and tj_injected:      # max_tokens 被压小 → 补的思考预算也要跟着压
                         req2 = refit_thinking_budget(req2)
@@ -1545,6 +1992,14 @@ class Handler(BaseHTTPRequestHandler):
                     if clamped and tj_injected:      # 同上：组装路径也会压 max_tokens
                         new_req = refit_thinking_budget(new_req)
                     COUNTERS["assembled"] += 1
+                    infer_store.note_route(rec, mode="assembled", est=total,
+                                           recent_tokens=info.get("recent_tokens"),
+                                           memory_tokens=info.get("memory_tokens"),
+                                           block_reused=info.get("reused_block"),
+                                           retrieve_ms=round(float(info.get("retrieve_ms") or 0), 1))
+                    # RAG 的"前后对照"：这一段的全部依据（窗口/预算/查询指纹/每块明细）都留档，
+                    # 出问题时要能复盘"当时为什么这么组装"，而不是只看最后的 token 数。
+                    infer_store.note_rag(rec, info)
                     log_ctx(new_req, assembled_tokens,
                             "组装" + ("" if info.get("final_exact") else "(计数不可用·上界估算)"),
                             extra=info, was_total=total, clamped=clamped)
@@ -1553,7 +2008,147 @@ class Handler(BaseHTTPRequestHandler):
                         f"block {'reused' if info['reused_block'] else 'built'} in {info['retrieve_ms']:.0f}ms)")
                     send_body = json.dumps(new_req, ensure_ascii=False).encode("utf-8")
 
-        self._proxy("POST", self.path, body, new_body=send_body, up=up)
+        # 记下「客户端原始请求」与「真正发往引擎的请求」——超窗组装后两者不同，错误分析要看这个差。
+        # send_body is None = 一个字节都没动，发出去的就是客户端那份。
+        try:
+            sent = json.loads(send_body.decode("utf-8")) if send_body is not None else req
+        except ValueError:
+            sent = None
+        infer_store.note_request(rec, req, sent, client_bytes=len(body),
+                                 sent_bytes=len(send_body) if send_body is not None else len(body))
+        self._proxy("POST", self.path, body, new_body=send_body, up=up, model=req.get("model"))
+
+
+# ----------------------------------------------------------------------------- 并发监控
+# 公网 8080 是唯一入口，这里也是唯一能同时看到"两条通道 + 全部在途请求"的地方：把每个推理请求的
+# 生老病死登记下来（REG/RECENT），连同各通道引擎状态（LANE_CACHE，后台线程轮询）一起交给
+# GET /concurrency，前端 Monitor 页据此展示并发。热路径只做整数累加与字段赋值，不解析任何响应体。
+
+REG: dict[str, dict] = {}                  # 请求 id -> 在途条目
+RECENT: deque = deque(maxlen=200)          # 已结束的条目，新的在后
+REG_LOCK = threading.Lock()
+_REG_SEQ = [0]
+_INFER_PATHS = ("/v1/chat/completions", "/v1/messages")
+
+
+def lane_label(url: str) -> str:
+    """通道显示名：配置 lane_labels 优先，否则按 model_routes 反查，最后退化到端口号。"""
+    labels = CFG.get("lane_labels") or {}
+    if url in labels:
+        return str(labels[url])
+    for m, u in (CFG.get("model_routes") or {}).items():
+        if str(u).rstrip("/") == url:
+            return m
+    return url.rsplit(":", 1)[-1]
+
+
+def _authorized(headers) -> bool:
+    """/concurrency 的鉴权：与引擎一致，接受 `Authorization: Bearer <key>` 或 `x-api-key`。"""
+    if not API_KEY:
+        return True
+    given = headers.get("Authorization", "")
+    given = given[7:].strip() if given.lower().startswith("bearer ") else (headers.get("x-api-key") or "")
+    return hmac.compare_digest(given.encode("utf-8"), API_KEY.encode("utf-8"))
+
+
+def reg_open(path: str, lane: str, model: str | None, headers) -> dict:
+    """登记一个推理请求，返回它的条目（之后由持有它的请求线程单写，不额外加锁）。"""
+    with REG_LOCK:
+        _REG_SEQ[0] += 1
+        rid = f"r{_REG_SEQ[0]}"
+        now = time.time()
+        entry = {"id": rid, "path": path, "lane": lane, "lane_label": lane_label(lane),
+                 "model": model, "session": (headers.get("X-Strata-Session") or "")[:24] or None,
+                 "state": "queued", "started_at": now, "forward_at": None, "first_chunk_at": None,
+                 "bytes_out": 0, "events": 0, "est_tokens": 0, "last_activity": now,
+                 "stream": None, "error": None, "closed": False}
+        REG[rid] = entry
+    return entry
+
+
+def reg_close(entry: dict | None, state: str, error: str | None = None):
+    """结束一个条目：移出在途表、进入最近列表。可重复调用（超窗重试会走两次）。"""
+    if not entry or entry.get("closed"):
+        return
+    entry["closed"] = True
+    entry["state"] = state
+    entry["ended_at"] = time.time()
+    if error:
+        entry["error"] = str(error)[:300]
+    with REG_LOCK:
+        REG.pop(entry["id"], None)
+        RECENT.append(dict(entry))
+
+
+def _entry_view(e: dict, now: float) -> dict:
+    """条目的对外视图：补上时长、首字延迟（TTFT）与实时估算速度。"""
+    v = dict(e)
+    v["elapsed_s"] = round(now - e["started_at"], 1)
+    first = e.get("first_chunk_at")
+    v["ttft_s"] = round(first - e["started_at"], 2) if first else None
+    v["tok_s"] = round(e["est_tokens"] / (now - first), 1) if first and now > first else None
+    return v
+
+
+LANE_CACHE: dict[str, dict] = {}           # 通道 url -> {ts, status, metrics, error, last_ok}
+LANE_LOCK = threading.Lock()
+
+
+def lane_poller():
+    """后台轮询每台引擎的 /v1/status + /metrics，缓存给 /concurrency（引擎鉴权用 x-api-key）。"""
+    while True:
+        for u in upstreams():
+            st = mt = None
+            err = None
+            try:
+                st = http_json(f"{u}/v1/status", None, 3, {"x-api-key": API_KEY})
+                mt = http_json(f"{u}/metrics", None, 5, {"x-api-key": API_KEY})
+            except Exception as e:
+                err = repr(e)
+            with LANE_LOCK:
+                prev = LANE_CACHE.get(u) or {}
+                LANE_CACHE[u] = {"ts": time.time(), "status": st, "metrics": mt, "error": err,
+                                 "last_ok": time.time() if st else prev.get("last_ok")}
+        time.sleep(max(0.5, float(CFG.get("lane_poll_s") or 2)))
+
+
+def concurrency() -> dict:
+    """GET /concurrency：各通道引擎状态 + 代理侧全部在途/最近请求（前端 Monitor 页的数据源）。"""
+    now = time.time()
+    with REG_LOCK:
+        live = [_entry_view(dict(e), now) for e in REG.values()]
+        recent = [_entry_view(dict(e), now) for e in list(RECENT)[-60:]]
+    with LANE_LOCK:
+        cache = {u: dict(v) for u, v in LANE_CACHE.items()}
+    lanes = []
+    for u in upstreams():
+        c = cache.get(u) or {}
+        st, mt = c.get("status") or {}, c.get("metrics") or {}
+        machine = st.get("machine") or {}
+        lanes.append({
+            "url": u, "label": lane_label(u), "model": st.get("model"),
+            "up": bool(st) and not c.get("error"), "loaded": st.get("loaded"),
+            "serving_slots": (st.get("concurrency") or {}).get("serving"),
+            "in_flight": sum(1 for e in live if e["lane"] == u),
+            "engine_in_flight": (st.get("activity") or {}).get("in_flight"),
+            "uptime_s": st.get("uptime_s"), "gpu": machine.get("gpu"), "ram": machine.get("ram"),
+            "live": mt.get("live"), "totals": mt.get("totals"),
+            "requests": (mt.get("requests") or [])[:12], "history": mt.get("history"),
+            "error": c.get("error"), "last_seen": c.get("ts"), "last_ok": c.get("last_ok")})
+    with SESSIONS_LOCK:
+        sessions = len(SESSIONS)
+    with EMB_LOCK:
+        embed_cache = len(EMB_CACHE)
+    return {"time": now, "mode": "single" if len(lanes) <= 1 else "multi", "lanes": lanes,
+            "aggregate": {"lanes": len(lanes), "lanes_up": sum(1 for l in lanes if l["up"]),
+                          "in_flight": len(live),
+                          "generating": sum(1 for e in live if e["state"] == "streaming"),
+                          "est_tokens_out": sum(e["est_tokens"] for e in live),
+                          "tok_s": round(sum(e["tok_s"] or 0 for e in live), 1)},
+            "in_flight": live, "recent": recent,
+            "proxy": {"uptime_s": int(now - START_TS), "counters": dict(COUNTERS), "sessions": sessions,
+                      "embed_queue": EMB_QUEUE.qsize(), "embed_cache": embed_cache,
+                      "metrics_lane": pick_upstream("/metrics")}}
 
 
 def health() -> dict:
@@ -1572,6 +2167,7 @@ def health() -> dict:
         emb = len(EMB_CACHE)
     return {"status": "ok", "uptime_s": int(time.time() - START_TS), "upstream": up, "upstreams": ups,
             "model_routes": CFG.get("model_routes") or {},
+            "infer_store": infer_store.status(),
             "sessions": sess_info, "embed_cache": emb, "embed_dim": EMB_DIM,
             "embed_queue": EMB_QUEUE.qsize(), "counters": dict(COUNTERS),
             "config": {k: CFG[k] for k in ("max_context", "recent_window_tokens", "chunk_tokens",
@@ -1582,13 +2178,21 @@ def health() -> dict:
 
 
 def main():
-    global CFG, API_KEY
+    global CFG, API_KEY, OAUTH
     ap = argparse.ArgumentParser()
     ap.add_argument("--config", default=str(Path(__file__).with_name("config.json")))
     a = ap.parse_args()
     CFG = load_config(a.config)
     API_KEY = Path(CFG["api_key_file"]).read_text().strip()
+    OAUTH = ssecho_auth.build(CFG, Path(a.config).parent)
+    if OAUTH.cfg.configured():
+        log(f"oauth: app_id={OAUTH.cfg.app_id} redirect={OAUTH.cfg.redirect_uri}")
+    else:
+        log("oauth: 未配置（缺 " + "、".join(OAUTH.cfg.missing()) + "）—— 登录接口会返回 503，"
+            "此时只能在「关于 → 设置」里填 API token")
     threading.Thread(target=embedding_worker, daemon=True).start()
+    threading.Thread(target=lane_poller, daemon=True).start()   # 并发监控：后台轮询各通道引擎状态
+    infer_store.init(CFG)                                       # 推理记录：元信息 + 内容留档（后台写盘/上传）
     srv = ThreadingHTTPServer((CFG["listen_host"], CFG["listen_port"]), Handler)
     log(f"rag proxy on :{CFG['listen_port']} -> {CFG['upstream']} (embed {CFG['embed_url']}, "
         f"rerank {CFG['rerank_url']})")

@@ -1,0 +1,38 @@
+#!/usr/bin/env bash
+# note — 记录一条工作日志到 ~/docs/notes/notes.jsonl（时间一律北京时间 UTC+8）
+# 用法:
+#   note "内容"                  # 记在今天（北京时间）
+#   note "内容" 2026-10-13       # 记在指定日期（北京时间口径）
+#   note --agent "内容" [日期]   # agent 完成改动后自动记录
+# 记录格式（JSONL，供 weeklog / 周报脚本消费）:
+#   {"date":"YYYY-MM-DD","ts":"...+08:00","source":"user|agent","text":"..."}
+set -euo pipefail
+
+NOTE_FILE="${NOTE_FILE:-$HOME/docs/notes/notes.jsonl}"
+src=user
+if [[ "${1:-}" == "--agent" ]]; then src=agent; shift; fi
+text="${1:-}"
+day="${2:-}"
+
+if [[ -z "$text" ]]; then
+  sed -n '2,8p' "$0"
+  exit 1
+fi
+if [[ -z "$day" ]]; then
+  day="$(TZ=Asia/Shanghai date +%F)"
+fi
+if [[ ! "$day" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}$ ]]; then
+  echo "日期格式应为 YYYY-MM-DD（北京时间）" >&2
+  exit 1
+fi
+
+ts="$(TZ=Asia/Shanghai date +%Y-%m-%dT%H:%M:%S+08:00)"
+mkdir -p "$(dirname "$NOTE_FILE")"
+python3 - "$NOTE_FILE" "$day" "$ts" "$src" "$text" <<'PY'
+import json, sys
+path, day, ts, src, text = sys.argv[1:6]
+with open(path, "a", encoding="utf-8") as fh:
+    fh.write(json.dumps({"date": day, "ts": ts, "source": src, "text": text},
+                        ensure_ascii=False) + "\n")
+PY
+echo "note 已记录 [北京时间 $day | $src] $text"

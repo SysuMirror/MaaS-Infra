@@ -1,0 +1,220 @@
+{
+ "arch": null,
+ "build": "pyhd8ed1ab_0",
+ "build_number": 0,
+ "build_string": "pyhd8ed1ab_0",
+ "channel": "conda-forge",
+ "constrains": [],
+ "depends": [
+  "python >=3.9",
+  "rich-toolkit >=0.14.8",
+  "typer >=0.15.1",
+  "uvicorn >=0.15.0",
+  "uvicorn-standard >=0.15.0"
+ ],
+ "extracted_package_dir": "",
+ "files": [
+  "lib/python3.11/site-packages/fastapi_cli-0.0.8.dist-info/INSTALLER",
+  "lib/python3.11/site-packages/fastapi_cli-0.0.8.dist-info/METADATA",
+  "lib/python3.11/site-packages/fastapi_cli-0.0.8.dist-info/RECORD",
+  "lib/python3.11/site-packages/fastapi_cli-0.0.8.dist-info/REQUESTED",
+  "lib/python3.11/site-packages/fastapi_cli-0.0.8.dist-info/WHEEL",
+  "lib/python3.11/site-packages/fastapi_cli-0.0.8.dist-info/direct_url.json",
+  "lib/python3.11/site-packages/fastapi_cli-0.0.8.dist-info/entry_points.txt",
+  "lib/python3.11/site-packages/fastapi_cli-0.0.8.dist-info/licenses/LICENSE",
+  "lib/python3.11/site-packages/fastapi_cli/__init__.py",
+  "lib/python3.11/site-packages/fastapi_cli/__main__.py",
+  "lib/python3.11/site-packages/fastapi_cli/cli.py",
+  "lib/python3.11/site-packages/fastapi_cli/discover.py",
+  "lib/python3.11/site-packages/fastapi_cli/exceptions.py",
+  "lib/python3.11/site-packages/fastapi_cli/logging.py",
+  "lib/python3.11/site-packages/fastapi_cli/py.typed",
+  "lib/python3.11/site-packages/fastapi_cli/utils/__init__.py",
+  "lib/python3.11/site-packages/fastapi_cli/utils/cli.py",
+  "lib/python3.11/site-packages/fastapi_cli/__pycache__/__init__.cpython-311.pyc",
+  "lib/python3.11/site-packages/fastapi_cli/__pycache__/__main__.cpython-311.pyc",
+  "lib/python3.11/site-packages/fastapi_cli/__pycache__/cli.cpython-311.pyc",
+  "lib/python3.11/site-packages/fastapi_cli/__pycache__/discover.cpython-311.pyc",
+  "lib/python3.11/site-packages/fastapi_cli/__pycache__/exceptions.cpython-311.pyc",
+  "lib/python3.11/site-packages/fastapi_cli/__pycache__/logging.cpython-311.pyc",
+  "lib/python3.11/site-packages/fastapi_cli/utils/__pycache__/__init__.cpython-311.pyc",
+  "lib/python3.11/site-packages/fastapi_cli/utils/__pycache__/cli.cpython-311.pyc",
+  "bin/fastapi"
+ ],
+ "fn": "fastapi-cli-0.0.8-pyhd8ed1ab_0.conda",
+ "license": "MIT",
+ "link": {
+  "source": "",
+  "type": 1
+ },
+ "md5": "7b4fa933822891d1ce36e3dda98e0e38",
+ "name": "fastapi-cli",
+ "noarch": "python",
+ "package_tarball_full_path": "",
+ "paths_data": {
+  "paths": [
+   {
+    "_path": "lib/python3.11/site-packages/fastapi_cli-0.0.8.dist-info/INSTALLER",
+    "path_type": "hardlink",
+    "sha256": "d0edee15f91b406f3f99726e44eb990be6e34fd0345b52b910c568e0eef6a2a8",
+    "sha256_in_prefix": "d0edee15f91b406f3f99726e44eb990be6e34fd0345b52b910c568e0eef6a2a8",
+    "size_in_bytes": 5
+   },
+   {
+    "_path": "lib/python3.11/site-packages/fastapi_cli-0.0.8.dist-info/METADATA",
+    "path_type": "hardlink",
+    "sha256": "5fbf70dd00b8a3db4a756cb9f47944f0fef7ec932f39013cc71f9a1b356e42a3",
+    "sha256_in_prefix": "5fbf70dd00b8a3db4a756cb9f47944f0fef7ec932f39013cc71f9a1b356e42a3",
+    "size_in_bytes": 6342
+   },
+   {
+    "_path": "lib/python3.11/site-packages/fastapi_cli-0.0.8.dist-info/RECORD",
+    "path_type": "hardlink",
+    "sha256": "25c228a34b3ef3b590fd07eca4cebfe86056777c42896fedc6fad35e449f5c76",
+    "sha256_in_prefix": "25c228a34b3ef3b590fd07eca4cebfe86056777c42896fedc6fad35e449f5c76",
+    "size_in_bytes": 1912
+   },
+   {
+    "_path": "lib/python3.11/site-packages/fastapi_cli-0.0.8.dist-info/REQUESTED",
+    "path_type": "hardlink",
+    "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    "sha256_in_prefix": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+   },
+   {
+    "_path": "lib/python3.11/site-packages/fastapi_cli-0.0.8.dist-info/WHEEL",
+    "path_type": "hardlink",
+    "sha256": "f4fdb2811c43ad3273de0b1a81cd19f7aba4af18ebf8b14118e82fdc0b8a9420",
+    "sha256_in_prefix": "f4fdb2811c43ad3273de0b1a81cd19f7aba4af18ebf8b14118e82fdc0b8a9420",
+    "size_in_bytes": 90
+   },
+   {
+    "_path": "lib/python3.11/site-packages/fastapi_cli-0.0.8.dist-info/direct_url.json",
+    "path_type": "hardlink",
+    "sha256": "4c002c2a005c9f2499b5c521247432cc06a56ffe0f26e1d0ac59dbedab8226b4",
+    "sha256_in_prefix": "4c002c2a005c9f2499b5c521247432cc06a56ffe0f26e1d0ac59dbedab8226b4",
+    "size_in_bytes": 107
+   },
+   {
+    "_path": "lib/python3.11/site-packages/fastapi_cli-0.0.8.dist-info/entry_points.txt",
+    "path_type": "hardlink",
+    "sha256": "2fe7700cb18084e94155a76ae5c0c1001d62f32e28485b9e5f4d80e2098c29ca",
+    "sha256_in_prefix": "2fe7700cb18084e94155a76ae5c0c1001d62f32e28485b9e5f4d80e2098c29ca",
+    "size_in_bytes": 65
+   },
+   {
+    "_path": "lib/python3.11/site-packages/fastapi_cli-0.0.8.dist-info/licenses/LICENSE",
+    "path_type": "hardlink",
+    "sha256": "16a0f907855b5c99de7e9ad0b1e13453c9652fa171a230be8bc9ae672ed89925",
+    "sha256_in_prefix": "16a0f907855b5c99de7e9ad0b1e13453c9652fa171a230be8bc9ae672ed89925",
+    "size_in_bytes": 1086
+   },
+   {
+    "_path": "lib/python3.11/site-packages/fastapi_cli/__init__.py",
+    "path_type": "hardlink",
+    "sha256": "c0e24ddc7c408274a89f9bd6614dd3c66d9467feed0470ca5d4299207fa65d7f",
+    "sha256_in_prefix": "c0e24ddc7c408274a89f9bd6614dd3c66d9467feed0470ca5d4299207fa65d7f",
+    "size_in_bytes": 22
+   },
+   {
+    "_path": "lib/python3.11/site-packages/fastapi_cli/__main__.py",
+    "path_type": "hardlink",
+    "sha256": "6d8b7d7846a845059d7a3107143f11131f63c5511d669b44085b15ec5e3d2279",
+    "sha256_in_prefix": "6d8b7d7846a845059d7a3107143f11131f63c5511d669b44085b15ec5e3d2279",
+    "size_in_bytes": 30
+   },
+   {
+    "_path": "lib/python3.11/site-packages/fastapi_cli/cli.py",
+    "path_type": "hardlink",
+    "sha256": "737ff2fb096bce62589593e667214e45893fbc4207476ce0927cb7111718c059",
+    "sha256_in_prefix": "737ff2fb096bce62589593e667214e45893fbc4207476ce0927cb7111718c059",
+    "size_in_bytes": 11565
+   },
+   {
+    "_path": "lib/python3.11/site-packages/fastapi_cli/discover.py",
+    "path_type": "hardlink",
+    "sha256": "437092116b7657af0970db80bf7d65ec870effed78ea7d9d05449db5ec493d81",
+    "sha256_in_prefix": "437092116b7657af0970db80bf7d65ec870effed78ea7d9d05449db5ec493d81",
+    "size_in_bytes": 3971
+   },
+   {
+    "_path": "lib/python3.11/site-packages/fastapi_cli/exceptions.py",
+    "path_type": "hardlink",
+    "sha256": "007452a9de377dba8de48a57f85ab7f3d93d32810afeadbcc1514bee8a8f35c7",
+    "sha256_in_prefix": "007452a9de377dba8de48a57f85ab7f3d93d32810afeadbcc1514bee8a8f35c7",
+    "size_in_bytes": 47
+   },
+   {
+    "_path": "lib/python3.11/site-packages/fastapi_cli/logging.py",
+    "path_type": "hardlink",
+    "sha256": "621d8dc79782f1713f6b7a6c4cc3b4900e4133c95feb76c10aa48cc83c5437bb",
+    "sha256_in_prefix": "621d8dc79782f1713f6b7a6c4cc3b4900e4133c95feb76c10aa48cc83c5437bb",
+    "size_in_bytes": 690
+   },
+   {
+    "_path": "lib/python3.11/site-packages/fastapi_cli/py.typed",
+    "path_type": "hardlink",
+    "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    "sha256_in_prefix": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+   },
+   {
+    "_path": "lib/python3.11/site-packages/fastapi_cli/utils/__init__.py",
+    "path_type": "hardlink",
+    "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    "sha256_in_prefix": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+   },
+   {
+    "_path": "lib/python3.11/site-packages/fastapi_cli/utils/cli.py",
+    "path_type": "hardlink",
+    "sha256": "b401511e74aeacf8065fe267790846509af360bbae10a9f54b11caf198f79e78",
+    "sha256_in_prefix": "b401511e74aeacf8065fe267790846509af360bbae10a9f54b11caf198f79e78",
+    "size_in_bytes": 2268
+   },
+   {
+    "_path": "lib/python3.11/site-packages/fastapi_cli/__pycache__/__init__.cpython-311.pyc",
+    "path_type": "pyc_file"
+   },
+   {
+    "_path": "lib/python3.11/site-packages/fastapi_cli/__pycache__/__main__.cpython-311.pyc",
+    "path_type": "pyc_file"
+   },
+   {
+    "_path": "lib/python3.11/site-packages/fastapi_cli/__pycache__/cli.cpython-311.pyc",
+    "path_type": "pyc_file"
+   },
+   {
+    "_path": "lib/python3.11/site-packages/fastapi_cli/__pycache__/discover.cpython-311.pyc",
+    "path_type": "pyc_file"
+   },
+   {
+    "_path": "lib/python3.11/site-packages/fastapi_cli/__pycache__/exceptions.cpython-311.pyc",
+    "path_type": "pyc_file"
+   },
+   {
+    "_path": "lib/python3.11/site-packages/fastapi_cli/__pycache__/logging.cpython-311.pyc",
+    "path_type": "pyc_file"
+   },
+   {
+    "_path": "lib/python3.11/site-packages/fastapi_cli/utils/__pycache__/__init__.cpython-311.pyc",
+    "path_type": "pyc_file"
+   },
+   {
+    "_path": "lib/python3.11/site-packages/fastapi_cli/utils/__pycache__/cli.cpython-311.pyc",
+    "path_type": "pyc_file"
+   },
+   {
+    "_path": "bin/fastapi",
+    "path_type": "unix_python_entry_point"
+   }
+  ],
+  "paths_version": 1
+ },
+ "platform": null,
+ "requested_spec": "",
+ "sha256": "71bfe707fa15af98e62d1023a6f3a670b006cf22ee970f227478ebd2cccca092",
+ "size": 16130,
+ "subdir": "noarch",
+ "timestamp": 1751972177,
+ "track_features": "",
+ "url": "https://conda.anaconda.org/conda-forge/noarch/fastapi-cli-0.0.8-pyhd8ed1ab_0.conda",
+ "version": "0.0.8"
+}

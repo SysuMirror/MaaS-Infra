@@ -1,0 +1,157 @@
+{
+ "arch": null,
+ "build": "pyhd8ed1ab_0",
+ "build_number": 0,
+ "build_string": "pyhd8ed1ab_0",
+ "channel": "conda-forge",
+ "constrains": [],
+ "depends": [
+  "anyio >=4.7.0",
+  "python >=3.9",
+  "starlette >=0.41.3"
+ ],
+ "extracted_package_dir": "",
+ "files": [
+  "lib/python3.11/site-packages/sse_starlette-2.4.1.dist-info/INSTALLER",
+  "lib/python3.11/site-packages/sse_starlette-2.4.1.dist-info/METADATA",
+  "lib/python3.11/site-packages/sse_starlette-2.4.1.dist-info/RECORD",
+  "lib/python3.11/site-packages/sse_starlette-2.4.1.dist-info/REQUESTED",
+  "lib/python3.11/site-packages/sse_starlette-2.4.1.dist-info/WHEEL",
+  "lib/python3.11/site-packages/sse_starlette-2.4.1.dist-info/direct_url.json",
+  "lib/python3.11/site-packages/sse_starlette-2.4.1.dist-info/licenses/AUTHORS",
+  "lib/python3.11/site-packages/sse_starlette-2.4.1.dist-info/licenses/LICENSE",
+  "lib/python3.11/site-packages/sse_starlette-2.4.1.dist-info/top_level.txt",
+  "lib/python3.11/site-packages/sse_starlette/__init__.py",
+  "lib/python3.11/site-packages/sse_starlette/event.py",
+  "lib/python3.11/site-packages/sse_starlette/py.typed",
+  "lib/python3.11/site-packages/sse_starlette/sse.py",
+  "lib/python3.11/site-packages/sse_starlette/__pycache__/__init__.cpython-311.pyc",
+  "lib/python3.11/site-packages/sse_starlette/__pycache__/event.cpython-311.pyc",
+  "lib/python3.11/site-packages/sse_starlette/__pycache__/sse.cpython-311.pyc"
+ ],
+ "fn": "sse-starlette-2.4.1-pyhd8ed1ab_0.conda",
+ "license": "BSD-3-Clause",
+ "link": {
+  "source": "",
+  "type": 1
+ },
+ "md5": "894fef9482774c51225c6721482a2606",
+ "name": "sse-starlette",
+ "noarch": "python",
+ "package_tarball_full_path": "",
+ "paths_data": {
+  "paths": [
+   {
+    "_path": "lib/python3.11/site-packages/sse_starlette-2.4.1.dist-info/INSTALLER",
+    "path_type": "hardlink",
+    "sha256": "d0edee15f91b406f3f99726e44eb990be6e34fd0345b52b910c568e0eef6a2a8",
+    "sha256_in_prefix": "d0edee15f91b406f3f99726e44eb990be6e34fd0345b52b910c568e0eef6a2a8",
+    "size_in_bytes": 5
+   },
+   {
+    "_path": "lib/python3.11/site-packages/sse_starlette-2.4.1.dist-info/METADATA",
+    "path_type": "hardlink",
+    "sha256": "c2cad844d929b86461fbd92f79f91f50d9bf3287a7debf39bced5ce9bd5be314",
+    "sha256_in_prefix": "c2cad844d929b86461fbd92f79f91f50d9bf3287a7debf39bced5ce9bd5be314",
+    "size_in_bytes": 10262
+   },
+   {
+    "_path": "lib/python3.11/site-packages/sse_starlette-2.4.1.dist-info/RECORD",
+    "path_type": "hardlink",
+    "sha256": "2cc24b47d49794a2b20dc3e3b0c0bf27a31043f8b7eaeeb0dabb4b5d4f57094d",
+    "sha256_in_prefix": "2cc24b47d49794a2b20dc3e3b0c0bf27a31043f8b7eaeeb0dabb4b5d4f57094d",
+    "size_in_bytes": 1292
+   },
+   {
+    "_path": "lib/python3.11/site-packages/sse_starlette-2.4.1.dist-info/REQUESTED",
+    "path_type": "hardlink",
+    "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    "sha256_in_prefix": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+   },
+   {
+    "_path": "lib/python3.11/site-packages/sse_starlette-2.4.1.dist-info/WHEEL",
+    "path_type": "hardlink",
+    "sha256": "ff309ddcdd65ebd02bc724dbf2bcc4a0ff53a5b61792a44548d383e4ebb19d3b",
+    "sha256_in_prefix": "ff309ddcdd65ebd02bc724dbf2bcc4a0ff53a5b61792a44548d383e4ebb19d3b",
+    "size_in_bytes": 91
+   },
+   {
+    "_path": "lib/python3.11/site-packages/sse_starlette-2.4.1.dist-info/direct_url.json",
+    "path_type": "hardlink",
+    "sha256": "19ec6d23143fcf581ef726f4405d8d9a7a83289234af1417079829b162dc8ad6",
+    "sha256_in_prefix": "19ec6d23143fcf581ef726f4405d8d9a7a83289234af1417079829b162dc8ad6",
+    "size_in_bytes": 109
+   },
+   {
+    "_path": "lib/python3.11/site-packages/sse_starlette-2.4.1.dist-info/licenses/AUTHORS",
+    "path_type": "hardlink",
+    "sha256": "c2ff63d2ecf128bbda8ab1b2016830a5da124202fbb97168685bb9946aed3f1a",
+    "sha256_in_prefix": "c2ff63d2ecf128bbda8ab1b2016830a5da124202fbb97168685bb9946aed3f1a",
+    "size_in_bytes": 395
+   },
+   {
+    "_path": "lib/python3.11/site-packages/sse_starlette-2.4.1.dist-info/licenses/LICENSE",
+    "path_type": "hardlink",
+    "sha256": "80af6bfccbebd2c14d4aab96695cab9950e177190cc80f5ef819e99996883e8e",
+    "sha256_in_prefix": "80af6bfccbebd2c14d4aab96695cab9950e177190cc80f5ef819e99996883e8e",
+    "size_in_bytes": 1511
+   },
+   {
+    "_path": "lib/python3.11/site-packages/sse_starlette-2.4.1.dist-info/top_level.txt",
+    "path_type": "hardlink",
+    "sha256": "f96bd5e4d31692afc9efaeac64fbac2aabfca4448cf83c6e822f7a2e9f687abe",
+    "sha256_in_prefix": "f96bd5e4d31692afc9efaeac64fbac2aabfca4448cf83c6e822f7a2e9f687abe",
+    "size_in_bytes": 14
+   },
+   {
+    "_path": "lib/python3.11/site-packages/sse_starlette/__init__.py",
+    "path_type": "hardlink",
+    "sha256": "509cee11eeefec40fe855d75d957b6a127be0525796d236799e6fa58f78ac48d",
+    "sha256_in_prefix": "509cee11eeefec40fe855d75d957b6a127be0525796d236799e6fa58f78ac48d",
+    "size_in_bytes": 218
+   },
+   {
+    "_path": "lib/python3.11/site-packages/sse_starlette/event.py",
+    "path_type": "hardlink",
+    "sha256": "e2191c92882bc9e99bfce5fac50539d6e86ceef4d22a25242445c8840d1bea9c",
+    "sha256_in_prefix": "e2191c92882bc9e99bfce5fac50539d6e86ceef4d22a25242445c8840d1bea9c",
+    "size_in_bytes": 2780
+   },
+   {
+    "_path": "lib/python3.11/site-packages/sse_starlette/py.typed",
+    "path_type": "hardlink",
+    "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    "sha256_in_prefix": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+   },
+   {
+    "_path": "lib/python3.11/site-packages/sse_starlette/sse.py",
+    "path_type": "hardlink",
+    "sha256": "6f7fdbe435441cef839f9e3f1e9d74efc1619ae95a87e7f1cc3babadeab060ba",
+    "sha256_in_prefix": "6f7fdbe435441cef839f9e3f1e9d74efc1619ae95a87e7f1cc3babadeab060ba",
+    "size_in_bytes": 9506
+   },
+   {
+    "_path": "lib/python3.11/site-packages/sse_starlette/__pycache__/__init__.cpython-311.pyc",
+    "path_type": "pyc_file"
+   },
+   {
+    "_path": "lib/python3.11/site-packages/sse_starlette/__pycache__/event.cpython-311.pyc",
+    "path_type": "pyc_file"
+   },
+   {
+    "_path": "lib/python3.11/site-packages/sse_starlette/__pycache__/sse.cpython-311.pyc",
+    "path_type": "pyc_file"
+   }
+  ],
+  "paths_version": 1
+ },
+ "platform": null,
+ "requested_spec": "",
+ "sha256": "161f7345fb87d57506a3e809cfc668461177e4c09596541d4a979f11b66d37e8",
+ "size": 16437,
+ "subdir": "noarch",
+ "timestamp": 1751800530,
+ "track_features": "",
+ "url": "https://conda.anaconda.org/conda-forge/noarch/sse-starlette-2.4.1-pyhd8ed1ab_0.conda",
+ "version": "2.4.1"
+}

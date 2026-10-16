@@ -49,6 +49,10 @@ def start_proxy(port: int, overrides: dict, name: str):
     cfg.update(overrides)
     cfg["listen_port"] = port
     p = HERE / f"config-test-{name}.json"
+    # 推理记录照开，但落点搬到临时目录：不往线上的索引/分段目录里写测试数据
+    cfg.setdefault("infer_store", {}).update({"dir": f"/tmp/rag-proxy-{name}-segs",
+                                              "db": f"/tmp/rag-proxy-{name}.db",
+                                              "minio_prefix": "infer-test-ragproxy"})
     p.write_text(json.dumps(cfg, indent=1))
     log = open(f"/tmp/rag_proxy_{name}.log", "w")
     proc = subprocess.Popen([PY, str(HERE / "rag_proxy.py"), "--config", str(p)], stdout=log, stderr=log)

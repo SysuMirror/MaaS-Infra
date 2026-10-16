@@ -1,0 +1,250 @@
+{
+ "arch": "x86_64",
+ "build": "py311h9e33e62_0",
+ "build_number": 0,
+ "build_string": "py311h9e33e62_0",
+ "channel": "conda-forge",
+ "constrains": [
+  "__glibc >=2.17"
+ ],
+ "depends": [
+  "__glibc >=2.17,<3.0.a0",
+  "anyio >=3.0.0",
+  "libgcc >=13",
+  "python >=3.11,<3.12.0a0",
+  "python_abi 3.11.* *_cp311"
+ ],
+ "extracted_package_dir": "",
+ "files": [
+  "bin/watchfiles",
+  "lib/python3.11/site-packages/watchfiles-1.1.0.dist-info/INSTALLER",
+  "lib/python3.11/site-packages/watchfiles-1.1.0.dist-info/METADATA",
+  "lib/python3.11/site-packages/watchfiles-1.1.0.dist-info/RECORD",
+  "lib/python3.11/site-packages/watchfiles-1.1.0.dist-info/REQUESTED",
+  "lib/python3.11/site-packages/watchfiles-1.1.0.dist-info/WHEEL",
+  "lib/python3.11/site-packages/watchfiles-1.1.0.dist-info/direct_url.json",
+  "lib/python3.11/site-packages/watchfiles-1.1.0.dist-info/entry_points.txt",
+  "lib/python3.11/site-packages/watchfiles-1.1.0.dist-info/licenses/LICENSE",
+  "lib/python3.11/site-packages/watchfiles/__init__.py",
+  "lib/python3.11/site-packages/watchfiles/__main__.py",
+  "lib/python3.11/site-packages/watchfiles/__pycache__/__init__.cpython-311.pyc",
+  "lib/python3.11/site-packages/watchfiles/__pycache__/__main__.cpython-311.pyc",
+  "lib/python3.11/site-packages/watchfiles/__pycache__/cli.cpython-311.pyc",
+  "lib/python3.11/site-packages/watchfiles/__pycache__/filters.cpython-311.pyc",
+  "lib/python3.11/site-packages/watchfiles/__pycache__/main.cpython-311.pyc",
+  "lib/python3.11/site-packages/watchfiles/__pycache__/run.cpython-311.pyc",
+  "lib/python3.11/site-packages/watchfiles/__pycache__/version.cpython-311.pyc",
+  "lib/python3.11/site-packages/watchfiles/_rust_notify.cpython-311-x86_64-linux-gnu.so",
+  "lib/python3.11/site-packages/watchfiles/_rust_notify.pyi",
+  "lib/python3.11/site-packages/watchfiles/cli.py",
+  "lib/python3.11/site-packages/watchfiles/filters.py",
+  "lib/python3.11/site-packages/watchfiles/main.py",
+  "lib/python3.11/site-packages/watchfiles/py.typed",
+  "lib/python3.11/site-packages/watchfiles/run.py",
+  "lib/python3.11/site-packages/watchfiles/version.py"
+ ],
+ "fn": "watchfiles-1.1.0-py311h9e33e62_0.conda",
+ "license": "MIT",
+ "link": {
+  "source": "",
+  "type": 1
+ },
+ "md5": "61e8cae36d9950fc291a7737b3040436",
+ "name": "watchfiles",
+ "package_tarball_full_path": "",
+ "paths_data": {
+  "paths": [
+   {
+    "_path": "bin/watchfiles",
+    "path_type": "hardlink",
+    "sha256": "d19724ec7e7db92f38d4217b2f49e373fa95ee7f30efed06de3f7a5617a96ba6",
+    "sha256_in_prefix": "2c0eff2812f3d07860ff7eff0c503b92f3c83bb97a710e006cfa20b4002954d7",
+    "size_in_bytes": 465
+   },
+   {
+    "_path": "lib/python3.11/site-packages/watchfiles-1.1.0.dist-info/INSTALLER",
+    "path_type": "hardlink",
+    "sha256": "d0edee15f91b406f3f99726e44eb990be6e34fd0345b52b910c568e0eef6a2a8",
+    "sha256_in_prefix": "d0edee15f91b406f3f99726e44eb990be6e34fd0345b52b910c568e0eef6a2a8",
+    "size_in_bytes": 5
+   },
+   {
+    "_path": "lib/python3.11/site-packages/watchfiles-1.1.0.dist-info/METADATA",
+    "path_type": "hardlink",
+    "sha256": "c7ba03eae6726297c040d7012c0bbf0d7100c1781293e8f97cc8c7bdd9fe9702",
+    "sha256_in_prefix": "c7ba03eae6726297c040d7012c0bbf0d7100c1781293e8f97cc8c7bdd9fe9702",
+    "size_in_bytes": 4874
+   },
+   {
+    "_path": "lib/python3.11/site-packages/watchfiles-1.1.0.dist-info/RECORD",
+    "path_type": "hardlink",
+    "sha256": "571fba41b398e9ae02a38c2e785048504e55e373e7ee4d0e97fd9cb46bfe0094",
+    "sha256_in_prefix": "571fba41b398e9ae02a38c2e785048504e55e373e7ee4d0e97fd9cb46bfe0094",
+    "size_in_bytes": 1937
+   },
+   {
+    "_path": "lib/python3.11/site-packages/watchfiles-1.1.0.dist-info/REQUESTED",
+    "path_type": "hardlink",
+    "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    "sha256_in_prefix": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+   },
+   {
+    "_path": "lib/python3.11/site-packages/watchfiles-1.1.0.dist-info/WHEEL",
+    "path_type": "hardlink",
+    "sha256": "10caf2eb5a592eabbf85d6023eab73cb5f382c0fd7d84aebada47685de551147",
+    "sha256_in_prefix": "10caf2eb5a592eabbf85d6023eab73cb5f382c0fd7d84aebada47685de551147",
+    "size_in_bytes": 99
+   },
+   {
+    "_path": "lib/python3.11/site-packages/watchfiles-1.1.0.dist-info/direct_url.json",
+    "path_type": "hardlink",
+    "sha256": "ced6c739ab01733e3c54f41091441649f86f71b6da70f6f775274a1d33ed125f",
+    "sha256_in_prefix": "ced6c739ab01733e3c54f41091441649f86f71b6da70f6f775274a1d33ed125f",
+    "size_in_bytes": 106
+   },
+   {
+    "_path": "lib/python3.11/site-packages/watchfiles-1.1.0.dist-info/entry_points.txt",
+    "path_type": "hardlink",
+    "sha256": "b350e96b677f28a072fa32911165bad19dc6a11677269084a3ff62603b7a84e4",
+    "sha256_in_prefix": "b350e96b677f28a072fa32911165bad19dc6a11677269084a3ff62603b7a84e4",
+    "size_in_bytes": 48
+   },
+   {
+    "_path": "lib/python3.11/site-packages/watchfiles-1.1.0.dist-info/licenses/LICENSE",
+    "path_type": "hardlink",
+    "sha256": "36b6f98a7a42de39e14f1c6eb59831cdb94cc11b05eead31c81fb8f851d1750b",
+    "sha256_in_prefix": "36b6f98a7a42de39e14f1c6eb59831cdb94cc11b05eead31c81fb8f851d1750b",
+    "size_in_bytes": 1110
+   },
+   {
+    "_path": "lib/python3.11/site-packages/watchfiles/__init__.py",
+    "path_type": "hardlink",
+    "sha256": "21194cf4a39279d3331757ef2ebef21073d54be50511135386507eb66588f325",
+    "sha256_in_prefix": "21194cf4a39279d3331757ef2ebef21073d54be50511135386507eb66588f325",
+    "size_in_bytes": 364
+   },
+   {
+    "_path": "lib/python3.11/site-packages/watchfiles/__main__.py",
+    "path_type": "hardlink",
+    "sha256": "26012b6248ac92287c63aa11c28c002ed47eaf042100076a3985a342b69120f2",
+    "sha256_in_prefix": "26012b6248ac92287c63aa11c28c002ed47eaf042100076a3985a342b69120f2",
+    "size_in_bytes": 59
+   },
+   {
+    "_path": "lib/python3.11/site-packages/watchfiles/__pycache__/__init__.cpython-311.pyc",
+    "path_type": "hardlink",
+    "sha256": "7a821421eeede90e076620b9605a5b600fb2231b841e8f08fb7a21e08018e80e",
+    "sha256_in_prefix": "7a821421eeede90e076620b9605a5b600fb2231b841e8f08fb7a21e08018e80e",
+    "size_in_bytes": 597
+   },
+   {
+    "_path": "lib/python3.11/site-packages/watchfiles/__pycache__/__main__.cpython-311.pyc",
+    "path_type": "hardlink",
+    "sha256": "855049efed7b96b71a4c4071b910d654176ea914a278480f113fdccd5a9977f2",
+    "sha256_in_prefix": "855049efed7b96b71a4c4071b910d654176ea914a278480f113fdccd5a9977f2",
+    "size_in_bytes": 284
+   },
+   {
+    "_path": "lib/python3.11/site-packages/watchfiles/__pycache__/cli.cpython-311.pyc",
+    "path_type": "hardlink",
+    "sha256": "8cb38c4c7aafb267f990cf45655466ffc4d809b9300995cd4804499153d8b6a0",
+    "sha256_in_prefix": "8cb38c4c7aafb267f990cf45655466ffc4d809b9300995cd4804499153d8b6a0",
+    "size_in_bytes": 11284
+   },
+   {
+    "_path": "lib/python3.11/site-packages/watchfiles/__pycache__/filters.cpython-311.pyc",
+    "path_type": "hardlink",
+    "sha256": "d686166a0fc24be501b0f5b96319c002de3f28377beeba814bbf391275449080",
+    "sha256_in_prefix": "d686166a0fc24be501b0f5b96319c002de3f28377beeba814bbf391275449080",
+    "size_in_bytes": 8067
+   },
+   {
+    "_path": "lib/python3.11/site-packages/watchfiles/__pycache__/main.cpython-311.pyc",
+    "path_type": "hardlink",
+    "sha256": "de1a7db635d23b2f88dacc089a35df26bb148f3dec6138dd74738566f8540176",
+    "sha256_in_prefix": "de1a7db635d23b2f88dacc089a35df26bb148f3dec6138dd74738566f8540176",
+    "size_in_bytes": 19147
+   },
+   {
+    "_path": "lib/python3.11/site-packages/watchfiles/__pycache__/run.cpython-311.pyc",
+    "path_type": "hardlink",
+    "sha256": "c82face818d408957c51cc45c254a74096265dcc916fa8f04b833af726f29209",
+    "sha256_in_prefix": "c82face818d408957c51cc45c254a74096265dcc916fa8f04b833af726f29209",
+    "size_in_bytes": 21333
+   },
+   {
+    "_path": "lib/python3.11/site-packages/watchfiles/__pycache__/version.cpython-311.pyc",
+    "path_type": "hardlink",
+    "sha256": "e48c70da8f6ed1c03e3a4a14b9bbad5d7065f4cc4f3f170c0a074270dee236d6",
+    "sha256_in_prefix": "e48c70da8f6ed1c03e3a4a14b9bbad5d7065f4cc4f3f170c0a074270dee236d6",
+    "size_in_bytes": 262
+   },
+   {
+    "_path": "lib/python3.11/site-packages/watchfiles/_rust_notify.cpython-311-x86_64-linux-gnu.so",
+    "path_type": "hardlink",
+    "sha256": "52cee5c7ff4002904e5c9da79532829bb86b13e2a9d2a9138975f6dc8c8e5111",
+    "sha256_in_prefix": "52cee5c7ff4002904e5c9da79532829bb86b13e2a9d2a9138975f6dc8c8e5111",
+    "size_in_bytes": 1101824
+   },
+   {
+    "_path": "lib/python3.11/site-packages/watchfiles/_rust_notify.pyi",
+    "path_type": "hardlink",
+    "sha256": "ab915091780124414fb7d4427fb9b2e303f944cd45c12569a9fdb6d5cb3279b8",
+    "sha256_in_prefix": "ab915091780124414fb7d4427fb9b2e303f944cd45c12569a9fdb6d5cb3279b8",
+    "size_in_bytes": 4753
+   },
+   {
+    "_path": "lib/python3.11/site-packages/watchfiles/cli.py",
+    "path_type": "hardlink",
+    "sha256": "0c7308d0b7d3ee13ab59a8bf63844ffefbd3bd576d7036a2a22c572e2bf6a46e",
+    "sha256_in_prefix": "0c7308d0b7d3ee13ab59a8bf63844ffefbd3bd576d7036a2a22c572e2bf6a46e",
+    "size_in_bytes": 7707
+   },
+   {
+    "_path": "lib/python3.11/site-packages/watchfiles/filters.py",
+    "path_type": "hardlink",
+    "sha256": "534cd718e7a0f5d307913e75fb9e812a946b588bbde653ead070d1fd9078a031",
+    "sha256_in_prefix": "534cd718e7a0f5d307913e75fb9e812a946b588bbde653ead070d1fd9078a031",
+    "size_in_bytes": 5139
+   },
+   {
+    "_path": "lib/python3.11/site-packages/watchfiles/main.py",
+    "path_type": "hardlink",
+    "sha256": "fa96c9045040df85445ccb7c54671a3d3407023b0684f7fb3ecbb580ffc79ca9",
+    "sha256_in_prefix": "fa96c9045040df85445ccb7c54671a3d3407023b0684f7fb3ecbb580ffc79ca9",
+    "size_in_bytes": 15235
+   },
+   {
+    "_path": "lib/python3.11/site-packages/watchfiles/py.typed",
+    "path_type": "hardlink",
+    "sha256": "312e0d6b7b68f554c63f2ffcc0140cffa98d29a5f8a88a62e7ec3bfcb641fbc2",
+    "sha256_in_prefix": "312e0d6b7b68f554c63f2ffcc0140cffa98d29a5f8a88a62e7ec3bfcb641fbc2",
+    "size_in_bytes": 69
+   },
+   {
+    "_path": "lib/python3.11/site-packages/watchfiles/run.py",
+    "path_type": "hardlink",
+    "sha256": "4cb5dbdb2ff1631faddf1caccd54161e81b21bb4426f5d3b43436821c4969a34",
+    "sha256_in_prefix": "4cb5dbdb2ff1631faddf1caccd54161e81b21bb4426f5d3b43436821c4969a34",
+    "size_in_bytes": 15348
+   },
+   {
+    "_path": "lib/python3.11/site-packages/watchfiles/version.py",
+    "path_type": "hardlink",
+    "sha256": "3515949e4677d836a6b0d295db411eb5a8081932c330c527a83595185140d964",
+    "sha256_in_prefix": "3515949e4677d836a6b0d295db411eb5a8081932c330c527a83595185140d964",
+    "size_in_bytes": 85
+   }
+  ],
+  "paths_version": 1
+ },
+ "platform": "linux",
+ "requested_spec": "",
+ "sha256": "e258cc58ffa64ed531cf40798076652b65482c48119151d2e14358d42e32b644",
+ "size": 421744,
+ "subdir": "linux-64",
+ "timestamp": 1750054036,
+ "track_features": "",
+ "url": "https://conda.anaconda.org/conda-forge/linux-64/watchfiles-1.1.0-py311h9e33e62_0.conda",
+ "version": "1.1.0"
+}

@@ -1,0 +1,44 @@
+# SSE Deploy 部署编排（服务名固定为 web / api）
+# 平台注入的变量：SDPY_ENV、SDPY_MODULE、WEB_HOST_PORT、API_HOST_PORT、
+#   SDPY_PUBLIC_BASE、SDPY_API_PUBLIC_BASE、SDPY_PUBLIC_URL、SDPY_API_PUBLIC_URL。
+services:
+  web:
+    build:
+      context: ./frontend
+      args:
+        # 前端构建时注入后端公网地址与子路径前缀
+        VITE_API_BASE: ${SDPY_API_PUBLIC_URL}
+        VITE_BASE_PATH: ${SDPY_PUBLIC_BASE}
+    ports:
+      # 勿绑 127.0.0.1：公共 nginx 在 Docker 内经 host.docker.internal 访问宿主机端口
+      - "${WEB_HOST_PORT}:80"
+    environment:
+      SDPY_ENV: ${SDPY_ENV}
+      SDPY_MODULE: ${SDPY_MODULE}
+
+  api:
+    build:
+      context: ./backend
+    ports:
+      - "${API_HOST_PORT}:3000"
+    environment:
+      SDPY_ENV: ${SDPY_ENV}
+      SDPY_MODULE: ${SDPY_MODULE}
+      PORT: "3000"
+      # 图片直链拼接用后端完整公网地址（含 scheme+host），而非仅子路径前缀，
+      # 这样上传 / 列表接口返回的 url 才是带域名的完整链接。
+      PUBLIC_BASE: ${SDPY_API_PUBLIC_URL}
+      DATA_DIR: /data
+      DB_PATH: /data/imagebed.db
+      # SSE Market OAuth（软工集市登录）：部署前在控制台登记 redirect_uri 并配置
+      # 变量统一加 IMAGEBED_ 前缀，避免与部署平台自身注入的 OAUTH_*（如 ssemarket-sdpy）冲突
+      IMAGEBED_OAUTH_APP_ID: ${IMAGEBED_OAUTH_APP_ID:-}
+      IMAGEBED_OAUTH_APP_SECRET: ${IMAGEBED_OAUTH_APP_SECRET:-}
+      IMAGEBED_OAUTH_BASE_URL: ${IMAGEBED_OAUTH_BASE_URL:-https://ssemarket.cn/new}
+      IMAGEBED_OAUTH_API_BASE_URL: ${IMAGEBED_OAUTH_API_BASE_URL:-https://ssemarket.cn}
+      IMAGEBED_OAUTH_REDIRECT_URI: ${IMAGEBED_OAUTH_REDIRECT_URI:-}
+      IMAGEBED_OAUTH_AUTHORIZE_PATH: ${IMAGEBED_OAUTH_AUTHORIZE_PATH:-/connect}
+    volumes:
+      # 数据持久化：图片 / 缩略图 / SQLite / JWT 密钥均落在宿主机目录，重建容器不丢失。
+      # 部署前请在宿主机创建该目录；容器以 root 运行以便写入 /root 下的路径。
+      - /root/SSE_Market/sse-sdpy/data/imagebed:/data

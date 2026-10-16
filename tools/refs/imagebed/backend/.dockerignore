@@ -1,0 +1,7 @@
+data
+*.exe
+imagebed
+.git
+.gitignore
+*.log
+.DS_Store

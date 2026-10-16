@@ -1,0 +1,161 @@
+{
+ "arch": null,
+ "build": "pyh707e725_1",
+ "build_number": 1,
+ "build_string": "pyh707e725_1",
+ "channel": "conda-forge",
+ "constrains": [],
+ "depends": [
+  "__unix",
+  "python >=3.9"
+ ],
+ "extracted_package_dir": "",
+ "files": [
+  "lib/python3.11/site-packages/colorlog-6.9.0.dist-info/INSTALLER",
+  "lib/python3.11/site-packages/colorlog-6.9.0.dist-info/LICENSE",
+  "lib/python3.11/site-packages/colorlog-6.9.0.dist-info/METADATA",
+  "lib/python3.11/site-packages/colorlog-6.9.0.dist-info/RECORD",
+  "lib/python3.11/site-packages/colorlog-6.9.0.dist-info/REQUESTED",
+  "lib/python3.11/site-packages/colorlog-6.9.0.dist-info/WHEEL",
+  "lib/python3.11/site-packages/colorlog-6.9.0.dist-info/direct_url.json",
+  "lib/python3.11/site-packages/colorlog-6.9.0.dist-info/top_level.txt",
+  "lib/python3.11/site-packages/colorlog/__init__.py",
+  "lib/python3.11/site-packages/colorlog/escape_codes.py",
+  "lib/python3.11/site-packages/colorlog/formatter.py",
+  "lib/python3.11/site-packages/colorlog/py.typed",
+  "lib/python3.11/site-packages/colorlog/wrappers.py",
+  "lib/python3.11/site-packages/colorlog/__pycache__/__init__.cpython-311.pyc",
+  "lib/python3.11/site-packages/colorlog/__pycache__/escape_codes.cpython-311.pyc",
+  "lib/python3.11/site-packages/colorlog/__pycache__/formatter.cpython-311.pyc",
+  "lib/python3.11/site-packages/colorlog/__pycache__/wrappers.cpython-311.pyc"
+ ],
+ "fn": "colorlog-6.9.0-pyh707e725_1.conda",
+ "license": "MIT",
+ "link": {
+  "source": "",
+  "type": 1
+ },
+ "md5": "f00fc375bd02bdbbf791f9fe26ae96ec",
+ "name": "colorlog",
+ "noarch": "python",
+ "package_tarball_full_path": "",
+ "paths_data": {
+  "paths": [
+   {
+    "_path": "lib/python3.11/site-packages/colorlog-6.9.0.dist-info/INSTALLER",
+    "path_type": "hardlink",
+    "sha256": "d0edee15f91b406f3f99726e44eb990be6e34fd0345b52b910c568e0eef6a2a8",
+    "sha256_in_prefix": "d0edee15f91b406f3f99726e44eb990be6e34fd0345b52b910c568e0eef6a2a8",
+    "size_in_bytes": 5
+   },
+   {
+    "_path": "lib/python3.11/site-packages/colorlog-6.9.0.dist-info/LICENSE",
+    "path_type": "hardlink",
+    "sha256": "b1d9082bc483623fd59fc7279b457f0e40d942a76426cde257239e04dfe4125a",
+    "sha256_in_prefix": "b1d9082bc483623fd59fc7279b457f0e40d942a76426cde257239e04dfe4125a",
+    "size_in_bytes": 1107
+   },
+   {
+    "_path": "lib/python3.11/site-packages/colorlog-6.9.0.dist-info/METADATA",
+    "path_type": "hardlink",
+    "sha256": "3f0ef8243651bf0a582b841a135cfecc12ef2cb4ea9f0f7fbfbbb58f59f48050",
+    "sha256_in_prefix": "3f0ef8243651bf0a582b841a135cfecc12ef2cb4ea9f0f7fbfbbb58f59f48050",
+    "size_in_bytes": 10965
+   },
+   {
+    "_path": "lib/python3.11/site-packages/colorlog-6.9.0.dist-info/RECORD",
+    "path_type": "hardlink",
+    "sha256": "bf333cb8f4021730170e8d2bc246e8e974f585eba3d8931ed1fdf95b37a3209e",
+    "sha256_in_prefix": "bf333cb8f4021730170e8d2bc246e8e974f585eba3d8931ed1fdf95b37a3209e",
+    "size_in_bytes": 1257
+   },
+   {
+    "_path": "lib/python3.11/site-packages/colorlog-6.9.0.dist-info/REQUESTED",
+    "path_type": "hardlink",
+    "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    "sha256_in_prefix": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+   },
+   {
+    "_path": "lib/python3.11/site-packages/colorlog-6.9.0.dist-info/WHEEL",
+    "path_type": "hardlink",
+    "sha256": "3d9504c5d7fbd548bfb28ebb417a724ae1ed0a2dfe277c2f1783912ba93f4bc5",
+    "sha256_in_prefix": "3d9504c5d7fbd548bfb28ebb417a724ae1ed0a2dfe277c2f1783912ba93f4bc5",
+    "size_in_bytes": 91
+   },
+   {
+    "_path": "lib/python3.11/site-packages/colorlog-6.9.0.dist-info/direct_url.json",
+    "path_type": "hardlink",
+    "sha256": "a7d622af51ee7afd3e8135baf609f81f888fb5e34218be69695390b027134b24",
+    "sha256_in_prefix": "a7d622af51ee7afd3e8135baf609f81f888fb5e34218be69695390b027134b24",
+    "size_in_bytes": 104
+   },
+   {
+    "_path": "lib/python3.11/site-packages/colorlog-6.9.0.dist-info/top_level.txt",
+    "path_type": "hardlink",
+    "sha256": "0b336cece2f02f15216d0cc2093da8adeddbfd9cc05eeb30d2d5885fbf625a8c",
+    "sha256_in_prefix": "0b336cece2f02f15216d0cc2093da8adeddbfd9cc05eeb30d2d5885fbf625a8c",
+    "size_in_bytes": 9
+   },
+   {
+    "_path": "lib/python3.11/site-packages/colorlog/__init__.py",
+    "path_type": "hardlink",
+    "sha256": "c33c5a874bced87a4985e1b4817638accc7f332158c9f1ec47cad3b9c8393d22",
+    "sha256_in_prefix": "c33c5a874bced87a4985e1b4817638accc7f332158c9f1ec47cad3b9c8393d22",
+    "size_in_bytes": 1180
+   },
+   {
+    "_path": "lib/python3.11/site-packages/colorlog/escape_codes.py",
+    "path_type": "hardlink",
+    "sha256": "945a5c589a82a3777c91c559a49164b8aad86f0b7076a74278d147f509ca0356",
+    "sha256_in_prefix": "945a5c589a82a3777c91c559a49164b8aad86f0b7076a74278d147f509ca0356",
+    "size_in_bytes": 2438
+   },
+   {
+    "_path": "lib/python3.11/site-packages/colorlog/formatter.py",
+    "path_type": "hardlink",
+    "sha256": "a6d1d9c38525ab91be5c1955f433b807b3c838d040a072fed5802321d41bab29",
+    "sha256_in_prefix": "a6d1d9c38525ab91be5c1955f433b807b3c838d040a072fed5802321d41bab29",
+    "size_in_bytes": 7741
+   },
+   {
+    "_path": "lib/python3.11/site-packages/colorlog/py.typed",
+    "path_type": "hardlink",
+    "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    "sha256_in_prefix": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+   },
+   {
+    "_path": "lib/python3.11/site-packages/colorlog/wrappers.py",
+    "path_type": "hardlink",
+    "sha256": "a27450231081c3c575bc0ef3cff91abe0e0c936e61f051fabebf12430e07ebf6",
+    "sha256_in_prefix": "a27450231081c3c575bc0ef3cff91abe0e0c936e61f051fabebf12430e07ebf6",
+    "size_in_bytes": 2399
+   },
+   {
+    "_path": "lib/python3.11/site-packages/colorlog/__pycache__/__init__.cpython-311.pyc",
+    "path_type": "pyc_file"
+   },
+   {
+    "_path": "lib/python3.11/site-packages/colorlog/__pycache__/escape_codes.cpython-311.pyc",
+    "path_type": "pyc_file"
+   },
+   {
+    "_path": "lib/python3.11/site-packages/colorlog/__pycache__/formatter.cpython-311.pyc",
+    "path_type": "pyc_file"
+   },
+   {
+    "_path": "lib/python3.11/site-packages/colorlog/__pycache__/wrappers.cpython-311.pyc",
+    "path_type": "pyc_file"
+   }
+  ],
+  "paths_version": 1
+ },
+ "platform": null,
+ "requested_spec": "colorlog",
+ "sha256": "9a0dc9a0611d3ad33846a52b913346a5ca5cd9f0aa67a53fd89386652d07874b",
+ "size": 15522,
+ "subdir": "noarch",
+ "timestamp": 1733258500,
+ "track_features": "",
+ "url": "https://conda.anaconda.org/conda-forge/noarch/colorlog-6.9.0-pyh707e725_1.conda",
+ "version": "6.9.0"
+}

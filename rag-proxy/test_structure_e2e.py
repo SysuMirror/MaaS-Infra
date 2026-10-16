@@ -119,6 +119,10 @@ def start_proxy(port: int, overrides: dict, name: str, script: str = "rag_proxy.
     cfg["upstreams"] = [f"http://127.0.0.1:{MOCK_PORT}"]
     cfg["model_routes"] = {"strata": f"http://127.0.0.1:{MOCK_PORT}"}
     cfg["default_upstream"] = f"http://127.0.0.1:{MOCK_PORT}"
+    # 推理记录照开，但**落点搬到临时目录**：不往线上的索引/分段目录里写测试数据
+    cfg.setdefault("infer_store", {}).update({"dir": f"/tmp/rag-proxy-{name}-segs",
+                                              "db": f"/tmp/rag-proxy-{name}.db",
+                                              "minio_prefix": "infer-test-struct"})
     p = HERE / f"config-test-{name}.json"
     p.write_text(json.dumps(cfg, indent=1))
     log = open(f"/tmp/rag_proxy_{name}.log", "w")
