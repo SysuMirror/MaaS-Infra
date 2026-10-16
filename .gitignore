@@ -1,6 +1,8 @@
 # 密钥与凭据（绝不提交）：
 #   logs/ 含 strata-api-key.txt；docs/notes/ 含明文 GitHub 账密与 API key；
-#   .claude/ 的 settings.json 含 ANTHROPIC_AUTH_TOKEN；deploy/context.json 含平台凭证
+#   .claude/ 的 settings.json 含 ANTHROPIC_AUTH_TOKEN；deploy/context.json 含平台凭证；
+#   .minio.env 是 MinIO 桶的 access key / secret（用户提供）
+.minio.env
 logs/
 docs/notes/
 .claude/
@@ -64,3 +66,28 @@ bench/answers/
 *.bak
 *.bak-*
 *.tmp
+
+/home/cloud/rag-proxy/config-debug.json
+/home/cloud/rag-proxy/config-test-deg.json
+/home/cloud/rag-proxy/config-test-degraded.json
+/home/cloud/rag-proxy/config-test-guard.json
+/home/cloud/rag-proxy/config-test-isolation.json
+/home/cloud/rag-proxy/config-test-new.json
+/home/cloud/rag-proxy/config-test-old.json
+/home/cloud/rag-proxy/config-test-retry.json
+/home/cloud/rag-proxy/config-test-small.json
+/home/cloud/rag-proxy/config.json
+
+glm
+ds
+qwen
+
+rag-proxy/config-test-deg.json
+rag-proxy/config-test-degraded.json
+rag-proxy/config-test-guard.json
+rag-proxy/config-test-isolation.json
+rag-proxy/config-test-new.json
+rag-proxy/config-test-old.json
+rag-proxy/config-test-retry.json
+rag-proxy/config-test-small.json
+rag-proxy/config.json
