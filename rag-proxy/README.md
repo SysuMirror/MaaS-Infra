@@ -36,12 +36,14 @@
 
 ## 4. 运行与观测
 
+> **改完 `config.json` 怎么让它生效：见 `~/docs/deployment/gateway-ops.md`**（配置路径、重启命令、
+> 重启后五条自检、先在临时实例上试、回滚、引擎重启红线）。下面是最常用的一小撮。
+
 ```bash
-# 状态/重启（supervisord 托管）
-supervisorctl -s unix:///home/cloud/deploy/supervisor.sock status
-supervisorctl -s unix:///home/cloud/deploy/supervisor.sock restart rag-proxy
-# 日志
-tail -f /home/cloud/deploy/logs/rag-proxy.out.log      # 组装事件等
+CTL="/home/cloud/.local/bin/supervisorctl -c /home/cloud/deploy/supervisord.conf"
+$CTL status                       # 谁在跑
+$CTL restart rag-proxy            # 配置改完重启（1~3 秒断流）
+$CTL tail -f rag-proxy stdout     # 日志
 # 健康与计数（无需 key）
 curl -s http://127.0.0.1:8080/health | python3 -m json.tool
 curl -s http://127.0.0.1:8090/health              # 引擎本体（回环直连，排障用）
@@ -49,8 +51,11 @@ curl -s http://127.0.0.1:8090/health              # 引擎本体（回环直连�
 /home/cloud/Strata/.venv/bin/python ~/rag-proxy/test_rag_proxy.py
 ```
 
+配置是**启动时读一次**（`load_config()` → 全局 `CFG`），**没有热加载** —— 任何一个键改完都要重启。
 `/health` 关键字段：`upstream`（:8080 状态）、`sessions[]`（每会话 chunks/vectors）、`embed_cache`、
-`embed_queue`、`counters{requests,passthrough,assembled,degraded,embeds_*,rerank_*,assembly_reused/rebuilt}`。
+`embed_queue`、`counter{requests,passthrough,assembled,degraded,embeds_*,rerank_*,assembly_reused/rebuilt}`、
+`infer_store{enabled,stored,queue,segments*,uploaded,pending_upload,dropped,minio_ok}`（推理记录，见
+`~/docs/services/inference-records.md`）。
 
 ## 5. 关键行为
 

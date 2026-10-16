@@ -91,3 +91,8 @@ rag-proxy/config-test-old.json
 rag-proxy/config-test-retry.json
 rag-proxy/config-test-small.json
 rag-proxy/config.json
+
+Strata/serve/webapp/node_modules/
+tools/refs/
+
+.codegeex

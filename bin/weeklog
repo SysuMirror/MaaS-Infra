@@ -1,0 +1,60 @@
+#!/usr/bin/env bash
+# weeklog — 汇总北京时间区间内的 git 提交与 note 记录（写周报的素材源）
+# 用法:
+#   weeklog                       # 本周（北京时间 周一 ~ 今天）
+#   weeklog 2026-10-05 2026-10-11 # 指定区间（含两端，北京时间口径）
+# 说明: Pod 系统时间是 UTC，本脚本内部一律按 Asia/Shanghai(+8) 计算与过滤。
+set -euo pipefail
+export TZ=Asia/Shanghai
+
+dow="$(date +%u)"                       # 1=周一
+mon="$(date -d "-$((dow-1)) days" +%F)"
+from="${1:-$mon}"
+to="${2:-$(date +%F)}"
+week="$(date -d "$from" +%G-W%V)"
+
+echo "=== 素材区间（北京时间）: $from ~ $to  (${week}) ==="
+
+echo
+echo "=== Git 提交（扫描 ~ 下所有仓库） ==="
+found=0
+while IFS= read -r gitdir; do
+  repo="$(dirname "$gitdir")"
+  log="$(git -C "$repo" log --all \
+        --since="$from 00:00:00 +0800" --until="$to 23:59:59 +0800" \
+        --date=format-local:'%m-%d %H:%M' \
+        --pretty='  %h %ad %an %s' 2>/dev/null || true)"
+  [[ -z "$log" ]] && continue
+  found=1
+  echo "[$repo]"
+  echo "$log"
+done < <(find "$HOME" -maxdepth 4 -name .git -type d \
+          -not -path '*/node_modules/*' -not -path '*/.cache/*' 2>/dev/null)
+[[ $found -eq 0 ]] && echo "(区间内没有 git 提交)"
+
+echo
+echo "=== Note 工作日志 ==="
+NOTE_FILE="${NOTE_FILE:-$HOME/docs/notes/notes.jsonl}"
+if [[ -f "$NOTE_FILE" ]]; then
+  python3 - "$NOTE_FILE" "$from" "$to" <<'PY'
+import json, sys
+path, frm, to = sys.argv[1:4]
+n = 0
+with open(path, encoding="utf-8") as fh:
+    for line in fh:
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            rec = json.loads(line)
+        except Exception:
+            continue
+        if frm <= rec.get("date", "") <= to:
+            n += 1
+            print(f"  [{rec['date']} | {rec.get('source','?')}] {rec.get('text','')}")
+if n == 0:
+    print("(区间内没有 note 记录)")
+PY
+else
+  echo "(尚无 note 文件: $NOTE_FILE，可用 ~/bin/note 记录)"
+fi
