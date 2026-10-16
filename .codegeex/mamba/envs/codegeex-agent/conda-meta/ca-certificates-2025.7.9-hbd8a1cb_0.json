@@ -1,0 +1,53 @@
+{
+ "arch": null,
+ "build": "hbd8a1cb_0",
+ "build_number": 0,
+ "build_string": "hbd8a1cb_0",
+ "channel": "conda-forge",
+ "constrains": [],
+ "depends": [
+  "__unix"
+ ],
+ "extracted_package_dir": "",
+ "files": [
+  "ssl/cacert.pem",
+  "ssl/cert.pem"
+ ],
+ "fn": "ca-certificates-2025.7.9-hbd8a1cb_0.conda",
+ "license": "ISC",
+ "link": {
+  "source": "",
+  "type": 1
+ },
+ "md5": "54521bf3b59c86e2f55b7294b40a04dc",
+ "name": "ca-certificates",
+ "noarch": "generic",
+ "package_tarball_full_path": "",
+ "paths_data": {
+  "paths": [
+   {
+    "_path": "ssl/cacert.pem",
+    "path_type": "hardlink",
+    "sha256": "2b7b1026f18a297e2148189ca0cbe7d3e7f9efc36f7231ccc2820a404feb5596",
+    "sha256_in_prefix": "2b7b1026f18a297e2148189ca0cbe7d3e7f9efc36f7231ccc2820a404feb5596",
+    "size_in_bytes": 283771
+   },
+   {
+    "_path": "ssl/cert.pem",
+    "path_type": "softlink",
+    "sha256_in_prefix": "2b7b1026f18a297e2148189ca0cbe7d3e7f9efc36f7231ccc2820a404feb5596",
+    "size_in_bytes": 283771
+   }
+  ],
+  "paths_version": 1
+ },
+ "platform": null,
+ "requested_spec": "",
+ "sha256": "d2d7327b09d990d0f51e7aec859a5879743675e377fcf9b4ec4db2dbeb75e15d",
+ "size": 152448,
+ "subdir": "noarch",
+ "timestamp": 1752037382,
+ "track_features": "",
+ "url": "https://conda.anaconda.org/conda-forge/noarch/ca-certificates-2025.7.9-hbd8a1cb_0.conda",
+ "version": "2025.7.9"
+}

@@ -1,0 +1,1159 @@
+{
+ "arch": "x86_64",
+ "build": "py311h2dc5d0c_0",
+ "build_number": 0,
+ "build_string": "py311h2dc5d0c_0",
+ "channel": "conda-forge",
+ "constrains": [],
+ "depends": [
+  "__glibc >=2.17,<3.0.a0",
+  "aiohappyeyeballs >=2.5.0",
+  "aiosignal >=1.1.2",
+  "attrs >=17.3.0",
+  "frozenlist >=1.1.1",
+  "libgcc >=13",
+  "multidict >=4.5,<7.0",
+  "propcache >=0.2.0",
+  "python >=3.11,<3.12.0a0",
+  "python_abi 3.11.* *_cp311",
+  "yarl >=1.17.0,<2.0"
+ ],
+ "extracted_package_dir": "",
+ "files": [
+  "lib/python3.11/site-packages/aiohttp-3.12.13.dist-info/INSTALLER",
+  "lib/python3.11/site-packages/aiohttp-3.12.13.dist-info/METADATA",
+  "lib/python3.11/site-packages/aiohttp-3.12.13.dist-info/RECORD",
+  "lib/python3.11/site-packages/aiohttp-3.12.13.dist-info/REQUESTED",
+  "lib/python3.11/site-packages/aiohttp-3.12.13.dist-info/WHEEL",
+  "lib/python3.11/site-packages/aiohttp-3.12.13.dist-info/direct_url.json",
+  "lib/python3.11/site-packages/aiohttp-3.12.13.dist-info/licenses/LICENSE.txt",
+  "lib/python3.11/site-packages/aiohttp-3.12.13.dist-info/top_level.txt",
+  "lib/python3.11/site-packages/aiohttp/.hash/_cparser.pxd.hash",
+  "lib/python3.11/site-packages/aiohttp/.hash/_find_header.pxd.hash",
+  "lib/python3.11/site-packages/aiohttp/.hash/_http_parser.pyx.hash",
+  "lib/python3.11/site-packages/aiohttp/.hash/_http_writer.pyx.hash",
+  "lib/python3.11/site-packages/aiohttp/.hash/hdrs.py.hash",
+  "lib/python3.11/site-packages/aiohttp/__init__.py",
+  "lib/python3.11/site-packages/aiohttp/__pycache__/__init__.cpython-311.pyc",
+  "lib/python3.11/site-packages/aiohttp/__pycache__/_cookie_helpers.cpython-311.pyc",
+  "lib/python3.11/site-packages/aiohttp/__pycache__/abc.cpython-311.pyc",
+  "lib/python3.11/site-packages/aiohttp/__pycache__/base_protocol.cpython-311.pyc",
+  "lib/python3.11/site-packages/aiohttp/__pycache__/client.cpython-311.pyc",
+  "lib/python3.11/site-packages/aiohttp/__pycache__/client_exceptions.cpython-311.pyc",
+  "lib/python3.11/site-packages/aiohttp/__pycache__/client_middleware_digest_auth.cpython-311.pyc",
+  "lib/python3.11/site-packages/aiohttp/__pycache__/client_middlewares.cpython-311.pyc",
+  "lib/python3.11/site-packages/aiohttp/__pycache__/client_proto.cpython-311.pyc",
+  "lib/python3.11/site-packages/aiohttp/__pycache__/client_reqrep.cpython-311.pyc",
+  "lib/python3.11/site-packages/aiohttp/__pycache__/client_ws.cpython-311.pyc",
+  "lib/python3.11/site-packages/aiohttp/__pycache__/compression_utils.cpython-311.pyc",
+  "lib/python3.11/site-packages/aiohttp/__pycache__/connector.cpython-311.pyc",
+  "lib/python3.11/site-packages/aiohttp/__pycache__/cookiejar.cpython-311.pyc",
+  "lib/python3.11/site-packages/aiohttp/__pycache__/formdata.cpython-311.pyc",
+  "lib/python3.11/site-packages/aiohttp/__pycache__/hdrs.cpython-311.pyc",
+  "lib/python3.11/site-packages/aiohttp/__pycache__/helpers.cpython-311.pyc",
+  "lib/python3.11/site-packages/aiohttp/__pycache__/http.cpython-311.pyc",
+  "lib/python3.11/site-packages/aiohttp/__pycache__/http_exceptions.cpython-311.pyc",
+  "lib/python3.11/site-packages/aiohttp/__pycache__/http_parser.cpython-311.pyc",
+  "lib/python3.11/site-packages/aiohttp/__pycache__/http_websocket.cpython-311.pyc",
+  "lib/python3.11/site-packages/aiohttp/__pycache__/http_writer.cpython-311.pyc",
+  "lib/python3.11/site-packages/aiohttp/__pycache__/log.cpython-311.pyc",
+  "lib/python3.11/site-packages/aiohttp/__pycache__/multipart.cpython-311.pyc",
+  "lib/python3.11/site-packages/aiohttp/__pycache__/payload.cpython-311.pyc",
+  "lib/python3.11/site-packages/aiohttp/__pycache__/payload_streamer.cpython-311.pyc",
+  "lib/python3.11/site-packages/aiohttp/__pycache__/pytest_plugin.cpython-311.pyc",
+  "lib/python3.11/site-packages/aiohttp/__pycache__/resolver.cpython-311.pyc",
+  "lib/python3.11/site-packages/aiohttp/__pycache__/streams.cpython-311.pyc",
+  "lib/python3.11/site-packages/aiohttp/__pycache__/tcp_helpers.cpython-311.pyc",
+  "lib/python3.11/site-packages/aiohttp/__pycache__/test_utils.cpython-311.pyc",
+  "lib/python3.11/site-packages/aiohttp/__pycache__/tracing.cpython-311.pyc",
+  "lib/python3.11/site-packages/aiohttp/__pycache__/typedefs.cpython-311.pyc",
+  "lib/python3.11/site-packages/aiohttp/__pycache__/web.cpython-311.pyc",
+  "lib/python3.11/site-packages/aiohttp/__pycache__/web_app.cpython-311.pyc",
+  "lib/python3.11/site-packages/aiohttp/__pycache__/web_exceptions.cpython-311.pyc",
+  "lib/python3.11/site-packages/aiohttp/__pycache__/web_fileresponse.cpython-311.pyc",
+  "lib/python3.11/site-packages/aiohttp/__pycache__/web_log.cpython-311.pyc",
+  "lib/python3.11/site-packages/aiohttp/__pycache__/web_middlewares.cpython-311.pyc",
+  "lib/python3.11/site-packages/aiohttp/__pycache__/web_protocol.cpython-311.pyc",
+  "lib/python3.11/site-packages/aiohttp/__pycache__/web_request.cpython-311.pyc",
+  "lib/python3.11/site-packages/aiohttp/__pycache__/web_response.cpython-311.pyc",
+  "lib/python3.11/site-packages/aiohttp/__pycache__/web_routedef.cpython-311.pyc",
+  "lib/python3.11/site-packages/aiohttp/__pycache__/web_runner.cpython-311.pyc",
+  "lib/python3.11/site-packages/aiohttp/__pycache__/web_server.cpython-311.pyc",
+  "lib/python3.11/site-packages/aiohttp/__pycache__/web_urldispatcher.cpython-311.pyc",
+  "lib/python3.11/site-packages/aiohttp/__pycache__/web_ws.cpython-311.pyc",
+  "lib/python3.11/site-packages/aiohttp/__pycache__/worker.cpython-311.pyc",
+  "lib/python3.11/site-packages/aiohttp/_cookie_helpers.py",
+  "lib/python3.11/site-packages/aiohttp/_cparser.pxd",
+  "lib/python3.11/site-packages/aiohttp/_find_header.pxd",
+  "lib/python3.11/site-packages/aiohttp/_headers.pxi",
+  "lib/python3.11/site-packages/aiohttp/_http_parser.cpython-311-x86_64-linux-gnu.so",
+  "lib/python3.11/site-packages/aiohttp/_http_parser.pyx",
+  "lib/python3.11/site-packages/aiohttp/_http_writer.cpython-311-x86_64-linux-gnu.so",
+  "lib/python3.11/site-packages/aiohttp/_http_writer.pyx",
+  "lib/python3.11/site-packages/aiohttp/_websocket/.hash/mask.pxd.hash",
+  "lib/python3.11/site-packages/aiohttp/_websocket/.hash/mask.pyx.hash",
+  "lib/python3.11/site-packages/aiohttp/_websocket/.hash/reader_c.pxd.hash",
+  "lib/python3.11/site-packages/aiohttp/_websocket/__init__.py",
+  "lib/python3.11/site-packages/aiohttp/_websocket/__pycache__/__init__.cpython-311.pyc",
+  "lib/python3.11/site-packages/aiohttp/_websocket/__pycache__/helpers.cpython-311.pyc",
+  "lib/python3.11/site-packages/aiohttp/_websocket/__pycache__/models.cpython-311.pyc",
+  "lib/python3.11/site-packages/aiohttp/_websocket/__pycache__/reader.cpython-311.pyc",
+  "lib/python3.11/site-packages/aiohttp/_websocket/__pycache__/reader_c.cpython-311.pyc",
+  "lib/python3.11/site-packages/aiohttp/_websocket/__pycache__/reader_py.cpython-311.pyc",
+  "lib/python3.11/site-packages/aiohttp/_websocket/__pycache__/writer.cpython-311.pyc",
+  "lib/python3.11/site-packages/aiohttp/_websocket/helpers.py",
+  "lib/python3.11/site-packages/aiohttp/_websocket/mask.cpython-311-x86_64-linux-gnu.so",
+  "lib/python3.11/site-packages/aiohttp/_websocket/mask.pxd",
+  "lib/python3.11/site-packages/aiohttp/_websocket/mask.pyx",
+  "lib/python3.11/site-packages/aiohttp/_websocket/models.py",
+  "lib/python3.11/site-packages/aiohttp/_websocket/reader.py",
+  "lib/python3.11/site-packages/aiohttp/_websocket/reader_c.cpython-311-x86_64-linux-gnu.so",
+  "lib/python3.11/site-packages/aiohttp/_websocket/reader_c.pxd",
+  "lib/python3.11/site-packages/aiohttp/_websocket/reader_c.py",
+  "lib/python3.11/site-packages/aiohttp/_websocket/reader_py.py",
+  "lib/python3.11/site-packages/aiohttp/_websocket/writer.py",
+  "lib/python3.11/site-packages/aiohttp/abc.py",
+  "lib/python3.11/site-packages/aiohttp/base_protocol.py",
+  "lib/python3.11/site-packages/aiohttp/client.py",
+  "lib/python3.11/site-packages/aiohttp/client_exceptions.py",
+  "lib/python3.11/site-packages/aiohttp/client_middleware_digest_auth.py",
+  "lib/python3.11/site-packages/aiohttp/client_middlewares.py",
+  "lib/python3.11/site-packages/aiohttp/client_proto.py",
+  "lib/python3.11/site-packages/aiohttp/client_reqrep.py",
+  "lib/python3.11/site-packages/aiohttp/client_ws.py",
+  "lib/python3.11/site-packages/aiohttp/compression_utils.py",
+  "lib/python3.11/site-packages/aiohttp/connector.py",
+  "lib/python3.11/site-packages/aiohttp/cookiejar.py",
+  "lib/python3.11/site-packages/aiohttp/formdata.py",
+  "lib/python3.11/site-packages/aiohttp/hdrs.py",
+  "lib/python3.11/site-packages/aiohttp/helpers.py",
+  "lib/python3.11/site-packages/aiohttp/http.py",
+  "lib/python3.11/site-packages/aiohttp/http_exceptions.py",
+  "lib/python3.11/site-packages/aiohttp/http_parser.py",
+  "lib/python3.11/site-packages/aiohttp/http_websocket.py",
+  "lib/python3.11/site-packages/aiohttp/http_writer.py",
+  "lib/python3.11/site-packages/aiohttp/log.py",
+  "lib/python3.11/site-packages/aiohttp/multipart.py",
+  "lib/python3.11/site-packages/aiohttp/payload.py",
+  "lib/python3.11/site-packages/aiohttp/payload_streamer.py",
+  "lib/python3.11/site-packages/aiohttp/py.typed",
+  "lib/python3.11/site-packages/aiohttp/pytest_plugin.py",
+  "lib/python3.11/site-packages/aiohttp/resolver.py",
+  "lib/python3.11/site-packages/aiohttp/streams.py",
+  "lib/python3.11/site-packages/aiohttp/tcp_helpers.py",
+  "lib/python3.11/site-packages/aiohttp/test_utils.py",
+  "lib/python3.11/site-packages/aiohttp/tracing.py",
+  "lib/python3.11/site-packages/aiohttp/typedefs.py",
+  "lib/python3.11/site-packages/aiohttp/web.py",
+  "lib/python3.11/site-packages/aiohttp/web_app.py",
+  "lib/python3.11/site-packages/aiohttp/web_exceptions.py",
+  "lib/python3.11/site-packages/aiohttp/web_fileresponse.py",
+  "lib/python3.11/site-packages/aiohttp/web_log.py",
+  "lib/python3.11/site-packages/aiohttp/web_middlewares.py",
+  "lib/python3.11/site-packages/aiohttp/web_protocol.py",
+  "lib/python3.11/site-packages/aiohttp/web_request.py",
+  "lib/python3.11/site-packages/aiohttp/web_response.py",
+  "lib/python3.11/site-packages/aiohttp/web_routedef.py",
+  "lib/python3.11/site-packages/aiohttp/web_runner.py",
+  "lib/python3.11/site-packages/aiohttp/web_server.py",
+  "lib/python3.11/site-packages/aiohttp/web_urldispatcher.py",
+  "lib/python3.11/site-packages/aiohttp/web_ws.py",
+  "lib/python3.11/site-packages/aiohttp/worker.py"
+ ],
+ "fn": "aiohttp-3.12.13-py311h2dc5d0c_0.conda",
+ "license": "MIT AND Apache-2.0",
+ "license_family": "Apache",
+ "link": {
+  "source": "",
+  "type": 1
+ },
+ "md5": "477dd55f95cacfae8e428bea0c4a9de4",
+ "name": "aiohttp",
+ "package_tarball_full_path": "",
+ "paths_data": {
+  "paths": [
+   {
+    "_path": "lib/python3.11/site-packages/aiohttp-3.12.13.dist-info/INSTALLER",
+    "path_type": "hardlink",
+    "sha256": "d0edee15f91b406f3f99726e44eb990be6e34fd0345b52b910c568e0eef6a2a8",
+    "sha256_in_prefix": "d0edee15f91b406f3f99726e44eb990be6e34fd0345b52b910c568e0eef6a2a8",
+    "size_in_bytes": 5
+   },
+   {
+    "_path": "lib/python3.11/site-packages/aiohttp-3.12.13.dist-info/METADATA",
+    "path_type": "hardlink",
+    "sha256": "60c4bf80a0f20bf21c11df01d9da77e4bf861663af25d1c8822de3687ceb26e0",
+    "sha256_in_prefix": "60c4bf80a0f20bf21c11df01d9da77e4bf861663af25d1c8822de3687ceb26e0",
+    "size_in_bytes": 7613
+   },
+   {
+    "_path": "lib/python3.11/site-packages/aiohttp-3.12.13.dist-info/RECORD",
+    "path_type": "hardlink",
+    "sha256": "656526143071103d88ea172d8ebd21f728187f07fab9aecd226b63d8ece203f8",
+    "sha256_in_prefix": "656526143071103d88ea172d8ebd21f728187f07fab9aecd226b63d8ece203f8",
+    "size_in_bytes": 9906
+   },
+   {
+    "_path": "lib/python3.11/site-packages/aiohttp-3.12.13.dist-info/REQUESTED",
+    "path_type": "hardlink",
+    "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    "sha256_in_prefix": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+   },
+   {
+    "_path": "lib/python3.11/site-packages/aiohttp-3.12.13.dist-info/WHEEL",
+    "path_type": "hardlink",
+    "sha256": "21355d6298931a7af2a886ce4748b5c1c7484a8f183c9ce5c7cac0ca871a6f33",
+    "sha256_in_prefix": "21355d6298931a7af2a886ce4748b5c1c7484a8f183c9ce5c7cac0ca871a6f33",
+    "size_in_bytes": 104
+   },
+   {
+    "_path": "lib/python3.11/site-packages/aiohttp-3.12.13.dist-info/direct_url.json",
+    "path_type": "hardlink",
+    "sha256": "c0b76281c1c0e960e19fde9c16c0779e73ee69cf678a89f0575a0949f6d37bfe",
+    "sha256_in_prefix": "c0b76281c1c0e960e19fde9c16c0779e73ee69cf678a89f0575a0949f6d37bfe",
+    "size_in_bytes": 103
+   },
+   {
+    "_path": "lib/python3.11/site-packages/aiohttp-3.12.13.dist-info/licenses/LICENSE.txt",
+    "path_type": "hardlink",
+    "sha256": "9f80d0db7d755a941db4572172c270ecbd8f082ba215ddd095985942ed94a9eb",
+    "sha256_in_prefix": "9f80d0db7d755a941db4572172c270ecbd8f082ba215ddd095985942ed94a9eb",
+    "size_in_bytes": 588
+   },
+   {
+    "_path": "lib/python3.11/site-packages/aiohttp-3.12.13.dist-info/top_level.txt",
+    "path_type": "hardlink",
+    "sha256": "8aff8921a69c99397e852868dd09a985c2a76d1458c75b2de3bca3cffd7bf11a",
+    "sha256_in_prefix": "8aff8921a69c99397e852868dd09a985c2a76d1458c75b2de3bca3cffd7bf11a",
+    "size_in_bytes": 8
+   },
+   {
+    "_path": "lib/python3.11/site-packages/aiohttp/.hash/_cparser.pxd.hash",
+    "path_type": "hardlink",
+    "sha256": "a63b3eb045cdc3f7a28d718079dc06f811e7945a7c07bb0e0a051a80859a5360",
+    "sha256_in_prefix": "a63b3eb045cdc3f7a28d718079dc06f811e7945a7c07bb0e0a051a80859a5360",
+    "size_in_bytes": 121
+   },
+   {
+    "_path": "lib/python3.11/site-packages/aiohttp/.hash/_find_header.pxd.hash",
+    "path_type": "hardlink",
+    "sha256": "fe66e90fabccf825422aadee954bec380cf959da3cf30ac3cdfa4eb0c41a30d0",
+    "sha256_in_prefix": "fe66e90fabccf825422aadee954bec380cf959da3cf30ac3cdfa4eb0c41a30d0",
+    "size_in_bytes": 125
+   },
+   {
+    "_path": "lib/python3.11/site-packages/aiohttp/.hash/_http_parser.pyx.hash",
+    "path_type": "hardlink",
+    "sha256": "f0b093b3f3b87c51f51ecc2040b823527f2092738ef19f15eb773f850e1f3673",
+    "sha256_in_prefix": "f0b093b3f3b87c51f51ecc2040b823527f2092738ef19f15eb773f850e1f3673",
+    "size_in_bytes": 125
+   },
+   {
+    "_path": "lib/python3.11/site-packages/aiohttp/.hash/_http_writer.pyx.hash",
+    "path_type": "hardlink",
+    "sha256": "ba139a9db0c6f11d8fc6b89adf131bd7987b6e205e793de2a01a10370a8a629f",
+    "sha256_in_prefix": "ba139a9db0c6f11d8fc6b89adf131bd7987b6e205e793de2a01a10370a8a629f",
+    "size_in_bytes": 125
+   },
+   {
+    "_path": "lib/python3.11/site-packages/aiohttp/.hash/hdrs.py.hash",
+    "path_type": "hardlink",
+    "sha256": "bfa21a29bb318ec750c41ce16f90233f4c7ff46deb51ef380fb6af7fb008e1cb",
+    "sha256_in_prefix": "bfa21a29bb318ec750c41ce16f90233f4c7ff46deb51ef380fb6af7fb008e1cb",
+    "size_in_bytes": 116
+   },
+   {
+    "_path": "lib/python3.11/site-packages/aiohttp/__init__.py",
+    "path_type": "hardlink",
+    "sha256": "89e40c98f056e93e4e2e5f8ade3acd46b541f9228bf413dd9de906eade3df4c5",
+    "sha256_in_prefix": "89e40c98f056e93e4e2e5f8ade3acd46b541f9228bf413dd9de906eade3df4c5",
+    "size_in_bytes": 8303
+   },
+   {
+    "_path": "lib/python3.11/site-packages/aiohttp/__pycache__/__init__.cpython-311.pyc",
+    "path_type": "hardlink",
+    "sha256": "718aad79cc3220b41b8e060de45fcae6cb8f81970c7c07944543d59eefbd0216",
+    "sha256_in_prefix": "718aad79cc3220b41b8e060de45fcae6cb8f81970c7c07944543d59eefbd0216",
+    "size_in_bytes": 6589
+   },
+   {
+    "_path": "lib/python3.11/site-packages/aiohttp/__pycache__/_cookie_helpers.cpython-311.pyc",
+    "path_type": "hardlink",
+    "sha256": "22fa78eee80d27a9b419bb30b33ba9df94e4a58d4ee90c5d5a1c919058e10cd6",
+    "sha256_in_prefix": "22fa78eee80d27a9b419bb30b33ba9df94e4a58d4ee90c5d5a1c919058e10cd6",
+    "size_in_bytes": 10755
+   },
+   {
+    "_path": "lib/python3.11/site-packages/aiohttp/__pycache__/abc.cpython-311.pyc",
+    "path_type": "hardlink",
+    "sha256": "d522976b5fb0ca7d2779f11e7dc6537da8a9016c6b8020239efb601248b5b877",
+    "sha256_in_prefix": "d522976b5fb0ca7d2779f11e7dc6537da8a9016c6b8020239efb601248b5b877",
+    "size_in_bytes": 14172
+   },
+   {
+    "_path": "lib/python3.11/site-packages/aiohttp/__pycache__/base_protocol.cpython-311.pyc",
+    "path_type": "hardlink",
+    "sha256": "444c4c32cfe7e51223ab8665ccdd69d7f4946254a9bed59a6d5f5b459cbfd159",
+    "sha256_in_prefix": "444c4c32cfe7e51223ab8665ccdd69d7f4946254a9bed59a6d5f5b459cbfd159",
+    "size_in_bytes": 4874
+   },
+   {
+    "_path": "lib/python3.11/site-packages/aiohttp/__pycache__/client.cpython-311.pyc",
+    "path_type": "hardlink",
+    "sha256": "3c0498505963ada18315d0103b5a08f82b7eae065544eb97373f82ef22cee5bb",
+    "sha256_in_prefix": "3c0498505963ada18315d0103b5a08f82b7eae065544eb97373f82ef22cee5bb",
+    "size_in_bytes": 60168
+   },
+   {
+    "_path": "lib/python3.11/site-packages/aiohttp/__pycache__/client_exceptions.cpython-311.pyc",
+    "path_type": "hardlink",
+    "sha256": "a4d05b134db9de8153d5b1e425ed51a1a902614e03b1092f5dbf07521cb083ab",
+    "sha256_in_prefix": "a4d05b134db9de8153d5b1e425ed51a1a902614e03b1092f5dbf07521cb083ab",
+    "size_in_bytes": 19969
+   },
+   {
+    "_path": "lib/python3.11/site-packages/aiohttp/__pycache__/client_middleware_digest_auth.cpython-311.pyc",
+    "path_type": "hardlink",
+    "sha256": "ebf27dda34f667473c965c51a9776c58b43e0602d8c549b23f9747911b7e351a",
+    "sha256_in_prefix": "ebf27dda34f667473c965c51a9776c58b43e0602d8c549b23f9747911b7e351a",
+    "size_in_bytes": 18098
+   },
+   {
+    "_path": "lib/python3.11/site-packages/aiohttp/__pycache__/client_middlewares.cpython-311.pyc",
+    "path_type": "hardlink",
+    "sha256": "f7aad575375115e5013b1eb5aaabab640c3f28ea1c4b93b422ecb4558bc9f634",
+    "sha256_in_prefix": "f7aad575375115e5013b1eb5aaabab640c3f28ea1c4b93b422ecb4558bc9f634",
+    "size_in_bytes": 2486
+   },
+   {
+    "_path": "lib/python3.11/site-packages/aiohttp/__pycache__/client_proto.cpython-311.pyc",
+    "path_type": "hardlink",
+    "sha256": "c8e532d51b697882bae643ccb7634a9c8482438f0c9b648c61e5e6c4e46956d0",
+    "sha256_in_prefix": "c8e532d51b697882bae643ccb7634a9c8482438f0c9b648c61e5e6c4e46956d0",
+    "size_in_bytes": 14695
+   },
+   {
+    "_path": "lib/python3.11/site-packages/aiohttp/__pycache__/client_reqrep.cpython-311.pyc",
+    "path_type": "hardlink",
+    "sha256": "40ae22b4bff9c24e28ba1bf2c026884b8aead2a78df9dba63487b3defdffeeb6",
+    "sha256_in_prefix": "40ae22b4bff9c24e28ba1bf2c026884b8aead2a78df9dba63487b3defdffeeb6",
+    "size_in_bytes": 68047
+   },
+   {
+    "_path": "lib/python3.11/site-packages/aiohttp/__pycache__/client_ws.cpython-311.pyc",
+    "path_type": "hardlink",
+    "sha256": "92863b5ccd6a87335069e8d85999ec92b875bfc92bb33f6f74fb4d55e9be2a1b",
+    "sha256_in_prefix": "92863b5ccd6a87335069e8d85999ec92b875bfc92bb33f6f74fb4d55e9be2a1b",
+    "size_in_bytes": 23488
+   },
+   {
+    "_path": "lib/python3.11/site-packages/aiohttp/__pycache__/compression_utils.cpython-311.pyc",
+    "path_type": "hardlink",
+    "sha256": "d9c758e5e45b3d75c04218fbaaa7adbb9376463c9185f1bcb3e1128b2aba15ad",
+    "sha256_in_prefix": "d9c758e5e45b3d75c04218fbaaa7adbb9376463c9185f1bcb3e1128b2aba15ad",
+    "size_in_bytes": 16536
+   },
+   {
+    "_path": "lib/python3.11/site-packages/aiohttp/__pycache__/connector.cpython-311.pyc",
+    "path_type": "hardlink",
+    "sha256": "03e19c50f16f51bfe48e5c3959fb61ec80184257addcd9ea5b7b1cdf0f95f5ed",
+    "sha256_in_prefix": "03e19c50f16f51bfe48e5c3959fb61ec80184257addcd9ea5b7b1cdf0f95f5ed",
+    "size_in_bytes": 80098
+   },
+   {
+    "_path": "lib/python3.11/site-packages/aiohttp/__pycache__/cookiejar.cpython-311.pyc",
+    "path_type": "hardlink",
+    "sha256": "5a9a1a8dff23923ca3df0994d7213e1196e5990435fd3a58eaad08a73e2c389f",
+    "sha256_in_prefix": "5a9a1a8dff23923ca3df0994d7213e1196e5990435fd3a58eaad08a73e2c389f",
+    "size_in_bytes": 24347
+   },
+   {
+    "_path": "lib/python3.11/site-packages/aiohttp/__pycache__/formdata.cpython-311.pyc",
+    "path_type": "hardlink",
+    "sha256": "d0a4b5010b73143c72578fd88a00847036d938d3dae2eac0cd186cfe7a6c35d8",
+    "sha256_in_prefix": "d0a4b5010b73143c72578fd88a00847036d938d3dae2eac0cd186cfe7a6c35d8",
+    "size_in_bytes": 8362
+   },
+   {
+    "_path": "lib/python3.11/site-packages/aiohttp/__pycache__/hdrs.cpython-311.pyc",
+    "path_type": "hardlink",
+    "sha256": "148858345e73b33bf32e87cd0749a913642c79fd1f10db7452959024399dc472",
+    "sha256_in_prefix": "148858345e73b33bf32e87cd0749a913642c79fd1f10db7452959024399dc472",
+    "size_in_bytes": 10523
+   },
+   {
+    "_path": "lib/python3.11/site-packages/aiohttp/__pycache__/helpers.cpython-311.pyc",
+    "path_type": "hardlink",
+    "sha256": "b7ea726852f35652106735656f201aeab443df71e0d56843dbf72c8aeeb60524",
+    "sha256_in_prefix": "b7ea726852f35652106735656f201aeab443df71e0d56843dbf72c8aeeb60524",
+    "size_in_bytes": 47120
+   },
+   {
+    "_path": "lib/python3.11/site-packages/aiohttp/__pycache__/http.cpython-311.pyc",
+    "path_type": "hardlink",
+    "sha256": "d44cf152a8139c80630efbad7628f21310658d07f1b52645e9bc22765859bdc8",
+    "sha256_in_prefix": "d44cf152a8139c80630efbad7628f21310658d07f1b52645e9bc22765859bdc8",
+    "size_in_bytes": 2081
+   },
+   {
+    "_path": "lib/python3.11/site-packages/aiohttp/__pycache__/http_exceptions.cpython-311.pyc",
+    "path_type": "hardlink",
+    "sha256": "15b6a08a9846c1df9c70bedcbfb0995a5ad9cba628cad709eee7f43827f79221",
+    "sha256_in_prefix": "15b6a08a9846c1df9c70bedcbfb0995a5ad9cba628cad709eee7f43827f79221",
+    "size_in_bytes": 7422
+   },
+   {
+    "_path": "lib/python3.11/site-packages/aiohttp/__pycache__/http_parser.cpython-311.pyc",
+    "path_type": "hardlink",
+    "sha256": "605c5d5e932dcc3910d8072e55af8d97549b078caf807423c5faec99e33d1989",
+    "sha256_in_prefix": "605c5d5e932dcc3910d8072e55af8d97549b078caf807423c5faec99e33d1989",
+    "size_in_bytes": 39405
+   },
+   {
+    "_path": "lib/python3.11/site-packages/aiohttp/__pycache__/http_websocket.cpython-311.pyc",
+    "path_type": "hardlink",
+    "sha256": "d69ba06f21cbac3bab0a8ab62da7cb327e6eb26c7c42c7e3d413015a2092bd2b",
+    "sha256_in_prefix": "d69ba06f21cbac3bab0a8ab62da7cb327e6eb26c7c42c7e3d413015a2092bd2b",
+    "size_in_bytes": 1038
+   },
+   {
+    "_path": "lib/python3.11/site-packages/aiohttp/__pycache__/http_writer.cpython-311.pyc",
+    "path_type": "hardlink",
+    "sha256": "38a21159a208de7c1d9768da1bf8807d906142fb86fbfbf6083f67934f15d9b6",
+    "sha256_in_prefix": "38a21159a208de7c1d9768da1bf8807d906142fb86fbfbf6083f67934f15d9b6",
+    "size_in_bytes": 15748
+   },
+   {
+    "_path": "lib/python3.11/site-packages/aiohttp/__pycache__/log.cpython-311.pyc",
+    "path_type": "hardlink",
+    "sha256": "5314567541142c7bf00bc48ecb7d021db1176dd81ece9d33db6f4726ea16595d",
+    "sha256_in_prefix": "5314567541142c7bf00bc48ecb7d021db1176dd81ece9d33db6f4726ea16595d",
+    "size_in_bytes": 673
+   },
+   {
+    "_path": "lib/python3.11/site-packages/aiohttp/__pycache__/multipart.cpython-311.pyc",
+    "path_type": "hardlink",
+    "sha256": "3c1be1d30ba3e44433a3f9c974e71380fd79570eaf20798aa7c85653ee3b41b3",
+    "sha256_in_prefix": "3c1be1d30ba3e44433a3f9c974e71380fd79570eaf20798aa7c85653ee3b41b3",
+    "size_in_bytes": 57131
+   },
+   {
+    "_path": "lib/python3.11/site-packages/aiohttp/__pycache__/payload.cpython-311.pyc",
+    "path_type": "hardlink",
+    "sha256": "9cedd9f77e1573e7b63b0dc3a76f2b411a4268a5350bf1d7a213926a240211a2",
+    "sha256_in_prefix": "9cedd9f77e1573e7b63b0dc3a76f2b411a4268a5350bf1d7a213926a240211a2",
+    "size_in_bytes": 52479
+   },
+   {
+    "_path": "lib/python3.11/site-packages/aiohttp/__pycache__/payload_streamer.cpython-311.pyc",
+    "path_type": "hardlink",
+    "sha256": "00d8aa6e54a2785bb6ffa47592605c4f9edcc53827806bf3e7bb6bcd1962daac",
+    "sha256_in_prefix": "00d8aa6e54a2785bb6ffa47592605c4f9edcc53827806bf3e7bb6bcd1962daac",
+    "size_in_bytes": 4985
+   },
+   {
+    "_path": "lib/python3.11/site-packages/aiohttp/__pycache__/pytest_plugin.cpython-311.pyc",
+    "path_type": "hardlink",
+    "sha256": "dab015be4ef2838ee1f8138fbb281307a49bcdbc93a54d26f90e327e3d131aab",
+    "sha256_in_prefix": "dab015be4ef2838ee1f8138fbb281307a49bcdbc93a54d26f90e327e3d131aab",
+    "size_in_bytes": 21158
+   },
+   {
+    "_path": "lib/python3.11/site-packages/aiohttp/__pycache__/resolver.cpython-311.pyc",
+    "path_type": "hardlink",
+    "sha256": "1c46a1c3518e26a581b9a25464da746fc0bbd54e4ef0d4a70d6b9a20d03ad9bd",
+    "sha256_in_prefix": "1c46a1c3518e26a581b9a25464da746fc0bbd54e4ef0d4a70d6b9a20d03ad9bd",
+    "size_in_bytes": 11472
+   },
+   {
+    "_path": "lib/python3.11/site-packages/aiohttp/__pycache__/streams.cpython-311.pyc",
+    "path_type": "hardlink",
+    "sha256": "7be0200ec2b95eb45c6f63660739ac2462c92e6b0033764c4054cf18aa66ca7c",
+    "sha256_in_prefix": "7be0200ec2b95eb45c6f63660739ac2462c92e6b0033764c4054cf18aa66ca7c",
+    "size_in_bytes": 32563
+   },
+   {
+    "_path": "lib/python3.11/site-packages/aiohttp/__pycache__/tcp_helpers.cpython-311.pyc",
+    "path_type": "hardlink",
+    "sha256": "fed8d1e0c0efcc9215dc9dbf1cfb9266b79a650aad5d9813b946d3b986ab693b",
+    "sha256_in_prefix": "fed8d1e0c0efcc9215dc9dbf1cfb9266b79a650aad5d9813b946d3b986ab693b",
+    "size_in_bytes": 1976
+   },
+   {
+    "_path": "lib/python3.11/site-packages/aiohttp/__pycache__/test_utils.cpython-311.pyc",
+    "path_type": "hardlink",
+    "sha256": "ac02377aa9c576b1d7111c2e82b9acd5950d25f06b77b0a4ced0a5c1e8b56463",
+    "sha256_in_prefix": "ac02377aa9c576b1d7111c2e82b9acd5950d25f06b77b0a4ced0a5c1e8b56463",
+    "size_in_bytes": 37388
+   },
+   {
+    "_path": "lib/python3.11/site-packages/aiohttp/__pycache__/tracing.cpython-311.pyc",
+    "path_type": "hardlink",
+    "sha256": "a1cb211aca89e64a82507c0eaf31a6b8f23a8ba8d74f9313f6465a14fac570f4",
+    "sha256_in_prefix": "a1cb211aca89e64a82507c0eaf31a6b8f23a8ba8d74f9313f6465a14fac570f4",
+    "size_in_bytes": 24299
+   },
+   {
+    "_path": "lib/python3.11/site-packages/aiohttp/__pycache__/typedefs.cpython-311.pyc",
+    "path_type": "hardlink",
+    "sha256": "40e0c2102f58e7ad786f8914366ec7772a21736d41ce85528acd71920246f51c",
+    "sha256_in_prefix": "40e0c2102f58e7ad786f8914366ec7772a21736d41ce85528acd71920246f51c",
+    "size_in_bytes": 2661
+   },
+   {
+    "_path": "lib/python3.11/site-packages/aiohttp/__pycache__/web.cpython-311.pyc",
+    "path_type": "hardlink",
+    "sha256": "2c693f405818ac048b5d17d7fa74509ac545d15005f7c3d94d144d1b0e50b39e",
+    "sha256_in_prefix": "2c693f405818ac048b5d17d7fa74509ac545d15005f7c3d94d144d1b0e50b39e",
+    "size_in_bytes": 19433
+   },
+   {
+    "_path": "lib/python3.11/site-packages/aiohttp/__pycache__/web_app.cpython-311.pyc",
+    "path_type": "hardlink",
+    "sha256": "1ab05104104169b3a0d7b51d8a6744b153221f367b277a1a965cc81014eba8b0",
+    "sha256_in_prefix": "1ab05104104169b3a0d7b51d8a6744b153221f367b277a1a965cc81014eba8b0",
+    "size_in_bytes": 30299
+   },
+   {
+    "_path": "lib/python3.11/site-packages/aiohttp/__pycache__/web_exceptions.cpython-311.pyc",
+    "path_type": "hardlink",
+    "sha256": "d22c3ebe3f62dff3e61d65c0ac319cb6e587bfcadaa52153db2ec17f243ce62c",
+    "sha256_in_prefix": "d22c3ebe3f62dff3e61d65c0ac319cb6e587bfcadaa52153db2ec17f243ce62c",
+    "size_in_bytes": 18151
+   },
+   {
+    "_path": "lib/python3.11/site-packages/aiohttp/__pycache__/web_fileresponse.cpython-311.pyc",
+    "path_type": "hardlink",
+    "sha256": "c49000602b9614ca907ec08f009116c8313eafa6c353dce3f99bac3d44c266d7",
+    "sha256_in_prefix": "c49000602b9614ca907ec08f009116c8313eafa6c353dce3f99bac3d44c266d7",
+    "size_in_bytes": 18626
+   },
+   {
+    "_path": "lib/python3.11/site-packages/aiohttp/__pycache__/web_log.cpython-311.pyc",
+    "path_type": "hardlink",
+    "sha256": "32c0d449934b37563517f5cde6f42a86c9f34ffa8cd6904979866e10d8d5b0c3",
+    "sha256_in_prefix": "32c0d449934b37563517f5cde6f42a86c9f34ffa8cd6904979866e10d8d5b0c3",
+    "size_in_bytes": 11586
+   },
+   {
+    "_path": "lib/python3.11/site-packages/aiohttp/__pycache__/web_middlewares.cpython-311.pyc",
+    "path_type": "hardlink",
+    "sha256": "82bedf3faba546b0a14413264e6c0e6e938421b799ae92f938124cc55b385f5f",
+    "sha256_in_prefix": "82bedf3faba546b0a14413264e6c0e6e938421b799ae92f938124cc55b385f5f",
+    "size_in_bytes": 5974
+   },
+   {
+    "_path": "lib/python3.11/site-packages/aiohttp/__pycache__/web_protocol.cpython-311.pyc",
+    "path_type": "hardlink",
+    "sha256": "8245ca4cd04f146fa23cbaf450de9efb949cc8cf4f5de0ee0cd57a8c927b7982",
+    "sha256_in_prefix": "8245ca4cd04f146fa23cbaf450de9efb949cc8cf4f5de0ee0cd57a8c927b7982",
+    "size_in_bytes": 33225
+   },
+   {
+    "_path": "lib/python3.11/site-packages/aiohttp/__pycache__/web_request.cpython-311.pyc",
+    "path_type": "hardlink",
+    "sha256": "1b127083c1705eb2c2c15329762c6669bf93e275701eddb4c780b564fdcb2d5f",
+    "sha256_in_prefix": "1b127083c1705eb2c2c15329762c6669bf93e275701eddb4c780b564fdcb2d5f",
+    "size_in_bytes": 41133
+   },
+   {
+    "_path": "lib/python3.11/site-packages/aiohttp/__pycache__/web_response.cpython-311.pyc",
+    "path_type": "hardlink",
+    "sha256": "693ecc6c4a5004e7c1ed7a5bf9c9e151ea8b8d197cf08bc48563ea57b615ffdc",
+    "sha256_in_prefix": "693ecc6c4a5004e7c1ed7a5bf9c9e151ea8b8d197cf08bc48563ea57b615ffdc",
+    "size_in_bytes": 41168
+   },
+   {
+    "_path": "lib/python3.11/site-packages/aiohttp/__pycache__/web_routedef.cpython-311.pyc",
+    "path_type": "hardlink",
+    "sha256": "79721cec6c9c6724d15abd5d41280c3dae288aeafa17412c555903b4fe4aa4a1",
+    "sha256_in_prefix": "79721cec6c9c6724d15abd5d41280c3dae288aeafa17412c555903b4fe4aa4a1",
+    "size_in_bytes": 12826
+   },
+   {
+    "_path": "lib/python3.11/site-packages/aiohttp/__pycache__/web_runner.cpython-311.pyc",
+    "path_type": "hardlink",
+    "sha256": "86fdf2cde0da24fd88e847184c4583ad2ae28b165ca5833c03bfa25d62f55bd0",
+    "sha256_in_prefix": "86fdf2cde0da24fd88e847184c4583ad2ae28b165ca5833c03bfa25d62f55bd0",
+    "size_in_bytes": 20734
+   },
+   {
+    "_path": "lib/python3.11/site-packages/aiohttp/__pycache__/web_server.cpython-311.pyc",
+    "path_type": "hardlink",
+    "sha256": "78d382bc9b178b9845e3bfd5a3b61e80a0c739a090217b4306466ab06c2331ca",
+    "sha256_in_prefix": "78d382bc9b178b9845e3bfd5a3b61e80a0c739a090217b4306466ab06c2331ca",
+    "size_in_bytes": 5389
+   },
+   {
+    "_path": "lib/python3.11/site-packages/aiohttp/__pycache__/web_urldispatcher.cpython-311.pyc",
+    "path_type": "hardlink",
+    "sha256": "15fd8276272147b074e4b68aaec01f180cc73e6eb7f25e79cc2afc79072426bb",
+    "sha256_in_prefix": "15fd8276272147b074e4b68aaec01f180cc73e6eb7f25e79cc2afc79072426bb",
+    "size_in_bytes": 75856
+   },
+   {
+    "_path": "lib/python3.11/site-packages/aiohttp/__pycache__/web_ws.cpython-311.pyc",
+    "path_type": "hardlink",
+    "sha256": "1221521afefe22c5e8ce71d66630ab49055694d8c65398b62b78f05a596a4fba",
+    "sha256_in_prefix": "1221521afefe22c5e8ce71d66630ab49055694d8c65398b62b78f05a596a4fba",
+    "size_in_bytes": 33471
+   },
+   {
+    "_path": "lib/python3.11/site-packages/aiohttp/__pycache__/worker.cpython-311.pyc",
+    "path_type": "hardlink",
+    "sha256": "d13f5cdb167a904f11c25ab96fef84ee3c40d5a3451e8fb695a552ebd778ecfc",
+    "sha256_in_prefix": "d13f5cdb167a904f11c25ab96fef84ee3c40d5a3451e8fb695a552ebd778ecfc",
+    "size_in_bytes": 12369
+   },
+   {
+    "_path": "lib/python3.11/site-packages/aiohttp/_cookie_helpers.py",
+    "path_type": "hardlink",
+    "sha256": "c6309564aad021f1f56f037951e36b7a6f247af9d7c19701a0d63de32ca4f107",
+    "sha256_in_prefix": "c6309564aad021f1f56f037951e36b7a6f247af9d7c19701a0d63de32ca4f107",
+    "size_in_bytes": 12418
+   },
+   {
+    "_path": "lib/python3.11/site-packages/aiohttp/_cparser.pxd",
+    "path_type": "hardlink",
+    "sha256": "5276d46021e0e0d7577e0c9155800cbf62932d60a50783fec42aefb63febedec",
+    "sha256_in_prefix": "5276d46021e0e0d7577e0c9155800cbf62932d60a50783fec42aefb63febedec",
+    "size_in_bytes": 4295
+   },
+   {
+    "_path": "lib/python3.11/site-packages/aiohttp/_find_header.pxd",
+    "path_type": "hardlink",
+    "sha256": "d067f01423cddb3c442933b5fcc039b18ab651fcec1bc91c577693aafc25cf78",
+    "sha256_in_prefix": "d067f01423cddb3c442933b5fcc039b18ab651fcec1bc91c577693aafc25cf78",
+    "size_in_bytes": 68
+   },
+   {
+    "_path": "lib/python3.11/site-packages/aiohttp/_headers.pxi",
+    "path_type": "hardlink",
+    "sha256": "9fbd35936f1d54f8f0467c798fa2e92612d37e3eddaaedaf26dedfd0eeb43b28",
+    "sha256_in_prefix": "9fbd35936f1d54f8f0467c798fa2e92612d37e3eddaaedaf26dedfd0eeb43b28",
+    "size_in_bytes": 2007
+   },
+   {
+    "_path": "lib/python3.11/site-packages/aiohttp/_http_parser.cpython-311-x86_64-linux-gnu.so",
+    "path_type": "hardlink",
+    "sha256": "29928b1fb766d84455c1c55091e50d50282d892c0b4839b703079890d66af8d1",
+    "sha256_in_prefix": "29928b1fb766d84455c1c55091e50d50282d892c0b4839b703079890d66af8d1",
+    "size_in_bytes": 459352
+   },
+   {
+    "_path": "lib/python3.11/site-packages/aiohttp/_http_parser.pyx",
+    "path_type": "hardlink",
+    "sha256": "d4bd3b3cab898e00c642eaa59b2f7ae5ae5aa1374e698597f7d805a302f23e21",
+    "sha256_in_prefix": "d4bd3b3cab898e00c642eaa59b2f7ae5ae5aa1374e698597f7d805a302f23e21",
+    "size_in_bytes": 28239
+   },
+   {
+    "_path": "lib/python3.11/site-packages/aiohttp/_http_writer.cpython-311-x86_64-linux-gnu.so",
+    "path_type": "hardlink",
+    "sha256": "28282d26dd88d055e8851b4b5608b0c82305675e4ff1dfc3595aa15ca9fbf921",
+    "sha256_in_prefix": "28282d26dd88d055e8851b4b5608b0c82305675e4ff1dfc3595aa15ca9fbf921",
+    "size_in_bytes": 71632
+   },
+   {
+    "_path": "lib/python3.11/site-packages/aiohttp/_http_writer.pyx",
+    "path_type": "hardlink",
+    "sha256": "f7ab1e2628277b82772d59c1dc3033c13495d769df67b1d1d49b1a474a75dd52",
+    "sha256_in_prefix": "f7ab1e2628277b82772d59c1dc3033c13495d769df67b1d1d49b1a474a75dd52",
+    "size_in_bytes": 4561
+   },
+   {
+    "_path": "lib/python3.11/site-packages/aiohttp/_websocket/.hash/mask.pxd.hash",
+    "path_type": "hardlink",
+    "sha256": "634cc175d93f724de98bdf8117331ca6472f08abf0bd9e064ed6456fdbb59f14",
+    "sha256_in_prefix": "634cc175d93f724de98bdf8117331ca6472f08abf0bd9e064ed6456fdbb59f14",
+    "size_in_bytes": 128
+   },
+   {
+    "_path": "lib/python3.11/site-packages/aiohttp/_websocket/.hash/mask.pyx.hash",
+    "path_type": "hardlink",
+    "sha256": "f74a30a5760cf3f90899ae0a51c3b18564a4f94bf8355301a0261e14cd41dddd",
+    "sha256_in_prefix": "f74a30a5760cf3f90899ae0a51c3b18564a4f94bf8355301a0261e14cd41dddd",
+    "size_in_bytes": 128
+   },
+   {
+    "_path": "lib/python3.11/site-packages/aiohttp/_websocket/.hash/reader_c.pxd.hash",
+    "path_type": "hardlink",
+    "sha256": "e717f7a286e4eafc78c5b266fb1b59d7f42e7c1f1f605b4b415d8c35da94735c",
+    "sha256_in_prefix": "e717f7a286e4eafc78c5b266fb1b59d7f42e7c1f1f605b4b415d8c35da94735c",
+    "size_in_bytes": 132
+   },
+   {
+    "_path": "lib/python3.11/site-packages/aiohttp/_websocket/__init__.py",
+    "path_type": "hardlink",
+    "sha256": "31aaf747dfef04dfc46b896c5bb8930155c3ece2acc0a3c6a85e71812cadefb9",
+    "sha256_in_prefix": "31aaf747dfef04dfc46b896c5bb8930155c3ece2acc0a3c6a85e71812cadefb9",
+    "size_in_bytes": 44
+   },
+   {
+    "_path": "lib/python3.11/site-packages/aiohttp/_websocket/__pycache__/__init__.cpython-311.pyc",
+    "path_type": "hardlink",
+    "sha256": "7459d76c38f89018df0261be30da7420bf3d5fdcbeb7792f5ccda319e1e694e5",
+    "sha256_in_prefix": "7459d76c38f89018df0261be30da7420bf3d5fdcbeb7792f5ccda319e1e694e5",
+    "size_in_bytes": 219
+   },
+   {
+    "_path": "lib/python3.11/site-packages/aiohttp/_websocket/__pycache__/helpers.cpython-311.pyc",
+    "path_type": "hardlink",
+    "sha256": "72e6f61c211911bcc396e57f8bccb977a913fe26d2443c54b3dcab1cc8849f03",
+    "sha256_in_prefix": "72e6f61c211911bcc396e57f8bccb977a913fe26d2443c54b3dcab1cc8849f03",
+    "size_in_bytes": 6912
+   },
+   {
+    "_path": "lib/python3.11/site-packages/aiohttp/_websocket/__pycache__/models.cpython-311.pyc",
+    "path_type": "hardlink",
+    "sha256": "cfab4eb05234362bcb3d1fe711f34903748c3062d4a23d8b94e6258a2744a807",
+    "sha256_in_prefix": "cfab4eb05234362bcb3d1fe711f34903748c3062d4a23d8b94e6258a2744a807",
+    "size_in_bytes": 3944
+   },
+   {
+    "_path": "lib/python3.11/site-packages/aiohttp/_websocket/__pycache__/reader.cpython-311.pyc",
+    "path_type": "hardlink",
+    "sha256": "7aa3f1f552f5cd0aa6e2ca7c0ab9b3a79f6656a5a4ea6d892239f84481084cac",
+    "sha256_in_prefix": "7aa3f1f552f5cd0aa6e2ca7c0ab9b3a79f6656a5a4ea6d892239f84481084cac",
+    "size_in_bytes": 891
+   },
+   {
+    "_path": "lib/python3.11/site-packages/aiohttp/_websocket/__pycache__/reader_c.cpython-311.pyc",
+    "path_type": "hardlink",
+    "sha256": "13fe513445a61d997c617211de0621c735020a97f649b0f8970fd81aad0f526b",
+    "sha256_in_prefix": "13fe513445a61d997c617211de0621c735020a97f649b0f8970fd81aad0f526b",
+    "size_in_bytes": 18513
+   },
+   {
+    "_path": "lib/python3.11/site-packages/aiohttp/_websocket/__pycache__/reader_py.cpython-311.pyc",
+    "path_type": "hardlink",
+    "sha256": "ca1feb9f7280953e98df5d6e34cac3eae298f3d501578ea64e5052e7c502258e",
+    "sha256_in_prefix": "ca1feb9f7280953e98df5d6e34cac3eae298f3d501578ea64e5052e7c502258e",
+    "size_in_bytes": 18514
+   },
+   {
+    "_path": "lib/python3.11/site-packages/aiohttp/_websocket/__pycache__/writer.cpython-311.pyc",
+    "path_type": "hardlink",
+    "sha256": "ba54225f68571850831bb64cc11347d3e4407a8d9d7d1ba353ac9dfddf1c6c93",
+    "sha256_in_prefix": "ba54225f68571850831bb64cc11347d3e4407a8d9d7d1ba353ac9dfddf1c6c93",
+    "size_in_bytes": 6835
+   },
+   {
+    "_path": "lib/python3.11/site-packages/aiohttp/_websocket/helpers.py",
+    "path_type": "hardlink",
+    "sha256": "3fe5cbbfc2146a284acc37a7554a9f294e4325b584e47bc6f2e86f5192bc21ce",
+    "sha256_in_prefix": "3fe5cbbfc2146a284acc37a7554a9f294e4325b584e47bc6f2e86f5192bc21ce",
+    "size_in_bytes": 5038
+   },
+   {
+    "_path": "lib/python3.11/site-packages/aiohttp/_websocket/mask.cpython-311-x86_64-linux-gnu.so",
+    "path_type": "hardlink",
+    "sha256": "98aa88afcc35eac90cdb43a74ffbd6ead35d06be9129211f2eae2d79880b4595",
+    "sha256_in_prefix": "98aa88afcc35eac90cdb43a74ffbd6ead35d06be9129211f2eae2d79880b4595",
+    "size_in_bytes": 49504
+   },
+   {
+    "_path": "lib/python3.11/site-packages/aiohttp/_websocket/mask.pxd",
+    "path_type": "hardlink",
+    "sha256": "b01999d409b29bd916e067bc963d5f2d9ee63cfc9ae0bccb769910131417bf93",
+    "sha256_in_prefix": "b01999d409b29bd916e067bc963d5f2d9ee63cfc9ae0bccb769910131417bf93",
+    "size_in_bytes": 112
+   },
+   {
+    "_path": "lib/python3.11/site-packages/aiohttp/_websocket/mask.pyx",
+    "path_type": "hardlink",
+    "sha256": "0478ceb55d0ed30ef1a7da742cd003449bc69a07cf9fdb06789bd2b347cbfffe",
+    "sha256_in_prefix": "0478ceb55d0ed30ef1a7da742cd003449bc69a07cf9fdb06789bd2b347cbfffe",
+    "size_in_bytes": 1397
+   },
+   {
+    "_path": "lib/python3.11/site-packages/aiohttp/_websocket/models.py",
+    "path_type": "hardlink",
+    "sha256": "5c0ce3b3ff0962ccd65c8819e91dd946b17eb57f50ffa2e20f8f56458a23a293",
+    "sha256_in_prefix": "5c0ce3b3ff0962ccd65c8819e91dd946b17eb57f50ffa2e20f8f56458a23a293",
+    "size_in_bytes": 2121
+   },
+   {
+    "_path": "lib/python3.11/site-packages/aiohttp/_websocket/reader.py",
+    "path_type": "hardlink",
+    "sha256": "782e2a4b4739b0e790d9e6c01cb681a48693545692297efda58db1be1dcfab2c",
+    "sha256_in_prefix": "782e2a4b4739b0e790d9e6c01cb681a48693545692297efda58db1be1dcfab2c",
+    "size_in_bytes": 1030
+   },
+   {
+    "_path": "lib/python3.11/site-packages/aiohttp/_websocket/reader_c.cpython-311-x86_64-linux-gnu.so",
+    "path_type": "hardlink",
+    "sha256": "d30b3619d2f91b42725f443ebdbd7a4850dc2a5cb82caec8622e8540af12a26f",
+    "sha256_in_prefix": "d30b3619d2f91b42725f443ebdbd7a4850dc2a5cb82caec8622e8540af12a26f",
+    "size_in_bytes": 230640
+   },
+   {
+    "_path": "lib/python3.11/site-packages/aiohttp/_websocket/reader_c.pxd",
+    "path_type": "hardlink",
+    "sha256": "9e5fe78ed0ebce5414d2b8e01868d90c1facc20b84d2d5ff6c23e86e44a155ae",
+    "sha256_in_prefix": "9e5fe78ed0ebce5414d2b8e01868d90c1facc20b84d2d5ff6c23e86e44a155ae",
+    "size_in_bytes": 2625
+   },
+   {
+    "_path": "lib/python3.11/site-packages/aiohttp/_websocket/reader_c.py",
+    "path_type": "hardlink",
+    "sha256": "812b04fe2481afbf8e46f3a6824093ec9a63e3f8f7f39e22fc2a7cf127b5ffa1",
+    "sha256_in_prefix": "812b04fe2481afbf8e46f3a6824093ec9a63e3f8f7f39e22fc2a7cf127b5ffa1",
+    "size_in_bytes": 18791
+   },
+   {
+    "_path": "lib/python3.11/site-packages/aiohttp/_websocket/reader_py.py",
+    "path_type": "hardlink",
+    "sha256": "812b04fe2481afbf8e46f3a6824093ec9a63e3f8f7f39e22fc2a7cf127b5ffa1",
+    "sha256_in_prefix": "812b04fe2481afbf8e46f3a6824093ec9a63e3f8f7f39e22fc2a7cf127b5ffa1",
+    "size_in_bytes": 18791
+   },
+   {
+    "_path": "lib/python3.11/site-packages/aiohttp/_websocket/writer.py",
+    "path_type": "hardlink",
+    "sha256": "f6a0a7427085c0f9af7fa53a8bfed57d395d8e97037d0fe88de0afe665e8324c",
+    "sha256_in_prefix": "f6a0a7427085c0f9af7fa53a8bfed57d395d8e97037d0fe88de0afe665e8324c",
+    "size_in_bytes": 7139
+   },
+   {
+    "_path": "lib/python3.11/site-packages/aiohttp/abc.py",
+    "path_type": "hardlink",
+    "sha256": "8c0da3458031736d7b80ef7a0bec035dc00f7035a3549a6a5eb4c67daeeec2a3",
+    "sha256_in_prefix": "8c0da3458031736d7b80ef7a0bec035dc00f7035a3549a6a5eb4c67daeeec2a3",
+    "size_in_bytes": 7148
+   },
+   {
+    "_path": "lib/python3.11/site-packages/aiohttp/base_protocol.py",
+    "path_type": "hardlink",
+    "sha256": "4e9f1cc543d0beff6450f937c3a940ce4e9dd8c033577b1cc08ff71a8dc2e3b7",
+    "sha256_in_prefix": "4e9f1cc543d0beff6450f937c3a940ce4e9dd8c033577b1cc08ff71a8dc2e3b7",
+    "size_in_bytes": 3025
+   },
+   {
+    "_path": "lib/python3.11/site-packages/aiohttp/client.py",
+    "path_type": "hardlink",
+    "sha256": "b5651e00a8d570dabb84b35e81204e6a6e80d679a0805575fa00bbdaedd85eeb",
+    "sha256_in_prefix": "b5651e00a8d570dabb84b35e81204e6a6e80d679a0805575fa00bbdaedd85eeb",
+    "size_in_bytes": 57143
+   },
+   {
+    "_path": "lib/python3.11/site-packages/aiohttp/client_exceptions.py",
+    "path_type": "hardlink",
+    "sha256": "bb229bc48da979984a97b9442c1331dd47aeb0d91fa5e98f5a9185ab4afa25e3",
+    "sha256_in_prefix": "bb229bc48da979984a97b9442c1331dd47aeb0d91fa5e98f5a9185ab4afa25e3",
+    "size_in_bytes": 11367
+   },
+   {
+    "_path": "lib/python3.11/site-packages/aiohttp/client_middleware_digest_auth.py",
+    "path_type": "hardlink",
+    "sha256": "ff54696f226d6d8e36faacb94c662f11ad0f5d98c0b0599fd42317a7effadba5",
+    "sha256_in_prefix": "ff54696f226d6d8e36faacb94c662f11ad0f5d98c0b0599fd42317a7effadba5",
+    "size_in_bytes": 16938
+   },
+   {
+    "_path": "lib/python3.11/site-packages/aiohttp/client_middlewares.py",
+    "path_type": "hardlink",
+    "sha256": "90fe4df4233340f3063c813275e55488b5132ecc3c565f06af8a8059876edef3",
+    "sha256_in_prefix": "90fe4df4233340f3063c813275e55488b5132ecc3c565f06af8a8059876edef3",
+    "size_in_bytes": 1918
+   },
+   {
+    "_path": "lib/python3.11/site-packages/aiohttp/client_proto.py",
+    "path_type": "hardlink",
+    "sha256": "e7afd6b4b4ad6460453d82b3804818eafdb8264855d72e891269aec5e253d92a",
+    "sha256_in_prefix": "e7afd6b4b4ad6460453d82b3804818eafdb8264855d72e891269aec5e253d92a",
+    "size_in_bytes": 12110
+   },
+   {
+    "_path": "lib/python3.11/site-packages/aiohttp/client_reqrep.py",
+    "path_type": "hardlink",
+    "sha256": "389baf846945331abb8b4cf658ba2fcde68070809e367dea280db9321c2c66b6",
+    "sha256_in_prefix": "389baf846945331abb8b4cf658ba2fcde68070809e367dea280db9321c2c66b6",
+    "size_in_bytes": 53524
+   },
+   {
+    "_path": "lib/python3.11/site-packages/aiohttp/client_ws.py",
+    "path_type": "hardlink",
+    "sha256": "d42223217c32cce308630e808d4112e3ea94c1bc951d6d6c7892907e0fd1b5af",
+    "sha256_in_prefix": "d42223217c32cce308630e808d4112e3ea94c1bc951d6d6c7892907e0fd1b5af",
+    "size_in_bytes": 15109
+   },
+   {
+    "_path": "lib/python3.11/site-packages/aiohttp/compression_utils.py",
+    "path_type": "hardlink",
+    "sha256": "2c35157c388284735bfe88cc1084c9ba84846ce010e10ce7bb4eef4c72fefe96",
+    "sha256_in_prefix": "2c35157c388284735bfe88cc1084c9ba84846ce010e10ce7bb4eef4c72fefe96",
+    "size_in_bytes": 8868
+   },
+   {
+    "_path": "lib/python3.11/site-packages/aiohttp/connector.py",
+    "path_type": "hardlink",
+    "sha256": "1e17b668d377cb286f32e31adb3de8a705fe72f4c5d6beefdc0e15d3ec3f7588",
+    "sha256_in_prefix": "1e17b668d377cb286f32e31adb3de8a705fe72f4c5d6beefdc0e15d3ec3f7588",
+    "size_in_bytes": 67561
+   },
+   {
+    "_path": "lib/python3.11/site-packages/aiohttp/cookiejar.py",
+    "path_type": "hardlink",
+    "sha256": "7b6f19310c09e4fd2f6cf5f5397e127bbfa4df3786be870512acc6870a46e779",
+    "sha256_in_prefix": "7b6f19310c09e4fd2f6cf5f5397e127bbfa4df3786be870512acc6870a46e779",
+    "size_in_bytes": 18922
+   },
+   {
+    "_path": "lib/python3.11/site-packages/aiohttp/formdata.py",
+    "path_type": "hardlink",
+    "sha256": "75199063c2c0e964a3e47cea17db54ceefd235eea6cd9d43a975e4ca0e206b6d",
+    "sha256_in_prefix": "75199063c2c0e964a3e47cea17db54ceefd235eea6cd9d43a975e4ca0e206b6d",
+    "size_in_bytes": 6410
+   },
+   {
+    "_path": "lib/python3.11/site-packages/aiohttp/hdrs.py",
+    "path_type": "hardlink",
+    "sha256": "dab8f933203eeb245d60f856e542a45b888d5a110094620e4811f90f816628d1",
+    "sha256_in_prefix": "dab8f933203eeb245d60f856e542a45b888d5a110094620e4811f90f816628d1",
+    "size_in_bytes": 5111
+   },
+   {
+    "_path": "lib/python3.11/site-packages/aiohttp/helpers.py",
+    "path_type": "hardlink",
+    "sha256": "6db94d121a788458a6126c4c74f371125b81635ecbe58500ac762fa31ce811ee",
+    "sha256_in_prefix": "6db94d121a788458a6126c4c74f371125b81635ecbe58500ac762fa31ce811ee",
+    "size_in_bytes": 29614
+   },
+   {
+    "_path": "lib/python3.11/site-packages/aiohttp/http.py",
+    "path_type": "hardlink",
+    "sha256": "f28f23f311fbd0e5a39df4d603d578e0d47bf3940fc443eb52dccc5e2015a707",
+    "sha256_in_prefix": "f28f23f311fbd0e5a39df4d603d578e0d47bf3940fc443eb52dccc5e2015a707",
+    "size_in_bytes": 1842
+   },
+   {
+    "_path": "lib/python3.11/site-packages/aiohttp/http_exceptions.py",
+    "path_type": "hardlink",
+    "sha256": "01969f14782d024020aca65ff3360f53c557d9dab7dbe540a0ff9467104b5347",
+    "sha256_in_prefix": "01969f14782d024020aca65ff3360f53c557d9dab7dbe540a0ff9467104b5347",
+    "size_in_bytes": 2960
+   },
+   {
+    "_path": "lib/python3.11/site-packages/aiohttp/http_parser.py",
+    "path_type": "hardlink",
+    "sha256": "2a68756cd0b65b8e8bcf3521cb1f1faf46a6b1a9176394309bb86a8ac3b41ea5",
+    "sha256_in_prefix": "2a68756cd0b65b8e8bcf3521cb1f1faf46a6b1a9176394309bb86a8ac3b41ea5",
+    "size_in_bytes": 36849
+   },
+   {
+    "_path": "lib/python3.11/site-packages/aiohttp/http_websocket.py",
+    "path_type": "hardlink",
+    "sha256": "f155c52b0e8a4141263e0e3c1ad44c077eefd204caec0d229e8c57b83c4c6447",
+    "sha256_in_prefix": "f155c52b0e8a4141263e0e3c1ad44c077eefd204caec0d229e8c57b83c4c6447",
+    "size_in_bytes": 842
+   },
+   {
+    "_path": "lib/python3.11/site-packages/aiohttp/http_writer.py",
+    "path_type": "hardlink",
+    "sha256": "7db46d28f612a916ed01daff82aa63176fb8b08d4448bf1d3c317ec58fe600c6",
+    "sha256_in_prefix": "7db46d28f612a916ed01daff82aa63176fb8b08d4448bf1d3c317ec58fe600c6",
+    "size_in_bytes": 12446
+   },
+   {
+    "_path": "lib/python3.11/site-packages/aiohttp/log.py",
+    "path_type": "hardlink",
+    "sha256": "05b34ac7d7b754c226d31623648d087010684bbc2375e21e49a88913bfaa2b68",
+    "sha256_in_prefix": "05b34ac7d7b754c226d31623648d087010684bbc2375e21e49a88913bfaa2b68",
+    "size_in_bytes": 325
+   },
+   {
+    "_path": "lib/python3.11/site-packages/aiohttp/multipart.py",
+    "path_type": "hardlink",
+    "sha256": "a4e1b958771ad8029d17670cef1642998e50ae0522aad53777eaf35757dfa3f5",
+    "sha256_in_prefix": "a4e1b958771ad8029d17670cef1642998e50ae0522aad53777eaf35757dfa3f5",
+    "size_in_bytes": 39870
+   },
+   {
+    "_path": "lib/python3.11/site-packages/aiohttp/payload.py",
+    "path_type": "hardlink",
+    "sha256": "d66fe77571520abae8bd61d0ad21820b05cd32d43ffcd33289af86afa3ea5678",
+    "sha256_in_prefix": "d66fe77571520abae8bd61d0ad21820b05cd32d43ffcd33289af86afa3ea5678",
+    "size_in_bytes": 39764
+   },
+   {
+    "_path": "lib/python3.11/site-packages/aiohttp/payload_streamer.py",
+    "path_type": "hardlink",
+    "sha256": "673118c9fcdc8c65a45642b75d1da906d852092232918bd8dd6af97064367937",
+    "sha256_in_prefix": "673118c9fcdc8c65a45642b75d1da906d852092232918bd8dd6af97064367937",
+    "size_in_bytes": 2211
+   },
+   {
+    "_path": "lib/python3.11/site-packages/aiohttp/py.typed",
+    "path_type": "hardlink",
+    "sha256": "b28c3db284f03fd4ff80401049587b19bf3ce79874e0dc2686cd967be2518193",
+    "sha256_in_prefix": "b28c3db284f03fd4ff80401049587b19bf3ce79874e0dc2686cd967be2518193",
+    "size_in_bytes": 7
+   },
+   {
+    "_path": "lib/python3.11/site-packages/aiohttp/pytest_plugin.py",
+    "path_type": "hardlink",
+    "sha256": "cf85f0aa6b0a7722422b16c6880e6415ff74cdc79dbe89aa93846a8d96e128d9",
+    "sha256_in_prefix": "cf85f0aa6b0a7722422b16c6880e6415ff74cdc79dbe89aa93846a8d96e128d9",
+    "size_in_bytes": 12901
+   },
+   {
+    "_path": "lib/python3.11/site-packages/aiohttp/resolver.py",
+    "path_type": "hardlink",
+    "sha256": "82cadf52915ff221e57077c9bd8fb57e20475b73d1bd154d6f994d641837ce56",
+    "sha256_in_prefix": "82cadf52915ff221e57077c9bd8fb57e20475b73d1bd154d6f994d641837ce56",
+    "size_in_bytes": 10031
+   },
+   {
+    "_path": "lib/python3.11/site-packages/aiohttp/streams.py",
+    "path_type": "hardlink",
+    "sha256": "53ea9392e02a21fa490a1b8a132faf627f2743f675315716d163b60c7889cffa",
+    "sha256_in_prefix": "53ea9392e02a21fa490a1b8a132faf627f2743f675315716d163b60c7889cffa",
+    "size_in_bytes": 22329
+   },
+   {
+    "_path": "lib/python3.11/site-packages/aiohttp/tcp_helpers.py",
+    "path_type": "hardlink",
+    "sha256": "05269da9559a0693050d15a785a691f78d4df4c88367b6dd4ebc6009bd025be3",
+    "sha256_in_prefix": "05269da9559a0693050d15a785a691f78d4df4c88367b6dd4ebc6009bd025be3",
+    "size_in_bytes": 961
+   },
+   {
+    "_path": "lib/python3.11/site-packages/aiohttp/test_utils.py",
+    "path_type": "hardlink",
+    "sha256": "6494b36568c2efa2926edc1d75329c3fabc7a5497fa337c07f717dddec261d15",
+    "sha256_in_prefix": "6494b36568c2efa2926edc1d75329c3fabc7a5497fa337c07f717dddec261d15",
+    "size_in_bytes": 23016
+   },
+   {
+    "_path": "lib/python3.11/site-packages/aiohttp/tracing.py",
+    "path_type": "hardlink",
+    "sha256": "eba5d0c2d751e431eff29f79dde78d2f497ca3a8870da3701fd6c16b26c75c3e",
+    "sha256_in_prefix": "eba5d0c2d751e431eff29f79dde78d2f497ca3a8870da3701fd6c16b26c75c3e",
+    "size_in_bytes": 15137
+   },
+   {
+    "_path": "lib/python3.11/site-packages/aiohttp/typedefs.py",
+    "path_type": "hardlink",
+    "sha256": "c1496ac1ef4cc3d5bc8d3dc7b1825c624d34a8fdc430fcf79d39185e678d378f",
+    "sha256_in_prefix": "c1496ac1ef4cc3d5bc8d3dc7b1825c624d34a8fdc430fcf79d39185e678d378f",
+    "size_in_bytes": 1657
+   },
+   {
+    "_path": "lib/python3.11/site-packages/aiohttp/web.py",
+    "path_type": "hardlink",
+    "sha256": "b06fd4e35018e12fcb058f6c45e881cd7289459a5793cc60884fe5e52fd43cf8",
+    "sha256_in_prefix": "b06fd4e35018e12fcb058f6c45e881cd7289459a5793cc60884fe5e52fd43cf8",
+    "size_in_bytes": 18390
+   },
+   {
+    "_path": "lib/python3.11/site-packages/aiohttp/web_app.py",
+    "path_type": "hardlink",
+    "sha256": "a3db3e86e957518fd97997cbf445bb788a3fcdd83ae45c3feb2277721e34ffc5",
+    "sha256_in_prefix": "a3db3e86e957518fd97997cbf445bb788a3fcdd83ae45c3feb2277721e34ffc5",
+    "size_in_bytes": 19510
+   },
+   {
+    "_path": "lib/python3.11/site-packages/aiohttp/web_exceptions.py",
+    "path_type": "hardlink",
+    "sha256": "ee722e8b0859dfdbc927d2ab5aa02b03941c59b51daa4cf608bc04a496a978df",
+    "sha256_in_prefix": "ee722e8b0859dfdbc927d2ab5aa02b03941c59b51daa4cf608bc04a496a978df",
+    "size_in_bytes": 10360
+   },
+   {
+    "_path": "lib/python3.11/site-packages/aiohttp/web_fileresponse.py",
+    "path_type": "hardlink",
+    "sha256": "12d0eec39985eee1a48ebaf0481683424e85d45256e299f0136a591afdd3d502",
+    "sha256_in_prefix": "12d0eec39985eee1a48ebaf0481683424e85d45256e299f0136a591afdd3d502",
+    "size_in_bytes": 16474
+   },
+   {
+    "_path": "lib/python3.11/site-packages/aiohttp/web_log.py",
+    "path_type": "hardlink",
+    "sha256": "ad7e43ef12ce5f607a04c76267e72199efca7c97d6e485c4a05c0b7e47e46a3b",
+    "sha256_in_prefix": "ad7e43ef12ce5f607a04c76267e72199efca7c97d6e485c4a05c0b7e47e46a3b",
+    "size_in_bytes": 7865
+   },
+   {
+    "_path": "lib/python3.11/site-packages/aiohttp/web_middlewares.py",
+    "path_type": "hardlink",
+    "sha256": "b0523402078d8ddc808eecfdd90b4c2299e098948ec6ba9ed897dbb3804d52ed",
+    "sha256_in_prefix": "b0523402078d8ddc808eecfdd90b4c2299e098948ec6ba9ed897dbb3804d52ed",
+    "size_in_bytes": 4165
+   },
+   {
+    "_path": "lib/python3.11/site-packages/aiohttp/web_protocol.py",
+    "path_type": "hardlink",
+    "sha256": "73c6b43ca1aa7e12008aad916e832ccb5351cdae1d9e3ea09d7216bc951e085d",
+    "sha256_in_prefix": "73c6b43ca1aa7e12008aad916e832ccb5351cdae1d9e3ea09d7216bc951e085d",
+    "size_in_bytes": 27015
+   },
+   {
+    "_path": "lib/python3.11/site-packages/aiohttp/web_request.py",
+    "path_type": "hardlink",
+    "sha256": "ccdf7a3a531196b08538c469761ef2f6bbc73f41e6f336af0b43850a3d309528",
+    "sha256_in_prefix": "ccdf7a3a531196b08538c469761ef2f6bbc73f41e6f336af0b43850a3d309528",
+    "size_in_bytes": 29833
+   },
+   {
+    "_path": "lib/python3.11/site-packages/aiohttp/web_response.py",
+    "path_type": "hardlink",
+    "sha256": "1a5c45ba252aa87a17906185ca6208e7d49b20a53e8ad2e0b25f9b0f4c06af37",
+    "sha256_in_prefix": "1a5c45ba252aa87a17906185ca6208e7d49b20a53e8ad2e0b25f9b0f4c06af37",
+    "size_in_bytes": 29342
+   },
+   {
+    "_path": "lib/python3.11/site-packages/aiohttp/web_routedef.py",
+    "path_type": "hardlink",
+    "sha256": "553d46031e81adac280e1e51c01c01bb9c120014aa816c007bbe00502c99004a",
+    "sha256_in_prefix": "553d46031e81adac280e1e51c01c01bb9c120014aa816c007bbe00502c99004a",
+    "size_in_bytes": 6110
+   },
+   {
+    "_path": "lib/python3.11/site-packages/aiohttp/web_runner.py",
+    "path_type": "hardlink",
+    "sha256": "bf51b59ca88e3908059d3491e0831ce88f5178414331a1ed30bbcefeba0333e0",
+    "sha256_in_prefix": "bf51b59ca88e3908059d3491e0831ce88f5178414331a1ed30bbcefeba0333e0",
+    "size_in_bytes": 11786
+   },
+   {
+    "_path": "lib/python3.11/site-packages/aiohttp/web_server.py",
+    "path_type": "hardlink",
+    "sha256": "fbd58329402247d965fab49dc174aa1ba6236a85bbf5dd51e32d01192aa050c0",
+    "sha256_in_prefix": "fbd58329402247d965fab49dc174aa1ba6236a85bbf5dd51e32d01192aa050c0",
+    "size_in_bytes": 2888
+   },
+   {
+    "_path": "lib/python3.11/site-packages/aiohttp/web_urldispatcher.py",
+    "path_type": "hardlink",
+    "sha256": "b0591cb1af2a2c5903a78effa16ed9edf8aaec37155e27dfd44b67d1037c0c90",
+    "sha256_in_prefix": "b0591cb1af2a2c5903a78effa16ed9edf8aaec37155e27dfd44b67d1037c0c90",
+    "size_in_bytes": 44000
+   },
+   {
+    "_path": "lib/python3.11/site-packages/aiohttp/web_ws.py",
+    "path_type": "hardlink",
+    "sha256": "948b609b26ad91787433a118ec9a199d2664525e91d30bfc07cf17e082ea41b5",
+    "sha256_in_prefix": "948b609b26ad91787433a118ec9a199d2664525e91d30bfc07cf17e082ea41b5",
+    "size_in_bytes": 22739
+   },
+   {
+    "_path": "lib/python3.11/site-packages/aiohttp/worker.py",
+    "path_type": "hardlink",
+    "sha256": "cd3d2258de57cded7de1b3bafd58c7a2ed31ee547f93432f88de8a69d9e4db68",
+    "sha256_in_prefix": "cd3d2258de57cded7de1b3bafd58c7a2ed31ee547f93432f88de8a69d9e4db68",
+    "size_in_bytes": 8152
+   }
+  ],
+  "paths_version": 1
+ },
+ "platform": "linux",
+ "requested_spec": "aiohttp",
+ "sha256": "da6e5dbe388dc5584ec36c00914416acb73979fde9335f47cb00a99eabc64560",
+ "size": 1008154,
+ "subdir": "linux-64",
+ "timestamp": 1749924115,
+ "track_features": "",
+ "url": "https://conda.anaconda.org/conda-forge/linux-64/aiohttp-3.12.13-py311h2dc5d0c_0.conda",
+ "version": "3.12.13"
+}

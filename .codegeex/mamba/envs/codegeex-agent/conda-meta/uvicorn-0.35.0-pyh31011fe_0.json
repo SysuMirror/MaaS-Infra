@@ -1,0 +1,620 @@
+{
+ "arch": null,
+ "build": "pyh31011fe_0",
+ "build_number": 0,
+ "build_string": "pyh31011fe_0",
+ "channel": "conda-forge",
+ "constrains": [],
+ "depends": [
+  "__unix",
+  "click >=7.0",
+  "h11 >=0.8",
+  "python >=3.9",
+  "typing_extensions >=4.0"
+ ],
+ "extracted_package_dir": "",
+ "files": [
+  "lib/python3.11/site-packages/uvicorn-0.35.0.dist-info/INSTALLER",
+  "lib/python3.11/site-packages/uvicorn-0.35.0.dist-info/METADATA",
+  "lib/python3.11/site-packages/uvicorn-0.35.0.dist-info/RECORD",
+  "lib/python3.11/site-packages/uvicorn-0.35.0.dist-info/REQUESTED",
+  "lib/python3.11/site-packages/uvicorn-0.35.0.dist-info/WHEEL",
+  "lib/python3.11/site-packages/uvicorn-0.35.0.dist-info/direct_url.json",
+  "lib/python3.11/site-packages/uvicorn-0.35.0.dist-info/entry_points.txt",
+  "lib/python3.11/site-packages/uvicorn-0.35.0.dist-info/licenses/LICENSE.md",
+  "lib/python3.11/site-packages/uvicorn/__init__.py",
+  "lib/python3.11/site-packages/uvicorn/__main__.py",
+  "lib/python3.11/site-packages/uvicorn/_subprocess.py",
+  "lib/python3.11/site-packages/uvicorn/_types.py",
+  "lib/python3.11/site-packages/uvicorn/config.py",
+  "lib/python3.11/site-packages/uvicorn/importer.py",
+  "lib/python3.11/site-packages/uvicorn/lifespan/__init__.py",
+  "lib/python3.11/site-packages/uvicorn/lifespan/off.py",
+  "lib/python3.11/site-packages/uvicorn/lifespan/on.py",
+  "lib/python3.11/site-packages/uvicorn/logging.py",
+  "lib/python3.11/site-packages/uvicorn/loops/__init__.py",
+  "lib/python3.11/site-packages/uvicorn/loops/asyncio.py",
+  "lib/python3.11/site-packages/uvicorn/loops/auto.py",
+  "lib/python3.11/site-packages/uvicorn/loops/uvloop.py",
+  "lib/python3.11/site-packages/uvicorn/main.py",
+  "lib/python3.11/site-packages/uvicorn/middleware/__init__.py",
+  "lib/python3.11/site-packages/uvicorn/middleware/asgi2.py",
+  "lib/python3.11/site-packages/uvicorn/middleware/message_logger.py",
+  "lib/python3.11/site-packages/uvicorn/middleware/proxy_headers.py",
+  "lib/python3.11/site-packages/uvicorn/middleware/wsgi.py",
+  "lib/python3.11/site-packages/uvicorn/protocols/__init__.py",
+  "lib/python3.11/site-packages/uvicorn/protocols/http/__init__.py",
+  "lib/python3.11/site-packages/uvicorn/protocols/http/auto.py",
+  "lib/python3.11/site-packages/uvicorn/protocols/http/flow_control.py",
+  "lib/python3.11/site-packages/uvicorn/protocols/http/h11_impl.py",
+  "lib/python3.11/site-packages/uvicorn/protocols/http/httptools_impl.py",
+  "lib/python3.11/site-packages/uvicorn/protocols/utils.py",
+  "lib/python3.11/site-packages/uvicorn/protocols/websockets/__init__.py",
+  "lib/python3.11/site-packages/uvicorn/protocols/websockets/auto.py",
+  "lib/python3.11/site-packages/uvicorn/protocols/websockets/websockets_impl.py",
+  "lib/python3.11/site-packages/uvicorn/protocols/websockets/websockets_sansio_impl.py",
+  "lib/python3.11/site-packages/uvicorn/protocols/websockets/wsproto_impl.py",
+  "lib/python3.11/site-packages/uvicorn/py.typed",
+  "lib/python3.11/site-packages/uvicorn/server.py",
+  "lib/python3.11/site-packages/uvicorn/supervisors/__init__.py",
+  "lib/python3.11/site-packages/uvicorn/supervisors/basereload.py",
+  "lib/python3.11/site-packages/uvicorn/supervisors/multiprocess.py",
+  "lib/python3.11/site-packages/uvicorn/supervisors/statreload.py",
+  "lib/python3.11/site-packages/uvicorn/supervisors/watchfilesreload.py",
+  "lib/python3.11/site-packages/uvicorn/workers.py",
+  "lib/python3.11/site-packages/uvicorn/__pycache__/__init__.cpython-311.pyc",
+  "lib/python3.11/site-packages/uvicorn/__pycache__/__main__.cpython-311.pyc",
+  "lib/python3.11/site-packages/uvicorn/__pycache__/_subprocess.cpython-311.pyc",
+  "lib/python3.11/site-packages/uvicorn/__pycache__/_types.cpython-311.pyc",
+  "lib/python3.11/site-packages/uvicorn/__pycache__/config.cpython-311.pyc",
+  "lib/python3.11/site-packages/uvicorn/__pycache__/importer.cpython-311.pyc",
+  "lib/python3.11/site-packages/uvicorn/lifespan/__pycache__/__init__.cpython-311.pyc",
+  "lib/python3.11/site-packages/uvicorn/lifespan/__pycache__/off.cpython-311.pyc",
+  "lib/python3.11/site-packages/uvicorn/lifespan/__pycache__/on.cpython-311.pyc",
+  "lib/python3.11/site-packages/uvicorn/__pycache__/logging.cpython-311.pyc",
+  "lib/python3.11/site-packages/uvicorn/loops/__pycache__/__init__.cpython-311.pyc",
+  "lib/python3.11/site-packages/uvicorn/loops/__pycache__/asyncio.cpython-311.pyc",
+  "lib/python3.11/site-packages/uvicorn/loops/__pycache__/auto.cpython-311.pyc",
+  "lib/python3.11/site-packages/uvicorn/loops/__pycache__/uvloop.cpython-311.pyc",
+  "lib/python3.11/site-packages/uvicorn/__pycache__/main.cpython-311.pyc",
+  "lib/python3.11/site-packages/uvicorn/middleware/__pycache__/__init__.cpython-311.pyc",
+  "lib/python3.11/site-packages/uvicorn/middleware/__pycache__/asgi2.cpython-311.pyc",
+  "lib/python3.11/site-packages/uvicorn/middleware/__pycache__/message_logger.cpython-311.pyc",
+  "lib/python3.11/site-packages/uvicorn/middleware/__pycache__/proxy_headers.cpython-311.pyc",
+  "lib/python3.11/site-packages/uvicorn/middleware/__pycache__/wsgi.cpython-311.pyc",
+  "lib/python3.11/site-packages/uvicorn/protocols/__pycache__/__init__.cpython-311.pyc",
+  "lib/python3.11/site-packages/uvicorn/protocols/http/__pycache__/__init__.cpython-311.pyc",
+  "lib/python3.11/site-packages/uvicorn/protocols/http/__pycache__/auto.cpython-311.pyc",
+  "lib/python3.11/site-packages/uvicorn/protocols/http/__pycache__/flow_control.cpython-311.pyc",
+  "lib/python3.11/site-packages/uvicorn/protocols/http/__pycache__/h11_impl.cpython-311.pyc",
+  "lib/python3.11/site-packages/uvicorn/protocols/http/__pycache__/httptools_impl.cpython-311.pyc",
+  "lib/python3.11/site-packages/uvicorn/protocols/__pycache__/utils.cpython-311.pyc",
+  "lib/python3.11/site-packages/uvicorn/protocols/websockets/__pycache__/__init__.cpython-311.pyc",
+  "lib/python3.11/site-packages/uvicorn/protocols/websockets/__pycache__/auto.cpython-311.pyc",
+  "lib/python3.11/site-packages/uvicorn/protocols/websockets/__pycache__/websockets_impl.cpython-311.pyc",
+  "lib/python3.11/site-packages/uvicorn/protocols/websockets/__pycache__/websockets_sansio_impl.cpython-311.pyc",
+  "lib/python3.11/site-packages/uvicorn/protocols/websockets/__pycache__/wsproto_impl.cpython-311.pyc",
+  "lib/python3.11/site-packages/uvicorn/__pycache__/server.cpython-311.pyc",
+  "lib/python3.11/site-packages/uvicorn/supervisors/__pycache__/__init__.cpython-311.pyc",
+  "lib/python3.11/site-packages/uvicorn/supervisors/__pycache__/basereload.cpython-311.pyc",
+  "lib/python3.11/site-packages/uvicorn/supervisors/__pycache__/multiprocess.cpython-311.pyc",
+  "lib/python3.11/site-packages/uvicorn/supervisors/__pycache__/statreload.cpython-311.pyc",
+  "lib/python3.11/site-packages/uvicorn/supervisors/__pycache__/watchfilesreload.cpython-311.pyc",
+  "lib/python3.11/site-packages/uvicorn/__pycache__/workers.cpython-311.pyc",
+  "bin/uvicorn"
+ ],
+ "fn": "uvicorn-0.35.0-pyh31011fe_0.conda",
+ "license": "BSD-3-Clause",
+ "license_family": "BSD",
+ "link": {
+  "source": "",
+  "type": 1
+ },
+ "md5": "c7f6c7ffba6257580291ce55fb1097aa",
+ "name": "uvicorn",
+ "noarch": "python",
+ "package_tarball_full_path": "",
+ "paths_data": {
+  "paths": [
+   {
+    "_path": "lib/python3.11/site-packages/uvicorn-0.35.0.dist-info/INSTALLER",
+    "path_type": "hardlink",
+    "sha256": "d0edee15f91b406f3f99726e44eb990be6e34fd0345b52b910c568e0eef6a2a8",
+    "sha256_in_prefix": "d0edee15f91b406f3f99726e44eb990be6e34fd0345b52b910c568e0eef6a2a8",
+    "size_in_bytes": 5
+   },
+   {
+    "_path": "lib/python3.11/site-packages/uvicorn-0.35.0.dist-info/METADATA",
+    "path_type": "hardlink",
+    "sha256": "6b5b15a36e6eddf6df7865d232615d60eb8f3e705717c5a31e562ad68736a93a",
+    "sha256_in_prefix": "6b5b15a36e6eddf6df7865d232615d60eb8f3e705717c5a31e562ad68736a93a",
+    "size_in_bytes": 6531
+   },
+   {
+    "_path": "lib/python3.11/site-packages/uvicorn-0.35.0.dist-info/RECORD",
+    "path_type": "hardlink",
+    "sha256": "3e87c24eaa59342b244ede41ed47519290a953f9b595f15c6ea91ca7966173ec",
+    "sha256_in_prefix": "3e87c24eaa59342b244ede41ed47519290a953f9b595f15c6ea91ca7966173ec",
+    "size_in_bytes": 6415
+   },
+   {
+    "_path": "lib/python3.11/site-packages/uvicorn-0.35.0.dist-info/REQUESTED",
+    "path_type": "hardlink",
+    "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    "sha256_in_prefix": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+   },
+   {
+    "_path": "lib/python3.11/site-packages/uvicorn-0.35.0.dist-info/WHEEL",
+    "path_type": "hardlink",
+    "sha256": "aad0b0a12256807936d52d4a6f88a1773236ae527564a688bab4e3fe780e8724",
+    "sha256_in_prefix": "aad0b0a12256807936d52d4a6f88a1773236ae527564a688bab4e3fe780e8724",
+    "size_in_bytes": 87
+   },
+   {
+    "_path": "lib/python3.11/site-packages/uvicorn-0.35.0.dist-info/direct_url.json",
+    "path_type": "hardlink",
+    "sha256": "6f44f9fea563e2008cdcd7a50e1c307820924098aa07408abf9023d443fc4b36",
+    "sha256_in_prefix": "6f44f9fea563e2008cdcd7a50e1c307820924098aa07408abf9023d443fc4b36",
+    "size_in_bytes": 103
+   },
+   {
+    "_path": "lib/python3.11/site-packages/uvicorn-0.35.0.dist-info/entry_points.txt",
+    "path_type": "hardlink",
+    "sha256": "156d70fa191cf50830686a28bccbe6d1963bdf0fcd7327167460147c3b0d1b1c",
+    "sha256_in_prefix": "156d70fa191cf50830686a28bccbe6d1963bdf0fcd7327167460147c3b0d1b1c",
+    "size_in_bytes": 46
+   },
+   {
+    "_path": "lib/python3.11/site-packages/uvicorn-0.35.0.dist-info/licenses/LICENSE.md",
+    "path_type": "hardlink",
+    "sha256": "efe1acf3e62fb99c288b0ec73e5a773b7268ef4320fe757ea994214e4b63c371",
+    "sha256_in_prefix": "efe1acf3e62fb99c288b0ec73e5a773b7268ef4320fe757ea994214e4b63c371",
+    "size_in_bytes": 1526
+   },
+   {
+    "_path": "lib/python3.11/site-packages/uvicorn/__init__.py",
+    "path_type": "hardlink",
+    "sha256": "a4c2240013cb27d792d0eb833be6cfe74e9a55d2df5a51c3b64f6ecd24e01391",
+    "sha256_in_prefix": "a4c2240013cb27d792d0eb833be6cfe74e9a55d2df5a51c3b64f6ecd24e01391",
+    "size_in_bytes": 147
+   },
+   {
+    "_path": "lib/python3.11/site-packages/uvicorn/__main__.py",
+    "path_type": "hardlink",
+    "sha256": "0d08b3cba9ca3f4cb084fa6708782644360831f72a64a544ccd2164198eab554",
+    "sha256_in_prefix": "0d08b3cba9ca3f4cb084fa6708782644360831f72a64a544ccd2164198eab554",
+    "size_in_bytes": 62
+   },
+   {
+    "_path": "lib/python3.11/site-packages/uvicorn/_subprocess.py",
+    "path_type": "hardlink",
+    "sha256": "1db7d19ec0a45f283bc425950165b35d04de5a5bcb29f4e5205e707af141911e",
+    "sha256_in_prefix": "1db7d19ec0a45f283bc425950165b35d04de5a5bcb29f4e5205e707af141911e",
+    "size_in_bytes": 2766
+   },
+   {
+    "_path": "lib/python3.11/site-packages/uvicorn/_types.py",
+    "path_type": "hardlink",
+    "sha256": "e4570fbef21f78ab090e31a14eb71e0eff139b0cd823cc8f17b997b174d63943",
+    "sha256_in_prefix": "e4570fbef21f78ab090e31a14eb71e0eff139b0cd823cc8f17b997b174d63943",
+    "size_in_bytes": 7775
+   },
+   {
+    "_path": "lib/python3.11/site-packages/uvicorn/config.py",
+    "path_type": "hardlink",
+    "sha256": "38782710106e93b5cc870281cadd6194126c5e4f041964581a9090fc6d5d79a0",
+    "sha256_in_prefix": "38782710106e93b5cc870281cadd6194126c5e4f041964581a9090fc6d5d79a0",
+    "size_in_bytes": 21013
+   },
+   {
+    "_path": "lib/python3.11/site-packages/uvicorn/importer.py",
+    "path_type": "hardlink",
+    "sha256": "9d1b74410deaa62dbae3e9ff991d25e790b675d33c9e8c133734f58ec59a6a6f",
+    "sha256_in_prefix": "9d1b74410deaa62dbae3e9ff991d25e790b675d33c9e8c133734f58ec59a6a6f",
+    "size_in_bytes": 1128
+   },
+   {
+    "_path": "lib/python3.11/site-packages/uvicorn/lifespan/__init__.py",
+    "path_type": "hardlink",
+    "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    "sha256_in_prefix": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+   },
+   {
+    "_path": "lib/python3.11/site-packages/uvicorn/lifespan/off.py",
+    "path_type": "hardlink",
+    "sha256": "9df23aa87014a3ff3e0445cc04aa0743dc146ec5eb3da5cb09b0d24b4bca4abf",
+    "sha256_in_prefix": "9df23aa87014a3ff3e0445cc04aa0743dc146ec5eb3da5cb09b0d24b4bca4abf",
+    "size_in_bytes": 332
+   },
+   {
+    "_path": "lib/python3.11/site-packages/uvicorn/lifespan/on.py",
+    "path_type": "hardlink",
+    "sha256": "d4a62e14d37240e3488ed10784a640269f8e3a8908ca38fbe30a4608606fe259",
+    "sha256_in_prefix": "d4a62e14d37240e3488ed10784a640269f8e3a8908ca38fbe30a4608606fe259",
+    "size_in_bytes": 5184
+   },
+   {
+    "_path": "lib/python3.11/site-packages/uvicorn/logging.py",
+    "path_type": "hardlink",
+    "sha256": "f9e084e273899856ed07da9f349b8454d174635dcb1941eabc5cde9984f43da4",
+    "sha256_in_prefix": "f9e084e273899856ed07da9f349b8454d174635dcb1941eabc5cde9984f43da4",
+    "size_in_bytes": 4235
+   },
+   {
+    "_path": "lib/python3.11/site-packages/uvicorn/loops/__init__.py",
+    "path_type": "hardlink",
+    "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    "sha256_in_prefix": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+   },
+   {
+    "_path": "lib/python3.11/site-packages/uvicorn/loops/asyncio.py",
+    "path_type": "hardlink",
+    "sha256": "a8f9d02d3da1b5991c186fe77274f2ad21f7f23124aa383c82ec0fd25035e3a0",
+    "sha256_in_prefix": "a8f9d02d3da1b5991c186fe77274f2ad21f7f23124aa383c82ec0fd25035e3a0",
+    "size_in_bytes": 301
+   },
+   {
+    "_path": "lib/python3.11/site-packages/uvicorn/loops/auto.py",
+    "path_type": "hardlink",
+    "sha256": "05656ad7c71ef52a054e8df3e73356d88536f39d2edad46b73a5b22bb89db1d2",
+    "sha256_in_prefix": "05656ad7c71ef52a054e8df3e73356d88536f39d2edad46b73a5b22bb89db1d2",
+    "size_in_bytes": 400
+   },
+   {
+    "_path": "lib/python3.11/site-packages/uvicorn/loops/uvloop.py",
+    "path_type": "hardlink",
+    "sha256": "2b84326d8571b4af42d9e9838433d40a40574785cc4f939fbfd04f14fa17d289",
+    "sha256_in_prefix": "2b84326d8571b4af42d9e9838433d40a40574785cc4f939fbfd04f14fa17d289",
+    "size_in_bytes": 148
+   },
+   {
+    "_path": "lib/python3.11/site-packages/uvicorn/main.py",
+    "path_type": "hardlink",
+    "sha256": "f37f8c10c55ce84ac476f51f5bac7e8042d827bf0689644d32c9ae8a783d0d42",
+    "sha256_in_prefix": "f37f8c10c55ce84ac476f51f5bac7e8042d827bf0689644d32c9ae8a783d0d42",
+    "size_in_bytes": 17231
+   },
+   {
+    "_path": "lib/python3.11/site-packages/uvicorn/middleware/__init__.py",
+    "path_type": "hardlink",
+    "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    "sha256_in_prefix": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+   },
+   {
+    "_path": "lib/python3.11/site-packages/uvicorn/middleware/asgi2.py",
+    "path_type": "hardlink",
+    "sha256": "610ad0366dd17a116db379b3937938cb0f1a0fc120b63d2d452dcde3962441ad",
+    "sha256_in_prefix": "610ad0366dd17a116db379b3937938cb0f1a0fc120b63d2d452dcde3962441ad",
+    "size_in_bytes": 394
+   },
+   {
+    "_path": "lib/python3.11/site-packages/uvicorn/middleware/message_logger.py",
+    "path_type": "hardlink",
+    "sha256": "2071195129c535a305505770b593b702e1404e761c4a8afe815b4e8db0b3b7c3",
+    "sha256_in_prefix": "2071195129c535a305505770b593b702e1404e761c4a8afe815b4e8db0b3b7c3",
+    "size_in_bytes": 2859
+   },
+   {
+    "_path": "lib/python3.11/site-packages/uvicorn/middleware/proxy_headers.py",
+    "path_type": "hardlink",
+    "sha256": "7f554301cfa2a4f1dd353b8b347c1809e0e0617a022ff5630fa8434d45d94ff5",
+    "sha256_in_prefix": "7f554301cfa2a4f1dd353b8b347c1809e0e0617a022ff5630fa8434d45d94ff5",
+    "size_in_bytes": 5790
+   },
+   {
+    "_path": "lib/python3.11/site-packages/uvicorn/middleware/wsgi.py",
+    "path_type": "hardlink",
+    "sha256": "37a7d6c8e9c7a1e1db51ebd7d260d814d988e25b0cbfb634aa777b6377c954be",
+    "sha256_in_prefix": "37a7d6c8e9c7a1e1db51ebd7d260d814d988e25b0cbfb634aa777b6377c954be",
+    "size_in_bytes": 7105
+   },
+   {
+    "_path": "lib/python3.11/site-packages/uvicorn/protocols/__init__.py",
+    "path_type": "hardlink",
+    "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    "sha256_in_prefix": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+   },
+   {
+    "_path": "lib/python3.11/site-packages/uvicorn/protocols/http/__init__.py",
+    "path_type": "hardlink",
+    "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    "sha256_in_prefix": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+   },
+   {
+    "_path": "lib/python3.11/site-packages/uvicorn/protocols/http/auto.py",
+    "path_type": "hardlink",
+    "sha256": "61f5c6cb359369a136a7f8e44cf5ab2425ecc446909c2dcd2b4f86ed68269e5b",
+    "sha256_in_prefix": "61f5c6cb359369a136a7f8e44cf5ab2425ecc446909c2dcd2b4f86ed68269e5b",
+    "size_in_bytes": 403
+   },
+   {
+    "_path": "lib/python3.11/site-packages/uvicorn/protocols/http/flow_control.py",
+    "path_type": "hardlink",
+    "sha256": "d39d16560df512f3ce907c329c2a0c3f5cd7165fef3b753876eae5739bf2a785",
+    "sha256_in_prefix": "d39d16560df512f3ce907c329c2a0c3f5cd7165fef3b753876eae5739bf2a785",
+    "size_in_bytes": 1701
+   },
+   {
+    "_path": "lib/python3.11/site-packages/uvicorn/protocols/http/h11_impl.py",
+    "path_type": "hardlink",
+    "sha256": "e1bf8ab302b9ec505a44f7875e52bfa32f2928ceaf1b585a00b0887911fed5b0",
+    "sha256_in_prefix": "e1bf8ab302b9ec505a44f7875e52bfa32f2928ceaf1b585a00b0887911fed5b0",
+    "size_in_bytes": 20694
+   },
+   {
+    "_path": "lib/python3.11/site-packages/uvicorn/protocols/http/httptools_impl.py",
+    "path_type": "hardlink",
+    "sha256": "b6e4010a20faadfe4341ec90c0755ce39af11fda2ea233299178bd286e8d4419",
+    "sha256_in_prefix": "b6e4010a20faadfe4341ec90c0755ce39af11fda2ea233299178bd286e8d4419",
+    "size_in_bytes": 21805
+   },
+   {
+    "_path": "lib/python3.11/site-packages/uvicorn/protocols/utils.py",
+    "path_type": "hardlink",
+    "sha256": "ac28d82dde3fbb03de6646d15d0e9b7827f1c88fe8629bc90b0cf78c418d3a21",
+    "sha256_in_prefix": "ac28d82dde3fbb03de6646d15d0e9b7827f1c88fe8629bc90b0cf78c418d3a21",
+    "size_in_bytes": 1849
+   },
+   {
+    "_path": "lib/python3.11/site-packages/uvicorn/protocols/websockets/__init__.py",
+    "path_type": "hardlink",
+    "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    "sha256_in_prefix": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+   },
+   {
+    "_path": "lib/python3.11/site-packages/uvicorn/protocols/websockets/auto.py",
+    "path_type": "hardlink",
+    "sha256": "487fca57fdefc11f3fa0675ad86ac716ddfc546f88c18d2e7e3bc73aee15034a",
+    "sha256_in_prefix": "487fca57fdefc11f3fa0675ad86ac716ddfc546f88c18d2e7e3bc73aee15034a",
+    "size_in_bytes": 581
+   },
+   {
+    "_path": "lib/python3.11/site-packages/uvicorn/protocols/websockets/websockets_impl.py",
+    "path_type": "hardlink",
+    "sha256": "aa89d0271cfdc0c28cc01d919d865ecde3fe5df980b310af35e1a0bb8b02dcb7",
+    "sha256_in_prefix": "aa89d0271cfdc0c28cc01d919d865ecde3fe5df980b310af35e1a0bb8b02dcb7",
+    "size_in_bytes": 15546
+   },
+   {
+    "_path": "lib/python3.11/site-packages/uvicorn/protocols/websockets/websockets_sansio_impl.py",
+    "path_type": "hardlink",
+    "sha256": "4f1a6391bba169377451761cd5531ee14801afa927fc9c0957e86a7a01c79b1b",
+    "sha256_in_prefix": "4f1a6391bba169377451761cd5531ee14801afa927fc9c0957e86a7a01c79b1b",
+    "size_in_bytes": 17145
+   },
+   {
+    "_path": "lib/python3.11/site-packages/uvicorn/protocols/websockets/wsproto_impl.py",
+    "path_type": "hardlink",
+    "sha256": "bb64cacb34540a64294b57b813f5fa528bbd408ba829934d3661d4d48ce458f5",
+    "sha256_in_prefix": "bb64cacb34540a64294b57b813f5fa528bbd408ba829934d3661d4d48ce458f5",
+    "size_in_bytes": 15366
+   },
+   {
+    "_path": "lib/python3.11/site-packages/uvicorn/py.typed",
+    "path_type": "hardlink",
+    "sha256": "01ba4719c80b6fe911b091a7c05124b64eeece964e09c058ef8f9805daca546b",
+    "sha256_in_prefix": "01ba4719c80b6fe911b091a7c05124b64eeece964e09c058ef8f9805daca546b",
+    "size_in_bytes": 1
+   },
+   {
+    "_path": "lib/python3.11/site-packages/uvicorn/server.py",
+    "path_type": "hardlink",
+    "sha256": "dc0285339d166d99309ea8d917149df302c154891cc598e6bcff203d97fde7fb",
+    "sha256_in_prefix": "dc0285339d166d99309ea8d917149df302c154891cc598e6bcff203d97fde7fb",
+    "size_in_bytes": 12998
+   },
+   {
+    "_path": "lib/python3.11/site-packages/uvicorn/supervisors/__init__.py",
+    "path_type": "hardlink",
+    "sha256": "c13f1e38422a4f5c96420cad66dbf9b5a58cba5ef1a13218d319b59b8a323d3c",
+    "sha256_in_prefix": "c13f1e38422a4f5c96420cad66dbf9b5a58cba5ef1a13218d319b59b8a323d3c",
+    "size_in_bytes": 507
+   },
+   {
+    "_path": "lib/python3.11/site-packages/uvicorn/supervisors/basereload.py",
+    "path_type": "hardlink",
+    "sha256": "3005d243772464fc2acc9f149fdc83864dd6d32c8002b42d64bb8e1343889d27",
+    "sha256_in_prefix": "3005d243772464fc2acc9f149fdc83864dd6d32c8002b42d64bb8e1343889d27",
+    "size_in_bytes": 4036
+   },
+   {
+    "_path": "lib/python3.11/site-packages/uvicorn/supervisors/multiprocess.py",
+    "path_type": "hardlink",
+    "sha256": "3a9b745ef3948f50c83176306f83a59096717a1fd18f07859d39833d822d38dc",
+    "sha256_in_prefix": "3a9b745ef3948f50c83176306f83a59096717a1fd18f07859d39833d822d38dc",
+    "size_in_bytes": 7507
+   },
+   {
+    "_path": "lib/python3.11/site-packages/uvicorn/supervisors/statreload.py",
+    "path_type": "hardlink",
+    "sha256": "b986e59a8c4cdc86cf6ef303cebe406f0dbe5b291097c3714d3cde2df572be75",
+    "sha256_in_prefix": "b986e59a8c4cdc86cf6ef303cebe406f0dbe5b291097c3714d3cde2df572be75",
+    "size_in_bytes": 1566
+   },
+   {
+    "_path": "lib/python3.11/site-packages/uvicorn/supervisors/watchfilesreload.py",
+    "path_type": "hardlink",
+    "sha256": "5bce986dbd04e5274c618b961c9ddba40157770e59babbcb45d15cbcb9d81080",
+    "sha256_in_prefix": "5bce986dbd04e5274c618b961c9ddba40157770e59babbcb45d15cbcb9d81080",
+    "size_in_bytes": 2859
+   },
+   {
+    "_path": "lib/python3.11/site-packages/uvicorn/workers.py",
+    "path_type": "hardlink",
+    "sha256": "eca1a01806a9c4690679751c046ba73a348d748f51e38282a164c6100a8075fb",
+    "sha256_in_prefix": "eca1a01806a9c4690679751c046ba73a348d748f51e38282a164c6100a8075fb",
+    "size_in_bytes": 3895
+   },
+   {
+    "_path": "lib/python3.11/site-packages/uvicorn/__pycache__/__init__.cpython-311.pyc",
+    "path_type": "pyc_file"
+   },
+   {
+    "_path": "lib/python3.11/site-packages/uvicorn/__pycache__/__main__.cpython-311.pyc",
+    "path_type": "pyc_file"
+   },
+   {
+    "_path": "lib/python3.11/site-packages/uvicorn/__pycache__/_subprocess.cpython-311.pyc",
+    "path_type": "pyc_file"
+   },
+   {
+    "_path": "lib/python3.11/site-packages/uvicorn/__pycache__/_types.cpython-311.pyc",
+    "path_type": "pyc_file"
+   },
+   {
+    "_path": "lib/python3.11/site-packages/uvicorn/__pycache__/config.cpython-311.pyc",
+    "path_type": "pyc_file"
+   },
+   {
+    "_path": "lib/python3.11/site-packages/uvicorn/__pycache__/importer.cpython-311.pyc",
+    "path_type": "pyc_file"
+   },
+   {
+    "_path": "lib/python3.11/site-packages/uvicorn/lifespan/__pycache__/__init__.cpython-311.pyc",
+    "path_type": "pyc_file"
+   },
+   {
+    "_path": "lib/python3.11/site-packages/uvicorn/lifespan/__pycache__/off.cpython-311.pyc",
+    "path_type": "pyc_file"
+   },
+   {
+    "_path": "lib/python3.11/site-packages/uvicorn/lifespan/__pycache__/on.cpython-311.pyc",
+    "path_type": "pyc_file"
+   },
+   {
+    "_path": "lib/python3.11/site-packages/uvicorn/__pycache__/logging.cpython-311.pyc",
+    "path_type": "pyc_file"
+   },
+   {
+    "_path": "lib/python3.11/site-packages/uvicorn/loops/__pycache__/__init__.cpython-311.pyc",
+    "path_type": "pyc_file"
+   },
+   {
+    "_path": "lib/python3.11/site-packages/uvicorn/loops/__pycache__/asyncio.cpython-311.pyc",
+    "path_type": "pyc_file"
+   },
+   {
+    "_path": "lib/python3.11/site-packages/uvicorn/loops/__pycache__/auto.cpython-311.pyc",
+    "path_type": "pyc_file"
+   },
+   {
+    "_path": "lib/python3.11/site-packages/uvicorn/loops/__pycache__/uvloop.cpython-311.pyc",
+    "path_type": "pyc_file"
+   },
+   {
+    "_path": "lib/python3.11/site-packages/uvicorn/__pycache__/main.cpython-311.pyc",
+    "path_type": "pyc_file"
+   },
+   {
+    "_path": "lib/python3.11/site-packages/uvicorn/middleware/__pycache__/__init__.cpython-311.pyc",
+    "path_type": "pyc_file"
+   },
+   {
+    "_path": "lib/python3.11/site-packages/uvicorn/middleware/__pycache__/asgi2.cpython-311.pyc",
+    "path_type": "pyc_file"
+   },
+   {
+    "_path": "lib/python3.11/site-packages/uvicorn/middleware/__pycache__/message_logger.cpython-311.pyc",
+    "path_type": "pyc_file"
+   },
+   {
+    "_path": "lib/python3.11/site-packages/uvicorn/middleware/__pycache__/proxy_headers.cpython-311.pyc",
+    "path_type": "pyc_file"
+   },
+   {
+    "_path": "lib/python3.11/site-packages/uvicorn/middleware/__pycache__/wsgi.cpython-311.pyc",
+    "path_type": "pyc_file"
+   },
+   {
+    "_path": "lib/python3.11/site-packages/uvicorn/protocols/__pycache__/__init__.cpython-311.pyc",
+    "path_type": "pyc_file"
+   },
+   {
+    "_path": "lib/python3.11/site-packages/uvicorn/protocols/http/__pycache__/__init__.cpython-311.pyc",
+    "path_type": "pyc_file"
+   },
+   {
+    "_path": "lib/python3.11/site-packages/uvicorn/protocols/http/__pycache__/auto.cpython-311.pyc",
+    "path_type": "pyc_file"
+   },
+   {
+    "_path": "lib/python3.11/site-packages/uvicorn/protocols/http/__pycache__/flow_control.cpython-311.pyc",
+    "path_type": "pyc_file"
+   },
+   {
+    "_path": "lib/python3.11/site-packages/uvicorn/protocols/http/__pycache__/h11_impl.cpython-311.pyc",
+    "path_type": "pyc_file"
+   },
+   {
+    "_path": "lib/python3.11/site-packages/uvicorn/protocols/http/__pycache__/httptools_impl.cpython-311.pyc",
+    "path_type": "pyc_file"
+   },
+   {
+    "_path": "lib/python3.11/site-packages/uvicorn/protocols/__pycache__/utils.cpython-311.pyc",
+    "path_type": "pyc_file"
+   },
+   {
+    "_path": "lib/python3.11/site-packages/uvicorn/protocols/websockets/__pycache__/__init__.cpython-311.pyc",
+    "path_type": "pyc_file"
+   },
+   {
+    "_path": "lib/python3.11/site-packages/uvicorn/protocols/websockets/__pycache__/auto.cpython-311.pyc",
+    "path_type": "pyc_file"
+   },
+   {
+    "_path": "lib/python3.11/site-packages/uvicorn/protocols/websockets/__pycache__/websockets_impl.cpython-311.pyc",
+    "path_type": "pyc_file"
+   },
+   {
+    "_path": "lib/python3.11/site-packages/uvicorn/protocols/websockets/__pycache__/websockets_sansio_impl.cpython-311.pyc",
+    "path_type": "pyc_file"
+   },
+   {
+    "_path": "lib/python3.11/site-packages/uvicorn/protocols/websockets/__pycache__/wsproto_impl.cpython-311.pyc",
+    "path_type": "pyc_file"
+   },
+   {
+    "_path": "lib/python3.11/site-packages/uvicorn/__pycache__/server.cpython-311.pyc",
+    "path_type": "pyc_file"
+   },
+   {
+    "_path": "lib/python3.11/site-packages/uvicorn/supervisors/__pycache__/__init__.cpython-311.pyc",
+    "path_type": "pyc_file"
+   },
+   {
+    "_path": "lib/python3.11/site-packages/uvicorn/supervisors/__pycache__/basereload.cpython-311.pyc",
+    "path_type": "pyc_file"
+   },
+   {
+    "_path": "lib/python3.11/site-packages/uvicorn/supervisors/__pycache__/multiprocess.cpython-311.pyc",
+    "path_type": "pyc_file"
+   },
+   {
+    "_path": "lib/python3.11/site-packages/uvicorn/supervisors/__pycache__/statreload.cpython-311.pyc",
+    "path_type": "pyc_file"
+   },
+   {
+    "_path": "lib/python3.11/site-packages/uvicorn/supervisors/__pycache__/watchfilesreload.cpython-311.pyc",
+    "path_type": "pyc_file"
+   },
+   {
+    "_path": "lib/python3.11/site-packages/uvicorn/__pycache__/workers.cpython-311.pyc",
+    "path_type": "pyc_file"
+   },
+   {
+    "_path": "bin/uvicorn",
+    "path_type": "unix_python_entry_point"
+   }
+  ],
+  "paths_version": 1
+ },
+ "platform": null,
+ "requested_spec": "",
+ "sha256": "bf304f72c513bead1a670326e02971c1cfe8320cf756447a45b74a2571884ad3",
+ "size": 50232,
+ "subdir": "noarch",
+ "timestamp": 1751201685,
+ "track_features": "",
+ "url": "https://conda.anaconda.org/conda-forge/noarch/uvicorn-0.35.0-pyh31011fe_0.conda",
+ "version": "0.35.0"
+}

@@ -1,0 +1,116 @@
+{
+ "arch": null,
+ "build": "pyhd8ed1ab_1",
+ "build_number": 1,
+ "build_string": "pyhd8ed1ab_1",
+ "channel": "conda-forge",
+ "constrains": [],
+ "depends": [
+  "python >=3.9",
+  "requests >=2.0.0",
+  "six"
+ ],
+ "extracted_package_dir": "",
+ "files": [
+  "lib/python3.11/site-packages/sseclient-0.0.27.dist-info/INSTALLER",
+  "lib/python3.11/site-packages/sseclient-0.0.27.dist-info/LICENSE",
+  "lib/python3.11/site-packages/sseclient-0.0.27.dist-info/METADATA",
+  "lib/python3.11/site-packages/sseclient-0.0.27.dist-info/RECORD",
+  "lib/python3.11/site-packages/sseclient-0.0.27.dist-info/REQUESTED",
+  "lib/python3.11/site-packages/sseclient-0.0.27.dist-info/WHEEL",
+  "lib/python3.11/site-packages/sseclient-0.0.27.dist-info/direct_url.json",
+  "lib/python3.11/site-packages/sseclient-0.0.27.dist-info/top_level.txt",
+  "lib/python3.11/site-packages/sseclient.py",
+  "lib/python3.11/site-packages/__pycache__/sseclient.cpython-311.pyc"
+ ],
+ "fn": "sseclient-0.0.27-pyhd8ed1ab_1.conda",
+ "license": "MIT",
+ "link": {
+  "source": "",
+  "type": 1
+ },
+ "md5": "65a7131c407181ea5b6f480cadda113e",
+ "name": "sseclient",
+ "noarch": "python",
+ "package_tarball_full_path": "",
+ "paths_data": {
+  "paths": [
+   {
+    "_path": "lib/python3.11/site-packages/sseclient-0.0.27.dist-info/INSTALLER",
+    "path_type": "hardlink",
+    "sha256": "d0edee15f91b406f3f99726e44eb990be6e34fd0345b52b910c568e0eef6a2a8",
+    "sha256_in_prefix": "d0edee15f91b406f3f99726e44eb990be6e34fd0345b52b910c568e0eef6a2a8",
+    "size_in_bytes": 5
+   },
+   {
+    "_path": "lib/python3.11/site-packages/sseclient-0.0.27.dist-info/LICENSE",
+    "path_type": "hardlink",
+    "sha256": "7c33df6e05f930102f936eb9fe96ac365533438981030c21027f8f4f4e411740",
+    "sha256_in_prefix": "7c33df6e05f930102f936eb9fe96ac365533438981030c21027f8f4f4e411740",
+    "size_in_bytes": 1063
+   },
+   {
+    "_path": "lib/python3.11/site-packages/sseclient-0.0.27.dist-info/METADATA",
+    "path_type": "hardlink",
+    "sha256": "2f168434f297f89afda0be5962860dce05a1b5e6aceddbf61bdeddab672521a4",
+    "sha256_in_prefix": "2f168434f297f89afda0be5962860dce05a1b5e6aceddbf61bdeddab672521a4",
+    "size_in_bytes": 2814
+   },
+   {
+    "_path": "lib/python3.11/site-packages/sseclient-0.0.27.dist-info/RECORD",
+    "path_type": "hardlink",
+    "sha256": "cb29e9eeef86c8c7fdb638a5a296143b64e7bbb94f483f7af19c2786cfc863e5",
+    "sha256_in_prefix": "cb29e9eeef86c8c7fdb638a5a296143b64e7bbb94f483f7af19c2786cfc863e5",
+    "size_in_bytes": 797
+   },
+   {
+    "_path": "lib/python3.11/site-packages/sseclient-0.0.27.dist-info/REQUESTED",
+    "path_type": "hardlink",
+    "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    "sha256_in_prefix": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+   },
+   {
+    "_path": "lib/python3.11/site-packages/sseclient-0.0.27.dist-info/WHEEL",
+    "path_type": "hardlink",
+    "sha256": "3d9504c5d7fbd548bfb28ebb417a724ae1ed0a2dfe277c2f1783912ba93f4bc5",
+    "sha256_in_prefix": "3d9504c5d7fbd548bfb28ebb417a724ae1ed0a2dfe277c2f1783912ba93f4bc5",
+    "size_in_bytes": 91
+   },
+   {
+    "_path": "lib/python3.11/site-packages/sseclient-0.0.27.dist-info/direct_url.json",
+    "path_type": "hardlink",
+    "sha256": "7a428fd11f6325e9d3c80b37940f58741b5539a5320841c3bd11330cb29a75e9",
+    "sha256_in_prefix": "7a428fd11f6325e9d3c80b37940f58741b5539a5320841c3bd11330cb29a75e9",
+    "size_in_bytes": 105
+   },
+   {
+    "_path": "lib/python3.11/site-packages/sseclient-0.0.27.dist-info/top_level.txt",
+    "path_type": "hardlink",
+    "sha256": "cc9ba156170e0b3d6f07916967072e47797305f4b75e36631900eb47f30d33b0",
+    "sha256_in_prefix": "cc9ba156170e0b3d6f07916967072e47797305f4b75e36631900eb47f30d33b0",
+    "size_in_bytes": 10
+   },
+   {
+    "_path": "lib/python3.11/site-packages/sseclient.py",
+    "path_type": "hardlink",
+    "sha256": "46f8e6906f3190cade19dded0ae105e037f65492c0a51e3407d92ebc43ea3c69",
+    "sha256_in_prefix": "46f8e6906f3190cade19dded0ae105e037f65492c0a51e3407d92ebc43ea3c69",
+    "size_in_bytes": 6438
+   },
+   {
+    "_path": "lib/python3.11/site-packages/__pycache__/sseclient.cpython-311.pyc",
+    "path_type": "pyc_file"
+   }
+  ],
+  "paths_version": 1
+ },
+ "platform": null,
+ "requested_spec": "sseclient",
+ "sha256": "4759646e82457b150bb4b27bd9fa5fe722b57ae7b3f7ed6f63c3e9b0f042680c",
+ "size": 11562,
+ "subdir": "noarch",
+ "timestamp": 1735030541,
+ "track_features": "",
+ "url": "https://conda.anaconda.org/conda-forge/noarch/sseclient-0.0.27-pyhd8ed1ab_1.conda",
+ "version": "0.0.27"
+}
