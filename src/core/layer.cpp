@@ -1196,11 +1196,26 @@ bool qsa_kv_paged_ensure(const QsaState& st, const ModelGeometry& g, int64_t pos
         }
     }
     if (!vals.empty()) {
-        // [SSE fix] no stream sync here: the H2D table update is ordered before the same-stream graph launch;
-        // a full cudaStreamSynchronize per allocation stalled the pipelined groups (the concurrency regression).
-        cudaMemcpy(st.map.host_block + blo, vals.data(), vals.size() * 4, cudaMemcpyHostToDevice);
+        // [SSE fix] order the H2D table update on the SAME stream that will read it. The engine's streams are
+        // cudaStreamNonBlocking, so a null-stream cudaMemcpy is NOT ordered against the graph/append kernels:
+        // they raced ahead and read stale host_block=-1, writing KV to pool[-1] (deterministic prompt corruption,
+        // e.g. "10+5" attended as "2+2"). cudaMemcpyAsync on `stream` enqueues the update before subsequent stream
+        // work; pageable H2D stages synchronously so `vals` is safe to free on return. No full stream sync (keeps
+        // pipelined concurrency). When stream==null, fall back to a blocking copy (caller must order).
+        if (stream)
+            cudaMemcpyAsync(st.map.host_block + blo, vals.data(), vals.size() * 4, cudaMemcpyHostToDevice, (cudaStream_t) stream);
+        else
+            cudaMemcpy(st.map.host_block + blo, vals.data(), vals.size() * 4, cudaMemcpyHostToDevice);
     }
     st.paged_frontier = blo + (int64_t) vals.size() - 1;
+    if (std::getenv("STRATA_PAGED_DEBUG")) {
+        std::vector<int32_t> chk((size_t) bhi);
+        cudaMemcpy(chk.data(), st.map.host_block, (size_t) bhi * 4, cudaMemcpyDeviceToHost);
+        std::fprintf(stderr, "[paged_dbg] ensure blo=%lld bhi=%lld frontier=%lld nblk=%lld table:",
+                     (long long) blo, (long long) bhi, (long long) st.paged_frontier, (long long) st.map.n_blocks);
+        for (int64_t b = 0; b < bhi && b < 10; ++b) std::fprintf(stderr, " %d", chk[(size_t) b]);
+        std::fprintf(stderr, "\n");
+    }
     return true;
 }
 

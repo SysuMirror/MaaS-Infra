@@ -17134,7 +17134,7 @@ int main(int argc, char** argv) {
                         for (size_t kk = 0; kk < bslot_ss.size(); ++kk) {
                             strata::core::SessionState& s2 = *bslot_ss[kk][(size_t) slot];
                             for (int64_t j = 0; j < s2.qsa_alloc; ++j)
-                                if (!strata::core::qsa_kv_paged_ensure(s2.qsa_states[s2.qsa_ord0 + j], g, sl.p, sl.p + o.spec + 2, nullptr)) {
+                                if (!strata::core::qsa_kv_paged_ensure(s2.qsa_states[s2.qsa_ord0 + j], g, sl.p, sl.p + o.spec + 2, stage_verifier(k).stream())) {
                                     std::printf("ERR paged host pool exhausted\n"); return false;
                                 }
                         }
