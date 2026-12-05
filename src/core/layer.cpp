@@ -47,6 +47,10 @@
 #endif
 #include <memory>
 #include <vector>
+#include <map>
+#include <mutex>
+#include <algorithm>
+#include <cstdlib>
 namespace strata::core {
 namespace { bool g_shared_early = true; bool g_fused_gr = false; bool g_fast_attn = true; bool g_publish_kernel = true; bool g_fused_gdn = true; bool g_fast_select = true; }
 namespace {constexpr int Q8K_BYTES_PER_BLOCK = 292;
@@ -794,7 +798,7 @@ uint64_t qsa_state_bytes(const ModelGeometry& g, int64_t max_cells, bool with_ro
                            g_kv_int8 || g_kv_hybrid) + 4 * 16;   // K/V pools (the VRAM slots)
     n += (uint64_t) p.pages * 4;                                               // page_table
     if (p.mode == 1) n += strata::kernels::kv_stream_map_bytes(p.slots) + 6 * 16   // the residency map
-                          + (uint64_t) p.pages * 8;                                 // [SSE SharedKV] host_block table
+                          + (uint64_t) p.pages * 8;                                 // [SSE SharedKV] host_delta table
     n += (uint64_t) (s.idx_block - 1) * s.idx_dim * 4;                         // tail
     n += (uint64_t) s.idx_dim * 4;                                             // dead
     n += (uint64_t) p.pooled_rows * s.idx_dim * 4;                             // pooled
@@ -891,13 +895,9 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
         st.map.miss_block = c.take<int32_t>((uint64_t) p.slots);
         st.map.miss_slot = c.take<int32_t>((uint64_t) p.slots);
         st.map.ctl = c.take<int32_t>((uint64_t) strata::kernels::kKvCtlInts);
-        // [SSE SharedKV stage 1] logical->physical host block table, identity for now (contiguous behaviour).
-        st.map.host_block = c.take<int64_t>((uint64_t) pages);
-        {
-            std::vector<int64_t> ident((size_t) pages);
-            for (int64_t b = 0; b < pages; ++b) ident[(size_t) b] = b;
-            cudaMemcpy(st.map.host_block, ident.data(), (size_t) pages * sizeof(int64_t), cudaMemcpyHostToDevice);
-        }
+        // [SSE SharedKV] per-block host byte-delta table, zero (identity / contiguous) until a prefix share.
+        st.map.host_delta = c.take<int64_t>((uint64_t) pages);
+        cudaMemset(st.map.host_delta, 0, (size_t) pages * sizeof(int64_t));
     }
     st.idx_tail = c.take<float>((uint64_t) (s.idx_block - 1) * s.idx_dim);
     st.idx_dead = c.take<float>((uint64_t) s.idx_dim);
@@ -986,7 +986,129 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
     return c.used;
 }
 
+// ---- [SSE SharedKV stage 2] zero-copy prefix sharing of the streamed host K/V -------------------------
+// A borrower's resolve reads the donor's physical host blocks via host_delta[b] = donor.k_q - borrower.k_q
+// (stage 1 indirection).  The donor buffer must outlive the borrow; before the donor's prefix is overwritten
+// (its session zeroes for a new conversation, whose appends then rewrite those cells) every borrower is
+// materialized: the shared prefix is copied into the borrower's private host buffer and its delta cleared.
+// Opt-in: STRATA_KV_SHARE_PREFIX=1.  Only the host K/V is shared; the indexer and running state are copied.
+namespace {
+struct KvBorrow { QsaState* borrower; int64_t pages; };
+std::map<const void*, std::vector<KvBorrow>> g_kv_donors;   // donor host.k_q base -> borrowers
+std::mutex g_kv_donors_mu;
+bool kv_share_enabled() {
+    static const bool on = [] { const char* e = std::getenv("STRATA_KV_SHARE_PREFIX"); return e && e[0] == '1'; }();
+    return on;
+}
+struct HostRun { uint8_t* p; int64_t bb; };   // run base + bytes per block
+std::vector<HostRun> kv_host_runs(const QsaState& st, const QsaShapes& s) {
+    const int64_t rows = (int64_t) s.n_head_kv * s.page_size;
+    const int64_t sc = rows * (s.head_dim / strata::kernels::KV_Q8_GROUP) * 2;
+    std::vector<HostRun> r;
+    if (st.kv_int8) {
+        r.push_back({(uint8_t*)st.host.k_q, rows * s.head_dim});
+        r.push_back({(uint8_t*)st.host.v_q, rows * s.head_dim});
+        r.push_back({(uint8_t*)st.host.k_scale, sc});
+        r.push_back({(uint8_t*)st.host.v_scale, sc});
+    } else if (st.kv_hybrid) {
+        r.push_back({(uint8_t*)st.host.k_q, rows * s.head_dim});
+        r.push_back({(uint8_t*)st.host.k_scale, sc});
+        r.push_back({(uint8_t*)st.host.v_q4, rows * strata::kernels::kv_q4_bytes_per_head((int)s.head_dim)});
+    } else if (st.kv_q4) {
+        const int64_t qb = rows * strata::kernels::kv_q4_bytes_per_head((int)s.head_dim);
+        r.push_back({(uint8_t*)st.host.k_q4, qb}); r.push_back({(uint8_t*)st.host.v_q4, qb});
+    } else {
+        r.push_back({(uint8_t*)st.host.k_pool, rows * s.head_dim * 2});
+        r.push_back({(uint8_t*)st.host.v_pool, rows * s.head_dim * 2});
+    }
+    return r;
+}
+// copy the donor's first `pages` host blocks into the borrower's private buffer, clear its delta + window.
+void kv_materialize_one(const QsaState& donor, QsaState& b, int64_t pages, const QsaShapes& s, void* stream) {
+    auto dr = kv_host_runs(donor, s); auto br = kv_host_runs(b, s);
+    for (size_t a = 0; a < dr.size() && a < br.size(); ++a)
+        cudaMemcpyAsync(br[a].p, dr[a].p, (size_t)(pages * dr[a].bb), cudaMemcpyDeviceToDevice, (cudaStream_t)stream);
+    cudaMemsetAsync(b.map.host_delta, 0, (size_t)pages * sizeof(int64_t), (cudaStream_t)stream);
+    strata::kernels::kv_stream_reset(b.map, stream);   // window re-resolves from the now-private host copy
+}
+} // namespace
+
+// called at the start of qsa_state_zero: materialize anyone borrowing THIS state's host prefix, and drop
+// this state from any donor's borrower list (it is starting over, no longer borrows).
+static void kv_share_before_zero(const QsaState& st, const ModelGeometry& g, void* stream) {
+    if (!kv_share_enabled() || st.kv_mode != 1 || !st.host.present()) return;
+    const QsaShapes s = qsa_shapes(g);
+    std::lock_guard<std::mutex> lk(g_kv_donors_mu);
+    auto it = g_kv_donors.find((const void*)st.host.k_q);
+    if (it != g_kv_donors.end()) {
+        for (const KvBorrow& bw : it->second)
+            if (bw.borrower != &st) kv_materialize_one(st, *bw.borrower, bw.pages, s, stream);
+        g_kv_donors.erase(it);
+    }
+    for (auto& kv : g_kv_donors) {
+        auto& v = kv.second;
+        v.erase(std::remove_if(v.begin(), v.end(), [&](const KvBorrow& b) { return b.borrower == &st; }), v.end());
+    }
+}
+
+// [SSE SharedKV] COW for save/park: copy any borrowed (delta!=0) host blocks back into this state's private
+// buffer and clear the delta, so a contiguous host read (conversation_kv_save) sees the real prefix bytes.
+// The pointed-to host memory is mutable even through a const QsaState& (the pointers themselves are not changed).
+void qsa_kv_materialize_self(const QsaState& st, const ModelGeometry& g, void* stream) {
+    if (!kv_share_enabled() || st.kv_mode != 1 || st.map.host_delta == nullptr || !st.host.present()) return;
+    const QsaShapes s = qsa_shapes(g);
+    const int64_t nb = st.map.n_blocks;
+    std::vector<int64_t> d((size_t) nb);
+    if (cudaMemcpy(d.data(), st.map.host_delta, (size_t) nb * sizeof(int64_t), cudaMemcpyDeviceToHost) != cudaSuccess) return;
+    auto runs = kv_host_runs(st, s);
+    bool any = false;
+    for (int64_t b = 0; b < nb; ++b) {
+        if (d[(size_t) b] == 0) continue;
+        any = true;
+        for (const HostRun& r : runs)
+            cudaMemcpyAsync(r.p + b * r.bb, r.p + b * r.bb + d[(size_t) b], (size_t) r.bb,
+                            cudaMemcpyDeviceToDevice, (cudaStream_t) stream);
+    }
+    if (!any) return;
+    cudaMemsetAsync(st.map.host_delta, 0, (size_t) nb * sizeof(int64_t), (cudaStream_t) stream);
+    cudaStreamSynchronize((cudaStream_t) stream);
+    std::lock_guard<std::mutex> lk(g_kv_donors_mu);
+    for (auto& kv : g_kv_donors) {
+        auto& v = kv.second;
+        v.erase(std::remove_if(v.begin(), v.end(), [&](const KvBorrow& b) { return b.borrower == &st; }), v.end());
+    }
+}
+
+// [SSE SharedKV] true if this state's host prefix is currently borrowed by another session (donor-locked):
+// admitting a new conversation into it would overwrite the shared blocks under the borrower.  Refuse admission.
+bool qsa_kv_is_donated(const QsaState& st) {
+    if (!kv_share_enabled() || st.kv_mode != 1 || !st.host.present()) return false;
+    std::lock_guard<std::mutex> lk(g_kv_donors_mu);
+    auto it = g_kv_donors.find((const void*)st.host.k_q);
+    return it != g_kv_donors.end() && !it->second.empty();
+}
+
+bool qsa_kv_share_prefix(const QsaState& from, QsaState& to, const ModelGeometry& g, int64_t upto, std::string& e) {
+    if (!kv_share_enabled()) return false;
+    if (from.kv_mode != 1 || to.kv_mode != 1 || from.max_cells != to.max_cells || from.n_slots != to.n_slots ||
+        from.kv_int8 != to.kv_int8 || from.kv_hybrid != to.kv_hybrid || from.kv_q4 != to.kv_q4 ||
+        !from.host.present() || !to.host.present() || &from == &to) { e = "share: layout mismatch"; return false; }
+    const QsaShapes s = qsa_shapes(g);
+    const int64_t pages = (upto + s.page_size - 1) / s.page_size;
+    if (pages <= 0 || pages > to.map.n_blocks) { e = "share: bad page count"; return false; }
+    const int64_t delta = (int64_t)((const uint8_t*)from.host.k_q - (const uint8_t*)to.host.k_q);
+    strata::kernels::kv_stream_reset(to.map, nullptr);   // private window first (clears delta), then aim at donor
+    std::vector<int64_t> d((size_t)pages, delta);
+    if (cudaMemcpy(to.map.host_delta, d.data(), (size_t)pages * sizeof(int64_t), cudaMemcpyHostToDevice) != cudaSuccess) {
+        e = "share: delta upload failed"; return false;
+    }
+    std::lock_guard<std::mutex> lk(g_kv_donors_mu);
+    g_kv_donors[(const void*)from.host.k_q].push_back(KvBorrow{&to, pages});
+    return true;
+}
+
 void qsa_state_zero(const QsaState& st, const ModelGeometry& g, void* stream) {
+    kv_share_before_zero(st, g, stream);   // [SSE SharedKV] COW: materialize borrowers before this prefix is reused
     const QsaShapes s = qsa_shapes(g);
     cudaStream_t cs = (cudaStream_t) stream;
     // an elastic state zeroes what is mapped (the rest is zeroed when it is mapped)

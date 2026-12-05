@@ -44,6 +44,8 @@
 #include <cstring>
 #include <exception>
 #include <fstream>
+#include <iterator>
+#include <string>
 #include <sstream>
 #include <vector>
 #include "strata/platform/cpu_relax.hpp"
@@ -320,6 +322,8 @@ bool MtpDrafter::load(const std::string& rt_dir, const ModelGeometry& g, Session
         experts_ = shared->experts_;
         native_q8_ = shared->native_q8_;       // [SSE] the shared experts' layout follows the owner
         native_blob_ = shared->native_blob_;
+        nat_gu_type_ = shared->nat_gu_type_;
+        nat_d_type_ = shared->nat_d_type_;
         tensors_ = shared->tensors_;
         owns_weights_ = false;
         owns_draft_head_ = false;
@@ -357,19 +361,29 @@ bool MtpDrafter::load(const std::string& rt_dir, const ModelGeometry& g, Session
     }
     // ---- the 512 routed experts, one blob each
     if (shared == nullptr) {
-        // [SSE] native Q8_0 experts: experts_native.json in the rt dir switches the blob layout and the
-        // compute kernel (native_expert_grouped) away from the s2 Q2_0 path.  The blob bytes come from the
-        // geometry's native layout, so the marker only needs to exist (its fields document the pack).
+        // [SSE] native routed experts: experts_native.json switches the blob layout + compute kernel
+        // (native_expert_grouped) away from the s2 Q2_0 path.  gu_type/d_type are read from the manifest so any
+        // quant the native kernels support works (Q8_0=8, Q4_0=2, Q4_K=12, IQ*, BF16=30 ...) — for swapping
+        // models/quants to compare quality.  Defaults to Q8_0 if the fields are absent.
         {
             std::ifstream nj(rt_dir + "/experts_native.json");
             if (nj.good()) {
-                if (!strata::kernels::native_expert_supported(8, 8, g.n_embd, g.n_ff)) {
-                    err = "mtp: native Q8_0 experts unsupported at this geometry"; return false;
+                std::string js((std::istreambuf_iterator<char>(nj)), std::istreambuf_iterator<char>());
+                auto field = [&](const char* key, int def) -> int {
+                    const std::string pat = std::string("\"") + key + "\"";
+                    size_t p = js.find(pat); if (p == std::string::npos) return def;
+                    p = js.find(':', p); if (p == std::string::npos) return def;
+                    return std::atoi(js.c_str() + p + 1);
+                };
+                nat_gu_type_ = field("gu_type", 8);
+                nat_d_type_ = field("d_type", 8);
+                if (!strata::kernels::native_expert_supported(nat_gu_type_, nat_d_type_, g.n_embd, g.n_ff)) {
+                    err = "mtp: native experts unsupported at this geometry/quant"; return false;
                 }
                 native_q8_ = true;
-                native_blob_ = strata::kernels::native_expert_layout(8, 8, g.n_embd, g.n_ff).bytes;
-                std::fprintf(stderr, "strata mtp: native Q8_0 routed experts (%llu B/expert, native_expert_grouped)\n",
-                             (unsigned long long) native_blob_);
+                native_blob_ = strata::kernels::native_expert_layout(nat_gu_type_, nat_d_type_, g.n_embd, g.n_ff).bytes;
+                std::fprintf(stderr, "strata mtp: native routed experts gu=%d d=%d (%llu B/expert, native_expert_grouped)\n",
+                             nat_gu_type_, nat_d_type_, (unsigned long long) native_blob_);
             }
         }
         const uint64_t bytes = (uint64_t) g.n_expert * (native_q8_ ? native_blob_ : strata::kernels::cpu::BLOB);
@@ -1381,7 +1395,7 @@ bool MtpDrafter::record_rest(int step_row, cudaStream_t cs, std::string& err) {
                                grp_start_, grp_counts_, hit_dst_, hit_slot_, cs);
             strata::kernels::quantize_q8_1_rows(mixed_, (int64_t) T, (int64_t) N, nat_xq_, cs);
             const strata::kernels::NativeExpertLayout L =
-                strata::kernels::native_expert_layout(8, 8, (int64_t) N, g.n_ff);
+                strata::kernels::native_expert_layout(nat_gu_type_, nat_d_type_, (int64_t) N, g.n_ff);
             strata::kernels::native_expert_grouped(L, grp_ptr_, grp_start_, grp_counts_, hit_dst_, hit_slot_,
                                                    (int64_t) T * K, (int64_t) T * K, nat_xq_, nat_scratch_, parts_, cs);
         } else {

@@ -385,6 +385,7 @@ private:
     // native_expert_grouped instead of the s2 Q2_0 kernel.  The Q2_0 double-quantized draft gave only
     // ~20-36% acceptance; Q8_0 keeps the published sidecar's precision (raw blocks, no requant).
     bool native_q8_ = false;
+    int nat_gu_type_ = 8, nat_d_type_ = 8;   ///< [SSE] manifest quant types (Q8_0 default; Q4_0/Q4_K/IQ/BF16 supported)
     uint64_t native_blob_ = 0;       ///< bytes per expert in the native layout (0 = legacy Q2_0 cpu::BLOB)
     uint8_t* nat_xq_ = nullptr;      ///< q8_1 activations for native_expert_grouped
     void* nat_scratch_ = nullptr;

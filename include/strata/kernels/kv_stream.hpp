@@ -71,12 +71,15 @@ struct KvStreamMap {
     int32_t* ctl = nullptr;         ///< kKvCtlInts: epoch, hand, misses of the last call, overflow, u64 counters
     int32_t* miss_block = nullptr;  ///< (n_slots,)
     int32_t* miss_slot = nullptr;   ///< (n_slots,)
-    // [SSE SharedKV stage 1] logical block -> physical host block offset (in blocks).  The resolve copy reads
-    // host at src[a] + host_block[b]*len[a] instead of src[a] + b*len[a].  The TABLE address is baked into the
-    // graph but its ENTRIES are repointable, so a prefix restore can aim several sessions' tables at the SAME
-    // physical host blocks (zero-copy sharing) without recapturing.  nullptr / identity (host_block[b]==b) keeps
-    // the exact contiguous behaviour.  Stage 2 backs it with a shared ref-counted host block pool.
-    int64_t* host_block = nullptr;  ///< (n_blocks,) logical->physical host block; identity until sharing
+    // [SSE SharedKV] per-logical-block BYTE DELTA added to the host read: copy reads
+    // src[a] + b*len[a] + host_delta[b].  The TABLE address is baked into the graph but its ENTRIES are
+    // repointable.  delta==0 (identity) is the exact contiguous behaviour.  To share a donor's prefix
+    // zero-copy, set host_delta[b] = donor.host.k_q - this.host.k_q (a constant region-base difference, valid
+    // for every run because both buffers have the identical run layout): the read lands in the donor's buffer
+    // numerically, no data copy and no recapture.  A byte delta (not a block count) is required because the
+    // runs (k codes / v codes / scales) have different block strides.  The donor buffer must outlive the borrow
+    // (refcount/guard) and be materialized into the borrower before it is overwritten (COW).
+    int64_t* host_delta = nullptr;  ///< (n_blocks,) byte delta added to the host block read; 0 = private/identity
     int64_t n_blocks = 0;
     int64_t n_slots = 0;
 };
@@ -106,7 +109,7 @@ void kv_ring_restore(const QsaAttnPools& slots, const KvHostPools& host, int fmt
 /// Copy the first `n_blocks` blocks of the host copy into a fully resident (identity-layout) pool: the prompt
 /// path's staging of one layer. Not capturable (DMA).
 void kv_stage_from_host(const QsaAttnPools& stage, const KvHostPools& host, int fmt, int64_t n_blocks,
-                        const QsaShapes& s, void* stream);
+                        const QsaShapes& s, void* stream, const int64_t* host_delta = nullptr);
 
 /// #579 #613 (HIP A/B, STRATA_KV_HOST_DMA=1): the reverse of kv_stage_from_host for blocks [b0, b1) - the staging
 /// pool's blocks into the host copy, by DMA, so the prompt path's append need not write host memory from a kernel.

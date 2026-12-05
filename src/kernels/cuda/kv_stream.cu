@@ -169,11 +169,12 @@ __global__ void copy_kernel(KvStreamMap m, Runs r) {
     const int need = m.ctl[2];
     for (int k = blockIdx.x; k < need; k += gridDim.x) {
         const long long b = m.miss_block[k], sl = m.miss_slot[k];
-        // [SSE SharedKV stage 1] indirection: physical host block = host_block[b] (identity == b).  Lets a
-        // prefix restore repoint this session's logical blocks at shared physical blocks without recapturing.
-        const long long hb = (m.host_block != nullptr) ? m.host_block[b] : b;
+        // [SSE SharedKV] byte-delta indirection: host read = src[a] + b*len[a] + host_delta[b].  delta==0 is the
+        // exact contiguous path; a prefix share sets delta = donor_base - my_base so the read lands in the
+        // donor's buffer (zero-copy) without recapturing the graph.
+        const long long hd = (m.host_delta != nullptr) ? m.host_delta[b] : 0;
         for (int a = 0; a < r.n; ++a) {
-            const uint4* src = reinterpret_cast<const uint4*>(r.src[a] + hb * r.len[a]);
+            const uint4* src = reinterpret_cast<const uint4*>(reinterpret_cast<const uint8_t*>(r.src[a]) + b * r.len[a] + hd);
             uint4* dst = reinterpret_cast<uint4*>(r.dst[a] + sl * r.len[a]);
             for (int i = threadIdx.x; i < r.len[a] / 16; i += blockDim.x) dst[i] = src[i];
         }
@@ -183,6 +184,8 @@ __global__ void copy_kernel(KvStreamMap m, Runs r) {
 __global__ void reset_kernel(KvStreamMap m) {
     const long long i0 = (long long) blockIdx.x * blockDim.x + threadIdx.x, st = (long long) gridDim.x * blockDim.x;
     for (long long i = i0; i < m.n_blocks; i += st) m.page_table[i] = -1;
+    // [SSE SharedKV] a reset returns the session to private host blocks (clear any prefix-share delta).
+    if (m.host_delta != nullptr) for (long long i = i0; i < m.n_blocks; i += st) m.host_delta[i] = 0;
     for (long long i = i0; i < m.n_slots; i += st) {
         m.slot_block[i] = -1;
         m.slot_stamp[i] = -1;
@@ -254,10 +257,29 @@ void kv_ring_restore(const QsaAttnPools& slots, const KvHostPools& host, int fmt
     }
 }
 
+// [SSE SharedKV] per-block host->staging copy honoring the host_delta indirection (a shared prefix reads the
+// donor's physical blocks).  dst is the identity staging pool; src block b is host + b*len + delta[b].
+__global__ void stage_shared_kernel(Runs r, const int64_t* __restrict__ delta, long long n_blocks) {
+    for (long long b = blockIdx.x; b < n_blocks; b += gridDim.x) {
+        const long long d = delta[b];
+        for (int a = 0; a < r.n; ++a) {
+            const uint4* src = reinterpret_cast<const uint4*>(reinterpret_cast<const uint8_t*>(r.src[a]) + b * r.len[a] + d);
+            uint4* dst = reinterpret_cast<uint4*>(r.dst[a] + b * r.len[a]);
+            for (int i = threadIdx.x; i < r.len[a] / 16; i += blockDim.x) dst[i] = src[i];
+        }
+    }
+}
+
 void kv_stage_from_host(const QsaAttnPools& stage, const KvHostPools& host, int fmt, int64_t n_blocks,
-                        const QsaShapes& s, void* stream) {
+                        const QsaShapes& s, void* stream, const int64_t* host_delta) {
     if (n_blocks <= 0) return;
     const Runs r = runs_of(stage, host, fmt, s);
+    if (host_delta != nullptr) {   // [SSE SharedKV] some prefix blocks may live in a donor buffer
+        const int grid = (int) std::min<long long>(n_blocks, 65535);
+        stage_shared_kernel<<<grid, 128, 0, (cudaStream_t) stream>>>(r, host_delta, (long long) n_blocks);
+        check("stage_shared");
+        return;
+    }
     for (int a = 0; a < r.n; ++a)
         if (cudaMemcpyAsync(r.dst[a], r.src[a], (size_t) (n_blocks * r.len[a]), cudaMemcpyDefault,
                             (cudaStream_t) stream) != cudaSuccess)

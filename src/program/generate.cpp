@@ -3842,7 +3842,7 @@ int main(int argc, char** argv) {
         else if (a == "--ple-delay-us") o.ple_delay_us = std::atof(next("--ple-delay-us"));
         else if (a == "--ple-sync-submit") o.ple_sync_submit = true;
         else if (a == "--kv") o.kv = next("--kv");
-        else if (a == "--kv-resident") o.kv_resident = std::atoll(next("--kv-resident"));
+        else if (a == "--kv-resident") { const char* v = next("--kv-resident"); o.kv_resident = (std::strcmp(v, "auto") == 0) ? -2 : std::atoll(v); }
         else if (a == "--kv-grow") o.kv_grow = true;
         else if (a == "--no-kv-grow") o.kv_grow = false;
         else if (a == "--stream-token") o.stream_token = true;
@@ -4867,6 +4867,16 @@ int main(int argc, char** argv) {
     if (kv_rot != nullptr && kv_rot[0] == '1' && o.kv == "int8")
         std::fprintf(stderr, "strata generate: STRATA_KV_ROT=1: INT8 K/V through the Hadamard rotation (opt-in)\n");
     strata::core::qsa_set_kv_hybrid(o.kv == "k8v4");   // K8V4: INT8 K + rotated Q4_0 V, 816 B/cell
+    if (o.kv_resident == -2) {   // [SSE adaptive VRAM] auto: window = 10x the sparse selection width, experts auto-fill the rest
+        const auto& gg = strata::core::kCompiledGeometry;
+        const int64_t sel = gg.idx_top_k + gg.idx_block;
+        int64_t w = std::max<int64_t>(sel * 10, strata::core::qsa_kv_resident_min());
+        w = std::min<int64_t>(w, o.max_context);
+        w = (w + 3) / 4 * 4;
+        o.kv_resident = w;
+        std::fprintf(stderr, "strata generate: --kv-resident auto -> %lld cells/layer (10x the %lld-cell sparse selection; --expert-cache auto fills the rest)\n",
+                     (long long) w, (long long) sel);
+    }
     if (o.kv_resident < 0) {
         std::fprintf(stderr, "strata generate: --kv-resident must be >= 0\n");
         return 2;
@@ -16018,7 +16028,46 @@ int main(int argc, char** argv) {
             if (!strata::metal_engine::window_slot_copy_main(false, b, upto, at != nullptr, e)) return false;
             return at == nullptr || strata::core::conversation_checkpoint_restore(*at, ss, g, e);   // (the checkpoint's running state)
 #endif
-            if (slot_copy_direct && at == nullptr) {
+            // [SSE SharedKV] zero-copy prefix reuse: aim the main session's host K/V reads at the slot's
+            // physical blocks (host_delta) instead of copying GBs; copy only the smaller device indexer.
+            // COW materializes the borrow before the slot's prefix is overwritten.  Opt-in, full reuse only.
+            static const bool kv_share_reuse = [] { const char* v = std::getenv("STRATA_KV_SHARE_PREFIX"); fprintf(stderr, "strata SharedKV: STRATA_KV_SHARE_PREFIX=%s -> %d\n", v ? v : "(null)", v && v[0] == '1'); return v && v[0] == '1'; }();
+            fprintf(stderr, "strata SharedKV: copy_from_slot b=%d at=%p kv_share_reuse=%d upto=%lld\n", b, (const void*)at, (int)kv_share_reuse, (long long)upto);
+            if (kv_share_reuse && at == nullptr) {
+                const strata::kernels::QsaShapes sh = strata::core::qsa_shapes(g);
+                for (size_t k = 0; k < bslot_ss.size(); ++k) {
+                    strata::core::SessionState& from = *bslot_ss[k][(size_t) b];
+                    strata::core::SessionState& to = k == 0 ? ss : stages[k - 1]->ss;
+                    const strata::core::OnDevice on_k(k == 0 ? 0 : stages[k - 1]->dev);
+                    if (cudaDeviceSynchronize() != cudaSuccess) { e = "share restore: device sync failed"; return false; }
+                    strata::core::ConversationCheckpoint ck;
+                    ck.ids = bs[(size_t) b].ids;
+                    if (!strata::core::conversation_checkpoint_save(ck, from, g, e) ||
+                        !strata::core::conversation_checkpoint_restore(ck, to, g, e))
+                        return false;
+                    for (int64_t j = 0; j < from.qsa_alloc; ++j) {
+                        const strata::core::QsaState& fj = from.qsa_states[from.qsa_ord0 + j];
+                        strata::core::QsaState& tj = to.qsa_states[to.qsa_ord0 + j];
+                        std::string se;
+                        if (strata::core::qsa_kv_share_prefix(fj, tj, g, upto, se)) {
+                            if (j == 0) std::fprintf(stderr, "strata SharedKV: slot %d stage %zu prefix %lld tokens ZERO-COPY (host delta share, indexer copied)\n", b, k, (long long)upto);
+                            // host K/V shared; copy only the prefix's device indexer rows (not the whole 1M ring)
+                            const int64_t prows = std::min<int64_t>(fj.idx_pooled_rows, upto / sh.idx_block + 2);
+                            cudaMemcpy(tj.idx_pooled, fj.idx_pooled, (size_t)prows * sh.idx_dim * 4, cudaMemcpyDeviceToDevice);
+                            cudaMemcpy(tj.idx_dead, fj.idx_dead, (size_t)sh.idx_dim * 4, cudaMemcpyDeviceToDevice);
+                            cudaMemcpy(tj.idx_tail, fj.idx_tail, (size_t)(sh.idx_block - 1) * sh.idx_dim * 4, cudaMemcpyDeviceToDevice);
+                            cudaMemcpy(tj.idx_block_pos, fj.idx_block_pos, sizeof(int32_t), cudaMemcpyDeviceToDevice);
+                        } else {
+                            if (j == 0) fprintf(stderr, "strata SharedKV: share declined (%s), falling back to copy\n", se.c_str());
+                            strata::core::ConversationKv img;   // layout mismatch: fall back to the copy
+                            if (!strata::core::conversation_kv_save(img, fj, g, upto, true, e)) return false;
+                            if (cudaDeviceSynchronize() != cudaSuccess) { e = "share restore: device sync failed"; return false; }
+                            if (!strata::core::conversation_kv_restore(img, tj, g, upto, true, e)) return false;
+                        }
+                    }
+                    if (cudaDeviceSynchronize() != cudaSuccess) { e = "share restore: device sync failed"; return false; }
+                }
+            } else if (slot_copy_direct && at == nullptr) {
                 if (!direct_slot_copy(false, b, bs[(size_t) b].ids, e)) return false;
             } else
             for (size_t k = 0; k < bslot_ss.size(); ++k) {
@@ -17233,7 +17282,9 @@ int main(int argc, char** argv) {
                 const long b = std::strtol(line.c_str() + (bimg ? 6 : 5), &e1, 10);
                 char* e2 = nullptr;
                 const long long mn = std::strtoll(e1, &e2, 10);
-                if (bs.empty() || b < 0 || b >= (long) bs.size() || bs[(size_t) b].active || mn < 1 || e2 == e1) {
+                if (bs.empty() || b < 0 || b >= (long) bs.size() || bs[(size_t) b].active || mn < 1 || e2 == e1 ||
+                    (!bslot_ss.empty() && b < (long)bslot_ss[0].size() && bslot_ss[0][(size_t) b]->qsa_alloc > 0 &&
+                     strata::core::qsa_kv_is_donated(bslot_ss[0][(size_t) b]->qsa_states[bslot_ss[0][(size_t) b]->qsa_ord0]))) {  // [SSE SharedKV] donor-locked slot
                     std::printf("ERR BGEN: no such free slot (--batch %d) or a bad max_new\n", o.batch);
                     std::fflush(stdout);
                     continue;

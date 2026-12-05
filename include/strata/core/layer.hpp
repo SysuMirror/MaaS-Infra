@@ -332,6 +332,16 @@ void qsa_kv_resolve(const QsaState& st, const ModelGeometry& g, const int32_t* i
 /// Zeroes the pools AND the indexer, so a fresh sequence matches the reference's own `zeros()`.  The KV pool
 /// matters even for cells that are never attended, because `kv_gather` reads whatever the selection names.
 void qsa_state_zero(const QsaState& st, const ModelGeometry& g, void* stream);
+/// [SSE SharedKV] zero-copy prefix share: aim `to`'s streamed host K/V reads at `from`'s physical blocks for the
+/// first `upto` tokens (host_delta indirection), instead of copying.  Both must be identical-layout streamed
+/// states.  The indexer/running state are NOT shared (caller copies them).  COW materializes borrowers before
+/// `from`'s prefix is overwritten.  Returns false (no-op) unless STRATA_KV_SHARE_PREFIX=1.  Opt-in.
+bool qsa_kv_share_prefix(const QsaState& from, QsaState& to, const ModelGeometry& g, int64_t upto, std::string& e);
+/// [SSE SharedKV] COW: copy borrowed host blocks back into this state's private buffer + clear delta (before a
+/// contiguous host read such as conversation_kv_save).  No-op unless sharing is on and a borrow exists.
+void qsa_kv_materialize_self(const QsaState& st, const ModelGeometry& g, void* stream);
+/// [SSE SharedKV] true if this state's host prefix is borrowed (donor-locked): refuse new admission into it.
+bool qsa_kv_is_donated(const QsaState& st);
 
 // ================================ PER-STAGE TIMING, DEBUG ONLY ================================
 //
