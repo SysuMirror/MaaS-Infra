@@ -1137,7 +1137,7 @@ bool qsa_kv_paged_ensure(const QsaState& st, const ModelGeometry& g, int64_t pos
     cudaStreamIsCapturing((cudaStream_t) stream, &cap);
     if (cap != cudaStreamCaptureStatusNone) return true;
     const QsaShapes s = qsa_shapes(g);
-    const int64_t bhi = (pos_hi + s.page_size - 1) / s.page_size;
+    const int64_t bhi = pos_hi / s.page_size + 1;   // [SSE fix] exclusive end: block containing pos_hi is pos_hi/page_size, +1
     if (bhi <= st.paged_frontier + 1) return true;   // already allocated up to here: no-op (the common case)
     const int64_t blo = st.paged_frontier + 1;
     std::vector<int32_t> vals; vals.reserve((size_t) (bhi - blo));
