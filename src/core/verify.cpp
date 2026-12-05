@@ -2183,19 +2183,26 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                     if (!sidem) idx_query(cs);
                 }
                 stamp(l, 10, grp);
-                bool streamed = false;   // a streamed KV cache keeps the per-row resolve-then-attend order
-                if (batch_rec_ && g_qsa_slots)
+                // [SSE fix] A streamed KV window (kv_mode==1, always on when --kv-resident < --max-context) used to
+                // force the per-row serial loop below: scores->topk->resolve->copy->attend for EACH row, ~200 serial
+                // launches per batch step per card, every row's attention blocked on its own zero-copy PCIe read.
+                // That is the root of the low GPU utilization at concurrency.  The fused row kernels read each row's
+                // own page_table (not an identity layout), so they are streaming-safe ONCE the selected blocks are
+                // resident.  Compute streamed for any batch window, keep the fused scores/top-k/attention, and insert
+                // a per-slot resolve phase between top-k and attention (each slot has its own window/map/host copy, so
+                // the resolve is per slot, but the compute kernels are one launch each over all rows).  vLLM/SGLang
+                // run batched attention over paged KV in one kernel; streaming must not break batching.
+                bool streamed = false;
+                if (batch_rec_)
                     for (int t = tb; t < te; ++t) streamed = streamed || slot_ss(t).qsa_states[qi].kv_mode == 1;
                 // STRATA_BATCH_ATTN_ROWS=1: the window's rows in ONE launch per step - scores with each row's
                 // own indexer keys, the top-k over all rows (row-independent), attention with each row's own pools -
-                // instead of 3-4 one-row launches per row; the same per-row arithmetic.  Not with KV streaming
-                // (qsa_kv_resolve has work per slot then).
+                // instead of 3-4 one-row launches per row; the same per-row arithmetic.
                 static const bool attn_rows = [] {
                     const char* v = std::getenv("STRATA_BATCH_ATTN_ROWS");
                     return v != nullptr && std::atoi(v) != 0;
                 }();
                 bool rows_ok = batch_rec_ && attn_rows && te - tb <= strata::kernels::kAttnRowsMax;
-                for (int t = tb; rows_ok && t < te; ++t) rows_ok = slot_ss(t).qsa_states[qi].kv_mode != 1;
                 if (rows_ok) {
                     const int n_rows = te - tb;
                     strata::kernels::QsaScoreRows sr;
@@ -2211,6 +2218,11 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                                           scores_ + (size_t) tb * max_blocks_, cs);
                     qsa_block_topk(scores_ + (size_t) tb * max_blocks_, step_ + tb * kStepCount, n_rows, max_blocks_, cap_,
                                    s, sel_ + (size_t) tb * cap_, cs);
+                    // make each row's selected blocks resident in its own window before the fused attention reads them
+                    if (streamed)
+                        for (int t = tb; t < te; ++t)
+                            qsa_kv_resolve(slot_ss(t).qsa_states[qi], *g_, sel_ + (size_t) t * cap_,
+                                           step_ + t * kStepCount, 1, cap_, cs);
                     qsa_decode_attn_batch_rows(qcur_ + tb * NH * HD, pr, sel_ + (size_t) tb * cap_, step_ + tb * kStepCount,
                                                cap_, s, attn_scratch_ + (size_t) tb * attn_scratch_floats_,
                                                attn_ + tb * NH * HD, n_rows, cs);

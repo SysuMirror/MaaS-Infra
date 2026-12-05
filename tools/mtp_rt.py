@@ -58,6 +58,7 @@ def blob_of(gu: np.ndarray, dn: np.ndarray) -> bytes:
 
 
 def main() -> int:
+    global H, FF, NE, BLOB
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--gguf", required=True)
     ap.add_argument("--out", required=True)
@@ -68,7 +69,12 @@ def main() -> int:
     tens = {t.name: t for t in r.tensors}
     gu = np.asarray(tens["mtp.layers.0.mlp.experts.gate_up_proj"].data)
     dn = np.asarray(tens["mtp.layers.0.mlp.experts.down_proj"].data)
-    assert gu.shape == (NE, 2 * FF, 720) and dn.shape == (NE, H, 180), (gu.shape, dn.shape)
+    # the model's geometry, not Flash-Next's: gate/up [NE, 2*FF, H/64*18], down [NE, H, FF/64*18]
+    NE, gu_rows = gu.shape[0], gu.shape[1]
+    FF = gu_rows // 2
+    H = dn.shape[1]
+    BLOB = 3 * (H * FF * 18 // 64)
+    assert gu.shape == (NE, 2 * FF, (H // 64) * 18) and dn.shape == (NE, H, (FF // 64) * 18), (gu.shape, dn.shape)
     with open(out / "experts.bin", "wb") as f:
         for e in range(NE):
             f.write(blob_of(gu[e], dn[e]))

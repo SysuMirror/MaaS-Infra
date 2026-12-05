@@ -27,7 +27,7 @@ int main(int argc, char** argv) {
     int32_t hdr[4];
     if (std::fread(hdr, 4, 4, f) != 4) return 2;
     const int n_ctx = hdr[0], anchor = hdr[1], vp = hdr[2];
-    const int H = 2560, tapn = 5 * H;
+    const int H = 2048, tapn = 5 * H;   // q4_lite
     std::vector<float> taps((size_t) n_ctx * tapn), emb(2 * H), fn_ref(8 * H);
     std::vector<int32_t> dvocab(vp), tok_ref(7);
     std::vector<float> prob_ref(7);
@@ -42,6 +42,7 @@ int main(int argc, char** argv) {
     std::string err;
     Dflash2Drafter d;
     if (!d.load(argv[1], 0, err)) { std::fprintf(stderr, "load: %s\n", err.c_str()); return 1; }
+    std::fprintf(stderr, "DBG loaded\n");
     float *d_taps = nullptr, *d_emb = nullptr;
     uint8_t* d_head = nullptr;
     cudaMalloc((void**) &d_taps, taps.size() * 4);
@@ -55,14 +56,19 @@ int main(int argc, char** argv) {
         for (int i = 1; i < n; ++i) cudaMemcpyAsync(out + (size_t) i * H, d_emb + H, (size_t) H * 4, cudaMemcpyDeviceToDevice, cs);
     };
     if (!d.bind_raw(embed, d_head, 8, vp, dvocab, err)) { std::fprintf(stderr, "bind: %s\n", err.c_str()); return 1; }
+    std::fprintf(stderr, "DBG bound\n");
     std::printf("drafter VRAM %.0f MiB\n", (double) d.vram_bytes() / 1048576.0);
 
     // the context but the last row, then one draft round that adds the last row
+    std::fprintf(stderr, "DBG context start n=%d\n", n_ctx - 1);
     if (!d.context(d_taps, n_ctx - 1, 0, err)) { std::fprintf(stderr, "context: %s\n", err.c_str()); return 1; }
+    std::fprintf(stderr, "DBG context done\n");
     int32_t drafts[7];
     float probs[7];
     const float* last = d_taps + (size_t) (n_ctx - 1) * tapn;
+    std::fprintf(stderr, "DBG draft start\n");
     if (!d.draft(last, 1, n_ctx - 1, anchor, drafts, probs, err)) { std::fprintf(stderr, "draft: %s\n", err.c_str()); return 1; }
+    std::fprintf(stderr, "DBG draft done\n");
     std::vector<float> rows;
     d.debug_rows(rows, err);
     int bad = 0;
@@ -87,7 +93,9 @@ int main(int argc, char** argv) {
     cudaDeviceSynchronize();
     const auto t0 = std::chrono::steady_clock::now();
     for (int i = 0; i < rounds; ++i)
-        if (!d.draft(last, 1, n_ctx - 1, anchor, drafts, probs, err)) { std::fprintf(stderr, "draft: %s\n", err.c_str()); return 1; }
+        std::fprintf(stderr, "DBG draft start\n");
+    if (!d.draft(last, 1, n_ctx - 1, anchor, drafts, probs, err)) { std::fprintf(stderr, "draft: %s\n", err.c_str()); return 1; }
+    std::fprintf(stderr, "DBG draft done\n");
     const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count() / rounds;
     std::printf("tokens equal %d of 7; %.3f ms per round (1 context row + the block), GPU %.3f ms\n", same, ms, d.rounds > 0 ? d.ms_gpu / (double) d.rounds : 0.0);
     std::printf(bad ? "dflash2_parity: FAIL\n" : "dflash2_parity: ok\n");

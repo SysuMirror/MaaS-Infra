@@ -13,7 +13,8 @@ from .qwen import _LinearAttentionVReorderBase, _Qwen35MRopeMixin
 from .qwen3vl import Qwen3VLVisionModel
 
 
-@ModelBase.register("Qwen4ExpForConditionalGeneration", "Qwen4ExpForCausalLM")
+@ModelBase.register("Qwen4ExpForConditionalGeneration", "Qwen4ExpForCausalLM",
+                    "Qwen4MoeForConditionalGeneration", "Qwen4MoeForCausalLM")
 @ModelBase.example("Qwen/Qwen3.8-Flash-Next")
 class Qwen4ExpTextModel(_Qwen35MRopeMixin, _LinearAttentionVReorderBase):
     """Qwen3.8-Flash-Next.
@@ -82,8 +83,12 @@ class Qwen4ExpTextModel(_Qwen35MRopeMixin, _LinearAttentionVReorderBase):
         _img = self._image_token_id()
         if _img is not None:
             self.gguf_writer.add_ple_image_token_id(int(_img))
-        if self._ple_row_dim is not None:
-            self.gguf_writer.add_embedding_length_per_layer_input(self._ple_row_dim)
+        if self._ple_row_dim is None:
+            # the table is written by a separate pass; its row width is the config's PLE width
+            # split across the hash heads
+            n_head = (hp["ngram_size"] - 1) * hp["heads_per_ngram"]
+            self._ple_row_dim = int(hp["ple_embed_dim"]) // n_head
+        self.gguf_writer.add_embedding_length_per_layer_input(self._ple_row_dim)
 
         self.gguf_writer.add_ple_layer_multipliers(
             self._read_hash_constants("ple_embedding.layer_multipliers"))
@@ -118,7 +123,7 @@ class Qwen4ExpTextModel(_Qwen35MRopeMixin, _LinearAttentionVReorderBase):
             return []
 
         if ".ngram_embedding.shard_" in name:
-            return self._place_ple_shard(data_torch, name)
+            return self._skip_ple_shard(data_torch, name)
 
         # one projection feeds indexer q and k; split it, as minimax-m3 does
         if ".indexer.index_qk_proj.weight" in name:
@@ -171,6 +176,14 @@ class Qwen4ExpTextModel(_Qwen35MRopeMixin, _LinearAttentionVReorderBase):
         gguf_name = gguf.TENSOR_NAMES[gguf.MODEL_TENSOR.PER_LAYER_TOKEN_EMBD]
         return [(gguf_name + ".weight", cast(Tensor, table))]
 
+    # The table is 20.5B values.  Write it in its own GGUF pass (tools/qwen4_ple_gguf.py)
+    # instead of materializing it here.
+    def _skip_ple_shard(self, data_torch: Tensor, name: str) -> Iterable[tuple[str, Tensor]]:
+        idx = int(name.rpartition(".shard_")[2].partition(".")[0])
+        self._ple_shards[idx] = name
+        self._ple_row_dim = int(data_torch.shape[-1])
+        return []
+
     def _load_ple_shard(self, name: str):
         def load() -> np.ndarray:
             from .base import LazyTorchTensor
@@ -189,7 +202,7 @@ class Qwen4ExpTextModel(_Qwen35MRopeMixin, _LinearAttentionVReorderBase):
             )
 
 
-@ModelBase.register("Qwen4ExpForConditionalGeneration")
+@ModelBase.register("Qwen4ExpForConditionalGeneration", "Qwen4MoeForConditionalGeneration")
 @ModelBase.example("Qwen/Qwen3.8-Flash-Next")
 class Qwen4ExpVisionModel(Qwen3VLVisionModel):
     """The vision tower is an unmodified Qwen3-VL ViT."""

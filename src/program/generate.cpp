@@ -7669,12 +7669,20 @@ int main(int argc, char** argv) {
             const int64_t lo = k == 0 ? 0 : stages[k - 1]->lb;
             const int64_t hi = k == 0 ? (multi_gpu ? split_at[0] : -1) : stages[k - 1]->le;
             const strata::core::OnDevice on_k(dev);
-            const uint64_t bytes = strata::core::session_bytes(g, o.max_context, K, lo, hi);
+            // [SSE] batch slots borrow the stage main session's RoPE table — every session on this device with
+            // the same max_cells builds an identical table (process-global rope_scaling), so 8 slots each
+            // carrying a ~256 MiB copy at 1M was ~2 GiB/card of pure duplication.  The owner (main session,
+            // initialized above) outlives the slots and is on the same device.
+            const strata::core::SessionState& rope_owner = (k == 0) ? ss : stages[k - 1]->ss;
+            const strata::core::QsaState* share_rope =
+                (rope_owner.qsa_states != nullptr && rope_owner.qsa_alloc > 0)
+                    ? &rope_owner.qsa_states[rope_owner.qsa_ord0] : nullptr;
+            const uint64_t bytes = strata::core::session_bytes(g, o.max_context, K, lo, hi, share_rope == nullptr);
             if (k == 0) bytes0 = bytes;
             for (int b = 0; b < fit; ++b) {
                 auto u = std::make_unique<strata::core::SessionState>();
                 void* buf = nullptr;
-                if (cudaMalloc(&buf, bytes) != cudaSuccess || strata::core::session_init(g, o.max_context, K, buf, *u, lo, hi) == 0) {
+                if (cudaMalloc(&buf, bytes) != cudaSuccess || strata::core::session_init(g, o.max_context, K, buf, *u, lo, hi, share_rope) == 0) {
                     cudaGetLastError();
                     if (buf != nullptr) cudaFree(buf);
                     size_t fb = 0, tb = 0;
@@ -7752,6 +7760,17 @@ int main(int argc, char** argv) {
                          o.batch / o.batch_groups, o.batch / o.batch_groups == 1 ? "" : "s", pm_drafts,
                          pm_drafts > 1 ? "s" : "");
         }
+    }
+    // [SSE fix] Re-gate --batch-mtp now that piped_mtp is final.  The earlier gate (above) let batch_mtp survive
+    // because STRATA_PIPED_MTP made batch_groups_for(true).mtp_piped true; if piped_mtp was then disabled here
+    // (self-commit conflict, a group's rows over the narrow window, <2 groups), the per-slot drafters would still
+    // be allocated but never run in the pipelined one-row-per-slot windows -- ~0.9 GB/slot of dead VRAM that
+    // squeezes the expert cache (measured: aggregate throughput halved).  The engine's own warning says "Drop
+    // --batch-mtp"; do it automatically so the VRAM returns to the expert cache.
+    if (batch_mtp && !piped_mtp && !stages.empty() && batch_groups_for(false).groups > 1) {
+        std::fprintf(stderr, "strata generate: --batch-mtp is off: the pipelined groups run no slot drafts "
+                             "(piped MTP unavailable); freeing the per-slot drafters' VRAM for the expert cache\n");
+        batch_mtp = false;
     }
 #if defined(STRATA_GPU_METAL)
     const bool unified_slots = false;
@@ -8959,6 +8978,15 @@ int main(int argc, char** argv) {
     // one layer can land in another layer's slot. Every expert in a layer is one size, so the per-layer list is
     // `quota` copies of that layer's own blob, in layer order. `--expert-cache N` stays the budget of N largest
     // blobs, and the quota is however many copies of every layer fit in it.
+    // [SSE fix] CUDA0's shared expert cache serves only the layers this card OWNS (a layer split's prefix
+    // [0, split_at[0])); the later layers live in their own stage caches (the owner map below).  Sizing over
+    // g.n_layers (40) gave each owned layer only slots_/40 quota: half the cache mapped to layers 20-39 this card
+    // never runs, so stage 0 held ~61% of its experts, all_resident_ stayed false, and it ran the per-layer
+    // doorbell graph (host CPU pool + 3 spin-waits/layer) while the all-resident stage 1 starved -- the root of
+    // the GPU imbalance and the "30% util" (spin kernels read as 100% busy).  Size over the owned layer count so
+    // every owned expert can be resident and both stages run the zero-doorbell graph.  vLLM/TRT-LLM pipeline ranks
+    // allocate HBM only for the layers they own.
+    const int64_t cache_own_layers = (multi_gpu && !split_at.empty()) ? split_at[0] : g.n_layers;
     std::vector<int64_t> sized_slots;
     uint64_t per_layer_bytes = 0;
     if (native_pack && o.expert_cache > 0 && o.expert_cache_per_layer) {
@@ -8969,14 +8997,14 @@ int main(int argc, char** argv) {
         size_t free_room = free_b > ((size_t) o.vram_reserve_mib << 20) ? free_b - ((size_t) o.vram_reserve_mib << 20) : 0;
         const uint64_t cap = std::min<uint64_t>(budget, (uint64_t) free_room);
         uint64_t sum = 0;
-        for (int64_t l = 0; l < g.n_layers; ++l)
+        for (int64_t l = 0; l < cache_own_layers; ++l)
             sum += (uint64_t) strata::core::ExpertCache::slot_stride((int64_t) nib::slot_bytes(l), slot_guard);
         int64_t q = sum > 0 ? (int64_t) (cap / sum) : 0;
         if (q > g.n_expert) q = g.n_expert;
         if (q > 0) {
             per_layer_bytes = sum;
-            sized_slots.reserve((size_t) q * (size_t) g.n_layers);
-            for (int64_t l = 0; l < g.n_layers; ++l) {
+            sized_slots.reserve((size_t) q * (size_t) cache_own_layers);
+            for (int64_t l = 0; l < cache_own_layers; ++l) {
                 const int64_t b = (int64_t) nib::slot_bytes(l);
                 for (int64_t s = 0; s < q; ++s) sized_slots.push_back(b);
             }
@@ -9127,7 +9155,7 @@ int main(int argc, char** argv) {
                 if (q > g.n_expert) q = g.n_expert;
                 sized_slots.clear();
                 if (q <= 0) { o.expert_cache = 0; return false; }
-                for (int64_t l = 0; l < g.n_layers; ++l) {
+                for (int64_t l = 0; l < cache_own_layers; ++l) {
                     const int64_t b = (int64_t) nib::slot_bytes(l);
                     for (int64_t s = 0; s < q; ++s) sized_slots.push_back(b);
                 }
@@ -9170,8 +9198,8 @@ int main(int argc, char** argv) {
                 err = "ExpertCache: cudaMalloc failed: out of memory (STRATA_TEST_CACHE_FAIL)";
             } else {
                 ok = sized_slots.empty()
-                    ? xcache.open(o.expert_cache, g.n_layers, g.n_expert, (int64_t) strata::kernels::cpu::expert_layout().max_blob, err)
-                    : xcache.open_sized(sized_slots, g.n_layers, g.n_expert, err);
+                    ? xcache.open(o.expert_cache, cache_own_layers, g.n_expert, (int64_t) strata::kernels::cpu::expert_layout().max_blob, err)
+                    : xcache.open_sized(sized_slots, cache_own_layers, g.n_expert, err);
             }
             if (!ok) {
                 // Issue #60: on Windows a device allocation is also charged to the system commit (RAM + page file),
@@ -12923,7 +12951,13 @@ int main(int argc, char** argv) {
             } else {
                 taps = df2_win_taps(rows, e);
             }
-            return taps != nullptr && d.draft(taps, rows, pos0 + row0, anchor, drafts, probs, e);
+            const bool ok = taps != nullptr && d.draft(taps, rows, pos0 + row0, anchor, drafts, probs, e);
+            if (ok && std::getenv("STRATA_DF2_DEBUG")) {
+                std::fprintf(stderr, "df2 drafts pos=%lld anchor=%d rows=%d:", (long long)(pos0 + row0), anchor, rows);
+                for (int i = 0; i + 1 < rows; ++i) std::fprintf(stderr, " %d", drafts[i]);
+                std::fprintf(stderr, "\n");
+            }
+            return ok;
         };
         if ((batch_df2 || fixed_df2) && use_df2) {   // each owner captures on its own permanent landing
             for (size_t b = 0; b < slot_df2.size(); ++b) {
@@ -19238,7 +19272,14 @@ int main(int argc, char** argv) {
                     if (planned) sp.force_chunk(plan.chunk, plan_single, plan.chunked);
                     if (!conc_read) share_gate();   // STRATA_PREFILL_CPU_SHARE_BATCH: re-decided for every run (a piece beside decoding slots too)
                     bool run_ok;
-                    if (!co_set.empty() && !co_tried && admit_slot >= 0 && req_imgs.empty() && !mixed_mode) {
+                    // [SSE fix] Coalesced multi-prompt prefill (co_run -> run_multi) is ONE monolithic pass: it
+                    // shares the streamed experts across the burst's prompts (good when the card is idle), but it
+                    // cannot yield to decode inside the pass, so admitting a burst while other slots are decoding
+                    // froze them for the whole co-read (measured ~2 s gap).  vLLM/SGLang never stop the running
+                    // batch to admit: under load, skip the co-read and let each prompt go through the piecewise
+                    // path (chunked prefill with a decode budget between pieces); the BCO followers read their own
+                    // prompts the same way at their own admission.  Coalesce only when no slot is decoding.
+                    if (!co_set.empty() && !co_tried && admit_slot >= 0 && req_imgs.empty() && !mixed_mode && !batch_on()) {
                         co_tried = true;
                         run_ok = co_run(q, r, e);
                     } else {
@@ -19751,10 +19792,17 @@ int main(int argc, char** argv) {
                 // over there (BYIELD); with slots decoding, the groups then decode through the pipeline (pump) for
                 // STRATA_BATCH_DECODE_SHARE x the piece's time, capped / floored by STRATA_PIPED_DECODE_MAX_MS /
                 // _MIN_MS, and are drained (pipe_drain) before the next piece, as before any read.  Unset: one run.
-                static const int64_t pr_piece = [] {
+                static const int64_t pr_piece_env = [] {
                     const char* v = std::getenv("STRATA_PIPED_READ_PIECE");
                     return v != nullptr ? (int64_t) std::max(0, std::atoi(v)) : (int64_t) 0;
                 }();
+                // [SSE fix] Chunked prefill by default on the pipelined groups.  vLLM/SGLang interleave a long
+                // admission's prefill with the running requests' decode; the old default here read the whole prompt
+                // in one run, freezing every decoding slot for the entire read (the "concurrency drops speed"
+                // complaint).  When slots are decoding and the operator gave no explicit piece, read in 8192-token
+                // pieces and give the slots a decode budget between them (STRATA_BATCH_DECODE_SHARE, default 0.5).
+                // With no slot decoding there is nothing to protect: one run avoids the per-piece pipeline drain.
+                const int64_t pr_piece = pr_piece_env > 0 ? pr_piece_env : (piped && batch_on() ? 8192 : 0);
                 static const double pr_cap = [] {
                     const char* v = std::getenv("STRATA_PIPED_DECODE_MAX_MS");
                     return v != nullptr ? std::max(0.0, std::atof(v)) : 0.0;
@@ -23255,6 +23303,11 @@ int main(int argc, char** argv) {
                 int32_t dd[strata::core::Dflash2Drafter::kDrafts];
                 float pp[strata::core::Dflash2Drafter::kDrafts];
                 if (!df2.draft(ver.tap_dev(), a_ + 1, p, outv[(size_t) a_], dd, pp, err)) return false;
+                if (std::getenv("STRATA_DF2_DEBUG")) {
+                    std::fprintf(stderr, "df2 drafts p=%lld anchor=%d:", (long long)p, outv[(size_t) a_]);
+                    for (int i = 0; i < strata::core::Dflash2Drafter::kDrafts; ++i) std::fprintf(stderr, " %d(%.3f)", dd[i], pp[i]);
+                    std::fprintf(stderr, "\n");
+                }
                 for (size_t i = 0; i < drafts.size() && i < (size_t) strata::core::Dflash2Drafter::kDrafts; ++i) { drafts[i] = dd[i]; dprob[i] = pp[i]; }
                 // what the MTP does while it drafts: the PLE rows of the tokens the next window will hold are read ahead
                 // (the window's gather would otherwise wait for them: 1.8 ms a round on strix)

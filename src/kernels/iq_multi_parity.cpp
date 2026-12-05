@@ -75,6 +75,15 @@ int block_values(int t) { return (t == 20 || t == 7 || t == 8) ? 32 : t == 42 ? 
 std::vector<uint8_t> random_rows(int t, int64_t rows, int64_t n, std::mt19937& rng) {
     const size_t rb = k::iq_row_bytes(t, n), bs = k::iq_row_bytes(t, block_values(t));
     std::vector<uint8_t> w((size_t) rows * rb);
+    if (t == 30) {   // BF16 has no block scales: finite normal weights, rounded to BF16
+        std::normal_distribution<float> nd(0.f, 0.02f);
+        for (size_t i = 0; i < (size_t) rows * n; ++i) {
+            float v = nd(rng); uint32_t u; std::memcpy(&u, &v, 4);
+            uint16_t b = (uint16_t) ((u + 0x7FFF + ((u >> 16) & 1)) >> 16);
+            std::memcpy(&w[i * 2], &b, 2);
+        }
+        return w;
+    }
     std::uniform_int_distribution<int> byte(0, 255), ex(2, 8), man(0, 1023), sgn(0, 3);
     for (auto& b : w) b = (uint8_t) byte(rng);
     for (size_t o = 0; o < w.size(); o += bs) {
@@ -443,6 +452,8 @@ int main(int argc, char** argv) {
     // the generic multi kernel or the V2K one on gfx12: both are bitwise the old kernels)
     for (int gu : {12, 13})
         for (int dt : {7, 8}) check_grouped(gu, dt, 2560, 640, s, rng);
+    check_grouped(30, 30, 2048, 512, s, rng);   // Qwen4 BF16 experts
+    check_mmvq(30, 2048, 67, s, rng);
     for (int gu : {12, 13}) check_grouped(gu, 13, 2048, 512, s, rng);   // Qwen3.6-35B-A3B's geometry
     check_q8_1_finite(s, rng);
     if (do_bench) bench(s, rng);

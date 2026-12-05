@@ -105,7 +105,9 @@ def pre_tokenizer_kind(pre) -> str | None:
     """The splitting rule `pre` (the GGUF's tokenizer.ggml.pre, or a pack's tokenizer.json "pre") stands for: "qwen35", "deepseek3", or
     None for a type this file does not know.  An empty or missing value is the qwen35 default, as it always was."""
     p = "qwen35" if pre is None or pre == "" else str(pre)
-    if p == "qwen35":
+    # qwen4 is the same GPT-2 pattern as qwen35 (the contraction group is spelled out there,
+    # case-insensitively here); the vocabulary and merges differ, the splitting rule does not.
+    if p == "qwen35" or p == "qwen4":
         return "qwen35"
     if p.startswith("deepseek"):
         return "deepseek3"

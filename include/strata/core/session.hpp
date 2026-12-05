@@ -99,10 +99,14 @@ struct SessionState {
 /// the default full range is byte-identical to the old whole-model carve.  Pure arithmetic - safe to call for
 /// a candidate range before anything is allocated, which is how the layer-split search prices a placement.
 uint64_t session_bytes(const ModelGeometry& g, int64_t max_cells, int64_t k, int64_t layer_lo = 0,
-                       int64_t layer_hi = -1);
+                       int64_t layer_hi = -1, bool with_rope = true);
 /// Carves `base` (DEVICE memory) into `s`.  Returns the bytes used.  Same range convention as `session_bytes`.
+/// [SSE] `share_rope`: borrow this other state's RoPE cos/sin tables instead of building a per-session copy.
+/// Every session on a device with the same max_cells builds an IDENTICAL table (process-global rope_scaling),
+/// so the batch slots can share the stage main session's table — saves max_cells*(n_rot/2)*8 bytes per slot
+/// (~256 MiB at 1M, ~2 GiB/card across 8 slots).  The owner must outlive the borrower and be on the same device.
 uint64_t session_init(const ModelGeometry& g, int64_t max_cells, int64_t k, void* base, SessionState& s,
-                      int64_t layer_lo = 0, int64_t layer_hi = -1);
+                      int64_t layer_lo = 0, int64_t layer_hi = -1, const QsaState* share_rope = nullptr);
 /// Before the memory `session_init` carved is freed: forgets what points into it from outside the session (the
 /// rope kernels' registered angle table, #280), so a later session never rotates by freed memory.
 void session_release(SessionState& s);

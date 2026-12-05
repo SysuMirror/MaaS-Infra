@@ -6,6 +6,7 @@
 
 #include "strata/kernels/gfx_arch.hpp"
 
+#include <algorithm>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -247,7 +248,22 @@ std::vector<std::pair<std::string, std::string>> parallel_default_env(const char
 
 std::vector<std::pair<std::string, std::string>> parallel_default_env_cuda(bool linux_cuda, int batch_slots) {
     if (!linux_cuda || batch_slots < 2) return {};
-    return parallel_stack_table();
+    auto t = parallel_stack_table();
+    // [SSE fix] The parallel stack was measured on Windows gfx1151 (Strix Halo).  On Linux CUDA it is applied
+    // unmeasured, and STRATA_BATCH_SELF_COMMIT=1 (a window keeps its own one-row-per-slot rows, no commit graph)
+    // is mutually exclusive with STRATA_PIPED_MTP (a pipelined group's window carries each slot's token AND its
+    // MTP proposals).  Defaulting SELF_COMMIT=1 here silently disabled the operator's explicit piped-MTP request
+    // and left the per-slot drafters loaded but unused (~VRAM wasted, throughput halved).  When the operator asks
+    // for piped MTP, do not default the conflicting self-commit; leave it opt-in.
+    const char* pm = std::getenv("STRATA_PIPED_MTP");
+    if (pm != nullptr && pm[0] != '\0' && pm[0] != '0') {
+        t.erase(std::remove_if(t.begin(), t.end(),
+                               [](const std::pair<std::string, std::string>& kv) {
+                                   return kv.first == "STRATA_BATCH_SELF_COMMIT";
+                               }),
+                t.end());
+    }
+    return t;
 }
 
 std::vector<std::string> apply_parallel_defaults_cuda(bool linux_cuda, int batch_slots) {

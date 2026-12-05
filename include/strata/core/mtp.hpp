@@ -381,6 +381,13 @@ private:
     int32_t *grp_start_ = nullptr, *grp_counts_ = nullptr;
     float* hit_xs_ = nullptr;
     void* hit_scratch_ = nullptr;
+    // [SSE] native Q8_0 routed experts (rt dir has experts_native.json): computed by the main model's
+    // native_expert_grouped instead of the s2 Q2_0 kernel.  The Q2_0 double-quantized draft gave only
+    // ~20-36% acceptance; Q8_0 keeps the published sidecar's precision (raw blocks, no requant).
+    bool native_q8_ = false;
+    uint64_t native_blob_ = 0;       ///< bytes per expert in the native layout (0 = legacy Q2_0 cpu::BLOB)
+    uint8_t* nat_xq_ = nullptr;      ///< q8_1 activations for native_expert_grouped
+    void* nat_scratch_ = nullptr;
     float* sh_scratch_ = nullptr;
     uint16_t* x_bf16_ = nullptr;
     float* head_logits_ = nullptr;
