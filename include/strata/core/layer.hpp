@@ -236,6 +236,7 @@ struct QsaState {
     /// pages at `block % n_slots`, with the host copy for a resume. The pool pointers above point at the slots.
     int kv_mode = 0;
     int64_t n_slots = 0;
+    mutable int64_t paged_frontier = -1;   ///< [SSE PagedAttention] highest logical block allocated host-side (-1 none); ensure is a no-op below it
     /// The elastic K/V (qsa_set_kv_elastic): this state's pools are in a VMM range mapped only as far as the
     /// context needs - its index in layer.cpp's registry; -1: carved from the arena as before.
     int32_t kv_elastic = -1;
@@ -342,6 +343,11 @@ bool qsa_kv_share_prefix(const QsaState& from, QsaState& to, const ModelGeometry
 void qsa_kv_materialize_self(const QsaState& st, const ModelGeometry& g, void* stream);
 /// [SSE SharedKV] true if this state's host prefix is borrowed (donor-locked): refuse new admission into it.
 bool qsa_kv_is_donated(const QsaState& st);
+/// [SSE PagedAttention] allocate host pool blocks for positions [pos_lo,pos_hi] before the graph runs (opt-in).
+bool qsa_kv_paged_on();
+bool qsa_kv_paged_ensure(const QsaState& st, const ModelGeometry& g, int64_t pos_lo, int64_t pos_hi, void* stream);
+/// [SSE PagedAttention] return this state's host pool blocks (on reset).
+void qsa_kv_paged_free(const QsaState& st);
 
 // ================================ PER-STAGE TIMING, DEBUG ONLY ================================
 //

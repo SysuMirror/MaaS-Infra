@@ -789,6 +789,60 @@ int64_t qsa_kv_resident_min() {
 }
 uint64_t qsa_kv_host_bytes() { return g_kv_host_bytes; }
 
+// ---- [SSE PagedAttention] true paged host backing: a shared per-device block pool, on-demand allocation ----
+// The legacy host copy is one contiguous max_cells buffer per session (9 sessions x 1M = ~93 GiB pinned even when
+// every conversation is short).  Paged host keeps ONE pool of fixed blocks per device; a session's host_block table
+// maps logical block -> pool block, allocated on demand (qsa_kv_paged_ensure) before the graph runs and freed on
+// reset.  RAM tracks actual usage, so far more concurrent long-context sessions fit.  Opt-in STRATA_KV_PAGED_HOST=1.
+namespace {
+bool kv_paged_enabled() {
+    static const bool on = [] { const char* e = std::getenv("STRATA_KV_PAGED_HOST"); return e && e[0] == '1'; }();
+    return on;
+}
+struct HostBlockPool {
+    // per-run device-mapped pinned bases + per-block bytes (int8 layout: k_q,v_q codes; k_scale,v_scale)
+    uint8_t* base[4] = {nullptr, nullptr, nullptr, nullptr};
+    int64_t bb[4] = {0, 0, 0, 0};
+    int64_t nblocks = 0;
+    std::vector<int32_t> free_list;
+    std::vector<int32_t> ref;          // per pool block refcount (1 = owned by one session; sharing later)
+    std::mutex mu;
+    bool ready = false;
+};
+HostBlockPool g_host_pool;             // single device pair shares one pool (portable pinned); per-dev lazy init
+int64_t g_pool_block_bytes = 0;
+
+void host_pool_init(const QsaShapes& s) {
+    std::lock_guard<std::mutex> lk(g_host_pool.mu);
+    if (g_host_pool.ready) return;
+    const int64_t rows = (int64_t) s.n_head_kv * s.page_size;
+    g_host_pool.bb[0] = rows * s.head_dim;                       // k_q codes
+    g_host_pool.bb[1] = rows * s.head_dim;                       // v_q codes
+    g_host_pool.bb[2] = rows * (s.head_dim / strata::kernels::KV_Q8_GROUP) * 2;  // k_scale
+    g_host_pool.bb[3] = g_host_pool.bb[2];                       // v_scale
+    int64_t nb = 262144;                                         // default 1M cells of blocks
+    if (const char* e = std::getenv("STRATA_KV_POOL_BLOCKS")) nb = std::max<int64_t>(1024, std::atoll(e));
+    g_host_pool.nblocks = nb;
+    for (int a = 0; a < 4; ++a) {
+        void* h = nullptr; void* d = nullptr;
+        const uint64_t bytes = (uint64_t) nb * g_host_pool.bb[a];
+        if (strata::core::host_alloc_guarded(&h, bytes, cudaHostAllocMapped | cudaHostAllocPortable) != cudaSuccess ||
+            cudaHostGetDevicePointer(&d, h, 0) != cudaSuccess) {
+            std::fprintf(stderr, "strata PagedAttention: host pool run %d alloc failed (%.2f GiB)\n", a, (double) bytes / 1073741824.0);
+            g_host_pool.base[a] = nullptr; continue;
+        }
+        g_host_pool.base[a] = (uint8_t*) d;
+    }
+    g_host_pool.ref.assign((size_t) nb, 0);
+    g_host_pool.free_list.reserve((size_t) nb);
+    for (int64_t i = nb - 1; i >= 0; --i) g_host_pool.free_list.push_back((int32_t) i);
+    g_pool_block_bytes = g_host_pool.bb[0] + g_host_pool.bb[1] + g_host_pool.bb[2] + g_host_pool.bb[3];
+    g_host_pool.ready = g_host_pool.base[0] && g_host_pool.base[1] && g_host_pool.base[2] && g_host_pool.base[3];
+    std::fprintf(stderr, "strata PagedAttention: host block pool %lld blocks x %lld B = %.2f GiB (on-demand, shared)\n",
+                 (long long) nb, (long long) g_pool_block_bytes, (double) (nb * g_pool_block_bytes) / 1073741824.0);
+}
+} // namespace
+
 uint64_t qsa_state_bytes(const ModelGeometry& g, int64_t max_cells, bool with_rope, int64_t ring_cells) {
     const QsaShapes s = qsa_shapes(g);
     const KvPlan p = kv_plan(s, max_cells, ring_cells);
@@ -798,7 +852,8 @@ uint64_t qsa_state_bytes(const ModelGeometry& g, int64_t max_cells, bool with_ro
                            g_kv_int8 || g_kv_hybrid) + 4 * 16;   // K/V pools (the VRAM slots)
     n += (uint64_t) p.pages * 4;                                               // page_table
     if (p.mode == 1) n += strata::kernels::kv_stream_map_bytes(p.slots) + 6 * 16   // the residency map
-                          + (uint64_t) p.pages * 8;                                 // [SSE SharedKV] host_delta table
+                          + (uint64_t) p.pages * 8                                  // [SSE SharedKV] host_delta table
+                          + (kv_paged_enabled() ? (uint64_t) p.pages * 4 : 0);        // [SSE PagedAttention] host_block table
     n += (uint64_t) (s.idx_block - 1) * s.idx_dim * 4;                         // tail
     n += (uint64_t) s.idx_dim * 4;                                             // dead
     n += (uint64_t) p.pooled_rows * s.idx_dim * 4;                             // pooled
@@ -898,6 +953,11 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
         // [SSE SharedKV] per-block host byte-delta table, zero (identity / contiguous) until a prefix share.
         st.map.host_delta = c.take<int64_t>((uint64_t) pages);
         cudaMemset(st.map.host_delta, 0, (size_t) pages * sizeof(int64_t));
+        if (kv_paged_enabled() && st.kv_int8) {   // [SSE PagedAttention] logical->pool block table, -1 unallocated
+            st.map.host_block = c.take<int32_t>((uint64_t) pages);
+            std::vector<int32_t> neg((size_t) pages, -1);
+            cudaMemcpy(st.map.host_block, neg.data(), (size_t) pages * 4, cudaMemcpyHostToDevice);
+        }
     }
     st.idx_tail = c.take<float>((uint64_t) (s.idx_block - 1) * s.idx_dim);
     st.idx_dead = c.take<float>((uint64_t) s.idx_dim);
@@ -924,7 +984,18 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
     st.host_step[strata::kernels::kStepCount] = 0;
     // KV streaming: the authoritative K/V of every cell, pinned and device-mapped, in the identity layout
     st.host = strata::kernels::KvHostPools{};
-    if (p.mode != 0) {
+    if (p.mode == 1 && kv_paged_enabled() && st.kv_int8) {
+        // [SSE PagedAttention] shared on-demand host block pool instead of a per-session max_cells buffer.
+        host_pool_init(s);
+        if (!g_host_pool.ready) { std::fprintf(stderr, "strata PagedAttention: pool unavailable, falling back to contiguous host\n"); }
+        else {
+            st.host.k_q = (int8_t*) g_host_pool.base[0];
+            st.host.v_q = (int8_t*) g_host_pool.base[1];
+            st.host.k_scale = (uint16_t*) g_host_pool.base[2];
+            st.host.v_scale = (uint16_t*) g_host_pool.base[3];
+        }
+    }
+    if (p.mode != 0 && !(p.mode == 1 && kv_paged_enabled() && st.kv_int8 && g_host_pool.ready)) {
         const uint64_t hrows = (uint64_t) pages * s.n_head_kv * s.page_size;
         const uint64_t bytes = (uint64_t) pages * strata::kernels::kv_block_bytes(s, qsa_kv_format(st)) + 4 * 256;
         uint8_t* h = nullptr;
@@ -1054,6 +1125,56 @@ static void kv_share_before_zero(const QsaState& st, const ModelGeometry& g, voi
 // [SSE SharedKV] COW for save/park: copy any borrowed (delta!=0) host blocks back into this state's private
 // buffer and clear the delta, so a contiguous host read (conversation_kv_save) sees the real prefix bytes.
 // The pointed-to host memory is mutable even through a const QsaState& (the pointers themselves are not changed).
+
+// allocate pool blocks for logical blocks [blo, bhi] of this state if not yet allocated; update the device table.
+bool qsa_kv_paged_on() { return kv_paged_enabled(); }
+
+bool qsa_kv_paged_ensure(const QsaState& st, const ModelGeometry& g, int64_t pos_lo, int64_t pos_hi, void* stream) {
+    if (!kv_paged_enabled() || st.kv_mode != 1 || st.map.host_block == nullptr) return true;
+    // [SSE PagedAttention] allocation is host-side and must NOT run inside graph capture (the sync is illegal
+    // there and the table update would be baked).  Skip during capture; the real launch (non-capture) allocates.
+    cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
+    cudaStreamIsCapturing((cudaStream_t) stream, &cap);
+    if (cap != cudaStreamCaptureStatusNone) return true;
+    const QsaShapes s = qsa_shapes(g);
+    const int64_t bhi = (pos_hi + s.page_size - 1) / s.page_size;
+    if (bhi <= st.paged_frontier + 1) return true;   // already allocated up to here: no-op (the common case)
+    const int64_t blo = st.paged_frontier + 1;
+    std::vector<int32_t> vals; vals.reserve((size_t) (bhi - blo));
+    {
+        std::lock_guard<std::mutex> lk(g_host_pool.mu);
+        for (int64_t b = blo; b < bhi && b < st.map.n_blocks; ++b) {
+            if (g_host_pool.free_list.empty()) { std::fprintf(stderr, "strata PagedAttention: host pool exhausted\n"); return false; }
+            int32_t pb = g_host_pool.free_list.back(); g_host_pool.free_list.pop_back();
+            g_host_pool.ref[(size_t) pb] = 1; vals.push_back(pb);
+        }
+    }
+    if (!vals.empty()) {
+        cudaMemcpyAsync(st.map.host_block + blo, vals.data(), vals.size() * 4, cudaMemcpyHostToDevice, (cudaStream_t) stream);
+        cudaStreamSynchronize((cudaStream_t) stream);
+    }
+    st.paged_frontier = blo + (int64_t) vals.size() - 1;
+    return true;
+}
+
+// free this state's pool blocks (on reset / new conversation).
+void qsa_kv_paged_free(const QsaState& st) {
+    if (!kv_paged_enabled() || st.kv_mode != 1 || st.map.host_block == nullptr) return;
+    std::vector<int32_t> cur((size_t) st.map.n_blocks);
+    cudaMemcpy(cur.data(), st.map.host_block, (size_t) st.map.n_blocks * 4, cudaMemcpyDeviceToHost);
+    {
+        std::lock_guard<std::mutex> lk(g_host_pool.mu);
+        for (int64_t b = 0; b < st.map.n_blocks; ++b) {
+            int32_t pb = cur[(size_t) b];
+            if (pb < 0) continue;
+            if (--g_host_pool.ref[(size_t) pb] <= 0) { g_host_pool.ref[(size_t) pb] = 0; g_host_pool.free_list.push_back(pb); }
+            cur[(size_t) b] = -1;
+        }
+    }
+    cudaMemcpy(st.map.host_block, cur.data(), (size_t) st.map.n_blocks * 4, cudaMemcpyHostToDevice);
+    st.paged_frontier = -1;
+}
+
 void qsa_kv_materialize_self(const QsaState& st, const ModelGeometry& g, void* stream) {
     if (!kv_share_enabled() || st.kv_mode != 1 || st.map.host_delta == nullptr || !st.host.present()) return;
     const QsaShapes s = qsa_shapes(g);
@@ -1109,6 +1230,7 @@ bool qsa_kv_share_prefix(const QsaState& from, QsaState& to, const ModelGeometry
 
 void qsa_state_zero(const QsaState& st, const ModelGeometry& g, void* stream) {
     kv_share_before_zero(st, g, stream);   // [SSE SharedKV] COW: materialize borrowers before this prefix is reused
+    qsa_kv_paged_free(st);                 // [SSE PagedAttention] return this conversation's host blocks to the pool
     const QsaShapes s = qsa_shapes(g);
     cudaStream_t cs = (cudaStream_t) stream;
     // an elastic state zeroes what is mapped (the rest is zeroed when it is mapped)
@@ -1368,7 +1490,7 @@ if (st.kv_rot) {   // rotated K and V (kv_q4.hpp): Q4_0, and INT8 with STRATA_KV
 }
 if (st.kv_q4) {
     strata::kernels::kv_append_q4_step(st.k_q4, st.v_q4, st.page_table, st.step, b.kcur, b.vcur, s, stream, &st.host);
-} else if (st.kv_int8) kv_append_q8_step(st.k_q, st.v_q, st.k_scale, st.v_scale, st.page_table, st.step, b.kcur, b.vcur, s, stream, &st.host);    else kv_append_step(st.k_pool, st.v_pool, st.page_table, st.step, b.kcur, b.vcur, s, stream, &st.host); } /* not K8V4 */    {        const uint64_t nvk = (uint64_t) g.n_head_kv * g.head_dim;        const uint64_t base = (uint64_t) 2 * g.n_embd + 2 * g.hc + (uint64_t) g.n_head * g.head_dim + 2 * nvk + 8;        if (!st.kv_int8 && !st.kv_hybrid) dump_slot(dump, g, layer, (const float*) st.k_pool, base, nvk / 2, stream);        if (!st.kv_int8 && !st.kv_hybrid) dump_slot(dump, g, layer, (const float*) st.v_pool, base + nvk / 2, nvk / 2, stream);        dump_slot(dump, g, layer, b.vcur, base + nvk, nvk, stream);        dump_slot(dump, g, layer, b.kcur, base + 2 * nvk, nvk, stream);    }    {        const QsaIndexerBuffers ib{st.idx_tail, st.idx_dead, st.idx_pooled, st.idx_block_pos};        if (native_qsa_indexer_enabled()) {
+} else if (st.kv_int8) kv_append_q8_step(st.k_q, st.v_q, st.k_scale, st.v_scale, st.page_table, st.step, b.kcur, b.vcur, s, stream, &st.host, st.map.host_block);    else kv_append_step(st.k_pool, st.v_pool, st.page_table, st.step, b.kcur, b.vcur, s, stream, &st.host); } /* not K8V4 */    {        const uint64_t nvk = (uint64_t) g.n_head_kv * g.head_dim;        const uint64_t base = (uint64_t) 2 * g.n_embd + 2 * g.hc + (uint64_t) g.n_head * g.head_dim + 2 * nvk + 8;        if (!st.kv_int8 && !st.kv_hybrid) dump_slot(dump, g, layer, (const float*) st.k_pool, base, nvk / 2, stream);        if (!st.kv_int8 && !st.kv_hybrid) dump_slot(dump, g, layer, (const float*) st.v_pool, base + nvk / 2, nvk / 2, stream);        dump_slot(dump, g, layer, b.vcur, base + nvk, nvk, stream);        dump_slot(dump, g, layer, b.kcur, base + 2 * nvk, nvk, stream);    }    {        const QsaIndexerBuffers ib{st.idx_tail, st.idx_dead, st.idx_pooled, st.idx_block_pos};        if (native_qsa_indexer_enabled()) {
     try {
         native_qsa_indexer_append(b.idx_raw, st.step + kStepPos, pos_base,
             (const float*) w_ikn->data, RMS_EPS, ib, s, st.max_cells, rope_scaling(), stream);

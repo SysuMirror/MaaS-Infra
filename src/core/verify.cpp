@@ -3387,6 +3387,12 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
                     spec_nq_ < 0 || spec_nq_ > T || (spec_nq_ > 0 && spec_q_ == nullptr))) {
         err = "verify: proposal row count/pointer is invalid"; return false;
     }
+    // [SSE PagedAttention] ensure host pool blocks for this window before the graph appends (no-op unless paged)
+    if (ss_ != nullptr && g_ != nullptr)
+        for (int64_t j = 0; j < ss_->qsa_alloc; ++j)
+            if (!strata::core::qsa_kv_paged_ensure(ss_->qsa_states[ss_->qsa_ord0 + j], *g_, pos0, pos0 + T - 1, cs_)) {
+                err = "verify: paged host pool exhausted"; return false;
+            }
     if (measure && (!head_sampling_ || sampling_.greedy || sampling_.temperature <= 0.0f)) {
         err = "verify: proposal requires sampled head"; return false;
     }

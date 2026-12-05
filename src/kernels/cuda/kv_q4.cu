@@ -212,8 +212,9 @@ void kv_append_q4_step(uint8_t* k_q4, uint8_t* v_q4, const int32_t* page_table, 
 }
 
 void kv_append_q4(uint8_t* k_q4, uint8_t* v_q4, const int32_t* page_table, int64_t pos0, int64_t T, const float* K,
-                  const float* V, const QsaShapes& s, void* stream, const KvHostPools* host, const KvHostPools* stage) {
+                  const float* V, const QsaShapes& s, void* stream, const KvHostPools* host, const KvHostPools* stage, const int32_t* host_block) {
     if (T <= 0) return;
+    (void) host_block;   // [SSE PagedAttention] paged host is int8-only; q4 keeps contiguous host
     need_256(s, "kv_append_q4");
     const dim3 grid((unsigned) T, (unsigned) s.n_head_kv, (unsigned) (s.head_dim / QK4_0));
     cudaStream_t cs = (cudaStream_t) stream;

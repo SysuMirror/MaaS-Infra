@@ -16017,6 +16017,8 @@ int main(int argc, char** argv) {
         // slot b's sessions -> the main ones (the reverse of copy_to_slot): a request that continues the
         // conversation an idle slot holds reads on from there.  Every stage, the same calls.
         // `at`: one of the slot's checkpoints - only the K/V up to it is copied and its state restored instead
+            static const bool kv_paged_host = [] { const char* v = std::getenv("STRATA_KV_PAGED_HOST"); return v && v[0]=='1'; }();
+            auto kv_paged_host_env = [&]{ return kv_paged_host; };
         auto copy_from_slot = [&](int b, const ConvCheckpoint* at, std::string& e) -> bool {
             auto& ss = *request_state;
             auto& mtp = *request_draft;
@@ -17121,6 +17123,21 @@ int main(int argc, char** argv) {
                         if (ps.pen_n <= 0 || (t > 0 && grows[t - 1] == grows[t])) continue;
                         const int64_t from = std::max<int64_t>(ps.reply0, (int64_t) ps.ids.size() - ps.pen_n);
                         ver.set_slot_history(grows[t], ps.ids.data() + from, (int64_t) ps.ids.size() - from);
+                    }
+                }
+                // [SSE PagedAttention] ensure host pool blocks for this group's slots before the graph appends
+                if (k == 0 && kv_paged_host_env()) {
+                    for (int t = 0; t < G.S; ++t) {
+                        const int slot = pmtp ? G.rows[t] : pick * GS + t;
+                        const BSlot& sl = bs[(size_t) slot];
+                        if (!sl.active) continue;
+                        for (size_t kk = 0; kk < bslot_ss.size(); ++kk) {
+                            strata::core::SessionState& s2 = *bslot_ss[kk][(size_t) slot];
+                            for (int64_t j = 0; j < s2.qsa_alloc; ++j)
+                                if (!strata::core::qsa_kv_paged_ensure(s2.qsa_states[s2.qsa_ord0 + j], g, sl.p, sl.p + o.spec + 2, nullptr)) {
+                                    std::printf("ERR paged host pool exhausted\n"); return false;
+                                }
+                        }
                     }
                 }
                 const auto p4_l0 = p4.now();

@@ -80,6 +80,12 @@ struct KvStreamMap {
     // runs (k codes / v codes / scales) have different block strides.  The donor buffer must outlive the borrow
     // (refcount/guard) and be materialized into the borrower before it is overwritten (COW).
     int64_t* host_delta = nullptr;  ///< (n_blocks,) byte delta added to the host block read; 0 = private/identity
+    // [SSE PagedAttention] true paged host backing (STRATA_KV_PAGED_HOST=1): logical block -> physical pool block
+    // index (-1 = not yet allocated).  The host pools (st.host.*) point at a SHARED per-device block pool; the
+    // resolve/stage read host block b at pool_base + host_block[b]*block_bytes, and append writes there.  Blocks
+    // are allocated on demand host-side (qsa_kv_paged_ensure) before the graph runs, ref-counted, freed on reset.
+    // nullptr = contiguous per-session host (the legacy path).  Mutually exclusive with host_delta sharing.
+    int32_t* host_block = nullptr;  ///< (n_blocks,) logical->physical pool block index, -1 unallocated
     int64_t n_blocks = 0;
     int64_t n_slots = 0;
 };
@@ -109,7 +115,7 @@ void kv_ring_restore(const QsaAttnPools& slots, const KvHostPools& host, int fmt
 /// Copy the first `n_blocks` blocks of the host copy into a fully resident (identity-layout) pool: the prompt
 /// path's staging of one layer. Not capturable (DMA).
 void kv_stage_from_host(const QsaAttnPools& stage, const KvHostPools& host, int fmt, int64_t n_blocks,
-                        const QsaShapes& s, void* stream, const int64_t* host_delta = nullptr);
+                        const QsaShapes& s, void* stream, const int64_t* host_delta = nullptr, const int32_t* host_block = nullptr);
 
 /// #579 #613 (HIP A/B, STRATA_KV_HOST_DMA=1): the reverse of kv_stage_from_host for blocks [b0, b1) - the staging
 /// pool's blocks into the host copy, by DMA, so the prompt path's append need not write host memory from a kernel.
