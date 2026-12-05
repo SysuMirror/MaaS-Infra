@@ -833,6 +833,7 @@ void host_pool_init(const QsaShapes& s) {
             g_host_pool.base[a] = nullptr; continue;
         }
         g_host_pool.base[a] = (uint8_t*) d;
+        std::memset(h, 0, (size_t) bytes);   // [SSE paged-debug] zero pool: rule out stale/uninitialized block reads
     }
     g_host_pool.ref.assign((size_t) nb, 0);
     g_host_pool.free_list.reserve((size_t) nb);
@@ -954,11 +955,6 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
         // [SSE SharedKV] per-block host byte-delta table, zero (identity / contiguous) until a prefix share.
         st.map.host_delta = c.take<int64_t>((uint64_t) pages);
         cudaMemset(st.map.host_delta, 0, (size_t) pages * sizeof(int64_t));
-        if (kv_paged_enabled() && st.kv_int8) {   // [SSE PagedAttention] logical->pool block table, -1 unallocated
-            st.map.host_block = c.take<int32_t>((uint64_t) pages);
-            std::vector<int32_t> neg((size_t) pages, -1);
-            cudaMemcpy(st.map.host_block, neg.data(), (size_t) pages * 4, cudaMemcpyHostToDevice);
-        }
     }
     st.idx_tail = c.take<float>((uint64_t) (s.idx_block - 1) * s.idx_dim);
     st.idx_dead = c.take<float>((uint64_t) s.idx_dim);
@@ -975,6 +971,13 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
     st.step = c.take<int32_t>((uint64_t) strata::kernels::kStepCount);
     st.attention_status = c.take<int32_t>(1);
     st.pos_dev = c.take<int32_t>((uint64_t) s.n_head);
+    // [SSE PagedAttention] host_block table allocated LAST so it does not shift the RoPE/indexer/step buffer
+    // offsets (mode-1 paged corruption investigation: keep contiguous-mode-1 layout for all earlier buffers).
+    if (kv_paged_enabled() && st.kv_int8 && st.kv_mode == 1) {
+        st.map.host_block = c.take<int32_t>((uint64_t) pages);
+        std::vector<int32_t> neg((size_t) pages, -1);
+        cudaMemcpy(st.map.host_block, neg.data(), (size_t) pages * 4, cudaMemcpyHostToDevice);
+    }
     // the pinned staging the uploads copy FROM - see the note on `host_step` in the header
     if (strata::core::host_alloc_guarded((void**) &st.host_step, strata::kernels::qsa_step_bytes() + sizeof(int32_t),
                       cudaHostAllocMapped | cudaHostAllocPortable) != cudaSuccess ||
@@ -1175,6 +1178,7 @@ bool qsa_kv_paged_scatter(const QsaState& st, const ModelGeometry& g, int64_t up
     return qsa_kv_paged_move(st, g, upto, const_cast<ConversationBuffer* const*>(buf), false, e);
 }
 
+void qsa_kv_paged_free(const QsaState& st);   // fwd (defined below)
 bool qsa_kv_paged_ensure(const QsaState& st, const ModelGeometry& g, int64_t pos_lo, int64_t pos_hi, void* stream) {
     if (!kv_paged_enabled() || st.kv_mode != 1 || st.map.host_block == nullptr) return true;
     // [SSE PagedAttention] allocation is host-side and must NOT run inside graph capture (the sync is illegal
@@ -1182,6 +1186,10 @@ bool qsa_kv_paged_ensure(const QsaState& st, const ModelGeometry& g, int64_t pos
     cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
     cudaStreamIsCapturing((cudaStream_t) stream, &cap);
     if (cap != cudaStreamCaptureStatusNone) return true;
+    // [SSE fix] a NEW conversation (pos_lo==0) on a reused state must start from a clean pool. Otherwise the
+    // frontier accumulates across requests and the `bhi <= frontier+1` no-op below leaves stale host_block
+    // mappings from the previous sequence -> the prompt attends to stale KV (deterministic corruption).
+    if (pos_lo == 0 && st.paged_frontier >= 0) qsa_kv_paged_free(st);
     const QsaShapes s = qsa_shapes(g);
     const int64_t bhi = pos_hi / s.page_size + 1;   // [SSE fix] exclusive end: block containing pos_hi is pos_hi/page_size, +1
     if (bhi <= st.paged_frontier + 1) return true;   // already allocated up to here: no-op (the common case)
