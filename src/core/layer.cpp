@@ -821,7 +821,7 @@ void host_pool_init(const QsaShapes& s) {
     g_host_pool.bb[1] = rows * s.head_dim;                       // v_q codes
     g_host_pool.bb[2] = rows * (s.head_dim / strata::kernels::KV_Q8_GROUP) * 2;  // k_scale
     g_host_pool.bb[3] = g_host_pool.bb[2];                       // v_scale
-    int64_t nb = 262144;                                         // default 1M cells of blocks
+    int64_t nb = 2000000;                                        // [SSE fix] default 8M cells (~8GiB host): cached prefixes retain blocks, small pool exhausted under long-context concurrency
     if (const char* e = std::getenv("STRATA_KV_POOL_BLOCKS")) nb = std::max<int64_t>(1024, std::atoll(e));
     g_host_pool.nblocks = nb;
     for (int a = 0; a < 4; ++a) {
