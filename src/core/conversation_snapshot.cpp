@@ -312,6 +312,18 @@ bool conversation_kv_save(ConversationKv& image, const QsaState& st, const Model
     const auto src = pools(st);
     const std::array<size_t,5> sizes = {l.data, l.value_data, l.scales, l.value_scales, l.pooled};
     const std::array<ConversationBuffer*,5> dst = {&image.k, &image.v, &image.k_scale, &image.v_scale, &image.pooled};
+    if (qsa_kv_paged_on() && st.kv_mode == 1 && st.kv_int8) {   // [SSE PagedAttention] gather pool blocks -> image
+        image.dev_tag = 0;
+        ConversationBuffer* buf[4] = {&image.k, &image.v, &image.k_scale, &image.v_scale};
+        for (int a = 0; a < 4; ++a) if (sizes[a]) buf[a]->resize(sizes[a]);
+        if (!qsa_kv_paged_gather(st, g, upto, buf, error)) return false;
+        if (index && sizes[4]) {
+            image.pooled.resize(sizes[4]);
+            if (!image.pooled.visit(0, sizes[4], [&](uint8_t* p, size_t n, size_t at) {
+                    return transfer(p, static_cast<const uint8_t*>(pools(st)[4]) + at, n, error); })) return false;
+        }
+        return true;
+    }
     // STRATA_PARK_VRAM_MIB: this layer's parts go into the park's slot under a fresh tag (0: no slot this park)
     image.dev_tag = park_async().slot != nullptr ? vram_kv().next_tag++ : 0;
     for (size_t i = 0; i < dst.size(); ++i) {
@@ -462,6 +474,14 @@ bool conversation_kv_restore(const ConversationKv& image, const QsaState& st, co
     const VramKvSlot* slot = vram_kv_find(image.dev_tag);
     if (slot == nullptr) conversation_park_join();
     if (!conversation_kv_validate(image, st, g, upto, index, error)) return false;
+    if (qsa_kv_paged_on() && st.kv_mode == 1 && st.kv_int8) {   // [SSE PagedAttention] scatter image -> pool blocks
+        const ConversationBuffer* buf[4] = {&image.k, &image.v, &image.k_scale, &image.v_scale};
+        if (!qsa_kv_paged_scatter(st, g, upto, buf, error)) return false;
+        if (index && image.pooled.size() > 0)
+            if (!image.pooled.visit(0, image.pooled.size(), [&](const uint8_t* p, size_t n, size_t at) {
+                    return transfer(static_cast<uint8_t*>(pools(st)[4]) + at, p, n, error); })) return false;
+        return refresh_residency(st, g, upto, error);
+    }
     const std::array<const ConversationBuffer*,5> src = {&image.k, &image.v, &image.k_scale, &image.v_scale, &image.pooled};
     const auto dst = pools(st);
     std::array<size_t,5> sizes{}, off{};

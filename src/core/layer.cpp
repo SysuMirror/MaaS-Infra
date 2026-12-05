@@ -1,6 +1,7 @@
 
 // src/core/layer.cpp - the GDN layer, composed.  See the header for the operation order and its traps.
 #include "strata/core/layer.hpp"
+#include "strata/core/conversation_buffer.hpp"
 #include "strata/core/pin_budget.hpp"
 #include "strata/core/native_dense.hpp"
 #include "strata/core/native_head.hpp"
@@ -1128,6 +1129,48 @@ static void kv_share_before_zero(const QsaState& st, const ModelGeometry& g, voi
 
 // allocate pool blocks for logical blocks [blo, bhi] of this state if not yet allocated; update the device table.
 bool qsa_kv_paged_on() { return kv_paged_enabled(); }
+
+// [SSE PagedAttention] gather pool blocks -> segmented image (save) / scatter image -> pool (restore).
+// buf[4] = the int8 host runs (k_q,v_q,k_scale,v_scale) as contiguous-logical segmented ConversationBuffers.
+bool qsa_kv_paged_gather(const QsaState& st, const ModelGeometry& g, int64_t upto, ConversationBuffer* const* buf, std::string& e) {
+    if (!kv_paged_enabled() || st.kv_mode != 1 || st.map.host_block == nullptr || !st.kv_int8) return false;
+    const QsaShapes s = qsa_shapes(g); auto runs = kv_host_runs(st, s);
+    const int64_t nb = (upto + s.page_size - 1) / s.page_size;
+    std::vector<int32_t> hb((size_t) st.map.n_blocks);
+    cudaMemcpy(hb.data(), st.map.host_block, hb.size()*4, cudaMemcpyDeviceToHost);
+    for (int64_t b = 0; b < nb && b < st.map.n_blocks; ++b) {
+        if (hb[(size_t) b] < 0) { e = "paged gather: unallocated block"; return false; }
+        for (size_t a = 0; a < runs.size() && a < 4; ++a) {
+            if (buf[a] == nullptr) continue;
+            const uint8_t* pool = runs[a].p + (int64_t) hb[(size_t) b] * runs[a].bb;
+            if (!buf[a]->visit((size_t)(b * runs[a].bb), (size_t) runs[a].bb,
+                    [&](uint8_t* p, size_t n, size_t) { cudaMemcpy(p, pool, n, cudaMemcpyDeviceToHost); return true; })) {
+                e = "paged gather: image visit failed"; return false;
+            }
+        }
+    }
+    return true;
+}
+bool qsa_kv_paged_scatter(const QsaState& st, const ModelGeometry& g, int64_t upto, const ConversationBuffer* const* buf, std::string& e) {
+    if (!kv_paged_enabled() || st.kv_mode != 1 || st.map.host_block == nullptr || !st.kv_int8) return false;
+    if (!qsa_kv_paged_ensure(st, g, 0, upto - 1, nullptr)) { e = "paged scatter: pool exhausted"; return false; }
+    const QsaShapes s = qsa_shapes(g); auto runs = kv_host_runs(st, s);
+    const int64_t nb = (upto + s.page_size - 1) / s.page_size;
+    std::vector<int32_t> hb((size_t) st.map.n_blocks);
+    cudaMemcpy(hb.data(), st.map.host_block, hb.size()*4, cudaMemcpyDeviceToHost);
+    for (int64_t b = 0; b < nb && b < st.map.n_blocks; ++b) {
+        if (hb[(size_t) b] < 0) { e = "paged scatter: unallocated"; return false; }
+        for (size_t a = 0; a < runs.size() && a < 4; ++a) {
+            if (buf[a] == nullptr) continue;
+            uint8_t* pool = runs[a].p + (int64_t) hb[(size_t) b] * runs[a].bb;
+            if (!buf[a]->visit((size_t)(b * runs[a].bb), (size_t) runs[a].bb,
+                    [&](const uint8_t* p, size_t n, size_t) { cudaMemcpy(pool, p, n, cudaMemcpyHostToDevice); return true; })) {
+                e = "paged scatter: image visit failed"; return false;
+            }
+        }
+    }
+    return true;
+}
 
 bool qsa_kv_paged_ensure(const QsaState& st, const ModelGeometry& g, int64_t pos_lo, int64_t pos_hi, void* stream) {
     if (!kv_paged_enabled() || st.kv_mode != 1 || st.map.host_block == nullptr) return true;

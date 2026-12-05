@@ -345,6 +345,9 @@ void qsa_kv_materialize_self(const QsaState& st, const ModelGeometry& g, void* s
 bool qsa_kv_is_donated(const QsaState& st);
 /// [SSE PagedAttention] allocate host pool blocks for positions [pos_lo,pos_hi] before the graph runs (opt-in).
 bool qsa_kv_paged_on();
+class ConversationBuffer;
+bool qsa_kv_paged_gather(const QsaState& st, const ModelGeometry& g, int64_t upto, ConversationBuffer* const* buf, std::string& e);
+bool qsa_kv_paged_scatter(const QsaState& st, const ModelGeometry& g, int64_t upto, const ConversationBuffer* const* buf, std::string& e);
 bool qsa_kv_paged_ensure(const QsaState& st, const ModelGeometry& g, int64_t pos_lo, int64_t pos_hi, void* stream);
 /// [SSE PagedAttention] return this state's host pool blocks (on reset).
 void qsa_kv_paged_free(const QsaState& st);
