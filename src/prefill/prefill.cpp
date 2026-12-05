@@ -9180,6 +9180,12 @@ struct GateFinishGuard {
 
 bool Prefill::run(const int64_t* tokens, int64_t n, int64_t pos0, std::string& err) {
     GateFinishGuard gate_guard{this};
+    // [SSE PagedAttention] ensure host pool blocks for the WHOLE prompt up front (covers short-read/chunked/lm paths)
+    if (m.ss != nullptr && m.g != nullptr)
+        for (int64_t j = 0; j < m.ss->qsa_alloc; ++j)
+            if (!core::qsa_kv_paged_ensure(m.ss->qsa_states[m.ss->qsa_ord0 + j], *m.g, pos0, pos0 + n - 1, m.cs)) {
+                err = "prefill: paged host pool exhausted"; return false;
+            }
     strata::core::progress_prompt_begin();   // [SSE 2026-12-02] the watchdog watches the prompt read on its own
 #if defined(STRATA_USE_HIP) || defined(STRATA_HIP_GFX906)
     (void) strata::kernels::qsa_two_pass_on();   // HIP: a set STRATA_SELECT_TWO_PASS says once it is not used
