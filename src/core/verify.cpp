@@ -3388,11 +3388,17 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
         err = "verify: proposal row count/pointer is invalid"; return false;
     }
     // [SSE PagedAttention] ensure host pool blocks for this window before the graph appends (no-op unless paged)
-    if (ss_ != nullptr && g_ != nullptr)
+    if (ss_ != nullptr && g_ != nullptr) {
+        bool paged_ensured = false;
         for (int64_t j = 0; j < ss_->qsa_alloc; ++j)
             if (!strata::core::qsa_kv_paged_ensure(ss_->qsa_states[ss_->qsa_ord0 + j], *g_, pos0, pos0 + T - 1, cs_)) {
                 err = "verify: paged host pool exhausted"; return false;
-            }
+            } else paged_ensured = true;
+        // [SSE FIX] the host_block table update is async on cs_, but the batched resolve/copy graph reads it on the
+        // stage stream (cs, non-blocking) — a cross-stream race left host_block=-1 at copy time (empty KV, prompt
+        // misread). Force the table write complete before the graph launches. Once per window, not per block.
+        if (paged_ensured && strata::core::qsa_kv_paged_on()) cudaStreamSynchronize(cs_);
+    }
 
     if (measure && (!head_sampling_ || sampling_.greedy || sampling_.temperature <= 0.0f)) {
         err = "verify: proposal requires sampled head"; return false;

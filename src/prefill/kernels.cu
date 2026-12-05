@@ -2568,10 +2568,6 @@ __global__ void kv_append_kernel(const float* __restrict__ K, const float* __res
     if (host.k_q != nullptr) {
         (is_v ? host.v_q : host.k_q)[host_row_id * 256 + d] = (int8_t) q;
         if (threadIdx.x == 0) (is_v ? host.v_scale : host.k_scale)[host_row_id * 4 + g] = sb;
-        if (t == 0 && kvh == 0 && g == 0 && threadIdx.x == 0 && !is_v)
-            printf("[pf_dbg] pos=%lld page=%lld hblk=%lld host_row=%lld row=%lld row_id=%lld q=%d\n",
-                   (long long) pos, (long long) page, (long long) hblk, (long long) host_row_id,
-                   (long long) row, (long long) row_id, q);
     }
     if (stage.k_q != nullptr) {
         (is_v ? stage.v_q : stage.k_q)[row_id * 256 + d] = (int8_t) q;

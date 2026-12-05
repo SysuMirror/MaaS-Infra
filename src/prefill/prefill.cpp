@@ -9180,6 +9180,14 @@ struct GateFinishGuard {
 
 bool Prefill::run(const int64_t* tokens, int64_t n, int64_t pos0, std::string& err) {
     GateFinishGuard gate_guard{this};
+    // [SSE PagedAttention fix] a NEW sequence (pos0==0) must start from a clean host pool. The frontier otherwise
+    // accumulates across requests and ensure()'s `bhi<=frontier+1` no-op leaves stale host_block mappings, so the
+    // prompt attends to the previous sequence's KV (deterministic corruption: 17*23 read as 17*17). Free ONCE here
+    // at new-sequence start — not inside ensure(), which the decode batch pump also calls (that double-freed the
+    // prompt KV). qsa_kv_paged_free no-ops when paged is disabled.
+    if (pos0 == 0 && impl_ != nullptr && impl_->ss != nullptr && impl_->g != nullptr)
+        for (int64_t j = 0; j < impl_->ss->qsa_alloc; ++j)
+            core::qsa_kv_paged_free(impl_->ss->qsa_states[impl_->ss->qsa_ord0 + j]);
     // [SSE PagedAttention] ensure host pool blocks for the WHOLE prompt up front (covers short-read/chunked/lm paths)
     if (impl_ != nullptr && impl_->ss != nullptr && impl_->g != nullptr)
         for (int64_t j = 0; j < impl_->ss->qsa_alloc; ++j)

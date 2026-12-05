@@ -1186,10 +1186,6 @@ bool qsa_kv_paged_ensure(const QsaState& st, const ModelGeometry& g, int64_t pos
     cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
     cudaStreamIsCapturing((cudaStream_t) stream, &cap);
     if (cap != cudaStreamCaptureStatusNone) return true;
-    // [SSE fix] a NEW conversation (pos_lo==0) on a reused state must start from a clean pool. Otherwise the
-    // frontier accumulates across requests and the `bhi <= frontier+1` no-op below leaves stale host_block
-    // mappings from the previous sequence -> the prompt attends to stale KV (deterministic corruption).
-    if (pos_lo == 0 && st.paged_frontier >= 0) qsa_kv_paged_free(st);
     const QsaShapes s = qsa_shapes(g);
     const int64_t bhi = pos_hi / s.page_size + 1;   // [SSE fix] exclusive end: block containing pos_hi is pos_hi/page_size, +1
     if (bhi <= st.paged_frontier + 1) return true;   // already allocated up to here: no-op (the common case)
@@ -1219,8 +1215,8 @@ bool qsa_kv_paged_ensure(const QsaState& st, const ModelGeometry& g, int64_t pos
     if (std::getenv("STRATA_PAGED_DEBUG")) {
         std::vector<int32_t> chk((size_t) bhi);
         cudaMemcpy(chk.data(), st.map.host_block, (size_t) bhi * 4, cudaMemcpyDeviceToHost);
-        std::fprintf(stderr, "[paged_dbg] ensure blo=%lld bhi=%lld frontier=%lld nblk=%lld table:",
-                     (long long) blo, (long long) bhi, (long long) st.paged_frontier, (long long) st.map.n_blocks);
+        std::fprintf(stderr, "[paged_dbg] ensure st=%p blo=%lld bhi=%lld frontier=%lld nblk=%lld table:",
+                     (const void*) &st, (long long) blo, (long long) bhi, (long long) st.paged_frontier, (long long) st.map.n_blocks);
         for (int64_t b = 0; b < bhi && b < 10; ++b) std::fprintf(stderr, " %d", chk[(size_t) b]);
         std::fprintf(stderr, "\n");
     }
@@ -1230,6 +1226,8 @@ bool qsa_kv_paged_ensure(const QsaState& st, const ModelGeometry& g, int64_t pos
 // free this state's pool blocks (on reset / new conversation).
 void qsa_kv_paged_free(const QsaState& st) {
     if (!kv_paged_enabled() || st.kv_mode != 1 || st.map.host_block == nullptr) return;
+    if (std::getenv("STRATA_PAGED_DEBUG"))
+        std::fprintf(stderr, "[free_dbg] st=%p frontier=%lld\n", (const void*) &st, (long long) st.paged_frontier);
     std::vector<int32_t> cur((size_t) st.map.n_blocks);
     cudaMemcpy(cur.data(), st.map.host_block, (size_t) st.map.n_blocks * 4, cudaMemcpyDeviceToHost);
     {
@@ -1344,8 +1342,43 @@ strata::kernels::QsaAttnPools qsa_attn_pools(const QsaState& st) {
 void qsa_kv_resolve(const QsaState& st, const ModelGeometry& g, const int32_t* ids, const int32_t* steps, int64_t n_q,
                     int64_t cap, void* stream) {
     if (st.kv_mode != 1) return;
+    // [SSE PagedAttention FIX] ensure THIS state's host pool blocks cover the sequence before staging. The verify
+    // ensure() targets ss_ (the main session) but the batched resolve/attention uses slot_ss(t) = *slots_[brow_[t]]
+    // — different SessionState objects in batch mode. Their host_block was never ensured (-1), so the prompt KV
+    // staged empty and the model attended to garbage (17*23 read as 107*23). Ensure here on the actual slot state.
+    if (kv_paged_enabled() && st.map.host_block != nullptr && steps != nullptr) {
+        int32_t nkv = 0;
+        cudaMemcpy(&nkv, steps + strata::kernels::kStepNKv, 4, cudaMemcpyDeviceToHost);
+        if (std::getenv("STRATA_PAGED_DEBUG")) {
+            int32_t hb0 = -9; cudaMemcpy(&hb0, st.map.host_block, 4, cudaMemcpyDeviceToHost);
+            std::fprintf(stderr, "[resolve_dbg] st=%p nkv=%d hb0_before=%d frontier=%lld\n",
+                         (const void*) &st, nkv, hb0, (long long) st.paged_frontier);
+        }
+        if (nkv > 0) qsa_kv_paged_ensure(st, g, 0, nkv - 1, stream);
+    }
     strata::kernels::kv_stream_resolve(st.map, qsa_attn_pools(st), st.host, qsa_kv_format(st), ids, steps, n_q, cap,
                                        qsa_shapes(g), stream);
+    if (std::getenv("STRATA_PAGED_DEBUG") && st.host.k_q != nullptr && st.map.host_block != nullptr) {
+        cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
+        cudaStreamIsCapturing((cudaStream_t) stream, &cap);
+        static int dbg_n = 0;
+        if (cap == cudaStreamCaptureStatusNone && dbg_n < 8) {
+            cudaStreamSynchronize((cudaStream_t) stream);   // [dbg] order after ensure's async table update + copy
+            const QsaShapes s = qsa_shapes(g);
+            const int64_t bb0 = (int64_t) s.n_head_kv * s.page_size * s.head_dim;
+            int32_t hb0 = -9, pt0 = -9;
+            cudaMemcpy(&hb0, st.map.host_block, 4, cudaMemcpyDeviceToHost);
+            cudaMemcpy(&pt0, st.page_table, 4, cudaMemcpyDeviceToHost);
+            if (hb0 >= 0) {   // skip warmup/capture (unallocated); dump real decode only
+                dbg_n++;
+                int8_t hk[8] = {0}, vk[8] = {0};
+                cudaMemcpy(hk, st.host.k_q + hb0 * bb0, 8, cudaMemcpyDeviceToHost);
+                if (pt0 >= 0) cudaMemcpy(vk, st.k_q + pt0 * bb0, 8, cudaMemcpyDeviceToHost);
+                std::fprintf(stderr, "[kv_dbg] st=%p hb0=%d pt0=%d host_k=%d,%d,%d,%d vram_k=%d,%d,%d,%d\n",
+                             (const void*) &st, hb0, pt0, hk[0], hk[1], hk[2], hk[3], vk[0], vk[1], vk[2], vk[3]);
+            }
+        }
+    }
 }
 
 uint64_t qsa_buffers_bytes(const ModelGeometry& g, int64_t max_cells) {    const QsaShapes s = qsa_shapes(g);    const int64_t cap = strata::kernels::qsa_selection_width(strata::kernels::kTopkMaxCells, s);    uint64_t n = 0;    n += (uint64_t) q8k_bytes(g.n_embd);    n += (uint64_t) (g.n_embd / 32) * 34;
