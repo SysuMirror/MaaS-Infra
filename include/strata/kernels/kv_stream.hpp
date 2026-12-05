@@ -71,6 +71,12 @@ struct KvStreamMap {
     int32_t* ctl = nullptr;         ///< kKvCtlInts: epoch, hand, misses of the last call, overflow, u64 counters
     int32_t* miss_block = nullptr;  ///< (n_slots,)
     int32_t* miss_slot = nullptr;   ///< (n_slots,)
+    // [SSE SharedKV stage 1] logical block -> physical host block offset (in blocks).  The resolve copy reads
+    // host at src[a] + host_block[b]*len[a] instead of src[a] + b*len[a].  The TABLE address is baked into the
+    // graph but its ENTRIES are repointable, so a prefix restore can aim several sessions' tables at the SAME
+    // physical host blocks (zero-copy sharing) without recapturing.  nullptr / identity (host_block[b]==b) keeps
+    // the exact contiguous behaviour.  Stage 2 backs it with a shared ref-counted host block pool.
+    int64_t* host_block = nullptr;  ///< (n_blocks,) logical->physical host block; identity until sharing
     int64_t n_blocks = 0;
     int64_t n_slots = 0;
 };

@@ -169,8 +169,11 @@ __global__ void copy_kernel(KvStreamMap m, Runs r) {
     const int need = m.ctl[2];
     for (int k = blockIdx.x; k < need; k += gridDim.x) {
         const long long b = m.miss_block[k], sl = m.miss_slot[k];
+        // [SSE SharedKV stage 1] indirection: physical host block = host_block[b] (identity == b).  Lets a
+        // prefix restore repoint this session's logical blocks at shared physical blocks without recapturing.
+        const long long hb = (m.host_block != nullptr) ? m.host_block[b] : b;
         for (int a = 0; a < r.n; ++a) {
-            const uint4* src = reinterpret_cast<const uint4*>(r.src[a] + b * r.len[a]);
+            const uint4* src = reinterpret_cast<const uint4*>(r.src[a] + hb * r.len[a]);
             uint4* dst = reinterpret_cast<uint4*>(r.dst[a] + sl * r.len[a]);
             for (int i = threadIdx.x; i < r.len[a] / 16; i += blockDim.x) dst[i] = src[i];
         }
