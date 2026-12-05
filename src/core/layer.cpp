@@ -1193,8 +1193,9 @@ bool qsa_kv_paged_ensure(const QsaState& st, const ModelGeometry& g, int64_t pos
         }
     }
     if (!vals.empty()) {
-        cudaMemcpyAsync(st.map.host_block + blo, vals.data(), vals.size() * 4, cudaMemcpyHostToDevice, (cudaStream_t) stream);
-        cudaStreamSynchronize((cudaStream_t) stream);
+        // [SSE fix] no stream sync here: the H2D table update is ordered before the same-stream graph launch;
+        // a full cudaStreamSynchronize per allocation stalled the pipelined groups (the concurrency regression).
+        cudaMemcpy(st.map.host_block + blo, vals.data(), vals.size() * 4, cudaMemcpyHostToDevice);
     }
     st.paged_frontier = blo + (int64_t) vals.size() - 1;
     return true;
