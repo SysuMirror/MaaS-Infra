@@ -16143,7 +16143,7 @@ int main(int argc, char** argv) {
             for (size_t k = 0; k < bslot_ss.size(); ++k) {
                 strata::core::SessionState& s0 = *bslot_ss[k][(size_t) b];
                 for (int64_t j = 0; j < s0.qsa_alloc; ++j)
-                    strata::core::qsa_kv_materialize_self(s0.qsa_states[s0.qsa_ord0 + j], g, nullptr);
+                    strata::core::qsa_kv_release_borrow(s0.qsa_states[s0.qsa_ord0 + j]);
             }
             auto prefix_of = [&](const std::vector<int32_t>& whole) {
                 return whole.size() >= sl.ids.size() && std::equal(sl.ids.begin(), sl.ids.end(), whole.begin());

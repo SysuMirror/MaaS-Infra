@@ -341,6 +341,8 @@ bool qsa_kv_share_prefix(const QsaState& from, QsaState& to, const ModelGeometry
 /// [SSE SharedKV] COW: copy borrowed host blocks back into this state's private buffer + clear delta (before a
 /// contiguous host read such as conversation_kv_save).  No-op unless sharing is on and a borrow exists.
 void qsa_kv_materialize_self(const QsaState& st, const ModelGeometry& g, void* stream);
+// [SSE] drop this state's borrower entries from all donors WITHOUT copying/syncing (slot being discarded).
+void qsa_kv_release_borrow(const QsaState& st);
 /// [SSE SharedKV] true if this state's host prefix is borrowed (donor-locked): refuse new admission into it.
 bool qsa_kv_is_donated(const QsaState& st);
 /// [SSE PagedAttention] allocate host pool blocks for positions [pos_lo,pos_hi] before the graph runs (opt-in).

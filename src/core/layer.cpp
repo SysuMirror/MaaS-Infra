@@ -1268,6 +1268,18 @@ void qsa_kv_materialize_self(const QsaState& st, const ModelGeometry& g, void* s
     }
 }
 
+// [SSE hang/latency fix] a slot that is being OVERWRITTEN/discarded only needs its borrower entries dropped so the
+// donor unlocks; copying its borrowed prefix (materialize_self) is wasted work AND its null-stream
+// cudaStreamSynchronize stalls admission device-wide (GPU idle but TTFT long). Drop entries only: no copy, no sync.
+void qsa_kv_release_borrow(const QsaState& st) {
+    if (!kv_share_enabled() || st.kv_mode != 1 || st.map.host_delta == nullptr) return;
+    std::lock_guard<std::mutex> lk(g_kv_donors_mu);
+    for (auto& kv : g_kv_donors) {
+        auto& v = kv.second;
+        v.erase(std::remove_if(v.begin(), v.end(), [&](const KvBorrow& b) { return b.borrower == &st; }), v.end());
+    }
+}
+
 // [SSE SharedKV] true if this state's host prefix is currently borrowed by another session (donor-locked):
 // admitting a new conversation into it would overwrite the shared blocks under the borrower.  Refuse admission.
 bool qsa_kv_is_donated(const QsaState& st) {
