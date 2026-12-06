@@ -16135,6 +16135,16 @@ int main(int argc, char** argv) {
         auto park_slot = [&](int b) {
             BSlot& sl = bs[(size_t) b];
             if (!conversations.enabled() || sl.active || !sl.cached || sl.img || sl.ids.empty()) return;
+            // [SSE SharedKV hang fix] this slot is about to be overwritten. Release any SharedKV borrow it holds
+            // NOW, before the park early-returns below can skip the park (which normally releases via the snapshot's
+            // materialize_self). A leaked borrower entry keeps the donor donor-locked, and admission (is_donated)
+            // then refuses every slot forever -> engine hang after a large parked conversation. materialize_self is
+            // a no-op when the state holds no borrow.
+            for (size_t k = 0; k < bslot_ss.size(); ++k) {
+                strata::core::SessionState& s0 = *bslot_ss[k][(size_t) b];
+                for (int64_t j = 0; j < s0.qsa_alloc; ++j)
+                    strata::core::qsa_kv_materialize_self(s0.qsa_states[s0.qsa_ord0 + j], g, nullptr);
+            }
             auto prefix_of = [&](const std::vector<int32_t>& whole) {
                 return whole.size() >= sl.ids.size() && std::equal(sl.ids.begin(), sl.ids.end(), whole.begin());
             };
