@@ -733,17 +733,19 @@ def thinking_guard(req: dict) -> tuple[dict, bool]:
     （预算 < 64）也不补——补了没有余量收尾，结果一样。返回 (req 或改过的新 dict, 是否改过)。"""
     if not CFG.get("thinking_budget_guard", True) or not isinstance(req, dict):
         return req, False
-    for k in ("thinking", "output_config", "reasoning_effort", "reasoning_budget_tokens"):
-        if req.get(k) is not None:
-            return req, False
-    mt = int(req.get("max_tokens") or req.get("max_completion_tokens") or 0)
-    if mt <= 0:                                 # 客户端没给输出上限：引擎按自己的默认走，不动它
+    # Respect an EXPLICIT client reasoning_budget_tokens; otherwise cap reasoning server-side EVEN IF the client
+    # set reasoning_effort / thinking / a large max_tokens. A benchmark agent harness that sends unlimited thinking
+    # otherwise runs 22K+ tokens -> 200-400s decode (MTP rejects drafts on long ctx) -> client timeout ("disappeared").
+    if req.get("reasoning_budget_tokens") is not None:
         return req, False
-    reserve = min(int(CFG.get("answer_reserve_tokens", 4096)),
-                  max(64, mt // int(CFG.get("answer_reserve_div", 3))))
-    # [SSE] cap thinking at thinking_budget_max (default 16384) so a large max_tokens can't let reasoning run
-    # away (26K+ thinking starved batch-groups and stalled short/image requests). Qwen-style force-wrap at budget.
-    budget = min(mt - reserve, int(CFG.get("thinking_budget_max", 16384)))
+    cap = int(CFG.get("thinking_budget_max", 16384))
+    mt = int(req.get("max_tokens") or req.get("max_completion_tokens") or 0)
+    if mt > 0:
+        reserve = min(int(CFG.get("answer_reserve_tokens", 4096)),
+                      max(64, mt // int(CFG.get("answer_reserve_div", 3))))
+        budget = min(mt - reserve, cap)
+    else:
+        budget = cap
     if budget < 64:
         return req, False
     out = dict(req)
