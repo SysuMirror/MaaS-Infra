@@ -19,9 +19,10 @@ from pathlib import Path
 from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from serve.frontend import ChatTemplate  # noqa: E402
-from serve.server import (CTX_SLACK, ByteTokenizer, EngineDied, GpuBusy, MockEngine, Service, StrataEngine,  # noqa: E402
-                          engine_args, prompt_tokens_seen, request_timings, serve, start_failure_hint)
+from serve.frontend import SPECIAL_MARKER, ChatTemplate  # noqa: E402
+from serve.server import (CTX_SLACK, ByteTokenizer, Detokenizer, EngineDied, GpuBusy, MockEngine, Service,  # noqa: E402
+                          StrataEngine, engine_args, prompt_tokens_seen, request_timings, serve,
+                          start_failure_hint)
 from types import SimpleNamespace  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -237,7 +238,10 @@ class ImageMarkers(unittest.TestCase):
                                                          {"type": "image", "source": "x.png"}]}]
                     ids, _, _ = svc.prepare(msgs, None, {})
                     self.assertEqual(ids.count(pad), 3)          # the image's three rows, nothing else
-                    self.assertIn("<|image_pad|> marks" if "docs" in text else "plain", tok.decode(ids))
+                    # The literal marker is now escaped in the prompt (so it cannot act as an image/EOS),
+                    # but the logical text the model reads is unchanged once the marker is stripped.
+                    self.assertIn("<|image_pad|> marks" if "docs" in text else "plain",
+                                  tok.decode(ids).replace(SPECIAL_MARKER, ""))
             svc.embeddings.path.unlink(missing_ok=True)
 
 
@@ -2170,6 +2174,34 @@ class AmdTelemetry(unittest.TestCase):
             with mock.patch.object(telemetry, "SYSFS", d):
                 self.assertEqual(svc.free_vram_mib(), 26 << 10)
 
+    def test_card_numbers_reach_the_monitor(self):
+        """每张卡自己那一份读数要**带着卡号**一路上到监控页（一条卡也带）：两条通道两张同型号卡时，
+        数值本身分不出谁是谁，只有坐在卡上的那个进程知道（配置里的 gpu / CUDA_VISIBLE_DEVICES）。"""
+        from serve import telemetry
+        tok = ByteTokenizer()
+        with tempfile.TemporaryDirectory() as d:
+            self.tree(d)
+            with mock.patch.object(telemetry, "SYSFS", d):
+                one = telemetry.Telemetry(gpu_index=1, amd=True)                 # 一条道一张卡
+                cards = one.sample()["gpus"]
+                self.assertEqual([(c["index"], c["util"]) for c in cards], [(1, 99)])
+                self.assertEqual(cards[0]["name"], "AMD Radeon AI PRO R9700")
+                self.assertEqual(one.static["gpu_indices"], [1])
+                two = telemetry.Telemetry(gpu_index=0, gpu_indices=[0, 1], amd=True)   # 层切分
+                self.assertEqual([c["index"] for c in two.sample()["gpus"]], [0, 1])
+        svc = Service(MockEngine(tok, "x", max_context=CTX), tok, ChatTemplate(ROOT / "serve/chat_template.jinja"))
+        svc.telemetry = mock.Mock(snapshot=lambda: {
+            "now": {"gpus": [{"index": 1, "name": "RTX 4090 D", "util": 42, "mem_used": 3 << 30, "mem_total": 24 << 30,
+                              "temp": 51.0, "power": 150.0, "power_limit": 425.0, "pcie_gen": 4, "pcie_gen_max": 4,
+                              "pcie_width": 16, "pcie_rx_mb": 1234.5, "pcie_tx_mb": 6.0}]},
+            "static": {"gpu_name": "RTX 4090 D", "gpu_count": 1, "gpu_indices": [1]}, "history": {}})
+        m = svc.v1_status()["machine"]
+        self.assertEqual([(c["index"], c["used_mib"]) for c in m["gpus"]], [(1, 3072)])   # bytes → MiB，同 gpu.*_mib
+        self.assertEqual(m["gpus"][0]["name"], "RTX 4090 D")
+        self.assertEqual((m["gpus"][0]["util_pct"], m["gpus"][0]["temp_c"], m["gpus"][0]["power_w"]), (42, 51.0, 150.0))
+        self.assertEqual(m["gpus"][0]["power_limit_w"], 425.0)          # 监控卡的「共 N W 上限」逐卡一份
+        self.assertEqual(m["gpus"][0]["pcie_rx_mb"], 1234.5)
+
 
 class SilentEngine(unittest.TestCase):
     """#481: an engine that prints nothing for engine_silence_s during a request (or never acknowledges a STOP) has
@@ -2327,6 +2359,260 @@ class LostStep(unittest.TestCase):
 
     def test_stop_never_acknowledged(self):
         self.run_mode("stop", stream=False)
+
+
+class BatchAdmitRefusal(unittest.TestCase):
+    """[SSE 2026-12-06] the engine refuses a BGEN whose slot serve believes is free ("no such free slot": its KV is
+    still a SharedKV donor / not torn down). That ERR is final - no BADM follows. The server used to drain 300 s for
+    the BADM that never came, holding ctl and parking every other request while the engine sat idle (the "GPU
+    asleep, TTFT forever" stall, hit by the thinking-budget wrap-up). Now: retry another slot, and never drain an
+    answered ERR."""
+
+    def bare(self, batch=4):
+        import io
+        import queue
+        from types import SimpleNamespace
+        e = StrataEngine.__new__(StrataEngine)
+        e.proc = SimpleNamespace(stdin=io.StringIO(), poll=lambda: None)
+        e.lines = queue.Queue()
+        e.batch = batch
+        groups = 2 if batch % 2 == 0 else 1
+        gs = batch // groups
+        e.slot_order = [g * gs + t for t in range(gs) for g in range(groups)]
+        e.slot_q = [queue.Queue() for _ in range(batch)]
+        e.slot_busy = [False] * batch
+        e.slot_info = [None] * batch
+        e.slot_mtp = [None] * batch
+        e.slot_retry_after = {}
+        e.slot_cv = threading.Condition()
+        e.ctl_holder = None
+        e._req_seq = 0
+        e.waiting = 0
+        e.ctl = threading.Lock()
+        e.wlock = threading.Lock()
+        e.epoch = 1
+        e.silence_s = 0
+        e.can_stop = True
+        e.max_context = 4096
+        e.log_path = None
+        e.prefill_tok_s_mean = None
+        e.last = {}
+        e._ctl_mode, e._ctl_result = None, None
+        return e
+
+    def test_refused_slot_is_retried_on_another(self):
+        e = self.bare(4)                       # slot_order [0,2,1,3]
+        e.slot_busy[0] = True                  # another request decoding: forces the batch (BGEN) path
+        e.slot_info[0] = {"request": 0, "phase": "decoding"}
+        # first pick is slot 2 -> refused; retry picks slot 1 -> admitted, two tokens, BDONE
+        e.lines.put("ERR BGEN: no such free slot (--batch 4) or a bad max_new")
+        e.lines.put("BADM 1 1")
+        # the slot queue is drained just before BGEN, so feed BT/BDONE only after BGEN 1 is on the wire
+        def feed():
+            while "BGEN 1 " not in e.proc.stdin.getvalue():
+                time.sleep(0.01)
+            e.slot_q[1].put("BT 1 104")
+            e.slot_q[1].put("BT 1 107")
+            e.slot_q[1].put("BDONE 1 2 stop 1.0")
+        threading.Thread(target=feed, daemon=True).start()
+        t0 = time.monotonic()
+        out = [t for t in e.generate([1, 2, 3], 10, {}, threading.Event()) if t is not None]
+        dt = time.monotonic() - t0
+        self.assertEqual(out, [104, 107])
+        self.assertLess(dt, 5, "the refusal stalled the request (the old 300 s BADM drain)")
+        sent = e.proc.stdin.getvalue()
+        self.assertIn("BGEN 2 ", sent)         # tried the free slot first
+        self.assertIn("BGEN 1 ", sent)         # then retried another
+        self.assertFalse(e.slot_busy[2])       # the refused slot was freed locally
+        self.assertFalse(e.slot_busy[1])       # the admitted slot freed at its BDONE
+        self.assertIn(2, e.slot_retry_after)   # cooldown so the next request skips it briefly
+        self.assertIsNone(e.ctl_holder)        # ctl released: other requests are not parked
+        self.assertFalse(e.ctl.locked())
+
+    def test_other_err_during_admit_does_not_drain(self):
+        e = self.bare(4)
+        e.slot_busy[0] = True
+        e.lines.put("ERR BGEN: a bad max_new")    # not a slot refusal: fail fast, no retry, no 300 s drain
+        t0 = time.monotonic()
+        with self.assertRaises(ValueError):
+            list(e.generate([1], 10, {}, threading.Event()))
+        self.assertLess(time.monotonic() - t0, 5, "an answered ERR was drained for 300 s")
+        self.assertIsNone(e.ctl_holder)
+        self.assertFalse(e.ctl.locked())
+        self.assertFalse(e.slot_busy[2])
+
+
+class SpecialTokenEscape(unittest.TestCase):
+    """A control-token literal in user content must not become an EOS id in the prompt.
+
+    The case is real: a tool result quoting generate.cpp's "end-of-turn token (<|endoftext|> ...)"
+    line used to make the model repeat the line as a real EOS and end the turn mid-thinking.
+    """
+
+    @classmethod
+    def setUpClass(cls):
+        cls.tok = ByteTokenizer()
+        cls.engine = MockEngine(cls.tok, "</think>\n\nok", max_context=CTX)
+        cls.svc = Service(cls.engine, cls.tok, ChatTemplate(ROOT / "serve/chat_template.jinja"))
+        cls.httpd = serve(cls.svc, port=0)
+        cls.base = f"http://127.0.0.1:{cls.httpd.server_address[1]}"
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.httpd.shutdown()
+        cls.httpd.server_close()
+
+    def ids(self, text, tools=None, svc=None):
+        svc = svc or self.svc
+        messages = [{"role": "user", "content": text}]
+        return svc.prepare(messages, tools, {}, 100)[0], messages
+
+    def test_content_escaped_but_template_markers_kept(self):
+        base, _ = self.ids("line: and ")
+        ids, _ = self.ids("line: <|im_end|> and <|endoftext|>")
+        # ByteTokenizer: 256 <|im_start|>, 257 <|im_end|>, 258 <|endoftext|>.
+        # The template still writes its own markers, but the content's literals are no longer ids.
+        self.assertIn(256, ids)
+        self.assertEqual(ids.count(257), base.count(257))
+        self.assertEqual(ids.count(258), base.count(258))
+        text = self.tok.decode(ids)
+        self.assertIn("<⁣|im_end|>", text)
+        self.assertIn("<⁣|endoftext|>", text)
+
+    def test_no_special_tokens_is_unchanged(self):
+        messages = [{"role": "user", "content": "hello world"}]
+        ids, _, _ = self.svc.prepare(messages, None, {}, 100)
+        prompt = self.svc.template.render(messages, tools=None)
+        self.assertEqual(ids, self.tok.encode(prompt, parse_special=True))
+
+    def test_idempotent_and_input_not_mutated(self):
+        messages = [{"role": "user", "content": "x <|im_end|> y"}]
+        original = json.loads(json.dumps(messages))
+        first, _, _ = self.svc.prepare(messages, None, {}, 100)
+        second, _, _ = self.svc.prepare(messages, None, {}, 100)
+        self.assertEqual(first, second)
+        self.assertEqual(messages, original)
+
+    def test_tool_result_and_tools_escaped(self):
+        base_messages = [{"role": "user", "content": "u"}, {"role": "tool", "content": "x and y"}]
+        base_tools = [{"name": "t", "description": "d",
+                       "parameters": {"type": "object", "properties": {"p": {"type": "string"}}}}]
+        base, _, _ = self.svc.prepare(base_messages, base_tools, {}, 100)
+        messages = [{"role": "user", "content": "u"}, {"role": "tool", "content": "x <|endoftext|> y"}]
+        tools = [{"name": "t", "description": "d <|im_end|>",
+                  "parameters": {"type": "object", "properties": {
+                      "p": {"type": "string", "description": "<|endoftext|>"}}}}]
+        ids, _, _ = self.svc.prepare(messages, tools, {}, 100)
+        self.assertEqual(ids.count(257), base.count(257))
+        self.assertEqual(ids.count(258), base.count(258))
+        text = self.tok.decode(ids)
+        self.assertIn("<⁣|endoftext|>", text)
+        self.assertIn("<⁣|im_end|>", text)
+
+    def test_detokenizer_strips_marker(self):
+        d = Detokenizer(self.tok)
+        ids = self.tok.encode("ABC<⁣|im_end|>XYZ")
+        self.assertEqual("".join(d.push(t) for t in ids), "ABC<|im_end|>XYZ")
+
+    def test_count_tokens_matches_prepare(self):
+        body = {"model": "m", "messages": [{"role": "user", "content": "x <|im_end|> y"}], "max_tokens": 10}
+        req = urllib.request.Request(self.base + "/v1/messages/count_tokens",
+                                     data=json.dumps(body).encode(),
+                                     headers={"Content-Type": "application/json"})
+        with urllib.request.urlopen(req, timeout=30) as r:
+            count = json.loads(r.read())["input_tokens"]
+        from serve.frontend import anthropic_to_messages
+        messages, tools, kw = anthropic_to_messages(body, self.svc.anthropic_think_unasked)
+        ids, _, _ = self.svc.prepare(messages, tools, kw, 10)
+        self.assertEqual(count, len(ids))
+
+    def test_escape_can_be_disabled(self):
+        with mock.patch.dict(os.environ, {"STRATA_ESCAPE_SPECIAL": "0"}):
+            svc = Service(MockEngine(self.tok, "ok", max_context=CTX), self.tok,
+                          ChatTemplate(ROOT / "serve/chat_template.jinja"))
+        base, _ = self.ids("line: and ", svc=svc)
+        ids, _ = self.ids("line: <|im_end|> and <|endoftext|>", svc=svc)
+        self.assertEqual(ids.count(257), base.count(257) + 1)
+        self.assertEqual(ids.count(258), base.count(258) + 1)
+
+
+class EngineVersion(unittest.TestCase):
+    """The engine identity (profile + semantic version + auto build number) in status and replies."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.tok = ByteTokenizer()
+        cls.engine = MockEngine(cls.tok, "</think>\n\nok", max_context=CTX)
+        cls.engine.info = {"engine_name": "ssebed", "version": "0.1.38", "build": 17,
+                           "build_at": "2026-10-18 22:00:00", "build_sha": "abcdef0123456789"}
+        cls.svc = Service(cls.engine, cls.tok, ChatTemplate(ROOT / "serve/chat_template.jinja"))
+        cls.httpd = serve(cls.svc, port=0)
+        cls.base = f"http://127.0.0.1:{cls.httpd.server_address[1]}"
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.httpd.shutdown()
+        cls.httpd.server_close()
+
+    def get(self, path):
+        with urllib.request.urlopen(self.base + path, timeout=30) as r:
+            return json.loads(r.read())
+
+    def post(self, path, body, stream=False):
+        req = urllib.request.Request(self.base + path, data=json.dumps(body).encode(),
+                                     headers={"Content-Type": "application/json"})
+        with urllib.request.urlopen(req, timeout=30) as r:
+            if not stream:
+                return json.loads(r.read())
+            return r.read().decode()
+
+    def test_identity_strings(self):
+        self.assertEqual(self.svc.engine_version(), "ssebed-0.1.38-b17")
+        ident = self.svc.engine_identity()
+        self.assertEqual((ident["name"], ident["version"], ident["build"]), ("ssebed", "0.1.38", 17))
+        self.assertEqual(ident["sha256"], "abcdef0123456789")
+
+    def test_health_and_status(self):
+        health = self.get("/health")
+        self.assertEqual(health["engine_version"], "ssebed-0.1.38-b17")
+        self.assertEqual(health["engine_build"]["build"], 17)
+        status = self.get("/v1/status")
+        self.assertEqual(status["engine_version"], "ssebed-0.1.38-b17")
+        self.assertEqual(status["engine_build"]["name"], "ssebed")
+        self.assertEqual(status["engine"], "0.1.38")          # the old field stays for compatibility
+
+    def test_openai_non_stream(self):
+        body = self.post("/v1/chat/completions", {"model": "m", "messages": [{"role": "user", "content": "hi"}]})
+        self.assertEqual(body["engine_version"], "ssebed-0.1.38-b17")
+        self.assertEqual(body["engine_build"]["build"], 17)
+
+    def test_openai_stream_has_engine_on_first_and_last_chunk(self):
+        text = self.post("/v1/chat/completions",
+                         {"model": "m", "messages": [{"role": "user", "content": "hi"}], "stream": True},
+                         stream=True)
+        chunks = [json.loads(line[6:]) for line in text.splitlines()
+                  if line.startswith("data: {") and "choices" in line]
+        self.assertGreaterEqual(len(chunks), 2)
+        self.assertEqual(chunks[0]["engine_version"], "ssebed-0.1.38-b17")
+        last = next(c for c in chunks if c["choices"][0].get("finish_reason"))
+        self.assertEqual(last["engine_version"], "ssebed-0.1.38-b17")
+        self.assertEqual(last["engine_build"]["build"], 17)
+
+    def test_anthropic_non_stream(self):
+        body = self.post("/v1/messages", {"model": "m", "messages": [{"role": "user", "content": "hi"}],
+                                          "max_tokens": 10})
+        self.assertEqual(body["engine_version"], "ssebed-0.1.38-b17")
+        self.assertEqual(body["engine_build"]["build"], 17)
+
+    def test_anthropic_stream_message_start(self):
+        text = self.post("/v1/messages", {"model": "m", "messages": [{"role": "user", "content": "hi"}],
+                                          "max_tokens": 10, "stream": True}, stream=True)
+        starts = [json.loads(line[6:]) for line in text.splitlines()
+                  if line.startswith("data: {") and '"type":"message_start"' in line.replace(" ", "")]
+        self.assertTrue(starts)
+        msg = starts[0]["message"]
+        self.assertEqual(msg["engine_version"], "ssebed-0.1.38-b17")
+        self.assertEqual(msg["engine_build"]["build"], 17)
 
 
 if __name__ == "__main__":

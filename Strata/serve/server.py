@@ -428,6 +428,10 @@ class StrataEngine:
         self.slot_order = [g * gs + t for t in range(gs) for g in range(groups)]
         self.slot_q = [queue.Queue() for _ in range(self.batch)]
         self.slot_busy = [False] * self.batch
+        # [SSE 2026-12-06] slot -> monotonic deadline before which a new BGEN should skip it: the engine refused
+        # it ("no such free slot") because its KV is still a SharedKV donor / not torn down. A short cooldown so
+        # the next request does not hammer the same locked slot; cleared naturally as the deadlines pass.
+        self.slot_retry_after: dict[int, float] = {}
         self.slot_cv = threading.Condition()
         # [SSE 2026-11-30] 逐槽可观测性（goal.md 主线②的前置工作）：引擎的状态模型是单路的，
         # 这里由 serve 层记录每个批槽正在服务哪个请求、prompt 多少、生成到哪、阶段与最后活动时间，
@@ -709,6 +713,9 @@ class StrataEngine:
                 self._ctl_result = ("badm", len(f) >= 3 and f[2] == "1")
                 return
             elif line.startswith("ERR"):
+                # [SSE 2026-12-06] ERR *is* the engine's answer (the command was refused): no BADM/DONE follows.
+                # Record it so the finally below does not drain 300 s for a line that will never come.
+                self._ctl_result = ("err", line)
                 raise ValueError(line[4:].strip())
             if line.startswith("DONE") and self._ctl_mode == "solo":
                 self._ctl_result = ("done", None)
@@ -846,36 +853,63 @@ class StrataEngine:
                     return
                 prompt = list(ids) + out                # promoted: it continues in a batch slot from here
             # a free slot (they free themselves at BDONE, which needs no control lines)
-            with self.slot_cv:
-                while True:
-                    slot = next((b for b in self.slot_order if not self.slot_busy[b]), None)
-                    if slot is not None:
-                        self.slot_busy[slot] = True
-                        self.slot_info[slot] = {"request": rid, "started": time.time(),
-                                                "prompt_tokens": len(prompt), "generated": 0,
-                                                "first_token": None, "phase": "admit",
-                                                "last_at": time.time()}
-                        break
-                    self.slot_cv.wait(timeout=10.0)
-                    if cancel.is_set():
-                        return
-                    if self.epoch != epoch0:
-                        raise EngineDied("the engine was restarted while this request waited for a slot")
-            sq = self.slot_q[slot]                       # captured: after a restart its None (old pump) ends us
-            while not sq.empty():
-                sq.get_nowait()
-            head = f"BGENI {slot} {left}{keys} {embeddings}" if embeddings else f"BGEN {slot} {left}{keys}"
-            self._send(f"{head} {','.join(str(int(t)) for t in prompt)}", epoch=epoch0)
-            phase = "admit"
-            self._ctl_mode, self._ctl_result = "batch", None
-            if self.ctl_holder is not None:              # [SSE 2026-11-30] /slots: admission on the control lines
-                self.ctl_holder["phase"] = "admit"
-            for x in self._control(cancel, pending.append, epoch=epoch0, prompt_tokens=len(prompt), on_line=touch):
-                while pending:
-                    yield pending.pop(0)
-                if x is None:
-                    yield None
-            cont = bool(self._ctl_result and self._ctl_result[1])
+            # [SSE 2026-12-06] the engine may refuse a slot serve believes is free ("no such free slot"): its KV
+            # is still a SharedKV donor, or it has not torn down. That ERR is final (no BADM follows), so retry
+            # another slot instead of failing the request - this is what keeps the thinking-budget wrap-up alive.
+            skip: set[int] = set()
+            refusals = 0
+            cont = False
+            while True:
+                with self.slot_cv:
+                    while True:
+                        now = time.monotonic()
+                        slot = next((b for b in self.slot_order if not self.slot_busy[b] and b not in skip
+                                     and self.slot_retry_after.get(b, 0.0) <= now), None)
+                        if slot is not None:
+                            self.slot_busy[slot] = True
+                            self.slot_info[slot] = {"request": rid, "started": time.time(),
+                                                    "prompt_tokens": len(prompt), "generated": 0,
+                                                    "first_token": None, "phase": "admit",
+                                                    "last_at": time.time()}
+                            break
+                        if cancel.is_set():
+                            return
+                        if self.epoch != epoch0:
+                            raise EngineDied("the engine was restarted while this request waited for a slot")
+                        if skip and all(self.slot_retry_after.get(b, 0.0) <= now for b in skip):
+                            skip.clear()                 # refused slots' cooldowns expired: give them another chance
+                        self.slot_cv.wait(timeout=2.0)
+                sq = self.slot_q[slot]                   # captured: after a restart its None (old pump) ends us
+                while not sq.empty():
+                    sq.get_nowait()
+                head = f"BGENI {slot} {left}{keys} {embeddings}" if embeddings else f"BGEN {slot} {left}{keys}"
+                self._send(f"{head} {','.join(str(int(t)) for t in prompt)}", epoch=epoch0)
+                phase = "admit"
+                self._ctl_mode, self._ctl_result = "batch", None
+                if self.ctl_holder is not None:          # [SSE 2026-11-30] /slots: admission on the control lines
+                    self.ctl_holder["phase"] = "admit"
+                try:
+                    for x in self._control(cancel, pending.append, epoch=epoch0, prompt_tokens=len(prompt), on_line=touch):
+                        while pending:
+                            yield pending.pop(0)
+                        if x is None:
+                            yield None
+                except ValueError as e:
+                    if "no such free slot" not in str(e) or refusals >= 2 * len(self.slot_order):
+                        raise
+                    refusals += 1
+                    skip.add(slot)
+                    self.slot_retry_after[slot] = time.monotonic() + 1.0
+                    with self.slot_cv:                   # the engine never admitted it: free it locally again
+                        self.slot_busy[slot] = False
+                        self.slot_info[slot] = None
+                        self.slot_mtp[slot] = None
+                        self.slot_cv.notify_all()
+                    phase = "none"
+                    btrace("admit refused, retrying another slot", slot, refusals)
+                    continue
+                cont = bool(self._ctl_result and self._ctl_result[1])
+                break
             phase = "slot" if cont else "none"
             if cont:
                 info = self.slot_info[slot]
@@ -884,6 +918,11 @@ class StrataEngine:
                     info["last_at"] = time.time()
             while pending:
                 yield pending.pop(0)
+            if self.epoch == epoch0:
+                # [SSE 2026-12-06] clear the holder BEFORE releasing ctl (while it is still ours): afterwards the
+                # next request may acquire ctl and set its own holder, and clearing then would wipe that record.
+                # A stale "admit" holder left during a long slot decode could trip the watchdog's holder-idle check.
+                self.ctl_holder = None
             my_ctl.release()
             holding = False
             if not cont:
@@ -927,10 +966,15 @@ class StrataEngine:
             # a consumer that left early (or an error): keep the engine and this server in step
             btrace("finally phase", phase, "slot", slot, "holding", holding)
             try:
+                # [SSE 2026-12-06] an ERR is the engine's final answer: nothing more follows for this command.
+                # Draining for DONE/BADM then waited the full 300 s holding ctl, parking every other request
+                # while the engine sat idle (the "GPU asleep, TTFT forever" stall). Only drain when unanswered.
+                answered_err = bool(self._ctl_result and self._ctl_result[0] == "err")
                 if phase == "solo":
-                    self._send("STOP", epoch=epoch0)
-                    self._drain_control("DONE")
-                elif phase == "admit":
+                    if not answered_err:
+                        self._send("STOP", epoch=epoch0)
+                        self._drain_control("DONE")
+                elif phase == "admit" and not answered_err:
                     line = self._drain_control("BADM")
                     if line and line.startswith("BADM ") and line.split()[2:3] == ["1"]:
                         phase = "slot"
