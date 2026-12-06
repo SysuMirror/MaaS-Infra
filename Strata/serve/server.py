@@ -51,8 +51,9 @@ from urllib.parse import parse_qs, urlsplit
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "tools"))
 sys.path.insert(0, str(ROOT))   # run as a script (run-<model>.bat) as well as a module
-from serve.frontend import (ChatTemplate, Event, OutputParser, anthropic_to_messages,  # noqa: E402
-                            images_of, openai_to_messages)
+from serve.frontend import (ChatTemplate, Event, OutputParser, SPECIAL_MARKER,  # noqa: E402
+                            anthropic_to_messages, control_token_literals, images_of,
+                            openai_to_messages, sanitize_prompt_inputs)
 from serve.mcp import McpCancelled, hub_from_config  # noqa: E402
 from serve.winjob import contain  # noqa: E402
 from serve.structured import StructuredOutputError, prepare_format, validated_json  # noqa: E402
@@ -304,6 +305,26 @@ def btrace(*a):
 EOS_IDS = {248044, 248046}   # <|endoftext|>, <|im_end|>: the engine's default --eos-ids
 
 
+def parse_slot_info(line: str) -> tuple[int, dict] | None:
+    """[SSE 2026-12-02] `INFO slots b=0 prod=… draft=… kept=… checked=…` -> (b, fields) or None.
+
+    The engine prints one such line per active slot every few seconds (stdout; the pump swallows it,
+    so it never reaches the request FIFO).  /slots merges the fields into the serve-side slot view.
+    """
+    if not line.startswith("INFO slots "):
+        return None
+    try:
+        kv: dict[str, int] = {}
+        for tok in line.split()[2:]:
+            if "=" in tok:
+                k, v = tok.split("=", 1)
+                kv[k] = int(v)
+        b = kv.pop("b")
+    except (ValueError, KeyError):
+        return None
+    return (b, kv) if b >= 0 else None
+
+
 class StrataEngine:
     """The resident engine: `strata --serve` reads `GEN <max_new> <ids>` lines and streams `T <id>` lines, then
     `DONE ...`.  Requests are serialized by the service's FIFO, so one pipe is enough.
@@ -326,14 +347,32 @@ class StrataEngine:
         self.max_context = int(args[args.index("--max-context") + 1]) if "--max-context" in args else 4096
         self.can_stop = False            # the engine honours a STOP line mid-request (READY <ctx> stop)
         self.last = {}
+        self.eos_ids = set(EOS_IDS)      # [SSE merge 2026-10-26] per-engine stop ids (DeepSeek: {1}, set from the config's tokenizer.json)
         self.info = {}                   # INFO key=value facts (engine 0.1.8+): kv, expert slots, ... (Monitor tab)
         self.prefill_tok_s_mean = None
         self.progress = None             # (read, total) prompt tokens while a prompt is read, from PP lines
         self.silent_note = None
-        try:                            # a ready-made engine's BUILD.json says its version
-            self.info["version"] = json.loads((Path(exe).parent / "BUILD.json").read_text()).get("version")
+        try:                            # the engine's BUILD.json (next to the binary) identifies this exact build
+            meta = json.loads((Path(exe).parent / "BUILD.json").read_text())
         except (OSError, ValueError):
-            self.info["version"] = None
+            meta = {}
+        self.info["version"] = meta.get("version")
+        self.info["build"] = meta.get("build")            # auto-incremented by the build wrapper
+        self.info["build_at"] = meta.get("built_at")
+        self.info["build_sha"] = meta.get("sha256")
+        self.info["engine_name"] = meta.get("engine") or (
+            "ssebed" if "SSEStraBed" in str(exe) else "legacy")
+        if not self.info.get("build_sha"):                 # legacy builds may not have a BUILD.json yet
+            try:
+                self.info["build_sha"] = hashlib.sha256(Path(exe).read_bytes()).hexdigest()
+            except OSError:
+                self.info["build_sha"] = None
+        if not self.info.get("build_at"):
+            try:
+                self.info["build_at"] = time.strftime("%Y-%m-%d %H:%M:%S",
+                                                      time.localtime(Path(exe).stat().st_mtime))
+            except OSError:
+                self.info["build_at"] = None
         if lazy:
             return
         self.unloaded = False            # `ended` stays True until READY (below): not alive while starting (#344)
@@ -390,6 +429,13 @@ class StrataEngine:
         self.slot_q = [queue.Queue() for _ in range(self.batch)]
         self.slot_busy = [False] * self.batch
         self.slot_cv = threading.Condition()
+        # [SSE 2026-11-30] 逐槽可观测性（goal.md 主线②的前置工作）：引擎的状态模型是单路的，
+        # 这里由 serve 层记录每个批槽正在服务哪个请求、prompt 多少、生成到哪、阶段与最后活动时间，
+        # 通过 GET /slots 与 /v1/status 的 concurrency.slots 暴露。事故复盘时“哪个槽卡住”就是盲区。
+        self.slot_info: list[dict | None] = [None] * self.batch
+        self.slot_mtp: list[dict | None] = [None] * self.batch   # [SSE 2026-12-02] engine's INFO slots (per-slot MTP)
+        self.ctl_holder: dict | None = None             # 当前持有控制行（prefill/准入）的请求
+        self._req_seq = int(getattr(self, "_req_seq", 0))
         self.waiting = 0                                # requests waiting for the control lines (ctl)
         self.ctl = threading.Lock()                     # one admission or solo request on the control lines at a time
         self.wlock = threading.Lock()                   # stdin writes from several request threads
@@ -403,6 +449,13 @@ class StrataEngine:
         proc, lines = self.proc, self.lines             # this process's: a restart replaces both (#344)
         slot_q = self.slot_q
         for line in proc.stdout:
+            if line.startswith("INFO slots "):                  # [SSE 2026-12-02] per-slot MTP from the engine
+                parsed = parse_slot_info(line)
+                if parsed is not None:
+                    b, kv = parsed
+                    if 0 <= b < len(self.slot_mtp):
+                        self.slot_mtp[b] = kv
+                continue
             if line.startswith(("BT ", "BDONE ")) and slot_q:   # --batch: a batch slot's own lines
                 try:
                     slot_q[int(line.split()[1])].put(line)
@@ -415,6 +468,50 @@ class StrataEngine:
         lines.put(None)
         for q in slot_q:
             q.put(None)
+
+    def _next_req(self) -> int:
+        with self.slot_cv:
+            self._req_seq += 1
+            return self._req_seq
+
+    def slots_status(self) -> dict:
+        """[SSE 2026-11-30] 逐槽快照（serve 视角）：GET /slots 与 /v1/status 的 concurrency 用。
+
+        “哪个槽在跑、跑了多久、prompt 多大、生成到哪、最后一行什么时候来、谁占着控制行、
+        几个请求在排队”从这里都能看到——11-30 事故时这些恰好全是盲区。逐槽 MTP（draft/kept/checked）
+        由引擎的 INFO slots 行合并进来（2026-12-02）。"""
+        cv = getattr(self, "slot_cv", None)
+        batch = int(getattr(self, "batch", 0) or 0)
+        if cv is None or batch <= 0:                      # non-batch engines / test doubles keep working
+            return {"epoch": getattr(self, "epoch", 0), "batch": batch, "waiting": 0,
+                    "slot_order": [], "slots": [], "ctl_holder": None}
+        with cv:
+            slots = []
+            now = time.time()
+            for i, busy in enumerate(self.slot_busy):
+                info = dict(self.slot_info[i] or {})
+                started = info.get("started")
+                info.update({
+                    "id": i, "busy": bool(busy), "is_processing": bool(busy),
+                    "n_ctx": self.max_context,
+                    "elapsed_s": round(now - started, 1) if started else None,
+                    "idle_s": round(now - info["last_at"], 1) if info.get("last_at") else None,
+                })
+                if busy:                                  # [SSE 2026-12-02] merge the engine's per-slot MTP
+                    mtp_all = getattr(self, "slot_mtp", [])
+                    mtp = mtp_all[i] if i < len(mtp_all) else None
+                    if mtp:
+                        checked = mtp.get("checked") or 0
+                        info.update({"mtp_draft": mtp.get("draft"), "mtp_kept": mtp.get("kept"),
+                                     "mtp_checked": checked,
+                                     "mtp_rate": round(mtp["kept"] / checked, 3)
+                                     if checked and mtp.get("kept") is not None else None})
+                slots.append(info)
+            holder = dict(self.ctl_holder) if self.ctl_holder else None
+            if holder and holder.get("started"):
+                holder["elapsed_s"] = round(now - holder["started"], 1)
+            return {"epoch": self.epoch, "batch": self.batch, "waiting": self.waiting,
+                    "slot_order": list(self.slot_order), "slots": slots, "ctl_holder": holder}
 
     def death_note(self) -> str:
         """Why the engine most likely ended, from the end of its log: its own watchdog (issue #29), else RAM."""
@@ -432,7 +529,9 @@ class StrataEngine:
             if "issue #29" in line:
                 return ("The engine stopped itself because it had stopped making progress - a hang it caught. Its log "
                         "line: " + line.strip() + " - please report it at github.com/Niko1221/Strata/issues.")
-        rc = self.proc.poll()
+        rc = self.proc.poll() if self.proc is not None else None   # [SSE 2026-10-31] restart 竞态里 proc 可能已被置
+                                                                    # None：原先在此抛 AttributeError，把"引擎死后
+                                                                    # 报告死因"这条路径整个打死（宽窗实验期间实测）
         last = next((x.strip() for x in reversed(tail.splitlines()) if x.strip().startswith(("strata", "ERR"))), "")
         if rc is not None and rc >= 0 and last:          # it ended by itself: its own last words say why (#215)
             return (f"The engine exited (code {rc}). Its last log line: {last} - if that does not explain it, please "
@@ -546,16 +645,31 @@ class StrataEngine:
         except OSError:                                  # the pipe is gone: the engine died (not the client)
             raise EngineDied(f"the engine stopped unexpectedly (exit code {self.exit_code()})") from None
 
-    def _control(self, cancel, on_token, stop_when=None, epoch=None):
+    def _control(self, cancel, on_token, stop_when=None, epoch=None, prompt_tokens=0, on_line=None):
         """Reads the control lines of the request on them (GEN / BGEN), yielding None heartbeats.  Calls on_token(id)
         for each `T`; returns ("done", None) at DONE, or ("badm", continues) at BADM (after DONE).  `stop_when()`
-        true sends STOP once (the request is then read to its DONE)."""
+        true sends STOP once (the request is then read to its DONE).
+
+        2026-11-30 incident: like `generate()` (#481), a request whose engine prints nothing is ended (the engine
+        killed, restarted by the next request) instead of holding this FIFO and the `ctl` lock forever.  The batch
+        path had no silence limit: one stuck prefill parked every later request behind `ctl.acquire()` and the
+        gateway's fds ran out (11.5 h outage).  The allowance is generate()'s: silence_s plus the prompt chunk at
+        PP_FLOOR_TOK_S, widened per PP line by the measured chunk rate."""
         lines = self.lines          # local hardening: captured, so a restart ends this request at its None
         stopped = False
+        silence = float(self.silence_s or 0)
+        allow = silence + min(int(prompt_tokens or 0), PP_CHUNK_MAX) / PP_FLOOR_TOK_S if silence > 0 else 0.0
+        heard, read_to = time.monotonic(), 0
         while True:
+            wait = 10.0
+            if allow > 0:                                # wake on the silence deadline, not on the next 10 s tick
+                wait = min(wait, max(0.05, allow - (time.monotonic() - heard)))
             try:
-                line = lines.get(timeout=10.0)
+                line = lines.get(timeout=wait)
             except queue.Empty:
+                if allow > 0 and time.monotonic() - heard > allow:
+                    raise self._silent(f"the engine said nothing for {time.monotonic() - heard:.0f} s during "
+                                       "the request")
                 if cancel.is_set() and not stopped:
                     self._send("STOP", epoch=epoch)
                     stopped = True
@@ -563,6 +677,12 @@ class StrataEngine:
                 continue
             if line is None:
                 raise EngineDied(f"the engine stopped unexpectedly (exit code {self.exit_code()})")
+            heard = time.monotonic()                      # any line is output: T, PP, RESUME, INFO ...
+            if on_line is not None:                       # [SSE 2026-11-30] /slots' last activity
+                try:
+                    on_line(line)
+                except Exception:                         # noqa: BLE001 - observability must not break a request
+                    pass
             if not line.startswith(("PP ", "INFO")):
                 btrace("ctl<", self._ctl_mode, line.strip()[:60])
             if line.startswith("T "):
@@ -576,6 +696,10 @@ class StrataEngine:
                 if len(f) >= 3 and f[1].isdigit() and f[2].isdigit():
                     self.progress = (int(f[1]), int(f[2]))
                     self.prefill_tok_s_mean = float(f[4]) if len(f) >= 5 else None
+                    rate, chunk = self.prefill_tok_s_mean or 0.0, int(f[1]) - read_to
+                    read_to = int(f[1])
+                    if silence > 0 and rate > 0 and chunk > 0:   # #481: the next chunk, as long as this one
+                        allow = max(silence, PP_SLACK * chunk / rate)
                 yield None
             elif line.startswith("DONE"):
                 self._parse_done(line)
@@ -630,6 +754,8 @@ class StrataEngine:
                 return
             with self.slot_cv:
                 self.slot_busy[slot] = False
+                self.slot_info[slot] = None              # [SSE 2026-11-30] /slots: the slot is free again
+                self.slot_mtp[slot] = None               # [SSE 2026-12-02] drop the engine's last MTP line too
                 self.slot_cv.notify_all()
         threading.Thread(target=wait, daemon=True).start()
 
@@ -664,7 +790,25 @@ class StrataEngine:
             raise EngineDied("the engine was restarted while this request was waiting")
         holding = True
         btrace("ctl acquired")
+        rid = self._next_req()                          # [SSE 2026-11-30] the id /slots shows for this request
+        self.ctl_holder = {"request": rid, "started": time.time(), "prompt_tokens": len(ids),
+                           "phase": "ctl", "last_at": time.time()}
         slot = None
+
+        def touch(line: str):
+            """[SSE 2026-11-30] any control line is activity: /slots' idle_s must not lie during prefill."""
+            t = time.time()
+            h = self.ctl_holder
+            if h is not None:
+                h["last_at"] = t
+                if line.startswith("PP "):
+                    h["phase"] = "prefill"
+            if slot is not None:
+                info = self.slot_info[slot]
+                if info is not None:
+                    info["last_at"] = t
+                    if line.startswith("PP "):
+                        info["phase"] = "prefill"
         phase = "none"            # solo -> (admit -> slot) ; "done" once the engine has finished with this request
         stop_sent = False
         try:
@@ -676,12 +820,15 @@ class StrataEngine:
                 self._send(f"{head} {','.join(str(int(t)) for t in prompt)}", epoch=epoch0)
                 phase = "solo"
                 self._ctl_mode, self._ctl_result = "solo", None
+                if self.ctl_holder is not None:          # [SSE 2026-11-30] /slots: the solo request is on the control lines
+                    self.ctl_holder["phase"] = "solo"
                 def others():
                     if self.epoch != epoch0:
                         return True                          # the engine was replaced: stop instead of reading on
                     with self.slot_cv:
                         return self.waiting > 0
-                for x in self._control(cancel, pending.append, stop_when=others, epoch=epoch0):
+                for x in self._control(cancel, pending.append, stop_when=others, epoch=epoch0,
+                                       prompt_tokens=len(prompt), on_line=touch):
                     while pending:
                         t = pending.pop(0)
                         out.append(t)
@@ -695,7 +842,7 @@ class StrataEngine:
                     yield t
                 finish = (self.last or {}).get("finish") if isinstance(self.last, dict) else None
                 left = int(max_new) - len(out)
-                if cancel.is_set() or left <= 0 or finish in ("stop", "length") or (out and out[-1] in EOS_IDS):
+                if cancel.is_set() or left <= 0 or finish in ("stop", "length") or (out and out[-1] in self.eos_ids):
                     return
                 prompt = list(ids) + out                # promoted: it continues in a batch slot from here
             # a free slot (they free themselves at BDONE, which needs no control lines)
@@ -704,6 +851,10 @@ class StrataEngine:
                     slot = next((b for b in self.slot_order if not self.slot_busy[b]), None)
                     if slot is not None:
                         self.slot_busy[slot] = True
+                        self.slot_info[slot] = {"request": rid, "started": time.time(),
+                                                "prompt_tokens": len(prompt), "generated": 0,
+                                                "first_token": None, "phase": "admit",
+                                                "last_at": time.time()}
                         break
                     self.slot_cv.wait(timeout=10.0)
                     if cancel.is_set():
@@ -717,13 +868,20 @@ class StrataEngine:
             self._send(f"{head} {','.join(str(int(t)) for t in prompt)}", epoch=epoch0)
             phase = "admit"
             self._ctl_mode, self._ctl_result = "batch", None
-            for x in self._control(cancel, pending.append, epoch=epoch0):
+            if self.ctl_holder is not None:              # [SSE 2026-11-30] /slots: admission on the control lines
+                self.ctl_holder["phase"] = "admit"
+            for x in self._control(cancel, pending.append, epoch=epoch0, prompt_tokens=len(prompt), on_line=touch):
                 while pending:
                     yield pending.pop(0)
                 if x is None:
                     yield None
             cont = bool(self._ctl_result and self._ctl_result[1])
             phase = "slot" if cont else "none"
+            if cont:
+                info = self.slot_info[slot]
+                if info is not None:                     # [SSE 2026-11-30] the slot is admitted, its prompt still reading
+                    info["phase"] = "prefill"
+                    info["last_at"] = time.time()
             while pending:
                 yield pending.pop(0)
             my_ctl.release()
@@ -750,6 +908,14 @@ class StrataEngine:
                             self._send(f"BSTOP {slot}", epoch=epoch0)
                             stop_sent = True
                         continue
+                    info = self.slot_info[slot]
+                    if info is not None:                 # [SSE 2026-11-30] /slots: per-slot progress
+                        t = time.time()
+                        info["generated"] = int(info.get("generated") or 0) + 1
+                        info["last_at"] = t
+                        info["phase"] = "decoding"
+                        if info.get("first_token") is None:
+                            info["first_token"] = t
                     yield int(line.split()[2])
                 elif line.startswith("BDONE "):
                     phase = "none"
@@ -772,12 +938,16 @@ class StrataEngine:
                 pass
             if holding:
                 my_ctl.release()
+                if self.epoch == epoch0:                     # after a restart this belongs to the new engine
+                    self.ctl_holder = None                   # [SSE 2026-11-30] /slots: the control lines are free
             if slot is not None and self.epoch == epoch0:    # local hardening: never touch a restarted engine's slots
                 if phase == "slot":
                     self._release_slot_when_done(slot, epoch0)    # freed at its BDONE
                 else:
                     with self.slot_cv:
                         self.slot_busy[slot] = False
+                        self.slot_info[slot] = None          # [SSE 2026-11-30] /slots: the slot is free again
+                        self.slot_mtp[slot] = None           # [SSE 2026-12-02] drop the engine's last MTP line too
                         self.slot_cv.notify_all()
 
     def generate(self, ids, max_new, sampling, cancel, embeddings=None):
@@ -1218,13 +1388,16 @@ class Detokenizer:
 
     def push(self, t: int) -> str:
         if self.inc is not None:
-            return self.inc.decode(self.tok.token_bytes(t))
-        self.ids.append(t)
-        text = self.tok.decode(self.ids)
-        if text.endswith("�"):
-            return ""
-        delta, self.sent = text[self.sent:], len(text)
-        return delta
+            delta = self.inc.decode(self.tok.token_bytes(t))
+        else:
+            self.ids.append(t)
+            text = self.tok.decode(self.ids)
+            if text.endswith("�"):
+                return ""
+            delta, self.sent = text[self.sent:], len(text)
+        # The prompt escaped control-token literals with SPECIAL_MARKER (frontend.py).  If the model repeats
+        # the escaped text, remove the marker so the client/tool arguments see the original literal.
+        return delta.replace(SPECIAL_MARKER, "")
 
 
 class Service:
@@ -1233,10 +1406,21 @@ class Service:
                  fit_max_tokens: bool = False):
         self.engine, self.tok, self.template, self.model, self.vision = engine, tokenizer, template, model_name, vision
         self.fit_max_tokens = fit_max_tokens          # --fit-max-tokens: clamp the output cap instead of 400
+        # Control-token literals in user content are escaped before tokenizing (see frontend.py): a model
+        # that quotes "<|im_end|>" must not be able to emit the real EOS id and end the turn mid-thinking.
+        self.prompt_specials = control_token_literals(tokenizer)
+        self.escape_special = os.environ.get("STRATA_ESCAPE_SPECIAL", "1").strip().lower() not in (
+            "0", "false", "off", "no")
+        self.escaped = {"calls": 0, "literals": 0}    # requests / literals escaped since start
+        self.stops_while_reasoning = 0                # finishes in the reasoning state with no answer (#...)
         self.aliases: list[str] = []                  # #297: other names of the model (the config's `aliases`)
         self.sampling_defaults = dict(sampling_defaults or {})   # the run config's `sampling` block
         self.shared = {}                              # the web app's Chat settings for every client (POST /settings)
         self.shared_path = None                       # where they are kept between starts (next to the config)
+        # [SSE merge 2026-10-26] the model family ("deepseek41" or None): set_family() switches the output parser
+        # and the reasoning_effort words; the Qwen lanes' behavior is unchanged when it is None
+        self.family = None
+        self.parser_cls = None
         self.fifo = threading.Lock()
         self.embeddings = threading.local()           # the current request's image embeddings file (GENI)
         self.api_key = ""                              # when set, /v1/* needs it (Bearer or x-api-key)
@@ -1250,7 +1434,10 @@ class Service:
         # "*" = any), and every name it answers to, which serve() works out from the address it listens on
         self.allowed_hosts: list[str] = []
         self.host_names: set[str] = set(LOOPBACK_NAMES)
-        self.status = {"busy": False, "queued": 0}      # GET /status: what the model is doing right now
+        # [SSE 2026-11-03] running / owner：并发时单靠 busy 会互相清掉（谁先结束谁清掉别人的 busy），
+        # /v1/status 的 activity.in_flight 就会在明明有请求时读成 0 —— 监控页「在途 5 / 生成中 1 / 速度 0」
+        # 的错乱就是它。running 是「本进程里已经开始跑的请求数」，只由各请求自己加减。
+        self.status = {"busy": False, "queued": 0, "running": 0}   # what the model is doing right now
         self.rate = collections.deque(maxlen=32)        # (time, generated) samples for the live tok/s window
         # #332: the API request monitor (/api-monitor) keeps the last 100 requests' prompts and answers in memory,
         # so it is off unless the config's "api_monitor" (or --api-monitor) turns it on
@@ -1281,6 +1468,39 @@ class Service:
     def loaded(self) -> bool:
         return not hasattr(self.engine, "alive") or self.engine.alive()
 
+    def set_family(self, family) -> None:
+        """[SSE merge 2026-10-26] the model family (mirrors upstream serve/server.py 3926-3949): "deepseek41"
+        routes the streamed text through the DSML tool-call parser (serve/dsml.py), stops on DeepSeek's own end
+        token, and turns the DS effort words into the numbers its template expects. None = today's behavior."""
+        self.family = family if family in (None, "deepseek41") else None
+        if self.family == "deepseek41":
+            from serve import dsml
+            self.parser_cls = dsml.DsmlOutputParser
+            ds_end = self.tok.encode("<｜end▁of▁sentence｜>", parse_special=True) if hasattr(self.tok, "encode") else []
+            if len(ds_end) == 1:                       # DeepSeek's end token is one id; a literal would be text
+                self.stop_ids = {ds_end[0]}
+        else:
+            self.parser_cls = None
+
+    def ds_kwargs(self, kwargs: dict) -> dict:
+        """[SSE merge 2026-10-26] DeepSeek's chat template takes reasoning_effort as 1..100; the request may use
+        the model card's words (low 50 / medium 62 / high 75 / max 100, default high); "none" = no thinking."""
+        if self.family != "deepseek41":
+            return kwargs
+        kw = dict(kwargs)
+        eff = kw.get("reasoning_effort")
+        # "xhigh" is OUR frontend's normalization of "high" (Qwen dialect, frontend.py ~217): the DeepSeek
+        # template rejects it, so it maps back to the DS card's high (75). 2026-10-26 speed test found this.
+        words = {"low": 50, "medium": 62, "high": 75, "xhigh": 75, "max": 100}
+        if isinstance(eff, str) and eff.strip().lower() == "none":
+            kw.pop("reasoning_effort", None)
+            kw["enable_thinking"] = False
+        elif isinstance(eff, str) and eff.strip().lower() in words:
+            kw["reasoning_effort"] = words[eff.strip().lower()]
+        elif isinstance(eff, str) and eff.strip().isdigit():
+            kw["reasoning_effort"] = int(eff.strip())
+        return kw
+
     def set_aliases(self, aliases) -> None:
         """#297: the config's `aliases` - a list of names (or one comma-separated string), like llama-server's --alias.
         ValueError for anything else."""
@@ -1298,6 +1518,30 @@ class Service:
 
     def model_names(self) -> list[str]:
         return [self.model, *self.aliases]
+
+    def engine_identity(self) -> dict:
+        """The exact engine build behind this server: profile name, semantic version, auto build number,
+        build time and binary hash.  This is what tells a developer whether a rebuild/switch actually
+        took effect (the semantic version 0.1.38 is the same for legacy and ssebed)."""
+        info = getattr(self.engine, "info", {}) or {}
+        return {
+            "name": info.get("engine_name"),
+            "version": info.get("version"),
+            "build": info.get("build"),
+            "built_at": info.get("build_at"),
+            "sha256": info.get("build_sha"),
+        }
+
+    def engine_version(self) -> str:
+        """One human-readable string, e.g. `ssebed-0.1.38-b17` (legacy without a manifest: `legacy-0.1.38-sha.xxxx`)."""
+        ident = self.engine_identity()
+        name = str(ident.get("name") or "engine")
+        version = str(ident.get("version") or "unknown")
+        build = ident.get("build")
+        if build is not None:
+            return f"{name}-{version}-b{build}"
+        sha = ident.get("sha256")
+        return f"{name}-{version}-sha.{str(sha)[:8]}" if sha else f"{name}-{version}"
 
     def model_for(self, req) -> str:
         """The name to answer with: the request's own when it is the model's name or an alias (#297), else the model's.
@@ -1558,6 +1802,8 @@ class Service:
             s = dict(self.status)
             hist = list(self.history)
             totals = dict(self.totals)
+            escaped = dict(self.escaped)
+            stops_while_reasoning = self.stops_while_reasoning
         now = time.time()
         progress = getattr(self.engine, "progress", None)
         if s.get("busy") and s.get("first_token") is None:
@@ -1583,8 +1829,9 @@ class Service:
                   **dict(getattr(self.engine, "info", {}) or {})}
         tel = self.telemetry.snapshot() if getattr(self, "telemetry", None) else {"now": {}, "history": {}, "static": {}}
         return {"engine": engine, "live": live, "requests": hist[::-1][:None if all_requests else 12],
-                "requests_kept": len(hist), "totals": totals, "hardware": tel["now"],
-                "hardware_static":
+                "requests_kept": len(hist), "totals": totals, "prompt_escapes": escaped,
+                "stops_while_reasoning": stops_while_reasoning,
+                "hardware": tel["now"], "hardware_static":
                 tel["static"], "history": tel["history"], "time": now}
 
     def v1_status(self) -> dict:
@@ -1593,6 +1840,8 @@ class Service:
         the APIs, what is running, and the last request's timings in llama.cpp's names.  /metrics has the rest."""
         with self.status_lock:
             s, totals = dict(self.status), dict(self.totals)
+            escaped = dict(self.escaped)
+            stops_while_reasoning = self.stops_while_reasoning
             last_t, last_at = (dict(self.last_timings) if self.last_timings else None), self.last_request_at
         tel = self.telemetry.snapshot() if getattr(self, "telemetry", None) else {"now": {}, "static": {}}
         hw, static = tel.get("now") or {}, tel.get("static") or {}
@@ -1600,11 +1849,25 @@ class Service:
         def scaled(v, unit, digits=0):
             return round(v / unit, digits) if isinstance(v, (int, float)) else None
 
+        def card(x):
+            """One telemetry card reading in the status spelling (MiB / % / °C / W), its number and model kept."""
+            return {"index": x.get("index"), "name": x.get("name"),
+                    "used_mib": scaled(x.get("mem_used"), 2 ** 20), "total_mib": scaled(x.get("mem_total"), 2 ** 20),
+                    "util_pct": x.get("util"), "temp_c": x.get("temp"), "power_w": x.get("power"),
+                    "power_limit_w": x.get("power_limit"), "pcie_gen": x.get("pcie_gen"),
+                    "pcie_gen_max": x.get("pcie_gen_max"), "pcie_width": x.get("pcie_width"),
+                    "pcie_rx_mb": x.get("pcie_rx_mb"), "pcie_tx_mb": x.get("pcie_tx_mb")}
+
         busy, ctx = bool(s.get("busy")), self.engine.max_context
         images = self.vision is not None
+        # [SSE 2026-11-30] 逐槽快照（serve 视角）：批槽状态以前只有单路，事故时看不到“哪个槽卡住”。
+        slot_view = getattr(self.engine, "slots_status", None)
+        slot_view = slot_view() if callable(slot_view) else {}
         return {
             "service": "strata", "model": self.model,
             "loaded": self.loaded(), "auto_load": hasattr(self.engine, "restart"),
+            "engine_version": self.engine_version(), "engine_build": self.engine_identity(),
+            "prompt_escapes": escaped, "stops_while_reasoning": stops_while_reasoning,
             "structured_output": {"formats": ["json_object", "json_schema"], "method": "prompt_and_validate",
                                   "constrained_decoding": False, "stream_buffered": True},
             "engine": (getattr(self.engine, "info", {}) or {}).get("version"),
@@ -1613,27 +1876,60 @@ class Service:
             "context": {"native": ctx, "max_positions": ctx},
             # local fix (PR #559 left this at 1): the real slot count, so clients can size their rate limits
             "concurrency": {"serving": max(1, getattr(self.engine, "batch", 0)),
-                            "requested": max(1, getattr(self.engine, "batch", 0))},
+                            "requested": max(1, getattr(self.engine, "batch", 0)),
+                            "waiting": slot_view.get("waiting"),
+                            "slots": slot_view.get("slots") or [],
+                            "ctl_holder": slot_view.get("ctl_holder")},
             "dialects": ["/v1/chat/completions", "/v1/messages"],
             "vision": {"enabled": images, "available": images, "error": None},
-            "activity": {"requests": totals["requests"] + int(busy), "in_flight": int(busy) + int(s.get("queued") or 0),
+            "activity": {"requests": totals["requests"] + int(busy),
+                         # [SSE 2026-11-03] 在途 = 已开始跑的 + 排队的；原先只看 busy，并发时会被别的请求清成 0
+                         "in_flight": int(s.get("running") or 0) + int(s.get("queued") or 0),
                          "last_request_at": int(last_at) if last_at else None},
             "last_timings": last_t,
             "machine": {
                 "at": int(time.time()),
                 "gpu": {"name": static.get("gpu_name"), "used_mib": scaled(hw.get("gpu_mem_used"), 2 ** 20),
                         "total_mib": scaled(hw.get("gpu_mem_total"), 2 ** 20), "util_pct": hw.get("gpu_util"),
-                        "temp_c": hw.get("gpu_temp"), "power_w": hw.get("gpu_power")} if static.get("gpu_name") else None,
+                        "temp_c": hw.get("gpu_temp"), "power_w": hw.get("gpu_power"),
+                        "power_limit_w": hw.get("gpu_power_limit")} if static.get("gpu_name") else None,
+                # every card this process sits on, each with its own number: "gpu" above is their total/mean (a
+                # layer split, issue #112) or just that one card.  A Monitor with two lanes on two identical cards
+                # cannot tell them apart from the numbers alone - serve/telemetry.py's sample() says why.
+                "gpus": [card(x) for x in hw.get("gpus") or []],
                 "ram": {"used_gib": scaled(hw.get("ram_used"), 2 ** 30, 1),
                         "total_gib": scaled(hw.get("ram_total"), 2 ** 30, 1)} if hw.get("ram_total") else None}}
+
+    def sanitize_prompt_inputs(self, messages, tools, count=True):
+        """Escape control-token literals in user content before the chat template is rendered.
+
+        Without this a tool result quoting "<|im_end|>" becomes the real CONTROL token in the prompt;
+        the model repeating that line can emit the EOS id and the engine ends the turn mid-thinking
+        ("only thinking, no answer") or truncates a tool call.  `count=False` is for the token-count
+        endpoint, whose result must match the prompt but should not inflate the per-request metric.
+        """
+        if not self.escape_special or not self.prompt_specials:
+            return messages, tools
+        messages, tools, n = sanitize_prompt_inputs(messages, tools, self.prompt_specials)
+        if n and count:
+            with self.status_lock:
+                self.escaped["calls"] += 1
+                self.escaped["literals"] += n
+            if os.environ.get("STRATA_DEBUG"):
+                print(f"[strata] escaped {n} special-token literal(s) in the prompt", flush=True)
+        return messages, tools
 
     def prepare(self, messages, tools, kwargs, max_new=None):
         """-> (ids, thinking, max_new). An unset or non-positive max_new (some clients send -1) means "unlimited":
         the rest of the context."""
+        kwargs = self.ds_kwargs(kwargs)   # [SSE merge 2026-10-26] DS effort words -> numbers / "none" -> no thinking
+        # Compute the image sources from the original messages: sanitizing must not touch a data URL or
+        # base64 blob.  Then escape control-token literals so the model cannot emit a real EOS by quoting.
+        images = images_of(messages)
+        messages, tools = self.sanitize_prompt_inputs(messages, tools)
         prompt = self.template.render(messages, tools=tools, **kwargs)
         ids = self.tok.encode(prompt, parse_special=True)
         self.embeddings.path = None
-        images = images_of(messages)
         if images:
             if self.vision is None:
                 raise ValueError("this server was started without the vision encoder (run setup again and choose "
@@ -1727,7 +2023,7 @@ class Service:
         if defaults:                   # the request's own fields win (explicit 0 stays greedy)
             req_values = {k: v for k, v in (sampling or {}).items() if v is not None}
             sampling = {**defaults, **req_values}
-        parser = OutputParser(thinking=thinking, tools=tools, stream_tools=True)
+        parser = (self.parser_cls or OutputParser)(thinking=thinking, tools=tools, stream_tools=True)  # [SSE] DS lane -> DsmlOutputParser
         detok, n, finish = Detokenizer(self.tok), 0, "length"
         timings, before = None, None                    # this request's timings; the engine's `last` before it
         raw_ids = []                                    # every generated id (STRATA_DEBUG: dump raw model text)
@@ -1737,6 +2033,7 @@ class Service:
         engine_last0 = getattr(self.engine, "last", None)
         trace = getattr(self.request_trace, "record", None)
         waiting = time.perf_counter()
+        me, entered = threading.get_ident(), False     # [SSE 2026-11-03] 这条请求自己的身份与「已计入 running」
         with self.status_lock:
             self.status["queued"] += 1
         try:
@@ -1748,10 +2045,12 @@ class Service:
                             trace["queue_s"] += round(time.perf_counter() - waiting, 3)
                             trace["state"] = "generating"
                         self.status["queued"] -= 1
+                        self.status["running"] = int(self.status.get("running") or 0) + 1   # [SSE 2026-11-03]
+                        entered = True
                     # issue #27: it died in an earlier request (or was unloaded) - start it again instead of failing
                     self.ensure_loaded()
                     with self.status_lock:
-                        self.status.update(busy=True, phase="reading the prompt", prompt_tokens=len(ids),
+                        self.status.update(busy=True, owner=me, phase="reading the prompt", prompt_tokens=len(ids),
                                            generated=0, started=time.time(), first_token=None, tool=None, tail="",
                                            max_tokens=max_new)
                         self.last_request_at = time.time()
@@ -1839,7 +2138,12 @@ class Service:
                     # #266: settle this request's status, history and totals while still holding the fifo: once
                     # it is released the next request sets its own status, which this must not record or clear
                     with self.status_lock:
-                        if self.status.get("busy"):
+                        if entered:                          # [SSE 2026-11-03] 自己加的 running 自己减
+                            self.status["running"] = max(0, int(self.status.get("running") or 0) - 1)
+                            entered = False
+                        # 只认自己写进去的那份状态：并发时别的请求刚结束，busy 早就不是我的了
+                        mine = self.status.get("owner") == me
+                        if self.status.get("busy") and mine:
                             # only this request's DONE counts: same object means no DONE arrived (death, error,
                             # disconnect)
                             last = dict(getattr(self.engine, "last", {}) or {}) \
@@ -1890,11 +2194,17 @@ class Service:
                                 print("[strata] the reply reached max tokens while still thinking, so it has no "
                                       "answer: a thinking budget (reasoning_budget_tokens, in the request or in "
                                       "strata-<model>.json for every request) leaves room to answer", flush=True)
+                            if finish == "stop" and parser.state == "reasoning":
+                                # The model ended the turn while still thinking: no answer reached the client.
+                                # The escaped control-token literals should make this rare; keep it observable.
+                                self.stops_while_reasoning += 1
                             if os.environ.get("STRATA_DEBUG") and raw_ids:
                                 print(f"[strata] raw: {self.tok.decode(raw_ids)!r}", flush=True)
-                        self.status["busy"] = False
-                        self.status.pop("tail", None)            # #212: the answer's end is not kept once it is done
-                        self.status.pop("tool", None)
+                        if mine:                                 # [SSE 2026-11-03] 别把别人的 busy 清掉
+                            self.status["busy"] = False
+                            self.status.pop("owner", None)
+                            self.status.pop("tail", None)        # #212: the answer's end is not kept once it is done
+                            self.status.pop("tool", None)
         finally:
             if emb:
                 Path(emb).unlink(missing_ok=True)
@@ -2044,12 +2354,15 @@ def openai_chunks(svc: Service, req: dict, ids, thinking, tools, max_new, cancel
     an empty delta and a `strata_mcp` field, which only the web app reads."""
     cid, created = "chatcmpl-" + uuid.uuid4().hex[:24], int(time.time())
     model = svc.model_for(req)
+    engine_version, engine_build = svc.engine_version(), svc.engine_identity()
 
     def chunk(delta, finish=None):
         return {"id": cid, "object": "chat.completion.chunk", "created": created, "model": model,
                 "choices": [{"index": 0, "delta": delta, "finish_reason": finish}]}
 
-    yield chunk({"role": "assistant", "content": ""})
+    first = chunk({"role": "assistant", "content": ""})
+    first["engine_version"], first["engine_build"] = engine_version, engine_build
+    yield first
     calls = 0
     streamed = {}                                  # tool call id -> index, for calls sent piece by piece
     finished = set()                               # ... and the ones whose final tool_call came (#211)
@@ -2085,6 +2398,7 @@ def openai_chunks(svc: Service, req: dict, ids, thinking, tools, max_new, cancel
             whole = calls and streamed.keys() <= finished
             finish = "tool_calls" if whole and x["finish"] == "stop" else {"cancel": "stop"}.get(x["finish"], x["finish"])
             last = chunk({}, finish)
+            last["engine_version"], last["engine_build"] = engine_version, engine_build
             pt = x.get("prompt_tokens", len(ids))     # after MCP rounds: the last round's prompt
             last["usage"] = {"prompt_tokens": pt, "completion_tokens": x["completion_tokens"],
                              "total_tokens": pt + x["completion_tokens"],
@@ -2168,7 +2482,8 @@ def anthropic_events(svc: Service, req: dict, ids, thinking, tools, max_new, can
     mid = "msg_" + uuid.uuid4().hex[:24]
     yield "message_start", {"type": "message_start", "message": {
         "id": mid, "type": "message", "role": "assistant", "model": svc.model_for(req), "content": [],
-        "stop_reason": None, "stop_sequence": None, "usage": {"input_tokens": len(ids), "output_tokens": 0}}}
+        "stop_reason": None, "stop_sequence": None, "usage": {"input_tokens": len(ids), "output_tokens": 0},
+        "engine_version": svc.engine_version(), "engine_build": svc.engine_identity()}}
     index, open_kind, used_tool = -1, None, False
 
     def close():
@@ -2468,7 +2783,8 @@ def make_handler(svc: Service):
             elif path in ("/health", "/api/health"):
                 self._json(200, {"status": "ok", "max_context": svc.engine.max_context, "model": svc.model,
                                  "images": svc.vision is not None, "api_key": bool(svc.api_key),
-                                 "loaded": svc.loaded(), "service": "strata"})
+                                 "loaded": svc.loaded(), "service": "strata",
+                                 "engine_version": svc.engine_version(), "engine_build": svc.engine_identity()})
             elif path == "/status":
                 if not self._authorized():                  # #212: it shows the end of the last answer
                     return
@@ -2503,10 +2819,13 @@ def make_handler(svc: Service):
             elif path == "/slots":
                 if self._authorized():
                     loaded = not hasattr(svc.engine, "alive") or svc.engine.alive()
-                    with svc.status_lock:
-                        busy = bool(svc.status.get("busy"))
-                    slot = {"id": 0, "n_ctx": svc.engine.max_context, "is_processing": busy}
-                    self._json(200, [slot] if loaded else [])
+                    if getattr(svc.engine, "batch", 0) > 0:   # [SSE 2026-11-30] real per-slot view
+                        self._json(200, svc.engine.slots_status()["slots"] if loaded else [])
+                    else:
+                        with svc.status_lock:
+                            busy = bool(svc.status.get("busy"))
+                        slot = {"id": 0, "n_ctx": svc.engine.max_context, "is_processing": busy}
+                        self._json(200, [slot] if loaded else [])
             elif path == "/v1/status":
                 if self._authorized():
                     self._json(200, svc.v1_status())
@@ -2568,14 +2887,16 @@ def make_handler(svc: Service):
                         result = "loaded"
                     self._json(200, {"status": result, **svc.v1_status()})
                     return
-                if path in ("/v1/chat/completions", "/v1/messages"):
+                if path in ("/v1/chat/completions", "/v1/messages", "/v1/chat/completions/batch"):
                     self.record = svc.begin_request(path, req)
-                if path == "/v1/chat/completions":
+                if path == "/v1/chat/completions/batch":
+                    self._batch(req)          # [SSE 2026-10-27] N 条一次喂进引擎批槽的批量端点
+                elif path == "/v1/chat/completions":
                     self._openai(req)
                 elif path == "/v1/messages":
                     self._anthropic(req)
-                elif path == "/v1/messages/count_tokens":
-                    self._count_tokens(req)
+                elif path in ("/v1/messages/count_tokens", "/v1/chat/completions/count_tokens"):
+                    self._count_tokens(req, "openai" if path.startswith("/v1/chat") else "anthropic")
                 else:
                     self._json(404, {"error": {"message": "not found"}})
             except ValueError as e:
@@ -2707,6 +3028,59 @@ def make_handler(svc: Service):
             finally:
                 items.close()
 
+        def _batch(self, req):
+            """[SSE 2026-10-27] POST /v1/chat/completions/batch - 批量推理：
+            {"model"?, "requests": [<chat body> × 1..16]}。N 条一起 fan-out 到本机的单请求端点：
+            引擎的批槽把它们并进同一执行窗口（(batch, seq, dim) 的那一维就是窗口行数），
+            结果按请求顺序返回。不支持逐条 stream（离线/评测语义）。逐条独立计费/计量。"""
+            items = req.get("requests")
+            if not isinstance(items, list) or not (1 <= len(items) <= 16):
+                raise ValueError('requests: expected a list of 1..16 chat completion bodies')
+            model = req.get("model")
+            port = self.server.server_address[1]
+            auth = {}
+            for h in ("Authorization", "x-api-key"):
+                v = self.headers.get(h)
+                if v:
+                    auth[h] = v
+            out = [None] * len(items)
+
+            def one(i, item):
+                if not isinstance(item, dict):
+                    out[i] = {"index": i, "status": 400, "body": {"error": {"message": "each request must be an object"}}}
+                    return
+                body = dict(item)
+                if model and not body.get("model"):
+                    body["model"] = model
+                body["stream"] = False      # batch never streams: aggregate at the end
+                r = urllib.request.Request(f"http://127.0.0.1:{port}/v1/chat/completions",
+                                           data=json.dumps(body).encode(), method="POST",
+                                           headers={**auth, "Content-Type": "application/json"})
+                try:
+                    with urllib.request.urlopen(r, timeout=900) as resp:
+                        out[i] = {"index": i, "status": resp.status, "body": json.loads(resp.read())}
+                except urllib.error.HTTPError as e:
+                    try:
+                        b = json.loads(e.read())
+                    except Exception:
+                        b = {"error": {"message": f"HTTP {e.code}"}}
+                    out[i] = {"index": i, "status": e.code, "body": b}
+                except Exception as e:
+                    out[i] = {"index": i, "status": 504, "body": {"error": {"message": f"batch item failed: {e!r}"}}}
+
+            ths = [threading.Thread(target=one, args=(i, it), daemon=True) for i, it in enumerate(items)]
+            [t.start() for t in ths]
+            [t.join() for t in ths]
+            usage = {}
+            for o in out:
+                u = o["body"].get("usage") if isinstance(o.get("body"), dict) else None
+                if isinstance(u, dict):
+                    for k, v in u.items():
+                        if isinstance(v, int) and not isinstance(v, bool):
+                            usage[k] = usage.get(k, 0) + v
+            self._json(200, {"object": "list", "model": model or (items[0].get("model") if isinstance(items[0], dict) else None),
+                             "data": out, "usage": usage})
+
         def _openai(self, req):
             req = svc.with_shared(req, "openai")
             messages, tools, kw = openai_to_messages(req)
@@ -2736,7 +3110,9 @@ def make_handler(svc: Service):
                 chunks = structured_chunks(chunks, validator)
             chunks = self._capture(chunks, "openai")
             if not req.get("stream"):
-                return self._json(200, openai_collect(chunks))
+                out = openai_collect(chunks)
+                out["engine_version"], out["engine_build"] = svc.engine_version(), svc.engine_identity()
+                return self._json(200, out)
             self._sse()
             try:
                 for c in chunks:
@@ -2763,12 +3139,19 @@ def make_handler(svc: Service):
                 self._note(error=err["error"])
                 self.wfile.write(b"data: " + json.dumps(err).encode() + b"\n\ndata: [DONE]\n\n")
 
-        def _count_tokens(self, req):
+        def _count_tokens(self, req, dialect="anthropic"):
             """Anthropic's token count, which Claude Code asks for its context figures: the prompt this server would
-            read for the same request, rendered and tokenized - the model does not run."""
-            req = svc.with_shared(req, "anthropic")
-            messages, tools, kw = anthropic_to_messages(req, svc.anthropic_think_unasked)
-            prompt = svc.template.render(messages, tools=tools, **kw)
+            read for the same request, rendered and tokenized - the model does not run. `dialect="openai"` counts a
+            /v1/chat/completions body the way _openai would render it - the relay converts Claude Code traffic to
+            OpenAI before the gateway, and an anthropic-only count left that gateway's window precheck blind
+            (2026-10-19 billing/count investigation)."""
+            req = svc.with_shared(req, dialect)
+            if dialect == "openai":
+                messages, tools, kw = openai_to_messages(req)
+            else:
+                messages, tools, kw = anthropic_to_messages(req, svc.anthropic_think_unasked)
+            messages, tools = svc.sanitize_prompt_inputs(messages, tools, count=False)
+            prompt = svc.template.render(messages, tools=tools, **svc.ds_kwargs(kw))  # [SSE] same effort mapping as prepare()
             self._json(200, {"input_tokens": len(svc.tok.encode(prompt, parse_special=True))})
 
         def _anthropic(self, req):
@@ -2784,7 +3167,9 @@ def make_handler(svc: Service):
             events = anthropic_events(svc, req, ids, thinking, tools, max_new, cancel)
             events = self._capture(events, "anthropic")
             if not req.get("stream"):
-                return self._json(200, anthropic_collect(events))
+                msg = anthropic_collect(events)
+                msg["engine_version"], msg["engine_build"] = svc.engine_version(), svc.engine_identity()
+                return self._json(200, msg)
             self._sse()
             try:
                 for item in events:
@@ -2815,6 +3200,10 @@ class Server(ThreadingHTTPServer):
     # On Windows SO_REUSEADDR lets a second server bind a port that is already serving, and requests then land on
     # either one (a forgotten second start of run-<model>.bat).  Without it the second start fails loudly instead.
     allow_reuse_address = os.name != "nt"
+    # [SSE] HTTPServer defaults request_queue_size to 5 -> a burst of connections (agent parallel tool calls, many
+    # users) overflows the accept queue and the client gets ECONNREFUSED ("Connection refused" -> proxy 502 -> the
+    # hung agent step).  A public gateway needs a real backlog.
+    request_queue_size = 256
 
     def handle_error(self, request, client_address):
         if not isinstance(sys.exc_info()[1], ConnectionError):   # a client that hangs up needs no stack trace
@@ -2997,6 +3386,14 @@ def origin_allowed(origin: str, host, names, origins=()) -> bool:
 
 
 def serve(svc: Service, host="127.0.0.1", port=8095) -> ThreadingHTTPServer:
+    # [SSE] a public gateway with a 256 accept backlog + concurrent SSE streams needs more than the 1024 soft fd
+    # limit (backlog + per-request sockets); raise to the hard cap.
+    try:
+        import resource
+        _soft, _hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+        resource.setrlimit(resource.RLIMIT_NOFILE, (min(65536, _hard), _hard))
+    except Exception:
+        pass
     svc.host_names = host_names_for(host, svc.allowed_hosts, svc.trusted_origins)
     svc.start_telemetry()
     httpd = Server((host, port), make_handler(svc))
@@ -3176,6 +3573,7 @@ def main() -> int:
         a.tokenizer = cfg["tokenizer"]
     tok = ByteTokenizer()
     tpath = Path(a.tokenizer)
+    tcfg = {}
     if a.engine == "strata" and not (tpath / "vocab.json").exists():
         ap.error(f"the model's tokenizer is missing ({tpath / 'vocab.json'}); run setup again")
     if (tpath / "vocab.json").exists():
@@ -3186,14 +3584,27 @@ def main() -> int:
             tokens[i] = t
         merges = (tpath / "merges.txt").read_text(encoding="utf-8").split("\n")
         types = json.loads((tpath / "token_type.json").read_text())
-        tok = ST.Tokenizer(tokens, merges, types)
+        # [SSE merge 2026-10-26] the pack's pre-tokenizer name and special ids (DeepSeek's differ from Qwen's);
+        # a Qwen pack has no tokenizer.json and keeps the old defaults
+        try:
+            tcfg = json.loads((tpath / "tokenizer.json").read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            pass
+        tok = ST.Tokenizer(tokens, merges, types, tcfg.get("pre") or "qwen35", tcfg.get("special_ids") or None)
     hub = hub_from_config(cfg, a.mcp_config)            # before the minutes of loading: a bad entry stops here
     if a.engine == "strata":
         if not cfg:
             ap.error("--engine strata needs --config")
         vision = None
         env = child_env(cfg)
+        # [SSE merge 2026-10-26] DeepSeek-V4.1 lane (config "arch": "deepseek41"): the engine keeps parked
+        # conversations in ds4-slots next to the run log (upstream serve/server.py 3489-3513); "ds4_slots": false
+        # in the config turns the persistence off.  Nothing here touches the Qwen lanes' environment.
+        if cfg.get("arch") == "deepseek41" and cfg.get("ds4_slots", True) and cfg.get("log"):
+            env.setdefault("STRATA_DS4_SLOT_DIR", str(Path(cfg["log"]).parent / "ds4-slots"))
         sampling_defaults = sampling_defaults_from_config(cfg)
+        if cfg.get("arch") == "deepseek41" and not sampling_defaults:
+            sampling_defaults = {"temperature": 1.0, "top_p": 1.0}   # the DeepSeek model card's own defaults
         if sampling_defaults:
             pretty = ", ".join(f"{k}={v}" for k, v in sampling_defaults.items())
             print(f"[strata] sampling defaults from the config: {pretty}", flush=True)
@@ -3231,6 +3642,13 @@ def main() -> int:
             "Thinking about it.</think>\n\nHello from the mock engine."]), None, {}
     # the model's own chat template (exported with its tokenizer), else the original model's
     tpl = tpath / "chat_template.jinja"
+    if cfg.get("arch") == "deepseek41":
+        # [SSE merge 2026-10-26] the DSML-spelling guard (serve/dsml.py): an old V4-Flash template in the pack would
+        # make the model see one call spelling and write another; pick_template swaps in the V4.1 fixture then
+        from serve import dsml
+        tpl, swapped = dsml.pick_template(tpl if tpl.exists() else None)
+        if swapped:
+            print("[strata] the pack's chat template spells the DSML call block in the old form; using serve/fixtures/deepseek41/chat_template.jinja", flush=True)
     svc = Service(engine, tok, ChatTemplate(tpl if tpl.exists() else ROOT / "serve/chat_template.jinja"),
                   model_name=cfg.get("model_name", "qwen3.8-flash-next"), vision=vision,
                   sampling_defaults=sampling_defaults,
@@ -3241,6 +3659,12 @@ def main() -> int:
         raise SystemExit(f"[strata] config {e}")
     if svc.aliases:
         print(f"[strata] model aliases: {', '.join(svc.aliases)}", flush=True)
+    if cfg.get("arch") == "deepseek41":                 # [SSE merge 2026-10-26] the DeepSeek lane, config-gated
+        svc.set_family("deepseek41")
+        eos = (tcfg.get("special_ids") or {}).get("eos")
+        if eos is not None and hasattr(engine, "eos_ids"):
+            engine.eos_ids = {int(eos)}                 # DeepSeek's end token (1), not Qwen's {248044, 248046}
+        print('[strata] family deepseek41: DSML 工具调用解析、effort 词映射、model-card 采样默认 (1.0/1.0)、ds4-slots 对话槽', flush=True)
     if ("STRATA_API_KEY" in os.environ and not os.environ["STRATA_API_KEY"].strip()) or             any(x == "--api-key" and i + 1 < len(sys.argv) and not sys.argv[i + 1].strip() or x.strip() == "--api-key="
                 for i, x in enumerate(sys.argv)):
         # #213: an empty key would switch authentication off without a word
