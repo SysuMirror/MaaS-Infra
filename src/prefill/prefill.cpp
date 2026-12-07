@@ -9194,6 +9194,12 @@ bool Prefill::run(const int64_t* tokens, int64_t n, int64_t pos0, std::string& e
             if (!core::qsa_kv_paged_ensure(impl_->ss->qsa_states[impl_->ss->qsa_ord0 + j], *impl_->g, pos0, pos0 + n - 1, impl_->cs)) {
                 err = "prefill: paged host pool exhausted"; return false;
             }
+    if (std::getenv("STRATA_PAGED_DEBUG") && impl_ != nullptr && impl_->ss != nullptr && impl_->ss->qsa_alloc > 0) {
+        const auto& st0 = impl_->ss->qsa_states[impl_->ss->qsa_ord0];
+        std::fprintf(stderr, "[prefill_dbg] pos0=%lld n=%lld qsa_alloc=%lld paged=%d kv_mode=%d hb=%p front=%lld nblk=%lld\n",
+                     (long long) pos0, (long long) n, (long long) impl_->ss->qsa_alloc, (int) core::qsa_kv_paged_on(),
+                     (int) st0.kv_mode, (const void*) st0.map.host_block, (long long) st0.paged_frontier, (long long) st0.map.n_blocks);
+    }
     strata::core::progress_prompt_begin();   // [SSE 2026-12-02] the watchdog watches the prompt read on its own
 #if defined(STRATA_USE_HIP) || defined(STRATA_HIP_GFX906)
     (void) strata::kernels::qsa_two_pass_on();   // HIP: a set STRATA_SELECT_TWO_PASS says once it is not used

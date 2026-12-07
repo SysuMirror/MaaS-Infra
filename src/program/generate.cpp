@@ -17144,11 +17144,14 @@ int main(int argc, char** argv) {
                         for (size_t kk = 0; kk < bslot_ss.size(); ++kk) {
                             strata::core::SessionState& s2 = *bslot_ss[kk][(size_t) slot];
                             for (int64_t j = 0; j < s2.qsa_alloc; ++j)
-                                if (!strata::core::qsa_kv_paged_ensure(s2.qsa_states[s2.qsa_ord0 + j], g, sl.p, sl.p + o.spec + 2, stage_verifier(k).stream())) {
+                                if (!strata::core::qsa_kv_paged_ensure(s2.qsa_states[s2.qsa_ord0 + j], g, 0, sl.p + o.spec + 2, stage_verifier(k).stream())) {
                                     std::printf("ERR paged host pool exhausted\n"); return false;
                                 }
                         }
                     }
+                    // [SSE fix 2026-12-07] the ensure's host_block H2D is async on the stage stream; order it before
+                    // the batch graph's append reads the table (mirrors the solo path's sync), else hb=-1 -> OOB.
+                    cudaStreamSynchronize(stage_verifier(k).stream());
                 }
                 const auto p4_l0 = p4.now();
                 if (!(pmtp ? stage_verifier(k).batch_launch_rows(G.rows, G.S, G.hbase, G.tok, G.pos, err)

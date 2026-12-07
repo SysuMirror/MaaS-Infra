@@ -1148,7 +1148,7 @@ static bool qsa_kv_paged_move(const QsaState& st, const ModelGeometry& g, int64_
         const int64_t bb = runs[a].bb;
         int64_t b = 0;
         while (b < nb) {
-            if (hb[(size_t) b] < 0) { e = "paged move: unallocated block"; return false; }
+            if (hb[(size_t) b] < 0) { ++b; continue; }   // [SSE fix 2026-12-07] unallocated/sparse block: nothing to move, skip (was a fatal abort)
             int64_t b2 = b + 1;                       // extend while physical blocks stay consecutive
             while (b2 < nb && hb[(size_t) b2] == hb[(size_t) (b2-1)] + 1) ++b2;
             const int64_t nblk = b2 - b;
@@ -1170,6 +1170,9 @@ static bool qsa_kv_paged_move(const QsaState& st, const ModelGeometry& g, int64_
 }
 bool qsa_kv_paged_gather(const QsaState& st, const ModelGeometry& g, int64_t upto, ConversationBuffer* const* buf, std::string& e) {
     if (!kv_paged_enabled() || st.kv_mode != 1 || st.map.host_block == nullptr || !st.kv_int8) return false;
+    // [SSE fix 2026-12-07] ensure the host blocks cover the parked range before gathering (mirrors scatter).
+    // Without this, a block whose ensure ran on another stream/state read back -1 and the park aborted the engine.
+    if (!qsa_kv_paged_ensure(st, g, 0, upto - 1, nullptr)) { e = "paged gather: pool exhausted"; return false; }
     return qsa_kv_paged_move(st, g, upto, buf, true, e);
 }
 bool qsa_kv_paged_scatter(const QsaState& st, const ModelGeometry& g, int64_t upto, const ConversationBuffer* const* buf, std::string& e) {

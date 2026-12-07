@@ -2140,7 +2140,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                         const KvHostPools hk = kv_hybrid_k_half(st.host), hv = kv_hybrid_v_half(st.host);
                         const bool mirror = st.host.present();
                         kv_append_q8_steps(st.k_q, st.k_q, st.k_scale, st.k_scale, st.page_table, step_b, kStepCount,
-                                           kc_b, kc_b, (int) (NKV * HD), n, s, cs, mirror ? &hk : nullptr);
+                                           kc_b, kc_b, (int) (NKV * HD), n, s, cs, mirror ? &hk : nullptr, st.map.host_block);
                         kv_append_q4_steps(st.v_q4, st.v_q4, st.page_table, step_b, kStepCount, n, vc_b, vc_b, s, cs,
                                            mirror ? &hv : nullptr);
                     } else if (st.kv_q4)
@@ -2148,7 +2148,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                                            &st.host);
                     else if (st.kv_int8)
                         kv_append_q8_steps(st.k_q, st.v_q, st.k_scale, st.v_scale, st.page_table, step_b, kStepCount,
-                                           kc_b, vc_b, (int) (NKV * HD), n, s, cs, &st.host);
+                                           kc_b, vc_b, (int) (NKV * HD), n, s, cs, &st.host, st.map.host_block);
                     else
                         for (int t = tb; t < te; ++t)
                             kv_append_step(st.k_pool, st.v_pool, st.page_table, step_ + t * kStepCount,
@@ -2161,7 +2161,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                         const KvHostPools hk = kv_hybrid_k_half(st.host), hv = kv_hybrid_v_half(st.host);
                         const bool mirror = st.host.present();   // streamed: the host copy too
                         kv_append_q8_step(st.k_q, st.k_q, st.k_scale, st.k_scale, st.page_table, step_t,
-                                          kcur_ + t * NKV * HD, kcur_ + t * NKV * HD, s, cs, mirror ? &hk : nullptr);
+                                          kcur_ + t * NKV * HD, kcur_ + t * NKV * HD, s, cs, mirror ? &hk : nullptr, st.map.host_block);
                         kv_append_q4_step(st.v_q4, st.v_q4, st.page_table, step_t, vcur_ + t * NKV * HD,
                                           vcur_ + t * NKV * HD, s, cs, mirror ? &hv : nullptr);
                     } else if (st.kv_q4)
@@ -2169,7 +2169,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                                           vcur_ + t * NKV * HD, s, cs, &st.host);
                     else if (st.kv_int8)
                         kv_append_q8_step(st.k_q, st.v_q, st.k_scale, st.v_scale, st.page_table, step_t,
-                                          kcur_ + t * NKV * HD, vcur_ + t * NKV * HD, s, cs, &st.host);
+                                          kcur_ + t * NKV * HD, vcur_ + t * NKV * HD, s, cs, &st.host, st.map.host_block);
                     else
                         kv_append_step(st.k_pool, st.v_pool, st.page_table, step_t, kcur_ + t * NKV * HD,
                                        vcur_ + t * NKV * HD, s, cs, &st.host);
@@ -3397,7 +3397,27 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
         // [SSE FIX] the host_block table update is async on cs_, but the batched resolve/copy graph reads it on the
         // stage stream (cs, non-blocking) — a cross-stream race left host_block=-1 at copy time (empty KV, prompt
         // misread). Force the table write complete before the graph launches. Once per window, not per block.
-        if (paged_ensured && strata::core::qsa_kv_paged_on()) cudaStreamSynchronize(cs_);
+        if (paged_ensured && strata::core::qsa_kv_paged_on()) {
+            cudaStreamSynchronize(cs_);
+            // [SSE diag 2026-12-07] launch-time (non-capture) host-pool vs VRAM-slot byte compare for logical block 0.
+            if (std::getenv("STRATA_PAGED_DEBUG") && ss_->qsa_alloc > 0) {
+                static int dn = 0;
+                const auto& st = ss_->qsa_states[ss_->qsa_ord0];
+                if (dn < 8 && st.map.host_block != nullptr && st.host.k_q != nullptr && st.k_q != nullptr) {
+                    int32_t hb0 = -9, pt0 = -9;
+                    cudaMemcpy(&hb0, st.map.host_block, 4, cudaMemcpyDeviceToHost);
+                    cudaMemcpy(&pt0, st.page_table, 4, cudaMemcpyDeviceToHost);
+                    const auto s = strata::core::qsa_shapes(*g_);
+                    const int64_t bb0 = (int64_t) s.n_head_kv * s.page_size * s.head_dim;
+                    int8_t hk[8] = {0}, vk[8] = {0};
+                    if (hb0 >= 0) cudaMemcpy(hk, st.host.k_q + hb0 * bb0, 8, cudaMemcpyDeviceToHost);
+                    if (pt0 >= 0) cudaMemcpy(vk, st.k_q + pt0 * bb0, 8, cudaMemcpyDeviceToHost);
+                    std::fprintf(stderr, "[launch_dbg] pos0=%lld T=%d hb0=%d pt0=%d host_k=%d,%d,%d,%d vram_k=%d,%d,%d,%d\n",
+                                 (long long) pos0, (int) T, hb0, pt0, hk[0], hk[1], hk[2], hk[3], vk[0], vk[1], vk[2], vk[3]);
+                    dn++;
+                }
+            }
+        }
     }
 
     if (measure && (!head_sampling_ || sampling_.greedy || sampling_.temperature <= 0.0f)) {

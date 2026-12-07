@@ -174,6 +174,7 @@ __global__ void copy_kernel(KvStreamMap m, Runs r) {
         // donor's buffer (zero-copy) without recapturing the graph.
         const long long hd = (m.host_delta != nullptr) ? m.host_delta[b] : 0;
         const long long pb = (m.host_block != nullptr) ? (long long) m.host_block[b] : b;  // [SSE PagedAttention] pool block
+        if (pb < 0) continue;   // [SSE fix 2026-12-07] unallocated pool block: nothing to copy (was an OOB host read -> illegal access)
         for (int a = 0; a < r.n; ++a) {
             const uint4* src = reinterpret_cast<const uint4*>(reinterpret_cast<const uint8_t*>(r.src[a]) + pb * r.len[a] + hd);
             uint4* dst = reinterpret_cast<uint4*>(r.dst[a] + sl * r.len[a]);
