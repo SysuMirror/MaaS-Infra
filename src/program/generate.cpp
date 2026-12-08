@@ -2552,78 +2552,9 @@ using strata::program::checkpoint_failure_is_survivable;
 using strata::program::checkpoint_restore;
 using strata::program::CheckpointPool;
 using strata::program::ParkPoolsBudget;
-/// STRATA_CKPT_THREADS: runs job(0) on the calling thread and job(k), k = 1..n-1, on persistent thread k at the same
-/// time, and returns when all have.  The threads live as long as this object: a short-lived thread would leave its
-/// private copy stream behind on every device it used (conversation_detail::copy_nonblocking).  A thread inherits the
-/// host thread's one CPU (aux_cpus.hpp), where the copies would only take turns, so each first goes to the aux CPUs
-/// (--aux-cpus) or else to every CPU the process may use.  One caller at a time; a job does not throw.
-class StageThreads {
-public:
-    StageThreads() = default;
-    StageThreads(const StageThreads&) = delete;
-    StageThreads& operator=(const StageThreads&) = delete;
-    ~StageThreads() {
-        {
-            std::lock_guard<std::mutex> lk(mu_);
-            stop_ = true;
-        }
-        go_.notify_all();
-        for (std::thread& t : threads_) t.join();
-    }
-    void run(size_t n, const std::function<void(size_t)>& job) {
-        if (n == 0) return;
-        {
-            std::lock_guard<std::mutex> lk(mu_);
-            while (threads_.size() + 1 < n) {
-                const size_t k = threads_.size() + 1;
-                threads_.emplace_back([this, k] { loop(k); });
-            }
-            job_ = &job;
-            n_ = n;
-            pending_ = n - 1;
-            ++round_;
-        }
-        go_.notify_all();
-        job(0);
-        std::unique_lock<std::mutex> lk(mu_);
-        done_.wait(lk, [&] { return pending_ == 0; });
-        job_ = nullptr;
-    }
-    static void spread_current_thread() {
-#if defined(__linux__)
-        // wide first: the mask the aux placement keeps as this thread's own is the one restore() puts back (a request
-        // with aux_cpus=0), and the host's one CPU must not be it; wide = the process's CPU set from the start-up
-        // (strata/platform/home_cpus.hpp)
-        strata::platform::widen_to_home();               // the kernel keeps the CPUs the cgroup allows
-        strata::aux_cpus::pin_current_thread();          // (a no-op while the feature is off)
-#endif
-    }
-private:
-    void loop(size_t k) {
-        strata::platform::name_this_thread("strata-ckpt", (int) k);
-        spread_current_thread();
-        uint64_t seen = 0;
-        std::unique_lock<std::mutex> lk(mu_);
-        for (;;) {
-            go_.wait(lk, [&] { return stop_ || round_ != seen; });
-            if (stop_) return;
-            seen = round_;
-            if (k >= n_) continue;   // a round with fewer jobs than threads
-            const std::function<void(size_t)>* job = job_;
-            lk.unlock();
-            (*job)(k);
-            lk.lock();
-            if (--pending_ == 0) done_.notify_all();
-        }
-    }
-    std::mutex mu_;
-    std::condition_variable go_, done_;
-    std::vector<std::thread> threads_;
-    const std::function<void(size_t)>* job_ = nullptr;
-    size_t n_ = 0, pending_ = 0;
-    uint64_t round_ = 0;
-    bool stop_ = false;
-};
+// [SSE decouple 2026-12-09] StageThreads (STRATA_CKPT_THREADS) moved verbatim into
+// strata/program/conv_checkpoint.hpp next to the checkpoint layer it serves.
+using strata::program::StageThreads;
 
 // --control-vector-scaled: llama.cpp's `common_control_vector_load` (every file's `direction.<l>` times its scale,
 // summed; layer 0 has none) and `llama_adapter_cvec::apply` with the projection-mode patch (project: the unit
