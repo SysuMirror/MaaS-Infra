@@ -1,0 +1,3 @@
+src/kernels/s2_gemv_q8_parity.cpp
+src/kernels/s_gemv_parity.cpp
+src/kernels/s_gemv_q8k_parity.cpp

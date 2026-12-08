@@ -1,0 +1,4 @@
+src/kernels/elementwise_parity.cpp
+src/kernels/gdn_parity.cpp
+src/kernels/gr_parity.cpp
+src/kernels/iq_multi_parity.cpp

@@ -1,0 +1,5 @@
+src/kernels/native_expert_parity.cpp
+src/kernels/native_grouped_parity.cpp
+src/kernels/ngram.cpp
+src/kernels/ple_fp8_parity.cpp
+src/kernels/ple_oracle_vectors.inc

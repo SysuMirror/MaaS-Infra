@@ -1,0 +1,30 @@
+{
+  "after": [
+    {"match": "if (line.rfind(\"GEN \", 0) == 0) {", "lines": ["中文：==== 服务协议 ==== 每行一个命令。GEN/GENI 是「读 prompt 再解码」；BGEN/BGENI 是「接进批处理槽」。未知命令回 ERR 而不是忽略——打错的命令被忽略会让客户端以为请求已提交。"]},
+    {"match": "} else if (line.rfind(\"GENI \", 0) == 0) {", "append": "GENI <max_new> <图像文件> <token,...>：带图片的请求"},
+    {"match": "} else if (line.rfind(\"BGEN \", 0) == 0) {", "append": "BGEN：读 prompt 后接进批处理槽（多个请求共享一个 verify 窗口）"},
+    {"match": "} else if (line.rfind(\"RESUME \", 0) == 0) {", "append": "RESUME <n>：前 n 个 prompt token 不必再读（客户端已知会话持有它们）"},
+    {"match": "} else if (line.rfind(\"IMAGES \", 0) == 0) {", "append": "IMAGES <文件>：只把图片行写进对应位置，不生成（供多轮复用）"},
+    {"match": "} else if (line.rfind(\"CONV \", 0) == 0) {", "append": "CONV <token,...>：声明对话前缀，用于挂载对话缓存（不生成）"},
+    {"match": "} else if (line.rfind(\"CONVDROP\", 0) == 0) {", "append": "CONVDROP：丢弃对话缓存（换用户/换系统提示词时）"},
+    {"match": "} else if (line.rfind(\"CONVSAVE \", 0) == 0) {", "append": "CONVSAVE <held>：显式停放当前对话"},
+    {"match": "} else if (line.rfind(\"CONVSTAT\", 0) == 0) {", "append": "CONVSTAT：打印对话缓存状态（供 server 的 Monitor 页）"},
+    {"match": "} else if (line.rfind(\"QUIT\", 0) == 0) {", "append": "QUIT：保存 profile、停放对话、退出"},
+    {"match": "} else if (!line.empty()) {", "append": "未知命令必须回 ERR：静默忽略会让客户端以为请求被接受了"},
+    {"match": "if (rounds > 0 && o.adapt_every > 0 && rounds % o.adapt_every == 0) adapt();", "append": "每 N 轮做一次自适应换入换出（跟随当前对话的路由）"},
+    {"match": "if (rounds > 0 && !o.expert_profile_save.empty() &&", "append": "#477：定期把学到的 profile 写回（崩溃也不丢最近的学习结果）"},
+    {"match": "if (o.suffix_draft > 0 && o.spec >= 2 && !o.mtp.empty()) {", "lines": ["中文：==== 没有 --serve 时 ==== 给了 --mtp 和 --spec 就走同一套 verify 窗口循环（与 serve 共享实现）；否则退回逐 token 的旧路径。逐 token 路径不经过 verify 窗口，所以它的专家缓存命中统计与 serve 不同——比较两种模式的数字时要记得这点。"]},
+    {"match": "for (int64_t i = 1; i < n_prompt; ++i) {", "append": "prompt 逐 token：只建立条件，不采样"},
+    {"match": "for (int64_t i = 0; i < o.max_new; ++i) {", "append": "生成逐 token：采样 -> 提交 -> 打印"},
+    {"match": "if (produced.empty()) {", "append": "第一个生成 token 来自最后一个 prompt 位置（早期版本在这里越界读空 vector）"},
+    {"match": "if (cudaMemcpy(d_logits, logits.data()", "append": "采样核要设备指针：把 host vector 传进去会在核内非法访问，错误要到下一次同步调用才浮现"},
+    {"match": "if (dump != nullptr && !o.dump_logits.empty()) {", "append": "logits dump 的行在这里写（native 包到不了这里，所以 header 与首行一起写）"},
+    {"match": "if (o.dump_final_R && i == o.max_new - 1) {", "append": "最后一轮的 R 快照：与 llama.cpp 对齐时用的就是这个"},
+    {"match": "if (o.dump_layers.empty() && !o.dump_final_R) {", "append": "没有 dump 时走 session_token（不填 staging 缓冲）；有 dump 时必须走 session_loop"},
+    {"match": "if (o.dump_routing != nullptr) {", "append": "路由记录：token 与位置由调用方补（核只写 id）"}
+  ],
+  "before": [
+    {"match": "if (line.rfind(\"GEN \", 0) == 0) {", "lines": ["---- 服务协议：逐行命令 ----"]},
+    {"match": "if (o.suffix_draft > 0 && o.spec >= 2 && !o.mtp.empty()) {", "lines": ["---- 没有 --serve 时：同一套窗口循环，或逐 token 的旧路径 ----"]}
+  ]
+}

@@ -1,0 +1,7 @@
+src/core/weights.cpp
+src/kernels/bf16_bits_test.cpp
+src/kernels/bf16_gemv_parity.cpp
+src/kernels/cvec_parity.cpp
+src/kernels/decode_cluster_parity.cpp
+src/kernels/dequant_bf16_test.cpp
+src/kernels/dequant_s2_parity.cpp

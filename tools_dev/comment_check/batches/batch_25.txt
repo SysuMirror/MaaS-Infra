@@ -1,0 +1,6 @@
+src/kernels/cpu/expert.cpp
+src/kernels/cpu/expert_layout.cpp
+src/kernels/cpu/expert_multi_test.cpp
+src/kernels/cpu/expert_parity.cpp
+src/kernels/cpu/iq_avx2.cpp
+src/kernels/cpu/iq_avx512.cpp

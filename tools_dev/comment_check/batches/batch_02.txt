@@ -1,0 +1,4 @@
+deploy/switch_engine.py
+include/strata/artifact/dequant.hpp
+include/strata/artifact/gguf_reader.hpp
+include/strata/artifact/gguf_split.hpp

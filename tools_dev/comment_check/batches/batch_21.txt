@@ -1,0 +1,3 @@
+src/kernels/qsa_parity.cpp
+src/kernels/qsa_prompt_attn_parity.cpp
+src/kernels/qsa_select_bench.cpp

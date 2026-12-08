@@ -1,0 +1,21 @@
+#!/bin/bash
+# 跟踪上游 Niko1221/Strata 的最新 release（Pod 直连 GitHub 不通，走 gh-proxy）
+# 用法：upstream-watch            打印最新 release 要点并追加 ~/docs/notes/upstream-strata.md
+set -e
+P=${GH_PROXY:-https://gh-proxy.com}
+J=$(curl -sf --max-time 25 "$P/https://api.github.com/repos/Niko1221/Strata/releases/latest") || { echo "upstream-watch: 取 release 失败" >&2; exit 1; }
+echo "$J" | python3 -I -c "
+import json,sys
+d=json.load(sys.stdin)
+print('TAG:',d['tag_name'],'| 引擎版本看 CMakeLists project(strata VERSION x) | 发布:',d['published_at'])
+print('URL:',d['html_url'])
+print((d.get('body') or '')[:800])
+"
+echo "$J" | python3 -I -c "
+import json,sys,datetime
+d=json.load(sys.stdin)
+bj=datetime.datetime.utcnow()+datetime.timedelta(hours=8)
+print('\n## %s 上游检查 %s'%(bj.strftime('%Y-%m-%d %H:%M'),d['tag_name']))
+print('- 发布页: %s'%d['html_url'])
+print('- 摘要: '+((d.get('body') or '').split(chr(10))[0])[:200])
+" >> ~/docs/notes/upstream-strata.md 2>/dev/null || true

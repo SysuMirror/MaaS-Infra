@@ -1,0 +1,2 @@
+src/kernels/cuda/gdn.cu
+src/kernels/cuda/gr.cu

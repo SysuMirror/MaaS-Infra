@@ -1,0 +1,7 @@
+src/kernels/cuda/kv_stream.cu
+src/kernels/cuda/native_bf16.cu
+src/kernels/cuda/native_flash_attn.cu
+src/kernels/cuda/native_gdn.cu
+src/kernels/cuda/native_gdn_preprocess.cu
+src/kernels/cuda/native_gr_norm.cu
+src/kernels/cuda/native_gr_postops.cu

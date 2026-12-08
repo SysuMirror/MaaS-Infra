@@ -1,0 +1,41 @@
+{
+  "after": [
+    {"match": "strata::core::SessionLoopScratch loop_scratch;", "lines": ["中文：**token 路径上不做任何分配**（P2.T10，评审 H3）。以前 session_loop 每个 token 都重新分配它的 pinned 中转缓冲、探测事件和 host pin，而 cudaFreeHost 会隐式同步整设备——于是每个 token 结尾都多一次没人要求的设备级同步。这里建一次、全程复用。注意它无条件初始化（包括 --no-pool）：loop 会校验交给它的 scratch，传一个默认构造的进去是错误而不是回退。"]},
+    {"match": "struct ScratchFree {", "append": "RAII 释放：任何 return 路径都不漏"},
+    {"match": "strata::core::TokenGraph tgraph;", "lines": ["中文：Plan v0.3 P3：只要「ring 与 post[l] 之间不需要 host 步骤」，整个 token 就用一张图（GPU 专家层和逐层 dump 都需要 host 步骤）。--no-token-graph 保留每层两张图。"]},
+    {"match": "const bool graph_hits = hit_fn != nullptr && !profile.empty() && !o.no_pool;", "lines": ["中文：Plan v0.3 P4：用 profile 填满的缓存其驻留关系是静态的，于是「这个专家命中与否」的判断可以搬到设备上（一张 d_res 表 + 图内 kernel），token 图把它保留下来。按需填充的缓存仍然要走每层的 host 路径。"]},
+    {"match": "for (auto& st : stages) {   // layer split across GPUs: the same table on every device", "append": "每张卡都要一份驻留表（表里的槽号是各自缓存的下标）"},
+    {"match": "if (!o.no_capture && !o.no_token_graph && layer_dump == nullptr && half_dump == nullptr &&", "append": "切分时 token 图不能跨 stage，所以这条路只在单卡走"},
+    {"match": "double ms_ple = 0, ms_embed = 0, ms_layers = 0, ms_head = 0, ms_readback = 0, ms_sample = 0;", "lines": ["中文：**host 那一项到底花在哪。** --gpu-only-full 只量 48 层图和输出头，从不进这个循环，所以它不含 ple_stage_token、embed_row、整词表 logits 回读、NaN 扫描和采样器；以前有人拿「--no-pool --stats 减去这个下限」说「每层往返 12.4 ms」，而其中未知的一部分是每 token 而不是每层。六个累加器，因为六件事的修法不同。**层循环之后那个边界最关键**：没有它，输出头的区间会把 48 层都吞进去，报表读成「head = 50 ms」。这不是假设——第一版就是这么打印的。"]},
+    {"match": "if (srcp != nullptr && o.prefill_chunk > 0) {", "lines": ["中文：算出「专家 arena 里有多大比例是 pinned 的」，交给 prompt 路径：它据此决定流式中转环的大小和能借出多少槽。"]},
+    {"match": "auto lend_slots = [&](int64_t c) -> int64_t {", "append": "一个 c-token chunk 的缓冲要借多少个缓存槽（从尾部数起）"},
+    {"match": "auto request_chunk = [](int64_t tokens, int64_t max_chunk) -> int64_t {", "append": "把请求的 prompt 长度向上取整到 256 的倍数，再夹到最大 chunk"},
+    {"match": "const int64_t kAutoLendPct = [] {", "lines": ["中文：auto 模式下最多允许借出多少比例的缓存槽：pinned 拷贝能 DMA 时 90%，靠 host 拷贝时 85%（借更多只会让更多专家穿过那条慢路径）。STRATA_PREFILL_LEND_PCT 用于调参。"]},
+    {"match": "auto plan_lend = [&](int64_t& chunk) -> int64_t {", "lines": ["中文：决定 prompt chunk 与借出的槽数：auto 时从 kAutoChunks 里挑最大的、其缓冲不超过借出比例且留下 128 槽下限的；显式给的 chunk 则一路折半直到装得下。0 表示都装不下。"]},
+    {"match": "if (o.resident_cpu_experts) {", "lines": ["中文：常驻 RAM 模式：GPU 缓存没装下的专家一次性从 experts.bin 读进 RAM，之后 decode 与 prompt 都不再读文件。排在借槽计划之后——被借出的槽其专家会在 prompt 期间被流走、之后回填，所以只要 RAM 允许也要留在 RAM 里。"]},
+    {"match": "whole_err = err;", "append": "#467：整个补集装不下时，按 profile 从热到冷保住能装下的部分，而不是一个都不保"},
+    {"match": "if (o.serve) {", "lines": ["中文：==== 第 8 段：常驻引擎（--serve）==== 权重、专家 arena、显存层只加载一次；之后每行一条请求从 stdin 进来：GEN <max_new> <id,...>，每个 token 一完成 verify 窗口就写 `T <id>`，结束写 DONE。还有 RESUME / PP / REUSED / ERR / STOP / QUIT。请求从活会话或最长的对话检查点继续，否则从空序列开始。"]},
+    {"match": "struct PfPart {", "lines": ["中文：**谁向谁的缓存借。** 每个 prompt 路径一条记录：CUDA0 的（无切分时就是整模型）借 CUDA0 缓存的尾部，然后每个 stage 借自己缓存的尾部。借出量按该 chunk 精确的 Prefill::bytes_needed 计算，由 Prefill::relayout 排布，任何窗口读取之前先回填——所以 prompt 之外整个缓存都是专家缓存。以前这个借只存在于 CUDA0，而 --no-prefill-borrow 让每个 stage 整个会话都从缓存里扣掉一个 chunk 大小的保留量，那就是 4 卡配置丢掉上下文的原因。stage 只能借自己那几层的行。"]},
+    {"match": "if (multi_gpu && !host_res.empty()) {", "lines": ["中文：#340：切分后各卡缓存已装下大部分专家，prompt 路径流式的就少，为「几乎每个专家都要流」设计的 384 槽环只会让每次借出更大：驻留比例 >= 75% 时用 96 槽。"]},
+    {"match": "auto fits_one = [&](const PfPart& p, int64_t c, bool cap) -> bool {", "lines": ["中文：借出的槽必须留下 128 槽下限。百分比上限只对 auto 的扫描生效——显式 --prefill 是操作者给的数字，只要装得下就行。单参与者时这里与 plan_lend 完全一致。"]},
+    {"match": "if (pf_parts.size() > 1) {\n                const int64_t alone = pick(&pf_parts[0]);", "lines": []},
+    {"match": "const int64_t alone = pick(&pf_parts[0]);", "lines": ["中文：#448：切分时最小的那张卡会给所有 stage 定 chunk 上限（一张 RTX 3080 的 512 槽缓存把 32 GB 卡的切分压到 512 token：prompt 慢 6.2 倍，decode 不变）。发生时要点名，让这条回归在日志里是一行。"]},
+    {"match": "if (pf_parts.size() > 1 && own_ok) {", "lines": ["中文：#340：某张卡显存还够放这个 chunk 的缓冲（它的缓存已装下自己层的全部专家，auto 因此没填满显存）就自己留着，不借缓存槽：借了就要在 prompt 期间流走、之后回填。留的量 = 缓冲 + 1.5 GiB（之后还要建 verify 窗口、草稿头、cuBLAS/hipBLAS 工作区）。"]},
+    {"match": "auto init_prompt_paths = [&]() -> int {", "lines": ["中文：切分时每个 stage 一条 prompt 路径，把本 chunk 的残差交给下一条。**装不下就降档而不是退出**：stage 缓存是在 arena 注册之后定尺寸的，而没借时 prompt 路径自己的缓冲没被算进去，全 pin（#253）时 --prefill auto 的切分会以「2048 token 的缓冲装不下」终止启动。降档到 512 为止（更小的 chunk 只是读得慢）。"]},
+    {"match": "const int64_t kHeadroom = 512ll << 20;", "lines": ["中文：先用算术筛一遍：没借的 prompt 路径要自己分配缓冲，所以 chunk 必须在那张卡上留出余量——留到最后一 MiB 的 chunk 让 hipBLAS 没地方分配，它的 GEMM 在 gfx1201 上启动失败、prompt 挂住。bytes_needed 与 init 内部算的是同一个数。"]},
+    {"match": "for (const int64_t c : kStepChunks) {\n                if (c < o.prefill_chunk) { next = c; break; }", "lines": []},
+    {"match": "stp->sp.reset();\n                    (void) cudaGetLastError();", "lines": ["中文：失败的分配留下的 CUDA 错误是粘性的，必须吃掉——否则下一个 launch 检查会把一次正常的 kernel 报成 out of memory。"]},
+    {"match": "if (split_small > 0) {", "lines": ["中文：#340 实验开关：切分时每个借槽的 stage 为整个会话保留 S-token chunk 的缓冲（从缓存尾部切出），于是 <= S token 的请求什么都不借、不流、不回填；更长的只借它们之上的槽。这些槽的专家保持非驻留（走 CPU/PCIe）。"]},
+    {"match": "constexpr int kPenaltyWindowCap = 4096;", "lines": ["中文：采样惩罚的历史缓冲：每行一个 verify 窗口行，内容是它前面最后 penalty_last_n 个 token，前面用 -1 补齐。按最宽窗口一次性分配；不带惩罚的请求拿到 null 缓冲，走逐字节中性的路径（不上传、不给采样器）。"]},
+    {"match": "strata::core::Verifier ver;", "lines": ["中文：verify 窗口执行器。切分时 ver 跑 [0, K1) 把残差交给下一段的 verifier，最后一段跑输出头。交接缓冲是 mapped pinned 且 portable 的（别的 GPU 能读）。--split-device 0 时第二段共用 CUDA0 的权重/会话/缓存（A/B 对照）。"]},
+    {"match": "const int verify_max_t = std::max(std::max(o.spec, o.batch), chain_rows);", "lines": ["中文：verify 窗口的行预算 = max(单请求 spec 窗口, 批处理槽数, 链式窗口行数)，上限 kVerifyMaxT：GPU 专家 kernel 每个专家最多 GMAX(=8) 条分组，超出会被静默丢掉。"]},
+    {"match": "std::vector<float*> hand((size_t) n_stages - 1, nullptr);", "append": "每段交接一块 mapped+portable 的 pinned 缓冲，起始清零"},
+    {"match": "if (!ver.init(wt, g, ss, vh, native_head.loaded() ? &native_head : nullptr, verify_max_t, err) ||", "append": "ver 建好后草稿层才 bind（它要最后一张卡的权重与头）"}
+  ],
+  "before": [
+    {"match": "if (o.resident_cpu_experts) {", "lines": ["---- 常驻 RAM 模式：GPU 没装下的专家读进 RAM ----"]},
+    {"match": "if (o.serve) {", "lines": ["================ 第 8 段：常驻引擎 --serve（协议、借槽、verify 窗口、对话缓存）================"]},
+    {"match": "if (o.serve) {", "lines": []},
+    {"match": "if (n_stages > 1) {", "lines": ["---- 切分时的 verify 链与交接缓冲 ----"]}
+  ]
+}

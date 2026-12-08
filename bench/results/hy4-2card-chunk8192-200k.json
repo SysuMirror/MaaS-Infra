@@ -1,0 +1,1910 @@
+{
+ "started": "2026-11-24 05:47:11",
+ "lanes": [
+  "a"
+ ],
+ "ctx_tokens": 200000,
+ "results": [
+  {
+   "ttft_s": null,
+   "wall_s": 6.82,
+   "chunks": 0,
+   "tok_s": 0.0,
+   "decode_tok_s": null,
+   "usage": {
+    "prompt_tokens": 25,
+    "completion_tokens": 64,
+    "total_tokens": 89,
+    "prompt_tokens_details": {
+     "cached_tokens": 0
+    }
+   },
+   "answer": "",
+   "lane": "a",
+   "kind": "short"
+  },
+  {
+   "ttft_s": 144.26,
+   "wall_s": 144.26,
+   "chunks": 5,
+   "tok_s": 0.0,
+   "decode_tok_s": 4379.1,
+   "answer": "KX-3197",
+   "lane": "a",
+   "kind": "long",
+   "target_tokens": 200000,
+   "prompt_chars": 286424,
+   "needle_hit": true
+  }
+ ],
+ "health": {
+  "a": {
+   "max_context": 1048576,
+   "engine_version": "strata-hy4-0.1.66-sha.cf7634be",
+   "model": "hy4-flash-sq-96",
+   "loaded": true,
+   "serving": 1,
+   "gpus": [
+    {
+     "index": 0,
+     "name": "NVIDIA GeForce RTX 4090 D",
+     "used_mib": 21888.0,
+     "total_mib": 24564.0,
+     "util_pct": 0,
+     "temp_c": 30,
+     "power_w": 52.153,
+     "power_limit_w": 425.0,
+     "pcie_gen": 4,
+     "pcie_gen_max": 4,
+     "pcie_width": 16,
+     "pcie_rx_mb": 0.28515625,
+     "pcie_tx_mb": 0.380859375
+    },
+    {
+     "index": 1,
+     "name": "NVIDIA GeForce RTX 4090 D",
+     "used_mib": 18626.0,
+     "total_mib": 24564.0,
+     "util_pct": 0,
+     "temp_c": 31,
+     "power_w": 63.692,
+     "power_limit_w": 425.0,
+     "pcie_gen": 4,
+     "pcie_gen_max": 4,
+     "pcie_width": 16,
+     "pcie_rx_mb": 1.5732421875,
+     "pcie_tx_mb": 4.1484375
+    }
+   ]
+  }
+ },
+ "resources": [
+  {
+   "t": 1795499232.0,
+   "cgroup_gb": 125.9,
+   "headroom_gb": 106.0,
+   "gpu": [
+    {
+     "index": 0,
+     "mib": 21406,
+     "util": 0
+    },
+    {
+     "index": 1,
+     "mib": 18144,
+     "util": 0
+    },
+    {
+     "index": 2,
+     "mib": 18405,
+     "util": 0
+    }
+   ],
+   "rss_gb": [
+    62.1
+   ]
+  },
+  {
+   "t": 1795499234.1,
+   "cgroup_gb": 125.9,
+   "headroom_gb": 106.0,
+   "gpu": [
+    {
+     "index": 0,
+     "mib": 21432,
+     "util": 2
+    },
+    {
+     "index": 1,
+     "mib": 18244,
+     "util": 67
+    },
+    {
+     "index": 2,
+     "mib": 18405,
+     "util": 0
+    }
+   ],
+   "rss_gb": [
+    62.2
+   ]
+  },
+  {
+   "t": 1795499236.2,
+   "cgroup_gb": 126.0,
+   "headroom_gb": 106.0,
+   "gpu": [
+    {
+     "index": 0,
+     "mib": 21448,
+     "util": 1
+    },
+    {
+     "index": 1,
+     "mib": 18298,
+     "util": 59
+    },
+    {
+     "index": 2,
+     "mib": 18405,
+     "util": 0
+    }
+   ],
+   "rss_gb": [
+    62.2
+   ]
+  },
+  {
+   "t": 1795499238.2,
+   "cgroup_gb": 126.0,
+   "headroom_gb": 105.9,
+   "gpu": [
+    {
+     "index": 0,
+     "mib": 21454,
+     "util": 2
+    },
+    {
+     "index": 1,
+     "mib": 18318,
+     "util": 85
+    },
+    {
+     "index": 2,
+     "mib": 18405,
+     "util": 0
+    }
+   ],
+   "rss_gb": [
+    62.2
+   ]
+  },
+  {
+   "t": 1795499240.3,
+   "cgroup_gb": 126.0,
+   "headroom_gb": 105.9,
+   "gpu": [
+    {
+     "index": 0,
+     "mib": 21454,
+     "util": 10
+    },
+    {
+     "index": 1,
+     "mib": 18318,
+     "util": 100
+    },
+    {
+     "index": 2,
+     "mib": 18405,
+     "util": 0
+    }
+   ],
+   "rss_gb": [
+    62.2
+   ]
+  },
+  {
+   "t": 1795499242.4,
+   "cgroup_gb": 126.0,
+   "headroom_gb": 105.9,
+   "gpu": [
+    {
+     "index": 0,
+     "mib": 21454,
+     "util": 0
+    },
+    {
+     "index": 1,
+     "mib": 18318,
+     "util": 100
+    },
+    {
+     "index": 2,
+     "mib": 18405,
+     "util": 0
+    }
+   ],
+   "rss_gb": [
+    62.2
+   ]
+  },
+  {
+   "t": 1795499244.5,
+   "cgroup_gb": 126.0,
+   "headroom_gb": 105.9,
+   "gpu": [
+    {
+     "index": 0,
+     "mib": 21454,
+     "util": 13
+    },
+    {
+     "index": 1,
+     "mib": 18570,
+     "util": 100
+    },
+    {
+     "index": 2,
+     "mib": 18405,
+     "util": 0
+    }
+   ],
+   "rss_gb": [
+    62.3
+   ]
+  },
+  {
+   "t": 1795499246.6,
+   "cgroup_gb": 126.0,
+   "headroom_gb": 105.9,
+   "gpu": [
+    {
+     "index": 0,
+     "mib": 21454,
+     "util": 11
+    },
+    {
+     "index": 1,
+     "mib": 18570,
+     "util": 100
+    },
+    {
+     "index": 2,
+     "mib": 18405,
+     "util": 0
+    }
+   ],
+   "rss_gb": [
+    62.3
+   ]
+  },
+  {
+   "t": 1795499248.7,
+   "cgroup_gb": 126.1,
+   "headroom_gb": 105.9,
+   "gpu": [
+    {
+     "index": 0,
+     "mib": 21454,
+     "util": 0
+    },
+    {
+     "index": 1,
+     "mib": 18570,
+     "util": 100
+    },
+    {
+     "index": 2,
+     "mib": 18405,
+     "util": 0
+    }
+   ],
+   "rss_gb": [
+    62.3
+   ]
+  },
+  {
+   "t": 1795499250.7,
+   "cgroup_gb": 126.0,
+   "headroom_gb": 105.9,
+   "gpu": [
+    {
+     "index": 0,
+     "mib": 21454,
+     "util": 4
+    },
+    {
+     "index": 1,
+     "mib": 18570,
+     "util": 100
+    },
+    {
+     "index": 2,
+     "mib": 18405,
+     "util": 0
+    }
+   ],
+   "rss_gb": [
+    62.3
+   ]
+  },
+  {
+   "t": 1795499252.8,
+   "cgroup_gb": 126.0,
+   "headroom_gb": 105.9,
+   "gpu": [
+    {
+     "index": 0,
+     "mib": 21454,
+     "util": 13
+    },
+    {
+     "index": 1,
+     "mib": 18570,
+     "util": 100
+    },
+    {
+     "index": 2,
+     "mib": 18405,
+     "util": 0
+    }
+   ],
+   "rss_gb": [
+    62.3
+   ]
+  },
+  {
+   "t": 1795499254.9,
+   "cgroup_gb": 126.1,
+   "headroom_gb": 105.8,
+   "gpu": [
+    {
+     "index": 0,
+     "mib": 21454,
+     "util": 5
+    },
+    {
+     "index": 1,
+     "mib": 18786,
+     "util": 100
+    },
+    {
+     "index": 2,
+     "mib": 18405,
+     "util": 0
+    }
+   ],
+   "rss_gb": [
+    62.3
+   ]
+  },
+  {
+   "t": 1795499257.0,
+   "cgroup_gb": 126.1,
+   "headroom_gb": 105.8,
+   "gpu": [
+    {
+     "index": 0,
+     "mib": 21454,
+     "util": 10
+    },
+    {
+     "index": 1,
+     "mib": 18786,
+     "util": 100
+    },
+    {
+     "index": 2,
+     "mib": 18405,
+     "util": 0
+    }
+   ],
+   "rss_gb": [
+    62.3
+   ]
+  },
+  {
+   "t": 1795499259.1,
+   "cgroup_gb": 126.1,
+   "headroom_gb": 105.8,
+   "gpu": [
+    {
+     "index": 0,
+     "mib": 21454,
+     "util": 14
+    },
+    {
+     "index": 1,
+     "mib": 18786,
+     "util": 100
+    },
+    {
+     "index": 2,
+     "mib": 18405,
+     "util": 0
+    }
+   ],
+   "rss_gb": [
+    62.3
+   ]
+  },
+  {
+   "t": 1795499261.1,
+   "cgroup_gb": 126.1,
+   "headroom_gb": 105.8,
+   "gpu": [
+    {
+     "index": 0,
+     "mib": 21454,
+     "util": 9
+    },
+    {
+     "index": 1,
+     "mib": 18786,
+     "util": 100
+    },
+    {
+     "index": 2,
+     "mib": 18405,
+     "util": 0
+    }
+   ],
+   "rss_gb": [
+    62.3
+   ]
+  },
+  {
+   "t": 1795499263.2,
+   "cgroup_gb": 126.1,
+   "headroom_gb": 105.8,
+   "gpu": [
+    {
+     "index": 0,
+     "mib": 21454,
+     "util": 13
+    },
+    {
+     "index": 1,
+     "mib": 18786,
+     "util": 100
+    },
+    {
+     "index": 2,
+     "mib": 18405,
+     "util": 0
+    }
+   ],
+   "rss_gb": [
+    62.3
+   ]
+  },
+  {
+   "t": 1795499265.3,
+   "cgroup_gb": 126.1,
+   "headroom_gb": 105.9,
+   "gpu": [
+    {
+     "index": 0,
+     "mib": 21454,
+     "util": 0
+    },
+    {
+     "index": 1,
+     "mib": 19026,
+     "util": 100
+    },
+    {
+     "index": 2,
+     "mib": 18405,
+     "util": 0
+    }
+   ],
+   "rss_gb": [
+    62.3
+   ]
+  },
+  {
+   "t": 1795499267.4,
+   "cgroup_gb": 126.1,
+   "headroom_gb": 105.9,
+   "gpu": [
+    {
+     "index": 0,
+     "mib": 21454,
+     "util": 10
+    },
+    {
+     "index": 1,
+     "mib": 19026,
+     "util": 100
+    },
+    {
+     "index": 2,
+     "mib": 18405,
+     "util": 0
+    }
+   ],
+   "rss_gb": [
+    62.3
+   ]
+  },
+  {
+   "t": 1795499269.5,
+   "cgroup_gb": 126.1,
+   "headroom_gb": 105.9,
+   "gpu": [
+    {
+     "index": 0,
+     "mib": 21454,
+     "util": 13
+    },
+    {
+     "index": 1,
+     "mib": 19026,
+     "util": 100
+    },
+    {
+     "index": 2,
+     "mib": 18405,
+     "util": 0
+    }
+   ],
+   "rss_gb": [
+    62.3
+   ]
+  },
+  {
+   "t": 1795499271.5,
+   "cgroup_gb": 126.1,
+   "headroom_gb": 105.9,
+   "gpu": [
+    {
+     "index": 0,
+     "mib": 21454,
+     "util": 6
+    },
+    {
+     "index": 1,
+     "mib": 19026,
+     "util": 100
+    },
+    {
+     "index": 2,
+     "mib": 18405,
+     "util": 0
+    }
+   ],
+   "rss_gb": [
+    62.3
+   ]
+  },
+  {
+   "t": 1795499273.6,
+   "cgroup_gb": 126.1,
+   "headroom_gb": 105.9,
+   "gpu": [
+    {
+     "index": 0,
+     "mib": 21454,
+     "util": 11
+    },
+    {
+     "index": 1,
+     "mib": 19026,
+     "util": 100
+    },
+    {
+     "index": 2,
+     "mib": 18405,
+     "util": 0
+    }
+   ],
+   "rss_gb": [
+    62.3
+   ]
+  },
+  {
+   "t": 1795499275.7,
+   "cgroup_gb": 126.1,
+   "headroom_gb": 105.9,
+   "gpu": [
+    {
+     "index": 0,
+     "mib": 21454,
+     "util": 11
+    },
+    {
+     "index": 1,
+     "mib": 19242,
+     "util": 100
+    },
+    {
+     "index": 2,
+     "mib": 18405,
+     "util": 0
+    }
+   ],
+   "rss_gb": [
+    62.3
+   ]
+  },
+  {
+   "t": 1795499277.8,
+   "cgroup_gb": 126.1,
+   "headroom_gb": 105.9,
+   "gpu": [
+    {
+     "index": 0,
+     "mib": 21454,
+     "util": 11
+    },
+    {
+     "index": 1,
+     "mib": 19242,
+     "util": 100
+    },
+    {
+     "index": 2,
+     "mib": 18405,
+     "util": 0
+    }
+   ],
+   "rss_gb": [
+    62.3
+   ]
+  },
+  {
+   "t": 1795499279.9,
+   "cgroup_gb": 126.1,
+   "headroom_gb": 105.8,
+   "gpu": [
+    {
+     "index": 0,
+     "mib": 21454,
+     "util": 11
+    },
+    {
+     "index": 1,
+     "mib": 19242,
+     "util": 100
+    },
+    {
+     "index": 2,
+     "mib": 18405,
+     "util": 0
+    }
+   ],
+   "rss_gb": [
+    62.3
+   ]
+  },
+  {
+   "t": 1795499281.9,
+   "cgroup_gb": 126.1,
+   "headroom_gb": 105.9,
+   "gpu": [
+    {
+     "index": 0,
+     "mib": 21454,
+     "util": 10
+    },
+    {
+     "index": 1,
+     "mib": 19242,
+     "util": 100
+    },
+    {
+     "index": 2,
+     "mib": 18405,
+     "util": 0
+    }
+   ],
+   "rss_gb": [
+    62.3
+   ]
+  },
+  {
+   "t": 1795499284.0,
+   "cgroup_gb": 126.1,
+   "headroom_gb": 105.9,
+   "gpu": [
+    {
+     "index": 0,
+     "mib": 21454,
+     "util": 7
+    },
+    {
+     "index": 1,
+     "mib": 19242,
+     "util": 100
+    },
+    {
+     "index": 2,
+     "mib": 18405,
+     "util": 0
+    }
+   ],
+   "rss_gb": [
+    62.3
+   ]
+  },
+  {
+   "t": 1795499286.1,
+   "cgroup_gb": 126.1,
+   "headroom_gb": 105.9,
+   "gpu": [
+    {
+     "index": 0,
+     "mib": 21454,
+     "util": 15
+    },
+    {
+     "index": 1,
+     "mib": 19482,
+     "util": 96
+    },
+    {
+     "index": 2,
+     "mib": 18405,
+     "util": 0
+    }
+   ],
+   "rss_gb": [
+    62.3
+   ]
+  },
+  {
+   "t": 1795499288.2,
+   "cgroup_gb": 126.1,
+   "headroom_gb": 105.9,
+   "gpu": [
+    {
+     "index": 0,
+     "mib": 21454,
+     "util": 10
+    },
+    {
+     "index": 1,
+     "mib": 19482,
+     "util": 100
+    },
+    {
+     "index": 2,
+     "mib": 18405,
+     "util": 0
+    }
+   ],
+   "rss_gb": [
+    62.3
+   ]
+  },
+  {
+   "t": 1795499290.2,
+   "cgroup_gb": 126.1,
+   "headroom_gb": 105.9,
+   "gpu": [
+    {
+     "index": 0,
+     "mib": 21454,
+     "util": 14
+    },
+    {
+     "index": 1,
+     "mib": 19482,
+     "util": 100
+    },
+    {
+     "index": 2,
+     "mib": 18405,
+     "util": 0
+    }
+   ],
+   "rss_gb": [
+    62.3
+   ]
+  },
+  {
+   "t": 1795499292.3,
+   "cgroup_gb": 126.1,
+   "headroom_gb": 105.9,
+   "gpu": [
+    {
+     "index": 0,
+     "mib": 21454,
+     "util": 10
+    },
+    {
+     "index": 1,
+     "mib": 19482,
+     "util": 100
+    },
+    {
+     "index": 2,
+     "mib": 18405,
+     "util": 0
+    }
+   ],
+   "rss_gb": [
+    62.3
+   ]
+  },
+  {
+   "t": 1795499294.4,
+   "cgroup_gb": 126.1,
+   "headroom_gb": 105.9,
+   "gpu": [
+    {
+     "index": 0,
+     "mib": 21454,
+     "util": 11
+    },
+    {
+     "index": 1,
+     "mib": 19482,
+     "util": 100
+    },
+    {
+     "index": 2,
+     "mib": 18405,
+     "util": 0
+    }
+   ],
+   "rss_gb": [
+    62.3
+   ]
+  },
+  {
+   "t": 1795499296.5,
+   "cgroup_gb": 126.1,
+   "headroom_gb": 105.9,
+   "gpu": [
+    {
+     "index": 0,
+     "mib": 21454,
+     "util": 14
+    },
+    {
+     "index": 1,
+     "mib": 19482,
+     "util": 100
+    },
+    {
+     "index": 2,
+     "mib": 18405,
+     "util": 0
+    }
+   ],
+   "rss_gb": [
+    62.3
+   ]
+  },
+  {
+   "t": 1795499298.6,
+   "cgroup_gb": 126.1,
+   "headroom_gb": 105.9,
+   "gpu": [
+    {
+     "index": 0,
+     "mib": 21454,
+     "util": 0
+    },
+    {
+     "index": 1,
+     "mib": 19698,
+     "util": 100
+    },
+    {
+     "index": 2,
+     "mib": 18405,
+     "util": 0
+    }
+   ],
+   "rss_gb": [
+    62.3
+   ]
+  },
+  {
+   "t": 1795499300.6,
+   "cgroup_gb": 126.1,
+   "headroom_gb": 105.9,
+   "gpu": [
+    {
+     "index": 0,
+     "mib": 21454,
+     "util": 11
+    },
+    {
+     "index": 1,
+     "mib": 19698,
+     "util": 100
+    },
+    {
+     "index": 2,
+     "mib": 18405,
+     "util": 0
+    }
+   ],
+   "rss_gb": [
+    62.3
+   ]
+  },
+  {
+   "t": 1795499302.7,
+   "cgroup_gb": 126.1,
+   "headroom_gb": 105.9,
+   "gpu": [
+    {
+     "index": 0,
+     "mib": 21454,
+     "util": 13
+    },
+    {
+     "index": 1,
+     "mib": 19698,
+     "util": 100
+    },
+    {
+     "index": 2,
+     "mib": 18405,
+     "util": 0
+    }
+   ],
+   "rss_gb": [
+    62.3
+   ]
+  },
+  {
+   "t": 1795499304.8,
+   "cgroup_gb": 126.1,
+   "headroom_gb": 105.9,
+   "gpu": [
+    {
+     "index": 0,
+     "mib": 21454,
+     "util": 11
+    },
+    {
+     "index": 1,
+     "mib": 19698,
+     "util": 100
+    },
+    {
+     "index": 2,
+     "mib": 18405,
+     "util": 0
+    }
+   ],
+   "rss_gb": [
+    62.3
+   ]
+  },
+  {
+   "t": 1795499306.9,
+   "cgroup_gb": 126.1,
+   "headroom_gb": 105.8,
+   "gpu": [
+    {
+     "index": 0,
+     "mib": 21454,
+     "util": 3
+    },
+    {
+     "index": 1,
+     "mib": 19698,
+     "util": 100
+    },
+    {
+     "index": 2,
+     "mib": 18405,
+     "util": 0
+    }
+   ],
+   "rss_gb": [
+    62.3
+   ]
+  },
+  {
+   "t": 1795499309.0,
+   "cgroup_gb": 126.1,
+   "headroom_gb": 105.9,
+   "gpu": [
+    {
+     "index": 0,
+     "mib": 21454,
+     "util": 0
+    },
+    {
+     "index": 1,
+     "mib": 19962,
+     "util": 100
+    },
+    {
+     "index": 2,
+     "mib": 18405,
+     "util": 0
+    }
+   ],
+   "rss_gb": [
+    62.3
+   ]
+  },
+  {
+   "t": 1795499311.0,
+   "cgroup_gb": 126.1,
+   "headroom_gb": 105.9,
+   "gpu": [
+    {
+     "index": 0,
+     "mib": 21454,
+     "util": 11
+    },
+    {
+     "index": 1,
+     "mib": 19962,
+     "util": 100
+    },
+    {
+     "index": 2,
+     "mib": 18405,
+     "util": 0
+    }
+   ],
+   "rss_gb": [
+    62.3
+   ]
+  },
+  {
+   "t": 1795499313.1,
+   "cgroup_gb": 126.1,
+   "headroom_gb": 105.9,
+   "gpu": [
+    {
+     "index": 0,
+     "mib": 21454,
+     "util": 13
+    },
+    {
+     "index": 1,
+     "mib": 19962,
+     "util": 100
+    },
+    {
+     "index": 2,
+     "mib": 18405,
+     "util": 0
+    }
+   ],
+   "rss_gb": [
+    62.3
+   ]
+  },
+  {
+   "t": 1795499315.2,
+   "cgroup_gb": 126.1,
+   "headroom_gb": 105.9,
+   "gpu": [
+    {
+     "index": 0,
+     "mib": 21454,
+     "util": 11
+    },
+    {
+     "index": 1,
+     "mib": 19962,
+     "util": 100
+    },
+    {
+     "index": 2,
+     "mib": 18405,
+     "util": 0
+    }
+   ],
+   "rss_gb": [
+    62.3
+   ]
+  },
+  {
+   "t": 1795499317.3,
+   "cgroup_gb": 126.1,
+   "headroom_gb": 105.9,
+   "gpu": [
+    {
+     "index": 0,
+     "mib": 21454,
+     "util": 13
+    },
+    {
+     "index": 1,
+     "mib": 19962,
+     "util": 100
+    },
+    {
+     "index": 2,
+     "mib": 18405,
+     "util": 0
+    }
+   ],
+   "rss_gb": [
+    62.3
+   ]
+  },
+  {
+   "t": 1795499319.4,
+   "cgroup_gb": 126.1,
+   "headroom_gb": 105.9,
+   "gpu": [
+    {
+     "index": 0,
+     "mib": 21454,
+     "util": 0
+    },
+    {
+     "index": 1,
+     "mib": 20178,
+     "util": 99
+    },
+    {
+     "index": 2,
+     "mib": 18405,
+     "util": 0
+    }
+   ],
+   "rss_gb": [
+    62.3
+   ]
+  },
+  {
+   "t": 1795499321.4,
+   "cgroup_gb": 126.1,
+   "headroom_gb": 105.9,
+   "gpu": [
+    {
+     "index": 0,
+     "mib": 21454,
+     "util": 9
+    },
+    {
+     "index": 1,
+     "mib": 20178,
+     "util": 100
+    },
+    {
+     "index": 2,
+     "mib": 18405,
+     "util": 0
+    }
+   ],
+   "rss_gb": [
+    62.3
+   ]
+  },
+  {
+   "t": 1795499323.5,
+   "cgroup_gb": 126.1,
+   "headroom_gb": 105.9,
+   "gpu": [
+    {
+     "index": 0,
+     "mib": 21454,
+     "util": 13
+    },
+    {
+     "index": 1,
+     "mib": 20178,
+     "util": 100
+    },
+    {
+     "index": 2,
+     "mib": 18405,
+     "util": 0
+    }
+   ],
+   "rss_gb": [
+    62.3
+   ]
+  },
+  {
+   "t": 1795499325.6,
+   "cgroup_gb": 126.1,
+   "headroom_gb": 105.9,
+   "gpu": [
+    {
+     "index": 0,
+     "mib": 21454,
+     "util": 12
+    },
+    {
+     "index": 1,
+     "mib": 20178,
+     "util": 100
+    },
+    {
+     "index": 2,
+     "mib": 18405,
+     "util": 0
+    }
+   ],
+   "rss_gb": [
+    62.3
+   ]
+  },
+  {
+   "t": 1795499327.7,
+   "cgroup_gb": 126.1,
+   "headroom_gb": 105.9,
+   "gpu": [
+    {
+     "index": 0,
+     "mib": 21454,
+     "util": 5
+    },
+    {
+     "index": 1,
+     "mib": 20178,
+     "util": 100
+    },
+    {
+     "index": 2,
+     "mib": 18405,
+     "util": 0
+    }
+   ],
+   "rss_gb": [
+    62.3
+   ]
+  },
+  {
+   "t": 1795499329.8,
+   "cgroup_gb": 126.1,
+   "headroom_gb": 105.9,
+   "gpu": [
+    {
+     "index": 0,
+     "mib": 21454,
+     "util": 13
+    },
+    {
+     "index": 1,
+     "mib": 20178,
+     "util": 100
+    },
+    {
+     "index": 2,
+     "mib": 18405,
+     "util": 0
+    }
+   ],
+   "rss_gb": [
+    62.3
+   ]
+  },
+  {
+   "t": 1795499331.8,
+   "cgroup_gb": 126.1,
+   "headroom_gb": 105.8,
+   "gpu": [
+    {
+     "index": 0,
+     "mib": 21454,
+     "util": 10
+    },
+    {
+     "index": 1,
+     "mib": 20418,
+     "util": 100
+    },
+    {
+     "index": 2,
+     "mib": 18405,
+     "util": 0
+    }
+   ],
+   "rss_gb": [
+    62.3
+   ]
+  },
+  {
+   "t": 1795499333.9,
+   "cgroup_gb": 126.1,
+   "headroom_gb": 105.8,
+   "gpu": [
+    {
+     "index": 0,
+     "mib": 21454,
+     "util": 6
+    },
+    {
+     "index": 1,
+     "mib": 20418,
+     "util": 100
+    },
+    {
+     "index": 2,
+     "mib": 18405,
+     "util": 0
+    }
+   ],
+   "rss_gb": [
+    62.3
+   ]
+  },
+  {
+   "t": 1795499336.0,
+   "cgroup_gb": 126.1,
+   "headroom_gb": 105.8,
+   "gpu": [
+    {
+     "index": 0,
+     "mib": 21454,
+     "util": 0
+    },
+    {
+     "index": 1,
+     "mib": 20418,
+     "util": 100
+    },
+    {
+     "index": 2,
+     "mib": 18405,
+     "util": 0
+    }
+   ],
+   "rss_gb": [
+    62.3
+   ]
+  },
+  {
+   "t": 1795499338.1,
+   "cgroup_gb": 126.1,
+   "headroom_gb": 105.8,
+   "gpu": [
+    {
+     "index": 0,
+     "mib": 21454,
+     "util": 0
+    },
+    {
+     "index": 1,
+     "mib": 20418,
+     "util": 100
+    },
+    {
+     "index": 2,
+     "mib": 18405,
+     "util": 0
+    }
+   ],
+   "rss_gb": [
+    62.3
+   ]
+  },
+  {
+   "t": 1795499340.2,
+   "cgroup_gb": 126.1,
+   "headroom_gb": 105.8,
+   "gpu": [
+    {
+     "index": 0,
+     "mib": 21454,
+     "util": 13
+    },
+    {
+     "index": 1,
+     "mib": 20418,
+     "util": 100
+    },
+    {
+     "index": 2,
+     "mib": 18405,
+     "util": 0
+    }
+   ],
+   "rss_gb": [
+    62.3
+   ]
+  },
+  {
+   "t": 1795499342.3,
+   "cgroup_gb": 126.1,
+   "headroom_gb": 105.8,
+   "gpu": [
+    {
+     "index": 0,
+     "mib": 21454,
+     "util": 0
+    },
+    {
+     "index": 1,
+     "mib": 20634,
+     "util": 98
+    },
+    {
+     "index": 2,
+     "mib": 18405,
+     "util": 0
+    }
+   ],
+   "rss_gb": [
+    62.3
+   ]
+  },
+  {
+   "t": 1795499344.3,
+   "cgroup_gb": 126.1,
+   "headroom_gb": 105.8,
+   "gpu": [
+    {
+     "index": 0,
+     "mib": 21454,
+     "util": 11
+    },
+    {
+     "index": 1,
+     "mib": 20634,
+     "util": 100
+    },
+    {
+     "index": 2,
+     "mib": 18405,
+     "util": 0
+    }
+   ],
+   "rss_gb": [
+    62.3
+   ]
+  },
+  {
+   "t": 1795499346.4,
+   "cgroup_gb": 126.1,
+   "headroom_gb": 105.8,
+   "gpu": [
+    {
+     "index": 0,
+     "mib": 21454,
+     "util": 13
+    },
+    {
+     "index": 1,
+     "mib": 20634,
+     "util": 100
+    },
+    {
+     "index": 2,
+     "mib": 18405,
+     "util": 0
+    }
+   ],
+   "rss_gb": [
+    62.3
+   ]
+  },
+  {
+   "t": 1795499348.5,
+   "cgroup_gb": 126.1,
+   "headroom_gb": 105.8,
+   "gpu": [
+    {
+     "index": 0,
+     "mib": 21454,
+     "util": 0
+    },
+    {
+     "index": 1,
+     "mib": 20634,
+     "util": 100
+    },
+    {
+     "index": 2,
+     "mib": 18405,
+     "util": 0
+    }
+   ],
+   "rss_gb": [
+    62.3
+   ]
+  },
+  {
+   "t": 1795499350.6,
+   "cgroup_gb": 126.1,
+   "headroom_gb": 105.8,
+   "gpu": [
+    {
+     "index": 0,
+     "mib": 21454,
+     "util": 9
+    },
+    {
+     "index": 1,
+     "mib": 20634,
+     "util": 100
+    },
+    {
+     "index": 2,
+     "mib": 18405,
+     "util": 0
+    }
+   ],
+   "rss_gb": [
+    62.3
+   ]
+  },
+  {
+   "t": 1795499352.7,
+   "cgroup_gb": 126.1,
+   "headroom_gb": 105.8,
+   "gpu": [
+    {
+     "index": 0,
+     "mib": 21454,
+     "util": 0
+    },
+    {
+     "index": 1,
+     "mib": 20634,
+     "util": 100
+    },
+    {
+     "index": 2,
+     "mib": 18405,
+     "util": 0
+    }
+   ],
+   "rss_gb": [
+    62.3
+   ]
+  },
+  {
+   "t": 1795499354.7,
+   "cgroup_gb": 126.1,
+   "headroom_gb": 105.8,
+   "gpu": [
+    {
+     "index": 0,
+     "mib": 21454,
+     "util": 0
+    },
+    {
+     "index": 1,
+     "mib": 20874,
+     "util": 100
+    },
+    {
+     "index": 2,
+     "mib": 18405,
+     "util": 0
+    }
+   ],
+   "rss_gb": [
+    62.3
+   ]
+  },
+  {
+   "t": 1795499356.8,
+   "cgroup_gb": 126.1,
+   "headroom_gb": 105.8,
+   "gpu": [
+    {
+     "index": 0,
+     "mib": 21454,
+     "util": 4
+    },
+    {
+     "index": 1,
+     "mib": 20874,
+     "util": 100
+    },
+    {
+     "index": 2,
+     "mib": 18405,
+     "util": 0
+    }
+   ],
+   "rss_gb": [
+    62.3
+   ]
+  },
+  {
+   "t": 1795499358.9,
+   "cgroup_gb": 126.1,
+   "headroom_gb": 105.8,
+   "gpu": [
+    {
+     "index": 0,
+     "mib": 21454,
+     "util": 12
+    },
+    {
+     "index": 1,
+     "mib": 20874,
+     "util": 100
+    },
+    {
+     "index": 2,
+     "mib": 18405,
+     "util": 0
+    }
+   ],
+   "rss_gb": [
+    62.3
+   ]
+  },
+  {
+   "t": 1795499361.0,
+   "cgroup_gb": 126.1,
+   "headroom_gb": 105.8,
+   "gpu": [
+    {
+     "index": 0,
+     "mib": 21454,
+     "util": 11
+    },
+    {
+     "index": 1,
+     "mib": 20874,
+     "util": 100
+    },
+    {
+     "index": 2,
+     "mib": 18405,
+     "util": 0
+    }
+   ],
+   "rss_gb": [
+    62.3
+   ]
+  },
+  {
+   "t": 1795499363.1,
+   "cgroup_gb": 126.1,
+   "headroom_gb": 105.8,
+   "gpu": [
+    {
+     "index": 0,
+     "mib": 21454,
+     "util": 10
+    },
+    {
+     "index": 1,
+     "mib": 20874,
+     "util": 100
+    },
+    {
+     "index": 2,
+     "mib": 18405,
+     "util": 0
+    }
+   ],
+   "rss_gb": [
+    62.3
+   ]
+  },
+  {
+   "t": 1795499365.1,
+   "cgroup_gb": 126.1,
+   "headroom_gb": 105.8,
+   "gpu": [
+    {
+     "index": 0,
+     "mib": 21454,
+     "util": 11
+    },
+    {
+     "index": 1,
+     "mib": 20874,
+     "util": 100
+    },
+    {
+     "index": 2,
+     "mib": 18405,
+     "util": 0
+    }
+   ],
+   "rss_gb": [
+    62.3
+   ]
+  },
+  {
+   "t": 1795499367.2,
+   "cgroup_gb": 126.1,
+   "headroom_gb": 105.8,
+   "gpu": [
+    {
+     "index": 0,
+     "mib": 21454,
+     "util": 0
+    },
+    {
+     "index": 1,
+     "mib": 20874,
+     "util": 83
+    },
+    {
+     "index": 2,
+     "mib": 18405,
+     "util": 0
+    }
+   ],
+   "rss_gb": [
+    62.3
+   ]
+  },
+  {
+   "t": 1795499369.3,
+   "cgroup_gb": 126.1,
+   "headroom_gb": 105.8,
+   "gpu": [
+    {
+     "index": 0,
+     "mib": 21454,
+     "util": 6
+    },
+    {
+     "index": 1,
+     "mib": 20874,
+     "util": 82
+    },
+    {
+     "index": 2,
+     "mib": 18405,
+     "util": 0
+    }
+   ],
+   "rss_gb": [
+    62.3
+   ]
+  },
+  {
+   "t": 1795499371.4,
+   "cgroup_gb": 126.1,
+   "headroom_gb": 105.9,
+   "gpu": [
+    {
+     "index": 0,
+     "mib": 21454,
+     "util": 7
+    },
+    {
+     "index": 1,
+     "mib": 20914,
+     "util": 82
+    },
+    {
+     "index": 2,
+     "mib": 18405,
+     "util": 0
+    }
+   ],
+   "rss_gb": [
+    62.3
+   ]
+  },
+  {
+   "t": 1795499373.5,
+   "cgroup_gb": 126.1,
+   "headroom_gb": 105.9,
+   "gpu": [
+    {
+     "index": 0,
+     "mib": 21454,
+     "util": 2
+    },
+    {
+     "index": 1,
+     "mib": 20914,
+     "util": 84
+    },
+    {
+     "index": 2,
+     "mib": 18405,
+     "util": 0
+    }
+   ],
+   "rss_gb": [
+    62.3
+   ]
+  },
+  {
+   "t": 1795499375.6,
+   "cgroup_gb": 126.0,
+   "headroom_gb": 105.9,
+   "gpu": [
+    {
+     "index": 0,
+     "mib": 21454,
+     "util": 3
+    },
+    {
+     "index": 1,
+     "mib": 20914,
+     "util": 93
+    },
+    {
+     "index": 2,
+     "mib": 18405,
+     "util": 0
+    }
+   ],
+   "rss_gb": [
+    62.3
+   ]
+  },
+  {
+   "t": 1795499377.6,
+   "cgroup_gb": 126.0,
+   "headroom_gb": 105.9,
+   "gpu": [
+    {
+     "index": 0,
+     "mib": 21454,
+     "util": 3
+    },
+    {
+     "index": 1,
+     "mib": 20918,
+     "util": 91
+    },
+    {
+     "index": 2,
+     "mib": 18405,
+     "util": 0
+    }
+   ],
+   "rss_gb": [
+    62.3
+   ]
+  },
+  {
+   "t": 1795499379.7,
+   "cgroup_gb": 126.0,
+   "headroom_gb": 105.9,
+   "gpu": [
+    {
+     "index": 0,
+     "mib": 21466,
+     "util": 3
+    },
+    {
+     "index": 1,
+     "mib": 20954,
+     "util": 68
+    },
+    {
+     "index": 2,
+     "mib": 18405,
+     "util": 0
+    }
+   ],
+   "rss_gb": [
+    62.3
+   ]
+  },
+  {
+   "t": 1795499381.8,
+   "cgroup_gb": 126.0,
+   "headroom_gb": 105.9,
+   "gpu": [
+    {
+     "index": 0,
+     "mib": 21466,
+     "util": 2
+    },
+    {
+     "index": 1,
+     "mib": 20954,
+     "util": 100
+    },
+    {
+     "index": 2,
+     "mib": 18405,
+     "util": 0
+    }
+   ],
+   "rss_gb": [
+    62.3
+   ]
+  }
+ ],
+ "abort": null,
+ "finished": "2026-11-24 05:49:43"
+}

@@ -1,0 +1,2 @@
+src/kernels/sampler_parity.cpp
+src/kernels/shared_expert_parity.cpp
