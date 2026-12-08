@@ -34,6 +34,7 @@
 
 #include "strata/core/layout.hpp"
 #include "strata/core/weights.hpp"
+#include "strata/core/kv_host_pool.hpp"   // [SSE decouple] paged host pool + ensure/free + prefix-share S2
 
 #include "strata/kernels/gr.hpp"
 #include "strata/kernels/kv_stream.hpp"
@@ -345,14 +346,12 @@ void qsa_kv_materialize_self(const QsaState& st, const ModelGeometry& g, void* s
 void qsa_kv_release_borrow(const QsaState& st);
 /// [SSE SharedKV] true if this state's host prefix is borrowed (donor-locked): refuse new admission into it.
 bool qsa_kv_is_donated(const QsaState& st);
-/// [SSE PagedAttention] allocate host pool blocks for positions [pos_lo,pos_hi] before the graph runs (opt-in).
-bool qsa_kv_paged_on();
+/// [SSE PagedAttention] gather/scatter between the host pool and a segmented snapshot image.  The pool itself,
+/// qsa_kv_paged_on/ensure/free and the prefix-share S2 index are declared in strata/core/kv_host_pool.hpp
+/// (included above); these two snapshot helpers stay in layer.cpp next to the SharedKV sharing code.
 class ConversationBuffer;
 bool qsa_kv_paged_gather(const QsaState& st, const ModelGeometry& g, int64_t upto, ConversationBuffer* const* buf, std::string& e);
 bool qsa_kv_paged_scatter(const QsaState& st, const ModelGeometry& g, int64_t upto, const ConversationBuffer* const* buf, std::string& e);
-bool qsa_kv_paged_ensure(const QsaState& st, const ModelGeometry& g, int64_t pos_lo, int64_t pos_hi, void* stream);
-/// [SSE PagedAttention] return this state's host pool blocks (on reset).
-void qsa_kv_paged_free(const QsaState& st);
 /// [SSE paged-debug 2026-12-07] under STRATA_PAGED_DEBUG: print one state's host_block/page_table head and the
 /// first bytes of logical block 0 from the host pool vs the VRAM slot (a mismatch means the two copies diverge).
 void qsa_kv_paged_dump(const QsaState& st, const ModelGeometry& g, const char* tag, int aux = -1);
