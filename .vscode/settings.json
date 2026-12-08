@@ -1,3 +1,4 @@
 {
-    "cmake.sourceDirectory": "/home/cloud/Strata"
+    "cmake.sourceDirectory": "/home/cloud/Strata",
+    "C_Cpp.default.compilerPath": "/usr/bin/gcc"
 }

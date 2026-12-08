@@ -3,6 +3,7 @@
 #   .claude/ 的 settings.json 含 ANTHROPIC_AUTH_TOKEN；deploy/context.json 含平台凭证；
 #   .minio.env 是 MinIO 桶的 access key / secret（用户提供）
 .minio.env
+.secrets/
 logs/
 docs/notes/
 .claude/
@@ -95,4 +96,70 @@ rag-proxy/config.json
 Strata/serve/webapp/node_modules/
 tools/refs/
 
-.codegeex
+# 改造工作副本（从 Strata 复制；独立演进，不随主仓库提交）
+/SSEStraBed/
+
+# 引擎切换的 profile / active env（含 API key，绝不提交）
+/deploy/engines/
+
+# 切换脚本的便利入口与剪枝归档（非源码）
+/bin/switch-engine
+/archive/SSEStraBed-pruned-2026-10-17/
+
+Strata/strata-ds41.json
+
+# --- 2026-12-09 补充：工具缓存 / 个人目录（非项目内容） ---
+.codegeex/
+.codex/
+.copilot/
+.humming/
+.modelscope/
+.triton/
+.strata_ann/
+.tramp_history
+
+# 引擎 / 训练工作副本、权重与大数据（不进主仓库；引擎在独立 git）
+/SSEStraBed-engine/
+/engines/
+/models/
+/lab-data/
+/workspaces/
+/wheels/
+/sd-build/
+/release/
+/distill-qwen35/
+/llm-chat-train/
+/draft-train/
+/benchmarks/
+/lab/
+
+# 周边服务的运行时数据 / 密钥 / 配置（代码提交，数据不进 git）
+/face-service/secrets/
+/face-service/data/
+/face-service/models-root/
+/face-service/logs/
+/face-service/testdata/
+/face-service/config.json
+/llm-lab/data/
+/llm-lab/outputs/
+/llm-lab/wheels/
+/llm-study-lab/data/
+/minillm-course/data/
+
+# 二进制 / 快照 / 可再获取的参考归档
+/archive/binaries/
+/archive/incoming/
+/archive/snapshots/
+/archive/upstream/
+/deploy/backups/
+/docs/references/papers/
+/docs/references/DeepInfer-src/
+/docs/references/deepseek-recipe-src/
+
+# profiles 备份含 API key，绝不提交（2026-12-09 解耦前备份）
+/archive/profiles-backup-20261209/
+
+# rag-proxy 运行时备份与测试配置
+rag-proxy/rag_proxy.py.bak*
+rag-proxy/rag_proxy.py.pre-*
+rag-proxy/config-test-failover.json
