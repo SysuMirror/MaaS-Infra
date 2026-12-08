@@ -163,6 +163,8 @@ Strata/strata-ds41.json
 
 # profiles 备份含 API key，绝不提交（2026-12-09 解耦前备份）
 /archive/profiles-backup-20261209/
+# 引擎源码解耦前备份（引擎独立 git 已是权威历史，本地保险副本不进主仓库）
+/archive/engine-decouple-backup-20261209/
 
 # rag-proxy 运行时备份与测试配置
 rag-proxy/rag_proxy.py.bak*
