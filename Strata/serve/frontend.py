@@ -52,6 +52,156 @@ class ChatTemplate:
                                     **kwargs)
 
 
+# ------------------------------------------------------------------------------------------------ special tokens
+# The prompt is tokenized with parse_special=True (server.prepare), because the chat template's own
+# <|im_start|>/<|im_end|> markers must become their CONTROL token ids.  The same flag also turns a
+# *literal* control token in user content (a tool result quoting generate.cpp, say) into the real id.
+# If the model then repeats that line, it can emit the EOS id itself and the engine ends the turn
+# mid-thinking: "only thinking, no answer", or a truncated tool call.
+#
+# Escape the literal by inserting an invisible separator after its first character:
+#     <|im_end|>  ->  <⁣|im_end|>
+# The tokenizer no longer matches the special token, so it is ordinary BPE text in the prompt.  The
+# model may still write it, but as text; server.Detokenizer strips the marker from the model's output,
+# so clients and tool arguments see the original literal again.
+SPECIAL_MARKER = "⁣"                 # INVISIBLE SEPARATOR: rare, one character, stripped on output
+DEFAULT_CONTROL_TOKENS = (
+    "<|im_start|>", "<|im_end|>", "<|endoftext|>", "<|vision_start|>", "<|vision_end|>",
+    "<|image_pad|>", "<|video_pad|>", "<|audio_start|>", "<|audio_end|>", "<|audio_pad|>",
+    "<|object_ref_start|>", "<|object_ref_end|>", "<|box_start|>", "<|box_end|>",
+    "<|quad_start|>", "<|quad_end|>", "<|repo_name|>", "<|file_sep|>",
+    "<|fim_prefix|>", "<|fim_middle|>", "<|fim_suffix|>", "<|fim_pad|>",
+    "<tts_text_bos>", "<tts_text_bos_single>", "<tts_text_eod>", "<tts_pad>",
+)
+
+
+def control_token_literals(tokenizer) -> tuple[str, ...]:
+    """The tokenizer's CONTROL (GGUF token_type 3) literals, longest first.
+
+    The real tokenizer exposes `special_tokens` (literal -> id) and `token_types` (id -> type); type 3
+    is CONTROL, type 4 is USER_DEFINED (matched even with parse_special=False, e.g. <tool_call>).  We
+    escape the CONTROL class only: it holds the turn-end/structural tokens that can stop generation.
+    Tests use ByteTokenizer, which has only a `SPECIALS` list; a tokenizer with neither falls back to
+    the known Qwen control-token set."""
+    specials = getattr(tokenizer, "special_tokens", None)
+    types = getattr(tokenizer, "token_types", None)
+    if isinstance(specials, dict) and types:
+        got = [t for t, i in specials.items() if 0 <= i < len(types) and types[i] == 3]
+        if got:
+            return tuple(sorted(got, key=len, reverse=True))
+    fallback = getattr(tokenizer, "SPECIALS", None)
+    if fallback:
+        return tuple(sorted(fallback, key=len, reverse=True))
+    return tuple(sorted(DEFAULT_CONTROL_TOKENS, key=len, reverse=True))
+
+
+def escape_special_tokens(text: str, literals: tuple[str, ...]) -> tuple[str, int]:
+    """Escape control-token literals in one string -> (text, how many literals were escaped)."""
+    if not text or "<" not in text:
+        return text, 0
+    n = 0
+    for literal in literals:
+        count = text.count(literal)
+        if count:
+            n += count
+            text = text.replace(literal, literal[0] + SPECIAL_MARKER + literal[1:])
+    return text, n
+
+
+def _escape_value(value, literals: tuple[str, ...]):
+    """Escape every string VALUE (never a dict key) -> (value, how many literals were escaped)."""
+    if isinstance(value, str):
+        return escape_special_tokens(value, literals)
+    if isinstance(value, list):
+        out, n = [], 0
+        for item in value:
+            new, count = _escape_value(item, literals)
+            out.append(new)
+            n += count
+        return (out if n else value), n
+    if isinstance(value, tuple):
+        out, n = [], 0
+        for item in value:
+            new, count = _escape_value(item, literals)
+            out.append(new)
+            n += count
+        return (tuple(out) if n else value), n
+    if isinstance(value, dict):
+        # An image/video part's source is never rendered into the prompt (the template writes a marker
+        # instead), so leave it untouched.  Dict keys are names/ids: escaping them would break routing.
+        if value.get("type") in ("image", "video") and "source" in value:
+            return value, 0
+        out, n = {}, 0
+        for key, item in value.items():
+            new, count = _escape_value(item, literals)
+            out[key] = new
+            n += count
+        return (out if n else value), n
+    return value, 0
+
+
+def sanitize_prompt_inputs(messages, tools, literals: tuple[str, ...]):
+    """Escape control-token literals in the template inputs -> (messages, tools, literals escaped).
+
+    Only the fields the chat template renders are walked: message content, reasoning_content and the
+    tool_calls' arguments; tool descriptions and parameter schemas.  Message/tool names, ids and dict
+    keys are left alone (tool routing and id matching depend on them).  The original objects are not
+    modified; an unchanged input is returned as the same object.
+    """
+    n = 0
+    out_messages = []
+    for message in messages or []:
+        if not isinstance(message, dict):
+            out_messages.append(message)
+            continue
+        m = dict(message)
+        content = m.get("content")
+        if isinstance(content, str):
+            m["content"], count = escape_special_tokens(content, literals)
+            n += count
+        elif isinstance(content, list):
+            parts = []
+            for part in content:
+                if isinstance(part, dict) and isinstance(part.get("text"), str) and \
+                        part.get("type") in ("text", "input_text", None):
+                    part = dict(part)
+                    part["text"], count = escape_special_tokens(part["text"], literals)
+                    n += count
+                parts.append(part)
+            m["content"] = parts
+        if isinstance(m.get("reasoning_content"), str):
+            m["reasoning_content"], count = escape_special_tokens(m["reasoning_content"], literals)
+            n += count
+        calls = m.get("tool_calls")
+        if isinstance(calls, list):
+            new_calls = []
+            for call in calls:
+                if isinstance(call, dict) and isinstance(call.get("function"), dict):
+                    fn = dict(call["function"])
+                    if isinstance(fn.get("arguments"), (dict, list, str)):
+                        fn["arguments"], count = _escape_value(fn["arguments"], literals)
+                        n += count
+                    call = dict(call)
+                    call["function"] = fn
+                new_calls.append(call)
+            m["tool_calls"] = new_calls
+        out_messages.append(m)
+    out_tools = []
+    for tool in tools or []:
+        if not isinstance(tool, dict):
+            out_tools.append(tool)
+            continue
+        t = dict(tool)
+        if isinstance(t.get("description"), str):
+            t["description"], count = escape_special_tokens(t["description"], literals)
+            n += count
+        if "parameters" in t:
+            t["parameters"], count = _escape_value(t["parameters"], literals)
+            n += count
+        out_tools.append(t)
+    return (out_messages if n else messages), (out_tools if n else tools), n
+
+
 # ------------------------------------------------------------------------------------------------ requests
 def _text_of(content) -> str:
     if content is None:

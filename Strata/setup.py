@@ -1962,6 +1962,33 @@ def prebuilt_vision(meta: dict, gpu: dict, vision: str) -> str:
     return vision
 
 
+def next_build_number(build_dir: Path) -> int:
+    """Increment build/build-number.txt; the number is a change marker, not a semantic version."""
+    build_dir.mkdir(parents=True, exist_ok=True)
+    path = build_dir / "build-number.txt"
+    try:
+        n = int(path.read_text(encoding="utf-8").strip())
+    except (OSError, ValueError):
+        n = 0
+    n += 1
+    path.write_text(f"{n}\n", encoding="utf-8")
+    return n
+
+
+def write_build_manifest(build_dir: Path, engine: str, version: str, build: int) -> None:
+    """Write BUILD.json next to the engine binary; serve/server.py reads engine/build identity from it."""
+    info = {"engine": engine, "version": version, "build": build,
+            "built_at": time.strftime("%Y-%m-%d %H:%M:%S")}
+    exe = build_dir / EXE
+    if exe.exists():
+        info["sha256"] = hashlib.sha256(exe.read_bytes()).hexdigest()
+        st = exe.stat()
+        info["size"] = st.st_size
+        info["mtime"] = st.st_mtime
+    (build_dir / "BUILD.json").write_text(json.dumps(info, indent=1, ensure_ascii=False) + "\n",
+                                          encoding="utf-8")
+
+
 def build_engine(gpu, vision, yes, llama) -> Path:
     """Compile the engine (and, for images, the encoder) for this GPU; the results go to engine/.  A compiled
     engine whose source files changed since (a `git pull`) is compiled again: only the changed files, a few minutes."""
@@ -1996,6 +2023,8 @@ def build_engine(gpu, vision, yes, llama) -> Path:
                      f"-DCMAKE_CUDA_COMPILER={nvcc}", f"-DSTRATA_GGML_DIR={llama}", *engine_defs(archs)],
                     vcvars, "build-strata.bat")
         shutil.copy2(ROOT / "build" / EXE, eng / EXE)
+        build_no = next_build_number(ROOT / "build")
+        write_build_manifest(ROOT / "build", "legacy", source_version(), build_no)
     if not vision_ok:
         say("  Compiling the image encoder" + (" with CUDA (10-20 minutes, once) ..." if vision == "gpu" else " ..."))
         defs = [f"-DLLAMA_DIR={llama}", f"-DSTRATA_VISION_CUDA={'ON' if vision == 'gpu' else 'OFF'}"]

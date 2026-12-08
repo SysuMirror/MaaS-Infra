@@ -269,7 +269,8 @@ class Telemetry:
         engine runs on, numbered as nvidia-smi and NVML number them (by PCI bus); `gpu_indices`: all of them when
         the model is split across several (issue #112) - the gpu_* readings are then their total (memory, power,
         PCIe traffic), mean (load) or hottest (temperature), and "gpus" has each card's own.  `amd`: the AMD backend's
-        cards, numbered as HIP numbers them, read from sysfs (#301)."""
+        cards, numbered as HIP numbers them, read from sysfs (#301).  "gpus" now has one entry per card even for a
+        one-card engine, because it is the only place that knows WHICH card that is - see sample()."""
         self.extra = extra
         self.lock = threading.Lock()
         self.now: dict = {}
@@ -287,6 +288,7 @@ class Telemetry:
         self.static = {
             "gpu_name": " + ".join(g.name() or "?" for _, g in self.gpus) if self.gpu.ok() else None,
             "gpu_count": len(self.gpus),
+            "gpu_indices": [i for i, _ in self.gpus],                 # what nvidia-smi would call them
             "cpu_name": _cpu_name(),
             "cores": (self.ps.cpu_count(logical=False) if self.ps else None) or None,
             "threads": os.cpu_count(),
@@ -312,11 +314,17 @@ class Telemetry:
     def sample(self):
         s = {}
         if self.gpu.ok():
-            reads = [(i, g.read()) for i, g in self.gpus]
+            reads = [(i, g.read(), g.name()) for i, g in self.gpus]
+            # One entry per card, WITH its number and model - also when this engine only has one card.  The card
+            # identity is knowable nowhere else on the wire: two lanes on two identical cards report the same name
+            # and their VRAM differs by tens of MiB, so a Monitor that wants to say "GPU 0 is the 快道 card" has to
+            # be told by the process that is sitting on it (its config's "gpu" / CUDA_VISIBLE_DEVICES).  The gpu_*
+            # scalars below keep meaning what they meant (that one card, or the split's total/mean/hottest).
+            s["gpus"] = [dict(r, index=i, name=n) for i, r, n in reads]
             g = dict(reads[0][1])
             if len(reads) > 1:
                 def vals(k):
-                    return [r[k] for _, r in reads if r.get(k) is not None]
+                    return [r[k] for _, r, _ in reads if r.get(k) is not None]
                 for k in ("mem_used", "mem_total", "power", "power_limit", "pcie_rx_mb", "pcie_tx_mb"):
                     v = vals(k)
                     g[k] = sum(v) if v else None
@@ -324,9 +332,6 @@ class Telemetry:
                 g["util"] = sum(u) / len(u) if u else None
                 t = vals("temp")
                 g["temp"] = max(t) if t else None
-                s["gpus"] = [{"index": i, "util": r.get("util"), "mem_used": r.get("mem_used"),
-                              "mem_total": r.get("mem_total"), "temp": r.get("temp"), "power": r.get("power")}
-                             for i, r in reads]
             s.update({f"gpu_{k}": v for k, v in g.items()})
         if self.ps:
             try:

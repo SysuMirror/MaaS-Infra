@@ -302,6 +302,12 @@ def btrace(*a):
         print("[batch-trace]", threading.get_ident() % 10000, *a, file=sys.stderr, flush=True)
 
 
+def sched(*a):
+    # [SSE 2026-12-07] always-on scheduling timeline: control-line waits / prefill duration / drain stalls are
+    # the TTFT contributors that were invisible (btrace is gated by STRATA_BATCH_TRACE). Keep these few lines on.
+    print("[sched]", threading.get_ident() % 10000, *a, file=sys.stderr, flush=True)
+
+
 EOS_IDS = {248044, 248046}   # <|endoftext|>, <|im_end|>: the engine's default --eos-ids
 
 
@@ -781,6 +787,7 @@ class StrataEngine:
         my_ctl = self.ctl           # captured: a restart replaces self.ctl, and we must release the lock we took
         with self.slot_cv:
             self.waiting += 1
+        t_wait0 = time.time()
         try:
             while not my_ctl.acquire(timeout=10.0):
                 if cancel.is_set():
@@ -796,6 +803,9 @@ class StrataEngine:
             my_ctl.release()
             raise EngineDied("the engine was restarted while this request was waiting")
         holding = True
+        waited = time.time() - t_wait0
+        if waited >= 1.0:
+            sched(f"waited {waited:.1f}s for control line (prompt {len(ids)} tok) - prefill/admit serialization")
         btrace("ctl acquired")
         rid = self._next_req()                          # [SSE 2026-11-30] the id /slots shows for this request
         self.ctl_holder = {"request": rid, "started": time.time(), "prompt_tokens": len(ids),
@@ -922,6 +932,9 @@ class StrataEngine:
                 # [SSE 2026-12-06] clear the holder BEFORE releasing ctl (while it is still ours): afterwards the
                 # next request may acquire ctl and set its own holder, and clearing then would wipe that record.
                 # A stale "admit" holder left during a long slot decode could trip the watchdog's holder-idle check.
+                held = time.time() - (self.ctl_holder or {}).get("started", time.time())
+                if held >= 2.0:
+                    sched(f"held control line {held:.1f}s (prompt {len(ids)} tok prefill+admit) - blocks other requests' TTFT")
                 self.ctl_holder = None
             my_ctl.release()
             holding = False
@@ -1169,13 +1182,26 @@ class Vision:
 
     def _start(self):
         args, log, env = self.spawn
-        self.proc = subprocess.Popen(args, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=log or subprocess.DEVNULL,
-                                     text=True, encoding="utf-8", bufsize=1, env=env)
-        contain(self.proc)
-        line = self.proc.stdout.readline()
-        if not line.startswith("READY"):
-            raise RuntimeError("the vision encoder did not start: " + line.strip())
-        self.stopped = False
+        last = ""
+        # [SSE fix 2026-12-07] the encoder can fail to open the text model when the HDD is saturated (a parallel
+        # lane loading experts). One transient failure used to raise -> wrapper exit -> supervisor restart loop
+        # (38 such failures logged). Reap and retry with backoff instead of crashing the whole server.
+        for attempt in range(5):
+            self.proc = subprocess.Popen(args, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=log or subprocess.DEVNULL,
+                                         text=True, encoding="utf-8", bufsize=1, env=env)
+            contain(self.proc)
+            line = self.proc.stdout.readline()
+            if line.startswith("READY"):
+                self.stopped = False
+                return
+            last = line.strip()
+            try:
+                self.proc.kill()
+                self.proc.wait(timeout=10)
+            except (OSError, subprocess.TimeoutExpired):
+                pass
+            time.sleep(2.0 * (attempt + 1))
+        raise RuntimeError("the vision encoder did not start: " + last)
 
     def alive(self) -> bool:
         return not self.stopped and self.proc.poll() is None
