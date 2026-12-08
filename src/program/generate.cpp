@@ -40,6 +40,7 @@
 #include "strata/core/expert_cache.hpp"
 #include "strata/core/expert_nibble.hpp"
 #include "strata/core/conversation_snapshot.hpp"
+#include "strata/program/conv_checkpoint.hpp"   // [SSE decouple] serve checkpoint layer (extracted verbatim)
 #include "strata/core/lookup_default.hpp"
 #include "strata/core/serve_stop_bound.hpp"
 #include "strata/core/conversation_file.hpp"
@@ -2538,138 +2539,19 @@ private:
     std::thread th_;   // last: started once the members above exist
 };
 
-// ---- --serve's conversation cache.  A chat or an agent sends the whole conversation again with every request, and
-// reading it again is what made a long session wait minutes for every turn.  What a sequence leaves behind splits in
-// two, and only one half needs copying:
-//   * POSITIONAL state - the KV cache of the 12 QSA layers and their pooled indexer keys, the draft layer's KV.  A
-//     cell is written once for its position and read only by later positions (the block scores take `dead` for the
-//     block being filled, never its pooled row), so rewinding to a position just means writing from there again.
-//   * RUNNING state - the 36 GDN recurrences and conv histories, each QSA layer's indexer tail (the unfinished
-//     block's raw keys) and the PLE's normalized history.  Each describes "everything so far" and cannot be
-//     rewound, so a checkpoint is a copy of exactly these: ~118 MB, the same set the verifier snapshots to roll
-//     back rejected drafts.
-// A checkpoint is only valid while the positional cells below it still hold ITS tokens, so the serve loop keeps
-// just the checkpoints that are prefixes of the tokens the session holds now.
-using ImgKey = strata::core::ConversationImageKey;
-using ConvCheckpoint = strata::core::ConversationCheckpoint;
-
-uint64_t fnv1a(const void* data, size_t n, uint64_t h = 1469598103934665603ull) {
-    const uint8_t* p = (const uint8_t*) data;
-    for (size_t i = 0; i < n; ++i) { h ^= p[i]; h *= 1099511628211ull; }
-    return h;
-}
-
-using ConvStateSizes = strata::core::ConversationStateSizes;
-
-ConvStateSizes conv_state_sizes(const strata::core::ModelGeometry& g, const strata::core::SessionState& ss) {
-    ConvStateSizes z;
-    std::string error;
-    // a split stage's session owns only its layer range's state (see SessionState's carve note); the geometry
-    // and the carve have already passed engine validation
-    strata::core::conversation_session_sizes(g, ss, z, error);
-    return z;
-}
-
-/// Copies the running state out (this session's carve only).  The caller has synchronized the device.
-bool checkpoint_save(ConvCheckpoint& c, const strata::core::SessionState& ss, const strata::core::ModelGeometry& g) {
-    std::string error;
-    if (strata::core::conversation_checkpoint_save(c, ss, g, error)) return true;
-    std::fprintf(stderr, "strata serve: checkpoint save: %s\n", error.c_str());   // the caller's ERR has no reason
-    return false;
-}
-
-/// #3350: a conversation checkpoint is an optimization, like parking.  After a failed save: true when the failure was
-/// only the copy's memory (a host or driver allocation, which does not stick), so the caller goes on without that
-/// checkpoint; false when the GPU itself is unwell (a sticky error comes back from the synchronize), which still ends
-/// the request as before.
-bool checkpoint_failure_is_survivable() {
-    (void) cudaGetLastError();   // clears a failed allocation; a sticky error is not cleared and is returned again below
-    return cudaDeviceSynchronize() == cudaSuccess;
-}
-
-/// Puts a checkpoint's running state back; the positional cells below it are the caller's to guarantee.
-bool checkpoint_restore(const ConvCheckpoint& c, strata::core::SessionState& ss, const strata::core::ModelGeometry& g) {
-    std::string error;
-    if (strata::core::conversation_checkpoint_restore(c, ss, g, error)) return true;
-    std::fprintf(stderr, "strata serve: checkpoint restore: %s\n", error.c_str());
-    return false;
-}
-
-/// STRATA_CKPT_POOL: the storage of dropped checkpoints, for the next save or slot copy to reuse.  `give` keeps a
-/// checkpoint's vectors (its tokens, pictures and marks cleared), `take` hands one back (an empty checkpoint when none
-/// is kept).  At most `cap` are kept (a batch admission drops and takes about two; STRATA_CKPT_POOL=N), the rest are
-/// freed as before.
-class CheckpointPool {
-public:
-    explicit CheckpointPool(bool on, size_t cap = 2) : on_(on), cap_(cap) {}
-    /// Sets the switch and the cap once the serve loop knows its cache (before the first give or take, on the host thread)
-    void configure(bool on, size_t cap) { std::lock_guard<std::mutex> lk(mu_); on_ = on; cap_ = cap; }
-    bool on() const { return on_; }
-    size_t cap() const { return cap_; }
-    size_t held() { std::lock_guard<std::mutex> lk(mu_); return free_.size(); }
-    /// The bytes of the kept checkpoints (idle memory), and giving them back to the system, newest first
-    size_t idle_bytes() const { std::lock_guard<std::mutex> lk(mu_); size_t n = 0; for (const ConvCheckpoint& c : free_) n += c.bytes(); return n; }
-    size_t shrink(size_t want) {
-        std::vector<ConvCheckpoint> out;   // freed outside the lock
-        size_t given = 0;
-        {
-            std::lock_guard<std::mutex> lk(mu_);
-            while (!free_.empty() && given < want) { given += free_.back().bytes(); out.push_back(std::move(free_.back())); free_.pop_back(); }
-        }
-        return given;
-    }
-    void give(ConvCheckpoint&& c) {
-        if (!on_ || c.gdn.empty()) return;
-        strata::core::conversation_checkpoint_join(c.gdn.data());
-        clear_marks(c);
-        std::lock_guard<std::mutex> lk(mu_);
-        if (free_.size() < cap_) free_.push_back(std::move(c));
-    }
-    ConvCheckpoint take() {
-        std::lock_guard<std::mutex> lk(mu_);
-        if (!on_ || free_.empty()) return ConvCheckpoint{};
-        ConvCheckpoint c = std::move(free_.back());
-        free_.pop_back();
-        return c;
-    }
-    /// v.erase(remove_if(v, drop)) with the dropped ones given to the pool (the kept ones keep their order)
-    template <class Drop> void erase_if(std::vector<ConvCheckpoint>& v, Drop drop) {
-        size_t w = 0;
-        for (size_t i = 0; i < v.size(); ++i) {
-            if (drop(static_cast<const ConvCheckpoint&>(v[i]))) { give(std::move(v[i])); continue; }
-            if (w != i) v[w] = std::move(v[i]);
-            ++w;
-        }
-        v.erase(v.begin() + (std::ptrdiff_t) w, v.end());
-    }
-private:
-    static void clear_marks(ConvCheckpoint& c) {
-        c.ids.clear(); c.imgs.clear(); c.used = 0; c.pinned = false; c.dev_tag = 0;
-        for (ConvCheckpoint& part : c.stage_parts) clear_marks(part);
-    }
-    bool on_;
-    size_t cap_;
-    mutable std::mutex mu_;
-    std::vector<ConvCheckpoint> free_;
-};
-
-/// What the conversation cache counts as the park pools' idle memory (ConversationCache::set_pool): the segment pool's resident
-/// bytes that no image uses, and the checkpoint pool's kept checkpoints.  Giving back takes the arena first (it is the cheaper to
-/// top up again), then the checkpoints.
-class ParkPoolsBudget final : public strata::core::SegmentPoolBudget {
-public:
-    ParkPoolsBudget(strata::core::SegmentPool* seg, CheckpointPool* ck) : seg_(seg), ck_(ck) {}
-    size_t idle_bytes() const override { return (seg_ ? seg_->idle_bytes() : 0) + (ck_ ? ck_->idle_bytes() : 0); }
-    size_t shrink(size_t want) override {
-        size_t given = seg_ ? seg_->shrink(want) : 0;
-        if (given < want && ck_) given += ck_->shrink(want - given);
-        return given;
-    }
-private:
-    strata::core::SegmentPool* seg_;
-    CheckpointPool* ck_;
-};
-
+// [SSE decouple 2026-12-09] the conversation-checkpoint layer (save/restore wrappers, CheckpointPool,
+// ParkPoolsBudget, fnv1a, conv_state_sizes) now lives in strata/program/conv_checkpoint.hpp + .cpp,
+// extracted verbatim.  Pull its names into this file's scope exactly where they used to be defined.
+using strata::program::ImgKey;
+using strata::program::ConvCheckpoint;
+using strata::program::fnv1a;
+using strata::program::ConvStateSizes;
+using strata::program::conv_state_sizes;
+using strata::program::checkpoint_save;
+using strata::program::checkpoint_failure_is_survivable;
+using strata::program::checkpoint_restore;
+using strata::program::CheckpointPool;
+using strata::program::ParkPoolsBudget;
 /// STRATA_CKPT_THREADS: runs job(0) on the calling thread and job(k), k = 1..n-1, on persistent thread k at the same
 /// time, and returns when all have.  The threads live as long as this object: a short-lived thread would leave its
 /// private copy stream behind on every device it used (conversation_detail::copy_nonblocking).  A thread inherits the
