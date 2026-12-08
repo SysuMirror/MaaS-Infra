@@ -69,12 +69,20 @@ class LaneMock(BaseHTTPRequestHandler):
             self._json({"service": "strata", "model": f"mock-{label}", "loaded": True, "uptime_s": 123,
                         "concurrency": {"serving": 4, "requested": 4},
                         "activity": {"requests": 7, "in_flight": 0},
+                        # 一条道一张卡，卡号由各通道自己上报（a=GPU 0、b=GPU 1）—— 监控页要说「这条道在哪张卡上」，
+                        # 只能靠这里；两张同型号卡的数值本身分不出彼此。
                         "machine": {"gpu": {"name": "MockGPU", "used_mib": 1024, "total_mib": 24576,
-                                            "util_pct": 55, "temp_c": 61, "power_w": 210},
+                                            "util_pct": 55, "temp_c": 61, "power_w": 210, "power_limit_w": 300},
+                                    "gpus": [{"index": 0 if label == "a" else 1, "name": "MockGPU", "used_mib": 1024,
+                                              "total_mib": 24576, "util_pct": 55, "temp_c": 61, "power_w": 210,
+                                              "power_limit_w": 300}],
                                     "ram": {"used_gib": 10.0, "total_gib": 216.0}}})
         elif path == "/metrics":
             self._json({"live": {"state": "generating", "tok_s": 42.0}, "totals": {"requests": 7},
-                        "requests": [], "history": {"gpu_util": [50, 55], "tok_s": [40, 42]}})
+                        "requests": [], "history": {"gpu_util": [50, 55], "tok_s": [40, 42]},
+                        # 「上下文占用」要按道显示，就得拿到**每条道自己的**窗口大小与专家驻留
+                        "engine": {"model": f"mock-{label}", "max_context": 262144,
+                                   "expert_slots": 6226, "expert_cache_mib": 10341}})
         else:
             self._json({}, 404)
 
@@ -205,7 +213,14 @@ def main() -> int:
         ck("通道模型名来自引擎 /v1/status", la.get("model") == "mock-a", f"{la.get('model')}")
         ck("serving_slots 来自 /v1/status 的 concurrency", la.get("serving_slots") == 4, f"{la.get('serving_slots')}")
         ck("GPU 数据来自 /v1/status 的 machine", (la.get("gpu") or {}).get("util_pct") == 55, f"{la.get('gpu')}")
+        lb = lanes.get("普道") or {}
+        ck("逐卡读数带卡号，各通道自己的那张卡", [(la.get("gpus") or [{}])[0].get("index"),
+                                            (lb.get("gpus") or [{}])[0].get("index")] == [0, 1],
+           f"{la.get('gpus')} / {lb.get('gpus')}")
         ck("live 来自 /metrics", (la.get("live") or {}).get("tok_s") == 42.0, f"{la.get('live')}")
+        ck("每条道自己的引擎事实（窗口 / 专家驻留）也带上，页面才能一条道一行显示上下文占用",
+           (la.get("engine") or {}).get("max_context") == 262144
+           and (la.get("engine") or {}).get("expert_cache_mib") == 10341, f"{la.get('engine')}")
 
         print("== T2 在途请求可见（4 路并发）==", file=OUT, flush=True)
         outs = [{} for _ in range(4)]

@@ -721,16 +721,25 @@ def _prune() -> None:
         drop.append(r)
         seen.add(r["name"])
         total -= r["bytes"] or 0
+    gone = []                                          # 文件已删或本就不在 → 可安全清掉 DB 索引行
     for r in drop:
         p = pathlib.Path(_CFG["dir"]) / r["date"] / r["name"]
         try:
-            if p.exists():
-                p.unlink()
-            STATE["pruned"] += 1
+            p.unlink()
+            gone.append(r["name"])
+        except FileNotFoundError:
+            gone.append(r["name"])                     # 本地早已不在，只需清 DB 行
         except OSError as e:
-            log("清理失败:", repr(e))
-    if drop:
-        log(f"本机缓存清理 {len(drop)} 个已归档分段（阈值 {_CFG['local_cache_gb']} GiB / {keep_days} 天）")
+            log("清理失败:", repr(e))                   # 删不掉 → 保留 DB 行，下次重试
+    # [fix 2026-12-07] 同时删掉 segments 表里这些已归档行。MinIO 是主副本，本地索引行若不清，
+    # 表会无界增长（实测积到 13488 行 / 本地仅 872 文件），每分钟兜底扫全表 + 对上万个已不存在
+    # 的文件 stat（~200ms 持 DB_LOCK）并刷屏。删行后 total 才反映真实保留量，stat 风暴随之消失。
+    if gone:
+        with DB_LOCK:
+            _conn().executemany("DELETE FROM segments WHERE name=?", [(n,) for n in gone])
+            _conn().commit()
+        STATE["pruned"] += len(gone)
+        log(f"本机缓存清理 {len(gone)} 个已归档分段（阈值 {_CFG['local_cache_gb']} GiB / {keep_days} 天）")
 
 
 # --------------------------------------------------------------------------- 读（HTTP 线程用）

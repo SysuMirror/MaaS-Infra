@@ -7,6 +7,20 @@
 > **鉴权严格透传**：不替客户端补 API key（8080 即入口，补 key 等于绕过引擎鉴权）；代理自身的
 > count_tokens 调用显式带 key，不经此路径。
 
+> **2026-10-19 运行模式：RAG 已关闭（`rag_enabled=false`）**
+> 代理不再检索/组装，纯透传；有效上下文回到引擎原生 **262144 token（256K）**。
+> 超窗由引擎 400 / 代理 `retry_on_overfit` 压 max_tokens 重试处理；外部客户端需自行控制在 256K 内。
+> 回滚：把 `config.json` 的 `"rag_enabled"` 改回 `true` 并重启代理。
+> 详见 `~/docs/reports/RAG-DISABLED-256K-2026-10-19.md`。
+
+> **2026-10-19 新增：文档自动识别/抽取（与 RAG 开关无关）**
+> 上游直接发 PDF/DOCX/XLSX/XLS/CSV/文本时，网关在转发前抽成可读文本；扫描 PDF 用 `pymupdf`
+> 渲染页面图走 vision；超过剩余上下文预算时保留**头部 70% + 尾部 30%**并加截断标记。
+> 真正的图片 part 不受影响，仍走原来的 vision 路径。实现：`doc_extract.py`；测试：
+> `test_doc_extract.py`；配置：`config.json → documents`（`enabled=false` 可整体回滚）。
+> 默认**不读本地路径、不抓 URL**（防 SSRF），只接受 base64 / `file_data`。
+> 详见 `~/docs/reports/DOCUMENT-GATEWAY-EXTRACT-2026-10-19.md`。
+
 ## 1. 它解决什么
 
 模型窗口 262144。对话/资料超过窗口时，本代理把"更早的历史"换成**检索出来的片段**，
@@ -30,8 +44,10 @@
 | 文件 | 作用 |
 |---|---|
 | `rag_proxy.py` | 代理本体（单文件，分节：config / 计数 / 抽取分块 / 嵌入 / 重排 / 会话 / 检索组装 / HTTP） |
-| `config.json` | 全部可调项（端口、上游、两个内网服务地址、预算、分块、检索参数、TTL） |
+| `doc_extract.py` | 文档自动识别/抽取：PDF/DOCX/XLSX/XLS/CSV/文本；扫描 PDF 渲染页面图；按 token 预算头尾截断；不读本地路径/URL |
+| `config.json` | 全部可调项（端口、上游、两个内网服务地址、预算、分块、检索参数、TTL、`documents`） |
 | `test_rag_proxy.py` | 测试台：T1 透传一致性 / T2 嵌入管线 / T3 长上下文组装+召回+复用 / T4 降级 /（`--full` 时 T5 全窗口） |
+| `test_doc_extract.py` | 文档抽取单测（12 项，无 GPU）：格式识别、两种协议、扫描件、截断、安全边界 |
 | `config-test-*.json` | 测试实例的临时配置（测试自动生成，可删） |
 
 ## 4. 运行与观测
@@ -283,6 +299,27 @@ max_tokens"。`_proxy` 现在认这句话——按引擎报的余量压小 max_t
   **不再静默退化成"零检索块"**。触发检测就是内存字典比对（`sess.chunks` vs `sess.vectors`），
   向量齐的请求零等待；普通（不超窗）请求根本不走这段路径，**不受影响**（实测：灌入期间普通请求 0.84–4.03s）。
 
+## 5g. 上游 failover（2026-10-21）
+
+引擎换版本必须重启，而冷启动要 **6–10 分钟**（专家 arena 40 GiB 从盘重建）。这段时间里，
+被 `model_routes` 钉到那条 lane 的模型（`qwen3.8-flash-fast` → 8091、`qwen3.8-flash` → 8092）
+以前会直接收到 `502 rag proxy: upstream failed: ConnectionRefusedError`，对外就是"网站挂了"。
+
+现在 `_proxy()` 里加了一条保底路径：
+
+```
+except urllib.error.URLError:
+    若 sent == False（还没给客户端写过响应头）
+      alt = failover_upstream(当前上游)      # upstreams() 里另一条，TCP connect 探活，2 秒缓存
+      有 → 计数 upstream_failover +1、日志「改投 Y」、递归重试一次（failover=False 防循环）
+      没有 → 仍然 502
+```
+
+- **只在连接阶段失败**时生效；已经写出响应头之后的中断（读流中途断开）无法改投，仍按原样断开。
+- 实测：隔离实例（`:8099`，上游指向死端口 `:9`）→ 自动改投 8091 并正常返回；
+  2026-10-21 切 B 的窗口里，`qwen3.8-flash` 请求日志出现 `改投 http://127.0.0.1:8091`、**1.16 s 返回**。
+- 它是**兜底**，不是零停机方案：改投过去的那条 lane 也要扛额外负载，滚动切换仍是正确做法。
+
 ## 6. 已实测（2026-10-06 / 10-07）
 
 * T1 透传：短请求经代理与直连的输出逐 token 相同；T2：bge-m3 向量 1024 维、缓存命中。
@@ -309,4 +346,5 @@ max_tokens"。`_proxy` 现在认这句话——按引擎报的余量压小 max_t
 * 所有可调项在 `config.json`，改动后 `supervisorctl restart rag-proxy` 生效。
 * 想加"话题漂移重建"：`assemble()` 里 `fresh` 判定处加查询向量与 `sess.stable_block_query` 的余弦阈值即可。
 * 想加"跨会话缓存"：`build_memory_block()` 里把 `cosine_matrix(sess, qv)` 换成全局块索引。
-* 与引擎的关系：完全不碰引擎/服务端；引擎升级、重启都不影响本代理（上游不可达时透明报错）。
+* 与引擎的关系：完全不碰引擎/服务端；引擎升级、重启都不影响本代理——
+  被路由到的那条 lane 不可达时会**自动改投另一条**（§5g，2026-10-21 起；之前是透明 502）。

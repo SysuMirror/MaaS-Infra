@@ -339,6 +339,7 @@ def main():
                           " VALUES('orphan-empty.jsonl.gz','2026-10-16',?,0,0,0,0)", (time.time(),))
         S._conn().commit()
     d = tmp / "segs" / "2026-10-16"
+    d.mkdir(parents=True, exist_ok=True)                       # 遗留段的日期目录可能从未建过
     (d / "orphan-x.jsonl.gz").write_bytes(gzip.compress(b'{"id":"x"}\n'))
     (d / "orphan-empty.jsonl.gz").write_bytes(b"")             # 开了口、一个字没写
     before = len(fake.put)

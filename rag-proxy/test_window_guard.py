@@ -149,7 +149,7 @@ def group_a():
     # "比上界多算 30% 且随砍随降"的假引擎，逼组装走完收敛的两条手段（砍最长消息头部 / 丢最旧消息），
     # 而不是"砍不动就照发"。检索被换成空块（不叫嵌入/重排服务），只剩系统 + 最近窗口，最干净。
     real_count, real_block = R.count_tokens, R.build_memory_block
-    R.build_memory_block = lambda sess, messages, q, budget_tokens, rt, ri: ("", 0, 0.0, [])
+    R.build_memory_block = lambda sess, messages, q, budget_tokens, rt, ri: ("", 0, 0.0, [], {})
 
     def fake_count(messages, extra=None, up=None):        # 假引擎：比上界还多 30%，随内容减少
         return int(1.3 * R.est_prompt_tokens(messages, str((extra or {}).get("system") or "")))
@@ -246,6 +246,11 @@ def start_mock(window: int, lie_marker: str = ""):
 
 def start_proxy(name: str, overrides: dict):
     cfg = json.loads((HERE / "config.json").read_text())
+    # 本套用例测的是"检索组装/降级/重试"这条 RAG 路径——rag_enabled 必须开。
+    # 生产 config.json 自 2026-10-19 起是关的（纯透传），照抄它会让 B/C 组实际跑进
+    # no_rag 透传分支、被严格窗口 mock 的 400 打回（2026-10-19 计数口径排查时撞上）。
+    if "rag_enabled" not in overrides:
+        cfg["rag_enabled"] = True
     cfg.update(overrides)
     cfg["listen_port"] = PROXY_PORT
     cfg["upstream"] = cfg["default_upstream"] = cfg["upstreams"][0] = f"http://127.0.0.1:{MOCK_PORT}"

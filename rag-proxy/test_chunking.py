@@ -203,7 +203,7 @@ def test_recent_window():
     cfg()
     msgs = openai_agent_conv()
     turns = R.parse_turns(msgs)
-    picked, tkept, mkept, tot = R.recent_window(msgs, turns, 1500)
+    picked, tkept, mkept, tot, trimmed = R.recent_window(msgs, turns, 1500)
     roles = [m.get("role") for m in picked]
     check("窗口不会停在回合中间（工具返回带着它的工具调用与用户问题）",
           "user" in roles and "assistant" in roles, f"roles={roles}")
@@ -211,7 +211,7 @@ def test_recent_window():
     check("窗口边界落在回合边界上（回合 0 整条交给检索）", tkept == {1}, f"turns={sorted(tkept)}")
 
     # 窗口够大时两条回合都逐字保留
-    picked, tkept, _, _ = R.recent_window(msgs, turns, 100000)
+    picked, tkept, _, _, _ = R.recent_window(msgs, turns, 100000)
     check("预算充足时所有回合逐字保留", tkept == {0, 1}, f"turns={sorted(tkept)}")
 
     print("== 6 单回合超预算保骨架 ==")
@@ -220,13 +220,50 @@ def test_recent_window():
                {"id": "c", "function": {"name": "lookup", "arguments": "{}"}}]},
            {"role": "tool", "tool_call_id": "c", "content": log_text(600)}]
     turns = R.parse_turns(big)
-    picked, tkept, mkept, tot = R.recent_window(big, turns, 2000)
+    picked, tkept, mkept, tot, trimmed = R.recent_window(big, turns, 2000)
     roles = [m.get("role") for m in picked]
     check("巨型回合里短单元（工具调用）被保留", "assistant" in roles, f"roles={roles}")
     check("巨型输出按行截尾（切口不在行中间）",
           all(R.message_text(m).split("\n")[0].startswith("line ") for m in picked if m.get("role") == "tool"),
           f"{[R.message_text(m)[:30] for m in picked if m.get('role') == 'tool']}")
     check("保留内容仍在预算内", tot <= 2000, f"tot={tot}")
+
+    # [SSE 2026-12-02] the deep-needle bug: a single pasted document is ONE turn; the turn-level
+    # exclusion used to drop its head from the retrieval pool (memory_tokens=0, the model answered
+    # from the tail).  The kept tail stays "recent"; the head chunks are retrieval candidates.
+    check("巨型消息要么被截尾、要么被移出窗口（两种都可检索）",
+          0 in trimmed or 0 not in mkept, f"trimmed={list(trimmed)} kept={sorted(mkept)}")
+    head_chunk = next((c for c in R.chunk_messages(big) if "HEAD" in c.text), None)
+    tail_chunk = next((c for c in R.chunk_messages(big) if "GOLD-9911" in c.text), None)
+    check("头部 chunk 不再被当成最近窗口（可被检索召回）",
+          head_chunk is not None and not R._chunk_in_recent(head_chunk, tkept, mkept, trimmed),
+          f"head={head_chunk.text[:24] if head_chunk else None}")
+    if 0 in mkept:   # the message stayed (perhaps trimmed): its kept tail must not be re-retrieved
+        check("保留的尾部 chunk 仍算最近窗口（不会重复检索）",
+              tail_chunk is not None and R._chunk_in_recent(tail_chunk, tkept, mkept, trimmed),
+              f"tail={tail_chunk.text[:24] if tail_chunk else None}")
+    else:            # the whole message left the window: every piece is retrievable
+        check("整条巨型消息移出窗口时，尾部也可检索",
+              tail_chunk is not None and not R._chunk_in_recent(tail_chunk, tkept, mkept, trimmed),
+              f"tail={tail_chunk.text[:24] if tail_chunk else None}")
+
+    # The exact 11-30 / case-D shape: one pasted document, no short units to keep.  The window
+    # must trim its tail (not drop it), and the head chunks must remain retrieval candidates.
+    solo = [{"role": "user", "content": "HEAD 用户的问题在这里\n" + "noise filler. " * 4000 +
+                                          "\nTAIL: 秘密代码是 GOLD-9911"}]
+    turns = R.parse_turns(solo)
+    picked, tkept, mkept, tot, trimmed = R.recent_window(solo, turns, 2000)
+    check("单条巨型消息被截尾并记录在 trimmed_kept", 0 in trimmed and 0 in mkept,
+          f"trimmed={list(trimmed)} kept={sorted(mkept)}")
+    solo_chunks = R.chunk_messages(solo)
+    h = next((c for c in solo_chunks if "HEAD" in c.text), None)
+    t = next((c for c in solo_chunks if "GOLD-9911" in c.text), None)
+    check("单条巨型消息：头部可检索", h is not None and not R._chunk_in_recent(h, tkept, mkept, trimmed))
+    # The trim cuts at a line boundary; the chunk holding the needle may start before that boundary
+    # and is then only partially in the window (retrievable — the duplicate is harmless).  The
+    # property the fix must hold is that the kept tail itself carries the needle.
+    check("单条巨型消息：保留的尾部包含针", "GOLD-9911" in trimmed.get(0, ""),
+          f"kept_tail={trimmed.get(0, '')[-60:]!r}")
 
 
 # ---- 7. 嵌入标识复用 -----------------------------------------------------------------
