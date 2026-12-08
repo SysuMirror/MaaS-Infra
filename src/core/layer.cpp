@@ -1397,7 +1397,13 @@ void qsa_kv_paged_free(const QsaState& st) {
 // after the last borrower releases; qsa_kv_prefix_release drops the index entry for a block whose ref hit 0.
 // NOT wired to the prefill path yet (S3) — compiling and unit-triggerable, no behaviour change while off.
 namespace {
-strata::core::prefix_share::PrefixShare g_prefix_index(262144);
+// One index per layer-split stage: the single portable host pool is shared by the device pair, so the same token
+// prefix maps to DIFFERENT pool blocks on stage 0 and stage 1 (different layers' K/V) - a single index would
+// crossmap them.  Access is under g_host_pool.mu (the callers hold it).
+inline strata::core::prefix_share::PrefixShare& prefix_idx(int stage) {
+    static strata::core::prefix_share::PrefixShare idx[4];
+    return idx[stage < 0 ? 0 : (stage > 3 ? 3 : stage)];
+}
 inline uint64_t prefix_block_key(uint64_t prev, const int64_t* tokens, int64_t base, int64_t ps) {
     int32_t toks[64];
     for (int64_t i = 0; i < ps && i < 64; ++i) toks[(size_t) i] = (int32_t) tokens[base + i];
@@ -1410,7 +1416,8 @@ bool qsa_kv_prefix_share_on() {
     return on && kv_paged_enabled();
 }
 
-int64_t qsa_kv_prefix_borrow(const QsaState& st, const ModelGeometry& g, const int64_t* tokens, int64_t n_tokens) {
+int64_t qsa_kv_prefix_borrow(const QsaState& st, const ModelGeometry& g, const int64_t* tokens, int64_t n_tokens,
+                             int stage) {
     if (!qsa_kv_prefix_share_on() || st.map.host_block == nullptr || tokens == nullptr) return 0;
     const QsaShapes s = qsa_shapes(g);
     const int64_t ps = s.page_size;
@@ -1422,9 +1429,9 @@ int64_t qsa_kv_prefix_borrow(const QsaState& st, const ModelGeometry& g, const i
         std::lock_guard<std::mutex> lk(g_host_pool.mu);
         for (int64_t b = 0; b < nblk; ++b) {
             key = prefix_block_key(key, tokens, b * ps, ps);
-            const int32_t pb = g_prefix_index.lookup(key);
+            const int32_t pb = prefix_idx(stage).lookup(key);
             if (pb < 0 || (size_t) pb >= g_host_pool.ref.size() || g_host_pool.ref[(size_t) pb] <= 0) break;
-            g_prefix_index.acquire(key);
+            prefix_idx(stage).acquire(key);
             ++g_host_pool.ref[(size_t) pb];
             vals.push_back(pb);
         }
@@ -1435,7 +1442,8 @@ int64_t qsa_kv_prefix_borrow(const QsaState& st, const ModelGeometry& g, const i
     return (int64_t) vals.size() * ps;
 }
 
-void qsa_kv_prefix_register(const QsaState& st, const ModelGeometry& g, const int64_t* tokens, int64_t n_tokens) {
+void qsa_kv_prefix_register(const QsaState& st, const ModelGeometry& g, const int64_t* tokens, int64_t n_tokens,
+                            int stage) {
     if (!qsa_kv_prefix_share_on() || st.map.host_block == nullptr || tokens == nullptr) return;
     const QsaShapes s = qsa_shapes(g);
     const int64_t ps = s.page_size;
@@ -1451,14 +1459,15 @@ void qsa_kv_prefix_register(const QsaState& st, const ModelGeometry& g, const in
             key = prefix_block_key(key, tokens, b * ps, ps);
             const int32_t pb = hb[(size_t) b];
             if (pb < 0) continue;
-            const int32_t ev = g_prefix_index.insert(key, pb);
+            const int32_t ev = prefix_idx(stage).insert(key, pb);
             if (ev >= 0 && ev != pb) to_free.push_back(ev);   // duplicate key: free the redundant block
         }
     }
     (void) to_free;   // S3: return these to the pool's free_list
 }
 
-void qsa_kv_prefix_release(const QsaState& st, const ModelGeometry& g, const int64_t* tokens, int64_t n_tokens) {
+void qsa_kv_prefix_release(const QsaState& st, const ModelGeometry& g, const int64_t* tokens, int64_t n_tokens,
+                           int stage) {
     if (!qsa_kv_prefix_share_on() || st.map.host_block == nullptr || tokens == nullptr) return;
     const QsaShapes s = qsa_shapes(g);
     const int64_t ps = s.page_size;
@@ -1473,7 +1482,7 @@ void qsa_kv_prefix_release(const QsaState& st, const ModelGeometry& g, const int
             key = prefix_block_key(key, tokens, b * ps, ps);
             const int32_t pb = hb[(size_t) b];
             if (pb < 0) continue;
-            if ((size_t) pb < g_host_pool.ref.size() && g_host_pool.ref[(size_t) pb] <= 1) g_prefix_index.release(key);
+            if ((size_t) pb < g_host_pool.ref.size() && g_host_pool.ref[(size_t) pb] <= 1) prefix_idx(stage).release(key);
         }
     }
 }
