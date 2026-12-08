@@ -1,0 +1,464 @@
+--- /home/cloud/archive/patches/generate-cpp-cn-cleanup-2026-10-18/generate.cpp.with-cn-annotations	2026-10-18 06:13:10.391838625 +0000
++++ /home/cloud/SSEStraBed/src/program/generate.cpp	2026-10-18 06:13:10.396125560 +0000
+@@ -1,25 +1,16 @@
+ // src/program/generate.cpp - P2.S6: `strata generate`.
+ //
+-// 【这是"驱动器"(THE DRIVER)，也是本项目第一个能回答问题的程序。它之下的一切都是组件；
+-// 正是它把这些组件组合成一个 token：】
+ // THE DRIVER, and the first program in this project that answers a question.  Everything below it is a
+ // component; this is the thing that composes them into a token:
+ //
+ //     embed_row(token)  ->  48 captured layer graphs (the CPU expert pool behind the doorbell)  ->
+ //     lm_head(R)        ->  sample        ->  embed_row(next)  ->  ...
+-// 【embed_row(token) -> 48 个已捕获的层图（门铃 doorbell 背后的 CPU 专家池）-> lm_head(R) -> 采样 -> embed_row(下一个) -> ...】
+ //
+-// 【它不是什么。这里没有分词器（tokenizer）。`pack/full/tokenizer/` 与 `tools/strata_tokenizer.py` 确实存在，
+-// 但 C++ BPE 是阶段 1 的交付物、不是本程序的，所以提示词以 token IDS 的形式经 `--tokens` 传入。
+-// 这不是临时占位：C1 关卡恰恰需要这样，因为 C1 要在同一批 ids 上与 llama.cpp 比对 logits，
+-// 若比对只有一侧带分词器，那就引入了第二个变量。】
+ // WHAT IT IS NOT.  There is no tokenizer here.  `pack/full/tokenizer/` and `tools/strata_tokenizer.py` exist,
+ // and a C++ BPE is Phase 1's deliverable rather than this program's, so the prompt arrives as IDS via
+ // `--tokens`.  That is not a placeholder: it is exactly what Gate C1 needs, because C1 compares logits against
+ // llama.cpp on the SAME ids, and a tokenizer on only one side of that comparison is a second variable.
+ //
+-// 【而且它属于阶段 2，所以命中率 `h = 0`，它打印出的数字慢是故意的
+-// （`phase-2-correct-engine.md:5-9`）。它的用途是给出诚实的 tok/s 数字和 logits 转储。】
+ // AND IT IS PHASE 2, so hit rate is `h = 0` and the number it prints is slow on purpose
+ // (`phase-2-correct-engine.md:5-9`).  What it is FOR is the honest tok/s figure and the logit dump.
+ 
+@@ -111,9 +102,6 @@
+ #include <vector>
+ 
+ namespace {
+-// 【Windows 的 WDDM 驱动模型：原生 Windows，或 WSL2（其 GPU 经 /dev/dxg 走 Windows 驱动）。在那种环境下，
+-// 把大块 arena 钉进两个 CUDA 上下文会让 WDDM 拒绝之后所有分配（5080 + 3090 那台机器）；
+-// Linux 驱动没有这种限制（#253：8 GiB 上限让 4090 + 3060 的 split 损失了 3 倍的 prompt 速度）。】
+ // Windows' WDDM driver model: native Windows, or WSL2 (its GPU goes through /dev/dxg to the Windows driver).  There,
+ // pinning a large arena into two CUDA contexts leaves WDDM refusing every later allocation (the 5080 + 3090 rig);
+ // a Linux driver has no such limit (#253: the 8 GiB cap cost a 4090 + 3060 split 3x of its prompt speed).
+@@ -126,7 +114,6 @@
+ #endif
+ }
+ 
+-// 【性能评审 D-4：借出的槽位用批量入队的复制 + 一次等待来补充；STRATA_REFILL_BLOCKING=1 则逐个等待】
+ // perf-review D-4: the lent slots are refilled with queued copies and one wait; STRATA_REFILL_BLOCKING=1 waits on each
+ bool refill_blocking() {
+     static const bool v = std::getenv("STRATA_REFILL_BLOCKING") != nullptr;
+@@ -135,13 +122,6 @@
+ 
+ using Clock = std::chrono::steady_clock;
+ 
+-// 【常驻 RAM 模式与自适应层（adaptive tier）。一次 swap 把 `in`（留在 RAM 里）复制进 `out` 的槽位
+-// （`out` 只由那个槽位持有）。槽位被覆盖之前，先把 `out` 的字节从槽位复制回一个交换缓冲区，
+-// 于是 swap 还在飞行途中时，CPU 就能从 RAM 计算 `out`；swap 落位后，`commit_exchanges` 把这些字节
+-// 搬进 `in` 原来在 RAM 中的位置。这样 RAM 副本又恰好持有那些没有任何核心槽位持有的专家，
+-// 且没有任何 swap 去读文件。不需要交换的 swap（出借区里的 `out` 已留在 RAM 中；或 `in` 没有）照旧进行；
+-// 超出缓冲区容量的那些等下一轮。它在自适应层的线程上运行，与 GPU 的 commit 和 draft 并行：
+-// 回传复制走它的 stream，并在 refill 入队之前被等待。】
+ // The resident RAM mode and the adaptive tier.  A swap copies `in` (held in RAM) into the slot of `out` (held only
+ // by that slot).  Before the slot is overwritten, `out`'s bytes are copied back from it into an exchange buffer, so
+ // the CPU computes `out` from RAM while the swap is in flight; when the swap has landed, `commit_exchanges` moves
+@@ -182,7 +162,7 @@
+ 
+ struct Options {
+     std::string pack = "pack/full";
+-    std::vector<int64_t> tokens;      // the prompt, PRE-TOKENIZED  【提示词，已预先分好词】
++    std::vector<int64_t> tokens;      // the prompt, PRE-TOKENIZED
+     int64_t max_new = 16;
+     int64_t max_context = 4096;
+     bool greedy = true;
+@@ -190,166 +170,116 @@
+     int top_k = 20;
+     float top_p = 0.95f;
+     float temperature = 1.0f;
+-    std::string dump_logits;          // one line of logits per generated position  【每个生成位置写一行 logits】
+-    int64_t logits_stride = 1;        // storage selection; all prompt tokens remain conditioned  【存储抽样；所有 prompt token 仍参与条件计算】
+-    /// 【残差（THE RESIDUAL）——有了它就能在不经过各层的情况下检查输出头（head）。
+-    /// C1 失败了（LEDGER L116），而流水线是 `embed -> 48 层 -> head`。转储 `R` 把它对半分开：
+-    /// head 只是一个 norm、两个 bf16 投影和一个 794 MB 的 GEMV，这些全都能由 Python 根据 manifest 重算。
+-    /// 若 Python 与引擎在同一个 `R` 上达成一致，则 head 是对的、各层是错的；若不一致，则 head 是错的。
+-    /// 引擎里没有别的东西能这么便宜地切开。】
++    std::string dump_logits;          // one line of logits per generated position
++    int64_t logits_stride = 1;        // storage selection; all prompt tokens remain conditioned
+     /// **THE RESIDUAL, SO THE HEAD CAN BE CHECKED WITHOUT THE LAYERS.**
+     ///
+     /// C1 fails (LEDGER L116) and the pipeline is `embed -> 48 layers -> head`.  Dumping `R` splits it in half:
+     /// the head is one norm, two bf16 projections and one 794 MB GEMV, all of which can be recomputed in Python
+     /// from the manifest.  If Python agrees with the engine on the same `R`, the head is right and the layers
+     /// are wrong; if it disagrees, the head is wrong.  Nothing else in the engine can be split that cheaply.
+-    std::string ple_gguf;              // the ORIGINAL second GGUF shard: the PLE table is not in the pack  【原始的第二个 GGUF 分片：PLE 表不在 pack 里】
+-    bool no_ple = false;              // explicit diagnostic ablation; never a normal inference default  【显式诊断性消融；绝不是正常推理的默认】
+-    bool stream_token = false;        // R2.6 experiment: ordered work on the session stream  【R2.6 实验：在 session stream 上有序排布工作】
+-    bool check_logits = false;        // optional full-vocabulary finite scan  【可选的全词表有限性扫描】
+-    bool gr_fp32_activations = false;  // pinned CUDA single-token BF16 activation contract  【钉死的 CUDA 单 token BF16 激活契约】
+-    bool gr_native_mmvf = false;       // pinned projection reduction tree as well as FP32 inputs  【连投影的归约树与 FP32 输入一起钉死】
+-    bool native_bf16 = false;          // SSM gates, router and indexer projections only  【仅 SSM 门控、router 与 indexer 投影】
+-    bool native_bf16_extra = false;    // PLE value and shared expert scalar gate  【PLE value 与共享专家的标量门控】
+-    bool native_ple_key = false;       // unchanged Q2_0 key and CUDA Q8_1 activations  【保持不变的 Q2_0 key 与 CUDA Q8_1 激活】
+-    bool native_moe_combine = false;   // pinned fused CUDA weighted reduction  【钉死的融合 CUDA 加权归约】
+-    bool native_gdn = false;          // pinned CUDA recurrence and preprocessing  【钉死的 CUDA 递推与预处理】
+-    bool native_flash_attn_short = false; // diagnostic pinned attention, context <=256  【诊断用钉死注意力，上下文 <=256】
+-    bool native_qsa_indexer = false;  // pinned F16 key cache and F32 pooling  【钉死的 F16 key 缓存与 F32 池化】
+-    bool native_qsa = false;          // pinned F32 QSA norms and gate  【钉死的 F32 QSA 归一化与门控】
+-    /// 【上下文扩展（rope scaling，见 rope_scaling.hpp）。这些旋钮最终解析成一份进程级配置，
+-    /// 在 `session_init` 构建 rope 表、图捕获 kernel 之前一次性设定。故意不提供按请求的形式：
+-    /// K 以经过 RoPE 之后（POST-RoPE）的形态存在缓存里，所以同一份缓存绝不能混用两种缩放。
+-    /// 优先级：显式给出的 flag > 模型文件的 rope 键 > 结构体默认值——`none` 和 `1` 是显式值（主动退出），
+-    /// flag 缺席则不算显式。】
++    std::string ple_gguf;              // the ORIGINAL second GGUF shard: the PLE table is not in the pack
++    bool no_ple = false;              // explicit diagnostic ablation; never a normal inference default
++    bool stream_token = false;        // R2.6 experiment: ordered work on the session stream
++    bool check_logits = false;        // optional full-vocabulary finite scan
++    bool gr_fp32_activations = false;  // pinned CUDA single-token BF16 activation contract
++    bool gr_native_mmvf = false;       // pinned projection reduction tree as well as FP32 inputs
++    bool native_bf16 = false;          // SSM gates, router and indexer projections only
++    bool native_bf16_extra = false;    // PLE value and shared expert scalar gate
++    bool native_ple_key = false;       // unchanged Q2_0 key and CUDA Q8_1 activations
++    bool native_moe_combine = false;   // pinned fused CUDA weighted reduction
++    bool native_gdn = false;          // pinned CUDA recurrence and preprocessing
++    bool native_flash_attn_short = false; // diagnostic pinned attention, context <=256
++    bool native_qsa_indexer = false;  // pinned F16 key cache and F32 pooling
++    bool native_qsa = false;          // pinned F32 QSA norms and gate
+     /// THE CONTEXT EXTENSION (rope scaling, rope_scaling.hpp).  These knobs resolve to ONE process config,
+     /// set once before `session_init` builds the rope table and the graphs capture the kernels.  There is
+     /// deliberately no per-request form: K sits in the cache POST-RoPE, so one cache must never mix two
+     /// scalings.  Precedence: an EXPLICIT flag over the model file's rope keys over the struct defaults -
+     /// `none` and `1` are explicit values (the opt-outs), the absent flag is not.
+-    std::string rope_scaling;           ///< --rope-scaling none|linear|yarn (llama.cpp's names); empty = the flag is absent  【none|linear|yarn（llama.cpp 的命名）；空 = 未给该 flag】
+-    double rope_scale = 0;              ///< --rope-scale F: the extension factor; 0 = the flag is absent (the model file's, else 1 = off)  【扩展倍率；0 = 未给该 flag（取模型文件的，否则 1 = 关闭）】
+-    double rope_freq_base = 0;          ///< --rope-freq-base N: 0 = the model's (1e7)  【0 = 模型的值（1e7）】
+-    double rope_freq_scale = 0;         ///< --rope-freq-scale F: the raw ggml knob; 0 = 1/--rope-scale  【原始 ggml 旋钮；0 = 1/--rope-scale】
+-    double yarn_orig_ctx = 0;           ///< --yarn-orig-ctx N: 0 = the model's, else 262144  【0 = 模型的值，否则 262144】
+-    double yarn_ext_factor = -1.0;      ///< --yarn-ext-factor F: <0 = auto (1 for yarn, 0 otherwise)  【<0 = 自动（yarn 取 1，否则 0）】
+-    double yarn_attn_factor = 1.0;      ///< --yarn-attn-factor F  【YaRN 注意力因子】
+-    double yarn_beta_fast = 32.0;       ///< --yarn-beta-fast F  【YaRN 快 beta】
+-    double yarn_beta_slow = 1.0;        ///< --yarn-beta-slow F  【YaRN 慢 beta】
+-    bool native_rope = false;         // pinned text-only CUDA rotary arithmetic  【钉死的纯文本 CUDA 旋转位置编码运算】
+-    bool native_ple_postops = false;  // pinned PLE postprojection arithmetic  【钉死的 PLE 后投影运算】
+-    bool native_router = false;       // pinned fused 512-expert top-10 router  【钉死的融合式 512 专家 top-10 路由】
+-    bool cpu_oracle_q8_0 = false;      // pinned x86 activation scales/codes at both expert stages  【两个专家阶段都钉死 x86 激活的 scale/码】
+-    std::string native_head_gguf;      // native output.weight experiment; same model shard as the pack  【native output.weight 实验；与 pack 同一模型分片】
+-    std::vector<std::string> native_dense_gguf; // repeat for native GDN/QSA projection shards  【native GDN/QSA 投影分片，每个分片重复给一次】
+-    /// 【--native 模型的全部分片（strata::gguf_split_paths：元数据分片在最前；缺分片即报错），
+-    /// 以及 --native-head-gguf 的全部分片（除非它指向另一个模型，否则是同一份列表）。】
++    std::string rope_scaling;           ///< --rope-scaling none|linear|yarn (llama.cpp's names); empty = the flag is absent
++    double rope_scale = 0;              ///< --rope-scale F: the extension factor; 0 = the flag is absent (the model file's, else 1 = off)
++    double rope_freq_base = 0;          ///< --rope-freq-base N: 0 = the model's (1e7)
++    double rope_freq_scale = 0;         ///< --rope-freq-scale F: the raw ggml knob; 0 = 1/--rope-scale
++    double yarn_orig_ctx = 0;           ///< --yarn-orig-ctx N: 0 = the model's, else 262144
++    double yarn_ext_factor = -1.0;      ///< --yarn-ext-factor F: <0 = auto (1 for yarn, 0 otherwise)
++    double yarn_attn_factor = 1.0;      ///< --yarn-attn-factor F
++    double yarn_beta_fast = 32.0;       ///< --yarn-beta-fast F
++    double yarn_beta_slow = 1.0;        ///< --yarn-beta-slow F
++    bool native_rope = false;         // pinned text-only CUDA rotary arithmetic
++    bool native_ple_postops = false;  // pinned PLE postprojection arithmetic
++    bool native_router = false;       // pinned fused 512-expert top-10 router
++    bool cpu_oracle_q8_0 = false;      // pinned x86 activation scales/codes at both expert stages
++    std::string native_head_gguf;      // native output.weight experiment; same model shard as the pack
++    std::vector<std::string> native_dense_gguf; // repeat for native GDN/QSA projection shards
+     /// Every shard of --native's model (strata::gguf_split_paths: the metadata shard first; a missing shard is an
+     /// error) and of --native-head-gguf's (the same list unless that names another model).
+     std::vector<std::string> native_shards, native_head_shards;
+-    /// 【计划 v0.3 P1：把整套 native 运算合成一个开关（模型分片 1）。它启用的正是
+-    /// bench/results/2026-09-23-attention-ple 记录的那个组合，外加 native indexer，且绝不启用
+-    /// <=256 token 的注意力适配器。一旦 P0 证明它不更慢，就成为默认。】
+     /// Plan v0.3 P1: the whole native arithmetic set as ONE switch (model shard 1). It enables exactly the
+     /// combination recorded in bench/results/2026-09-23-attention-ple plus the native indexer, and never the
+     /// <=256-token attention adapter. It becomes the default once P0 shows it is not slower.
+     std::string native_preset;
+-    /// 【从这个 GGUF 读 token embedding，而不是 --native 的（tools/embd_bf16_pack.py：按 checkpoint 原样的 BF16）】
+     /// The token embedding from this GGUF instead of --native's (tools/embd_bf16_pack.py: BF16 as shipped)
+     std::string embd_gguf;
+-    /// 【计划 v0.3 P2：n-gram 表怎么读。direct（默认）= 无缓冲的 SSD 读取，表永不进 RAM。】
+     /// Plan v0.3 P2: how the n-gram table is read. Direct (default) = unbuffered SSD reads, table never in RAM.
+     std::string ple_io = "direct";
+-    int64_t ple_row_cache = 1 << 20;   ///< bounded row cache (rows of 90 B); 0 disables  【有界的行缓存（每行 90 B）；0 关闭】
+-    int ple_inflight = 256;   // the prompt path reads a chunk's rows at once: 64 left the SSD half idle (32K: 303 -> 189 ms)  【prompt 路径一次读完一个 chunk 的行：64 会让 SSD 半闲置（32K：303 -> 189 ms）】
+-    double ple_delay_us = 0;           ///< fault injection: every row read completes no earlier than this  【故障注入：每次行读取不早于此时间完成】
+-    bool ple_sync_submit = false;      ///< A/B arm: submit reads on the token thread, no I/O worker  【A/B 对照臂：在 token 线程上提交读取，不用 I/O 工作线程】
+-    std::string kv = "fp16";           ///< plan v0.3 P7: KV storage, fp16 (default) or int8 (half the VRAM)  【计划 v0.3 P7：KV 存储，fp16（默认）或 int8（显存减半）】
+-    int64_t kv_resident = 0;           ///< KV streaming: resident cells per QSA layer (0: all in VRAM)  【KV 流式化：每个 QSA 层常驻的 cell 数（0：全在显存）】
++    int64_t ple_row_cache = 1 << 20;   ///< bounded row cache (rows of 90 B); 0 disables
++    int ple_inflight = 256;   // the prompt path reads a chunk's rows at once: 64 left the SSD half idle (32K: 303 -> 189 ms)
++    double ple_delay_us = 0;           ///< fault injection: every row read completes no earlier than this
++    bool ple_sync_submit = false;      ///< A/B arm: submit reads on the token thread, no I/O worker
++    std::string kv = "fp16";           ///< plan v0.3 P7: KV storage, fp16 (default) or int8 (half the VRAM)
++    int64_t kv_resident = 0;           ///< KV streaming: resident cells per QSA layer (0: all in VRAM)
+     std::string dump_residual;
+-    /// 【head 的输入 `bb.mixed`。它的存在是为了把 head 拆开：第 1-4 步（每流的 norm、两个 bf16 投影、
+-    /// 流均值）在 Python 里重算很便宜，只有那个 794 MB 的 GEMV 不便宜。】
+     /// The head input, `bb.mixed`.  It exists so the head can be SPLIT: steps 1-4 (the per-stream norm, the two
+     /// bf16 projections and the stream mean) recompute cheaply in Python, and only the 794 MB GEMV does not.
+     std::string dump_mixed;
+-    /// 【每层每位置一份残差快照：每个位置 `n_layers * hc * n_embd` 个 float，按位置顺序追加。
+-    /// 这就是 C1 的二分阶梯（BISECTION LADDER）——参考侧 `llama-debug --tensor-filter l_last` 打印的正是它，
+-    /// 所以第一个 `sum` 发散的层就是藏 bug 的层。它需要捕获路径（专家池只存在于那里），
+-    /// 因此与 `--no-capture` 一起使用时会被拒绝。】
+     /// One residual snapshot per layer per position: `n_layers * hc * n_embd` floats per position, appended in
+     /// position order.  This is the C1 BISECTION LADDER - it is what `llama-debug --tensor-filter l_last` prints
+     /// for the reference, so the first layer whose `sum` diverges is the layer that holds the bug.  It needs the
+     /// captured path (the expert pool only exists there), so it is refused with `--no-capture`.
+     std::string dump_layers;
+-    /// 【每层每位置 `2 * n_embd + 2 * hc` 个 float：注意力半边的 block 输出、MoE 半边的输出、两个注入向量。
+-    /// 它能把 `linear_attn_out-<l>` 和 `ffn_out-<l>` 分开——残差阶梯做不到这点。
+-    /// 它被捕获进层图（CAPTURED INTO THE LAYER GRAPHS），所以必须在 `session_capture` 之前装好。】
+     /// `2 * n_embd + 2 * hc` floats per layer per position: the attention half's block output, the MoE half's,
+     /// and the two injection vectors.  It separates `linear_attn_out-<l>` from `ffn_out-<l>`, which the residual
+     /// ladder cannot.  **CAPTURED INTO THE LAYER GRAPHS**, so it must be armed before `session_capture`.
+     std::string dump_halves;
+-    /// 【P0.S8 的路由 trace，也是阶段 3 计划明确点名的前置条件。每层每位置一条记录：
+-    /// `int32 layer, int32 k, k 个 int32 ids, k 个 float weights`。候选显存专家缓存的命中率曲线就是用它算的，
+-    /// 而且不需要任何新 kernel——门铃本来就向钉死内存发布恰好这么多内容。】
+     /// P0.S8's routing trace, and a prerequisite the Phase 3 plan names explicitly.  One record per layer per
+     /// position: `int32 layer, int32 k, k int32 ids, k float weights`.  It is what a hit-rate curve for a
+     /// candidate VRAM expert cache is computed from, and it needs no new kernels - the doorbell already
+     /// publishes exactly this much to pinned memory.
+     std::string dump_routing;
+-    bool no_capture = false;          // run the layers directly instead of replaying graphs  【直接逐层执行而不是重放图】
+-    bool no_pool = false;             // skip the CPU expert pool: the GPU-only floor  【跳过 CPU 专家池：纯 GPU 的下限】
++    bool no_capture = false;          // run the layers directly instead of replaying graphs
++    bool no_pool = false;             // skip the CPU expert pool: the GPU-only floor
+     bool sync_every_layer = false;
+-    /// 【层半边内部的逐阶段 CUDA-event 计时。只能配 `--no-capture`：在 stream 捕获内部记录的 event
+-    /// 会被静默丢弃，所以捕获路径带不了这个。】
+     /// Per-stage CUDA-event timings inside the layer halves.  `--no-capture` only: an event recorded inside a
+     /// stream capture is silently dropped, so the captured path cannot carry this.
+     bool stage_timing = false;
+-    /// 【把 48 个已捕获的 `pre` 图背靠背发射、中间不做任何 host 工作，报告每 token 的纯 GPU 时间。
+-    /// 这是唯一能区分 host-bound 与 GPU-bound 的测量，因为各阶段 event 区间包含了 GPU 等 host 的所有空隙。】
+     /// Launch the 48 captured `pre` graphs back to back with no host work between them and report the pure GPU
+     /// time per token.  This is the only measurement that separates host-bound from GPU-bound, because the
+     /// stage events include every gap where the GPU waited for the host.
+     bool graph_only = false;
+-    bool gpu_only_full = false;   ///< R0.3: pre + post + head, the true per-token GPU floor  【R0.3：pre + post + head，真正的每 token GPU 下限】
+-    int pool_workers = 0;         ///< R2.2: 0 = "all physical cores minus the host's"; >0 overrides  【R2.2：0 = 全部物理核减去 host 占的那个；>0 覆盖】
+-    /// 【#272：池的核布局；`all`（默认）是它一直以来的布局，auto / p-cores 需显式启用】
++    bool gpu_only_full = false;   ///< R0.3: pre + post + head, the true per-token GPU floor
++    int pool_workers = 0;         ///< R2.2: 0 = "all physical cores minus the host's"; >0 overrides
+     /// #272: the pool's core layout; `all` (the default) is the layout it always had, auto / p-cores are opt-in
+     strata::kernels::cpu::PoolAffinity pool_affinity = strata::kernels::cpu::PoolAffinity::All;
+-    /// 【R2.2 的前半，作为 A/B 对照臂。默认开启（ON by default），因为为它背书的测量就是池自身的 drain：
+-    /// 33.7 GB/s，对比五个 worker 的 5/6 x 44.14 = 36.8——而这台机器的第六个核在 drain 运行期间
+-    /// 留给一个无事可做的 host 线程。】
+     /// R2.2's first half, as an A/B arm.  **ON by default**, because the measurement that justifies it is the
+     /// pool's own drain: 33.7 GB/s against 5/6 x 44.14 = 36.8 for five workers, on a machine whose sixth core
+     /// is reserved for a host thread that has nothing to do while the drain runs.
+     bool no_host_worker = false;
+-    bool coupled_draft = strata::core::coupled_draft_env(); ///< Coupled draft sampling for MTP drafter under sampling  【采样模式下 MTP drafter 的耦合草稿采样】
+-    bool mmap_experts = false;    ///< R2.1: opt OUT of the resident arena, back to MapViewOfFile  【R2.1：退出常驻 arena，退回 MapViewOfFile】
+-    std::string shared_expert_arena; ///< Linux: optional file backing for the resident arena shared by processes  【Linux：常驻 arena 的可选文件 backing，供多进程共享】
+-    bool resident_cpu_experts = false; ///< mmap-backed static-cache misses copied into ordinary RAM  【mmap 静态缓存的 miss 复制进普通 RAM】
+-    /// 【`--resident-experts`（低内存 PC 的常驻模式，由 setup 选定）：即 `--resident-cpu-experts`，
+-    /// 驱动允许时把副本锁页（否则锁在工作集），留 4 GiB RAM 余量；当连那些没有任何槽位持有的专家都放不下时，
+-    /// 退回普通 mmap（并给出警告）。】
++    bool coupled_draft = strata::core::coupled_draft_env(); ///< Coupled draft sampling for MTP drafter under sampling
++    bool mmap_experts = false;    ///< R2.1: opt OUT of the resident arena, back to MapViewOfFile
++    std::string shared_expert_arena; ///< Linux: optional file backing for the resident arena shared by processes
++    bool resident_cpu_experts = false; ///< mmap-backed static-cache misses copied into ordinary RAM
+     /// `--resident-experts` (the low-RAM PC's resident mode, chosen by setup): `--resident-cpu-experts` with the copy
+     /// page-locked when the driver allows (else locked in the working set), 4 GiB of RAM headroom, and plain mmap
+     /// (with a warning) when even the experts no slot holds do not fit.
+     bool resident_pin = false;
+     uint64_t resident_headroom = 8ull << 30;
+     bool resident_soft = false;
+-    bool resident_cpu_explicit = false;   ///< #384: --resident-cpu-experts given by itself (not only implied)  【#384：单独显式给了 --resident-cpu-experts（而不只是被隐含）】
+-    /// 【CS-T `--resident-budget-gib N`：带 RAM 预算的常驻模式——GPU 缓存不持有、且专家 profile 排名最热的
+-    /// 那 N GiB 专家被复制进 RAM，其余就地从文件读（pack 没有 experts.bin 时读 GGUF 分片）。
+-    /// 0 = 整个补集（即 --resident-experts）。】
++    bool resident_cpu_explicit = false;   ///< #384: --resident-cpu-experts given by itself (not only implied)
+     /// CS-T `--resident-budget-gib N`: the resident mode with a RAM budget - the N GiB of experts the GPU cache does
+     /// not hold that the expert profile ranks hottest are copied into RAM, the rest are read from the files in place
+     /// (the GGUF shards when the pack has no experts.bin).  0 = the whole complement (--resident-experts).
+     uint64_t resident_budget = 0;
+-    /// 【R4：显存常驻专家的槽位数。0 = 关闭，且默认就是关闭。
+-    /// 以前放在这里的注释是错的，第 328 轮（ROUND 328）实测证明了这点。它当时写着
+-    /// “这个缓存还没有消费者——`moe_hit_grouped_s2` 不存在——所以打开它只多花填充流量、省不下任何东西”。
+-    /// 该 kernel 是存在的（`src/kernels/cuda/s2_expert_grouped.cu`），在 ~660 行经 `expert_hit_run` 接好线，
+-    /// 而且打开缓存确实能把工作从 CPU 池上挪走：每层 4096 槽时 drain 从 19.076 降到 10.312 ms/token，
+-    /// 端到端 -2.7 ms/token。当时属实的部分是：准入策略（ADMISSION POLICY）把所有槽都给了第一个位置，
+-    /// 这就是早先的测量一无所获的原因——见 `expert_cache_per_layer`。】
+     /// R4: slots of VRAM-resident experts.  **0 = off, and off is the default.**
+     /// **THE COMMENT THAT USED TO BE HERE WAS FALSE AND ROUND 328 MEASURED IT.**  It said "the cache has no
+     /// consumer yet - `moe_hit_grouped_s2` does not exist - so switching it on costs the fill traffic and
+@@ -359,21 +289,15 @@
+     /// true is that the ADMISSION POLICY gave every slot to the first position, which is why the earlier
+     /// measurement found nothing - see `expert_cache_per_layer`.
+     int expert_cache = 0;
+-    std::array<int, 3> expert_cache_remote{}; ///< CUDA1..3 slots; CUDA0 keeps dense/state/MTP  【CUDA1..3 的槽数；CUDA0 保留 dense/state/MTP】
+-    std::string expert_cache_remote_placement = "stripe"; ///< stripe experts or assign complete layers to CUDA1..3  【按 stripe 分布专家，或把整层指派给 CUDA1..3】
++    std::array<int, 3> expert_cache_remote{}; ///< CUDA1..3 slots; CUDA0 keeps dense/state/MTP
++    std::string expert_cache_remote_placement = "stripe"; ///< stripe experts or assign complete layers to CUDA1..3
+     bool expert_cache_cpu_order = false;
+-    /// 【R4.2g。第 328 轮实测证明全局准入策略行不通，这就是修复。
+-    /// 默认策略用一个 48 层共享的计数器按到达顺序发槽，于是最先出现的 `n_slots` 个不同 pair
+-    /// ——大约“位置 0 的 26 个层”——拿走全部槽，命中被局限在它们上。256 槽时实测：1781/60000 = 2.97%；
+-    /// 对比每层 8 槽的 21.4% 和 64 槽的 70.4%（`Memory/cache_allocation.py` 用同一次运行的路由算出）。默认关闭。】
+     /// **R4.2g.  ROUND 328 MEASURED THAT THE GLOBAL ADMISSION POLICY CANNOT WORK, AND THIS IS THE FIX.**
+     /// The default policy hands out slots in arrival order from one counter shared by all 48 layers, so the
+     /// first `n_slots` distinct pairs - about 26 LAYERS OF POSITION 0 - take every slot and hits are confined
+     /// to them.  Measured at 256 slots: **1781 of 60000 = 2.97%**, against **21.4%** for 8 slots per layer and
+     /// **70.4%** for 64, from `Memory/cache_allocation.py` on the same run's routing.  Off by default.
+     bool expert_cache_per_layer = false;
+-    /// 【多 GPU：在 CUDA 设备 `peer_device` 上设第二个专家层（-1 = 关闭），其上保留 `peer_reserve_mib` 空闲显存，
+-    /// `peer_slots` 限定其大小（0 = 能放多少放多少），`peer_adapt_swaps` 为每轮自适应的 swap 数（-1 = adapt_swaps）。】
+     /// Multi-GPU: a second expert tier on CUDA device `peer_device` (-1 = off), `peer_reserve_mib` left free
+     /// there, `peer_slots` caps its size (0 = as many as fit), `peer_adapt_swaps` per adaptive round
+     /// (-1 = adapt_swaps).
+@@ -381,140 +305,96 @@
+     int peer_reserve_mib = 600;
+     int64_t peer_slots = 0;
+     int peer_adapt_swaps = -1;
+-    /// 【peer 计算的 prompt 路径每层行数：-1 = chunk x top-k 的一半，0 = prompt 路径留在主卡上】
+     /// the prompt path's rows per layer the peer computes: -1 = half of chunk x top-k, 0 = the prompt path stays on
+     /// the primary
+     int64_t peer_prefill_rows = -1;
+-    /// 【PLE gather 的预取，作为 A/B 对照臂。gather 实测 2.10-2.61 ms/token，
+-    /// 因为它的十六次行读取是对一个 26.8 GB 映射的十六次独立缺页（page fault）；见 `ple_prefetch_enable`。】
+     /// The PLE gather's prefetch, as an A/B arm.  The gather measured 2.10-2.61 ms/token because its sixteen
+     /// row reads are sixteen SEPARATE page faults into a 26.8 GB mapping; see `ple_prefetch_enable`.
+     bool no_ple_prefetch = false;
+-    /// 【R4.2e：来自 `tools/make_profile.py` 的 `profile.bin`。给定时，它取代强制缺页（compulsory-miss）
+-    /// 策略来决定常驻——这正是它的意义：按整条 trace 的路由频率排名的 profile 才是计划里 `h = 0.6447`
+-    /// 所指的东西，而 compulsory-miss 实测只有 0.4864，因为它装的是 prompt 最先碰到的那些。空 = 无 profile。】
+     /// R4.2e: a `profile.bin` from `tools/make_profile.py`.  **When given, it decides residency instead of the
+     /// compulsory-miss policy**, which is the whole point: a profile ranked by routing frequency over a whole
+     /// trace is what the plan's `h = 0.6447` refers to, and compulsory-miss measured 0.4864 because it fills
+     /// with whatever the prompt touched FIRST.  Empty means no profile.
+     std::string expert_profile;
+-    /// 【#477（--serve，需显式启用）：把自适应层学到的东西存到哪里，存成 `--expert-profile` 能读的 profile
+-    /// （先写常驻专家，再写自启动以来统计的路由）；在 QUIT 时、以及请求之间每 `expert_profile_save_min` 分钟写一次。
+-    /// 空（默认）：什么都不统计、什么都不写。】
+     /// #477 (--serve, opt-in): where to save what the adaptive tier learned, as a profile `--expert-profile` reads
+     /// (the resident experts first, then the routing counted since the start); on QUIT and every
+     /// `expert_profile_save_min` minutes between requests.  Empty (the default): nothing is counted or written.
+     std::string expert_profile_save;
+     double expert_profile_save_min = 10.0;
+-    /// 【R4.2d：默认开启（ON by default），因为测量毫无歧义、而反面做法已知是坏的。
+-    /// 没有它，10,562 个层里只有 17 个在池返回前完成了命中计算；有它是 9,190 个。A/B 对照臂是 `--no-hit-poke`。】
+     /// R4.2d: **ON by default**, because the measurement is unambiguous and the alternative is known-broken.
+     /// Without it, 17 of 10,562 layers had the hit work done when the pool returned; with it, 9,190.  The
+     /// A/B arm is `--no-hit-poke`.
+     bool no_hit_poke = false;
+-    /// 【R0.9：把每层捕获成三个图，并从捕获外部计时——这是在真实图上得到逐阶段表格的唯一有效方式。
+-    /// 打印后退出；这是一次测量，不是一次运行。】
+     /// R0.9: capture each layer as THREE graphs and time them from outside the capture, which is the only
+     /// valid way to get a per-stage table on the real graph.  Prints and exits; it is a measurement, not a run.
+     bool gpu_stages = false;
+     bool stats = false;
+-    bool shared_late = false;          ///< plan v0.3 P3 A/B: shared expert inside post[l] (old order)  【计划 v0.3 P3 A/B：共享专家放进 post[l] 内（旧顺序）】
+-    bool keep_canonical = false;       ///< plan v0.3 P1 A/B: load canonical copies of natively served tensors  【计划 v0.3 P1 A/B：为 native 服务的张量也加载标准副本】
+-    bool no_token_graph = false;       ///< plan v0.3 P3 A/B: two graphs per layer instead of one per token  【计划 v0.3 P3 A/B：每层两个图，而不是每 token 一个】
+-    bool no_fused_gr = false;          ///< plan v0.3 P3 A/B: the six-kernel native gr_read + separate gr_write  【计划 v0.3 P3 A/B：六 kernel 的 native gr_read + 独立 gr_write】
+-    bool no_fast_attn = false;         ///< plan v0.3 P3 A/B: gather + one-block-per-head QSA attention  【计划 v0.3 P3 A/B：gather + 每头一个 block 的 QSA 注意力】
+-    bool no_publish_kernel = false;    ///< plan v0.3 P3 A/B: memcpy nodes for the doorbell and QSA step  【计划 v0.3 P3 A/B：门铃与 QSA 步骤改用 memcpy 节点】
+-    bool no_fused_gdn = false;         ///< plan v0.3 P3 A/B: llama.cpp-layout GDN step + separate out norm  【计划 v0.3 P3 A/B：llama.cpp 布局的 GDN 步骤 + 独立输出 norm】
+-    bool no_fast_select = false;       ///< plan v0.3 P7 A/B: FP64 row scores + bit-serial cell top-k  【计划 v0.3 P7 A/B：FP64 行分数 + 逐位串行 cell top-k】
+-    /// 【计划 v0.3 P4：`--expert-cache auto` 依据权重、session、KV 状态占用之后剩余的空闲显存来定显存层的大小，
+-    /// 再减去这份预留给图、命中暂存区和 head 的量。】
++    bool shared_late = false;          ///< plan v0.3 P3 A/B: shared expert inside post[l] (old order)
++    bool keep_canonical = false;       ///< plan v0.3 P1 A/B: load canonical copies of natively served tensors
++    bool no_token_graph = false;       ///< plan v0.3 P3 A/B: two graphs per layer instead of one per token
++    bool no_fused_gr = false;          ///< plan v0.3 P3 A/B: the six-kernel native gr_read + separate gr_write
++    bool no_fast_attn = false;         ///< plan v0.3 P3 A/B: gather + one-block-per-head QSA attention
++    bool no_publish_kernel = false;    ///< plan v0.3 P3 A/B: memcpy nodes for the doorbell and QSA step
++    bool no_fused_gdn = false;         ///< plan v0.3 P3 A/B: llama.cpp-layout GDN step + separate out norm
++    bool no_fast_select = false;       ///< plan v0.3 P7 A/B: FP64 row scores + bit-serial cell top-k
+     /// Plan v0.3 P4: `--expert-cache auto` sizes the VRAM tier from what is free after the weights, the session
+     /// and the KV state, minus this reserve for the graphs, the hit scratch and the head.
+     int vram_reserve_mib = 700;
+-    bool vram_reserve_given = false;   ///< --vram-reserve-mib on the command line (#496: no smaller automatic reserve)  【命令行给了 --vram-reserve-mib（#496：不再自动取更小的预留）】
+-    /// 【计划 v0.3 P5：按每次这么多 token 的 chunk 做批式 prompt 处理（0 = token 路径）。】
++    bool vram_reserve_given = false;   ///< --vram-reserve-mib on the command line (#496: no smaller automatic reserve)
+     /// Plan v0.3 P5: batched prompt processing in chunks of this many tokens (0 = the token path).
+     int64_t prefill_chunk = 0;
+-    /// 【`--prefill auto`：专家缓存能出借缓冲区的最大 chunk（上限 8192）。chunk 路由到的每个专家每 chunk 只流式一次，
+-    /// 所以 chunk 越大、每 token 流式的字节越少（即 “ubatch” 效应）。】
+     /// `--prefill auto`: the largest chunk (up to 8192) whose buffers the expert cache can lend.  Every expert a chunk
+     /// routes to is streamed once per chunk, so a bigger chunk streams fewer bytes per token (the "ubatch" effect).
+     bool prefill_auto = false;
+-    /// 【#282，需显式启用：`--prefill auto` 可取的最大 chunk——默认 8192；`--prefill auto:16384` 或 `auto:32768`
+-    /// （或 STRATA_PREFILL_AUTO_MAX）允许更大，但绝不超过上下文长度。】
+     /// #282, opt-in: the largest chunk `--prefill auto` may take - 8192 by default; `--prefill auto:16384` or
+     /// `auto:32768` (or STRATA_PREFILL_AUTO_MAX) lets it go further, never past the context
+     int64_t prefill_auto_max = 8192;
+-    bool no_split_rows = false;        ///< plan v0.3 P4 A/B: one whole expert per pool thread  【计划 v0.3 P4 A/B：每个池线程算一整个专家】
+-    /// 【计划 v0.3 P5：prompt 路径借用专家缓存最热的槽位做自己的缓冲区，prompt 处理完后再补满（默认）；
+-    /// `--no-prefill-borrow` 则改为整个会话一直预留这些缓冲区的显存。】
++    bool no_split_rows = false;        ///< plan v0.3 P4 A/B: one whole expert per pool thread
+     /// Plan v0.3 P5: the prompt path borrows the top expert-cache slots for its buffers and refills them after
+     /// the prompt (default); `--no-prefill-borrow` reserves the buffers' VRAM for the whole session instead.
+     bool no_prefill_borrow = false;
+-    /// 【计划 v0.3 P5 的验证：只对位置 [0, P) 做批式处理，prompt 其余部分走 token 路径（teacher-forced），
+-    /// 这样位置 >= P 的 logits（它们依赖批式状态）就能在多个位置上与 oracle 对照打分。
+-    /// 0 = 整个 prompt 但最后一个位置。】
+     /// Plan v0.3 P5 validation: batch only positions [0, P) and run the rest of the prompt through the token path
+     /// (teacher-forced), so the logits of positions >= P - which depend on the batched state - can be scored
+     /// against the oracle at many positions.  0 = the whole prompt but the last position.
+     int64_t prefill_until = 0;
+-    /// 【计划 v0.3 P6：每处理完一个位置，就把最后一层之后的残差（hc x n_embd 个 float，MTP draft head 的输入）
+-    /// 追加到这个文件。仅 token 路径。】
+     /// Plan v0.3 P6: after every processed position, append the residual after the last layer (hc x n_embd
+     /// floats, the MTP draft head's input) to this file.  Token path only.
+     std::string dump_final_r;
+-    /// 【计划 v0.3 P6：verify 窗口为这么多 token 的投机解码（最后一个被接受的 token 加 spec-1 个草稿）；
+-    /// 0 = 普通解码。`spec_oracle` 从一个 token 文件取草稿（预期的延续，用于精确性测试）；
+-    /// `spec_corrupt` N > 0 把每第 N 个草稿换成错误 token。】
+     /// Plan v0.3 P6: speculative decoding with a verify window of this many tokens (the last accepted token and
+     /// spec-1 drafts); 0 = plain decode.  `spec_oracle` drafts from a token file (the expected continuation, for
+     /// the exactness test); `spec_corrupt` N > 0 replaces every Nth draft with a wrong token.
+     int spec = 0;
+-    /// 【--serve 同时最多跑这么多条序列，每个批窗口各生成一个 token（0 = 关闭）。
+-    /// 以 `BGEN <slot> <max_new> ...` 发来的请求先走常规路径读它的 prompt 和第一个 token，
+-    /// 然后在批窗口的 <slot> 槽位里继续（`BT <slot> <id>` 行，最后 `BDONE <slot> ...`）。】
+     /// --serve runs up to this many sequences at once, one token each per batch window (0 = off).  A request
+     /// sent as `BGEN <slot> <max_new> ...` reads its prompt and its first token through the usual path, then
+     /// continues in slot <slot> of the batch windows (`BT <slot> <id>` lines, then `BDONE <slot> ...`).
+     int batch = 0;
+-    /// 【给了显式 --layer-split 时，每张 GPU 只加载自己那些层的 dense 权重而不是整个模型的：
+-    /// 它们省下的显存还给专家缓存（需显式启用）】
+     /// With an explicit --layer-split, every GPU loads only its own layers' dense weights instead of the whole
+     /// model's: the VRAM they took goes back to the expert cache (opt-in)
+     bool trim_stage_weights = false;
+-    /// 【把 --batch 的槽位分成这么多组，在层切分的各 stage 间流水线化（stage k 跑一组时 stage k+1 跑另一组）。
+-    /// 1 = 所有槽在一个窗口里，一个 stage 接一个 stage。】
+     /// The --batch slots in this many groups pipelined through the stages of a layer split (stage k
+     /// runs one group while stage k+1 runs another).  1 = every slot in one window, stage after stage.
+     int batch_groups = 1;
+-    bool batch_mtp = false;   ///< --batch-mtp: batch slots decode draft chains (greedy slots only, v1)  【批槽解码草稿链（v1 仅支持 greedy 槽）】
++    bool batch_mtp = false;   ///< --batch-mtp: batch slots decode draft chains (greedy slots only, v1)
+     std::string spec_oracle;
+     int spec_corrupt = 0;
+-    /// 【计划 v0.3 P6：MTP 草稿层的运行时目录（tools/mtp_rt.py）；草稿由它产生。】
+     /// Plan v0.3 P6: the MTP draft layer's runtime directory (tools/mtp_rt.py); drafts come from it.
+     std::string mtp;
+-    int64_t mtp_window = 32768;   ///< the draft layer attends to the last N cells (0 = every cell)  【草稿层只注意最近 N 个 cell（0 = 全部）】
+-    /// 【计划 v0.3 P6：每层那些去重后的 miss 专家中，GPU 在 CPU 计算其余部分（verify 窗口）期间
+-    /// 经 PCIe 从钉死 arena 读取的份额（0..1）。】
++    int64_t mtp_window = 32768;   ///< the draft layer attends to the last N cells (0 = every cell)
+     /// Plan v0.3 P6: the share (0..1) of each layer's distinct missed experts the GPU reads over PCIe from the
+     /// pinned arena while the CPU computes the rest (verify windows).
+-    double pcie_frac = -1.0;   ///< < 0: the model's default (0.2 direct for the Q2_0 pack, 0.55 DMA for native packs)  【< 0：模型的默认值（Q2_0 pack 为 direct 0.2，native pack 为 DMA 0.55）】
+-    std::string pcie_mode = "auto";   ///< auto | dma | kernel | direct  【auto | dma | kernel | direct】
+-    /// 【计划 v0.3 P6：每 `adapt_every` 轮，把至多 `adapt_swaps` 个路由最多的 miss 专家换进显存层，
+-    /// 替换掉路由最少的常驻专家（计数带衰减）。0 = 静态常驻。】
++    double pcie_frac = -1.0;   ///< < 0: the model's default (0.2 direct for the Q2_0 pack, 0.55 DMA for native packs)
++    std::string pcie_mode = "auto";   ///< auto | dma | kernel | direct
+     /// Plan v0.3 P6: every `adapt_every` rounds, swap up to `adapt_swaps` of the most-routed missing experts into
+     /// the VRAM tier in place of the least-routed resident ones (decayed counts).  0 = static residency.
+     int adapt_every = 4;
+-    float adapt_decay = 0.7f;   ///< the usage counts are multiplied by this after each adaptation (--adapt-decay)  【每次自适应之后使用计数乘以该系数（--adapt-decay）】
+-    /// 【计划 v0.3 P6：只有当某个草稿及其之前的所有草稿在草稿层下的概率都不低于此值时，
+-    /// 它才进入 verify 窗口；0 = 总是 --spec-1 个草稿。】
++    float adapt_decay = 0.7f;   ///< the usage counts are multiplied by this after each adaptation (--adapt-decay)
+     /// Plan v0.3 P6: a draft enters the verify window only while every draft before it (and itself) has at least
+     /// this probability under the draft layer; 0 = always --spec-1 drafts.
+     double spec_min_p = 0.0;
+-    /// 【当模型吐出轮次结束 token（<|endoftext|> 248044, <|im_end|> 248046, or --eos-ids).
++    /// Stop when the model emits an end-of-turn token (<|endoftext|> 248044, <|im_end|> 248046, or --eos-ids).
+     bool stop_eos = false;
+     std::vector<int64_t> eos_ids = {248044, 248046};
+-    bool spec_split = false;   ///< opt-in split verify window (the overlap study: exact, ~7% slower)  【可选的拆分 verify 窗口（重叠研究：精确，约慢 7%）】
++    bool spec_split = false;   ///< opt-in split verify window (the overlap study: exact, ~7% slower)
+     /// --serve, multi-GPU layer split: "K" or "K1,K2,.." (the first layer of each later stage) or "auto" (placed
+     /// from each GPU's free VRAM); empty = one GPU
+     std::string layer_split;

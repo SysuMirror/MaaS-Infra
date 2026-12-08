@@ -1,0 +1,439 @@
+diff --git a/Strata/serve/frontend.py b/Strata/serve/frontend.py
+index 07e369d0..7729cb1c 100644
+--- a/Strata/serve/frontend.py
++++ b/Strata/serve/frontend.py
+@@ -52,6 +52,156 @@ class ChatTemplate:
+                                     **kwargs)
+ 
+ 
++# ------------------------------------------------------------------------------------------------ special tokens
++# The prompt is tokenized with parse_special=True (server.prepare), because the chat template's own
++# <|im_start|>/<|im_end|> markers must become their CONTROL token ids.  The same flag also turns a
++# *literal* control token in user content (a tool result quoting generate.cpp, say) into the real id.
++# If the model then repeats that line, it can emit the EOS id itself and the engine ends the turn
++# mid-thinking: "only thinking, no answer", or a truncated tool call.
++#
++# Escape the literal by inserting an invisible separator after its first character:
++#     <|im_end|>  ->  <⁣|im_end|>
++# The tokenizer no longer matches the special token, so it is ordinary BPE text in the prompt.  The
++# model may still write it, but as text; server.Detokenizer strips the marker from the model's output,
++# so clients and tool arguments see the original literal again.
++SPECIAL_MARKER = "⁣"                 # INVISIBLE SEPARATOR: rare, one character, stripped on output
++DEFAULT_CONTROL_TOKENS = (
++    "<|im_start|>", "<|im_end|>", "<|endoftext|>", "<|vision_start|>", "<|vision_end|>",
++    "<|image_pad|>", "<|video_pad|>", "<|audio_start|>", "<|audio_end|>", "<|audio_pad|>",
++    "<|object_ref_start|>", "<|object_ref_end|>", "<|box_start|>", "<|box_end|>",
++    "<|quad_start|>", "<|quad_end|>", "<|repo_name|>", "<|file_sep|>",
++    "<|fim_prefix|>", "<|fim_middle|>", "<|fim_suffix|>", "<|fim_pad|>",
++    "<tts_text_bos>", "<tts_text_bos_single>", "<tts_text_eod>", "<tts_pad>",
++)
++
++
++def control_token_literals(tokenizer) -> tuple[str, ...]:
++    """The tokenizer's CONTROL (GGUF token_type 3) literals, longest first.
++
++    The real tokenizer exposes `special_tokens` (literal -> id) and `token_types` (id -> type); type 3
++    is CONTROL, type 4 is USER_DEFINED (matched even with parse_special=False, e.g. <tool_call>).  We
++    escape the CONTROL class only: it holds the turn-end/structural tokens that can stop generation.
++    Tests use ByteTokenizer, which has only a `SPECIALS` list; a tokenizer with neither falls back to
++    the known Qwen control-token set."""
++    specials = getattr(tokenizer, "special_tokens", None)
++    types = getattr(tokenizer, "token_types", None)
++    if isinstance(specials, dict) and types:
++        got = [t for t, i in specials.items() if 0 <= i < len(types) and types[i] == 3]
++        if got:
++            return tuple(sorted(got, key=len, reverse=True))
++    fallback = getattr(tokenizer, "SPECIALS", None)
++    if fallback:
++        return tuple(sorted(fallback, key=len, reverse=True))
++    return tuple(sorted(DEFAULT_CONTROL_TOKENS, key=len, reverse=True))
++
++
++def escape_special_tokens(text: str, literals: tuple[str, ...]) -> tuple[str, int]:
++    """Escape control-token literals in one string -> (text, how many literals were escaped)."""
++    if not text or "<" not in text:
++        return text, 0
++    n = 0
++    for literal in literals:
++        count = text.count(literal)
++        if count:
++            n += count
++            text = text.replace(literal, literal[0] + SPECIAL_MARKER + literal[1:])
++    return text, n
++
++
++def _escape_value(value, literals: tuple[str, ...]):
++    """Escape every string VALUE (never a dict key) -> (value, how many literals were escaped)."""
++    if isinstance(value, str):
++        return escape_special_tokens(value, literals)
++    if isinstance(value, list):
++        out, n = [], 0
++        for item in value:
++            new, count = _escape_value(item, literals)
++            out.append(new)
++            n += count
++        return (out if n else value), n
++    if isinstance(value, tuple):
++        out, n = [], 0
++        for item in value:
++            new, count = _escape_value(item, literals)
++            out.append(new)
++            n += count
++        return (tuple(out) if n else value), n
++    if isinstance(value, dict):
++        # An image/video part's source is never rendered into the prompt (the template writes a marker
++        # instead), so leave it untouched.  Dict keys are names/ids: escaping them would break routing.
++        if value.get("type") in ("image", "video") and "source" in value:
++            return value, 0
++        out, n = {}, 0
++        for key, item in value.items():
++            new, count = _escape_value(item, literals)
++            out[key] = new
++            n += count
++        return (out if n else value), n
++    return value, 0
++
++
++def sanitize_prompt_inputs(messages, tools, literals: tuple[str, ...]):
++    """Escape control-token literals in the template inputs -> (messages, tools, literals escaped).
++
++    Only the fields the chat template renders are walked: message content, reasoning_content and the
++    tool_calls' arguments; tool descriptions and parameter schemas.  Message/tool names, ids and dict
++    keys are left alone (tool routing and id matching depend on them).  The original objects are not
++    modified; an unchanged input is returned as the same object.
++    """
++    n = 0
++    out_messages = []
++    for message in messages or []:
++        if not isinstance(message, dict):
++            out_messages.append(message)
++            continue
++        m = dict(message)
++        content = m.get("content")
++        if isinstance(content, str):
++            m["content"], count = escape_special_tokens(content, literals)
++            n += count
++        elif isinstance(content, list):
++            parts = []
++            for part in content:
++                if isinstance(part, dict) and isinstance(part.get("text"), str) and \
++                        part.get("type") in ("text", "input_text", None):
++                    part = dict(part)
++                    part["text"], count = escape_special_tokens(part["text"], literals)
++                    n += count
++                parts.append(part)
++            m["content"] = parts
++        if isinstance(m.get("reasoning_content"), str):
++            m["reasoning_content"], count = escape_special_tokens(m["reasoning_content"], literals)
++            n += count
++        calls = m.get("tool_calls")
++        if isinstance(calls, list):
++            new_calls = []
++            for call in calls:
++                if isinstance(call, dict) and isinstance(call.get("function"), dict):
++                    fn = dict(call["function"])
++                    if isinstance(fn.get("arguments"), (dict, list, str)):
++                        fn["arguments"], count = _escape_value(fn["arguments"], literals)
++                        n += count
++                    call = dict(call)
++                    call["function"] = fn
++                new_calls.append(call)
++            m["tool_calls"] = new_calls
++        out_messages.append(m)
++    out_tools = []
++    for tool in tools or []:
++        if not isinstance(tool, dict):
++            out_tools.append(tool)
++            continue
++        t = dict(tool)
++        if isinstance(t.get("description"), str):
++            t["description"], count = escape_special_tokens(t["description"], literals)
++            n += count
++        if "parameters" in t:
++            t["parameters"], count = _escape_value(t["parameters"], literals)
++            n += count
++        out_tools.append(t)
++    return (out_messages if n else messages), (out_tools if n else tools), n
++
++
+ # ------------------------------------------------------------------------------------------------ requests
+ def _text_of(content) -> str:
+     if content is None:
+diff --git a/Strata/serve/server.py b/Strata/serve/server.py
+index d61068ab..64e972cd 100644
+--- a/Strata/serve/server.py
++++ b/Strata/serve/server.py
+@@ -51,8 +51,9 @@ from urllib.parse import parse_qs, urlsplit
+ ROOT = Path(__file__).resolve().parents[1]
+ sys.path.insert(0, str(ROOT / "tools"))
+ sys.path.insert(0, str(ROOT))   # run as a script (run-<model>.bat) as well as a module
+-from serve.frontend import (ChatTemplate, Event, OutputParser, anthropic_to_messages,  # noqa: E402
+-                            images_of, openai_to_messages)
++from serve.frontend import (ChatTemplate, Event, OutputParser, SPECIAL_MARKER,  # noqa: E402
++                            anthropic_to_messages, control_token_literals, images_of,
++                            openai_to_messages, sanitize_prompt_inputs)
+ from serve.mcp import McpCancelled, hub_from_config  # noqa: E402
+ from serve.winjob import contain  # noqa: E402
+ from serve.structured import StructuredOutputError, prepare_format, validated_json  # noqa: E402
+@@ -1218,13 +1219,16 @@ class Detokenizer:
+ 
+     def push(self, t: int) -> str:
+         if self.inc is not None:
+-            return self.inc.decode(self.tok.token_bytes(t))
+-        self.ids.append(t)
+-        text = self.tok.decode(self.ids)
+-        if text.endswith("�"):
+-            return ""
+-        delta, self.sent = text[self.sent:], len(text)
+-        return delta
++            delta = self.inc.decode(self.tok.token_bytes(t))
++        else:
++            self.ids.append(t)
++            text = self.tok.decode(self.ids)
++            if text.endswith("�"):
++                return ""
++            delta, self.sent = text[self.sent:], len(text)
++        # The prompt escaped control-token literals with SPECIAL_MARKER (frontend.py).  If the model repeats
++        # the escaped text, remove the marker so the client/tool arguments see the original literal.
++        return delta.replace(SPECIAL_MARKER, "")
+ 
+ 
+ class Service:
+@@ -1233,6 +1237,13 @@ class Service:
+                  fit_max_tokens: bool = False):
+         self.engine, self.tok, self.template, self.model, self.vision = engine, tokenizer, template, model_name, vision
+         self.fit_max_tokens = fit_max_tokens          # --fit-max-tokens: clamp the output cap instead of 400
++        # Control-token literals in user content are escaped before tokenizing (see frontend.py): a model
++        # that quotes "<|im_end|>" must not be able to emit the real EOS id and end the turn mid-thinking.
++        self.prompt_specials = control_token_literals(tokenizer)
++        self.escape_special = os.environ.get("STRATA_ESCAPE_SPECIAL", "1").strip().lower() not in (
++            "0", "false", "off", "no")
++        self.escaped = {"calls": 0, "literals": 0}    # requests / literals escaped since start
++        self.stops_while_reasoning = 0                # finishes in the reasoning state with no answer (#...)
+         self.aliases: list[str] = []                  # #297: other names of the model (the config's `aliases`)
+         self.sampling_defaults = dict(sampling_defaults or {})   # the run config's `sampling` block
+         self.shared = {}                              # the web app's Chat settings for every client (POST /settings)
+@@ -1558,6 +1569,8 @@ class Service:
+             s = dict(self.status)
+             hist = list(self.history)
+             totals = dict(self.totals)
++            escaped = dict(self.escaped)
++            stops_while_reasoning = self.stops_while_reasoning
+         now = time.time()
+         progress = getattr(self.engine, "progress", None)
+         if s.get("busy") and s.get("first_token") is None:
+@@ -1583,8 +1596,9 @@ class Service:
+                   **dict(getattr(self.engine, "info", {}) or {})}
+         tel = self.telemetry.snapshot() if getattr(self, "telemetry", None) else {"now": {}, "history": {}, "static": {}}
+         return {"engine": engine, "live": live, "requests": hist[::-1][:None if all_requests else 12],
+-                "requests_kept": len(hist), "totals": totals, "hardware": tel["now"],
+-                "hardware_static":
++                "requests_kept": len(hist), "totals": totals, "prompt_escapes": escaped,
++                "stops_while_reasoning": stops_while_reasoning,
++                "hardware": tel["now"], "hardware_static":
+                 tel["static"], "history": tel["history"], "time": now}
+ 
+     def v1_status(self) -> dict:
+@@ -1593,6 +1607,8 @@ class Service:
+         the APIs, what is running, and the last request's timings in llama.cpp's names.  /metrics has the rest."""
+         with self.status_lock:
+             s, totals = dict(self.status), dict(self.totals)
++            escaped = dict(self.escaped)
++            stops_while_reasoning = self.stops_while_reasoning
+             last_t, last_at = (dict(self.last_timings) if self.last_timings else None), self.last_request_at
+         tel = self.telemetry.snapshot() if getattr(self, "telemetry", None) else {"now": {}, "static": {}}
+         hw, static = tel.get("now") or {}, tel.get("static") or {}
+@@ -1605,6 +1621,7 @@ class Service:
+         return {
+             "service": "strata", "model": self.model,
+             "loaded": self.loaded(), "auto_load": hasattr(self.engine, "restart"),
++            "prompt_escapes": escaped, "stops_while_reasoning": stops_while_reasoning,
+             "structured_output": {"formats": ["json_object", "json_schema"], "method": "prompt_and_validate",
+                                   "constrained_decoding": False, "stream_buffered": True},
+             "engine": (getattr(self.engine, "info", {}) or {}).get("version"),
+@@ -1627,13 +1644,35 @@ class Service:
+                 "ram": {"used_gib": scaled(hw.get("ram_used"), 2 ** 30, 1),
+                         "total_gib": scaled(hw.get("ram_total"), 2 ** 30, 1)} if hw.get("ram_total") else None}}
+ 
++    def sanitize_prompt_inputs(self, messages, tools, count=True):
++        """Escape control-token literals in user content before the chat template is rendered.
++
++        Without this a tool result quoting "<|im_end|>" becomes the real CONTROL token in the prompt;
++        the model repeating that line can emit the EOS id and the engine ends the turn mid-thinking
++        ("only thinking, no answer") or truncates a tool call.  `count=False` is for the token-count
++        endpoint, whose result must match the prompt but should not inflate the per-request metric.
++        """
++        if not self.escape_special or not self.prompt_specials:
++            return messages, tools
++        messages, tools, n = sanitize_prompt_inputs(messages, tools, self.prompt_specials)
++        if n and count:
++            with self.status_lock:
++                self.escaped["calls"] += 1
++                self.escaped["literals"] += n
++            if os.environ.get("STRATA_DEBUG"):
++                print(f"[strata] escaped {n} special-token literal(s) in the prompt", flush=True)
++        return messages, tools
++
+     def prepare(self, messages, tools, kwargs, max_new=None):
+         """-> (ids, thinking, max_new). An unset or non-positive max_new (some clients send -1) means "unlimited":
+         the rest of the context."""
++        # Compute the image sources from the original messages: sanitizing must not touch a data URL or
++        # base64 blob.  Then escape control-token literals so the model cannot emit a real EOS by quoting.
++        images = images_of(messages)
++        messages, tools = self.sanitize_prompt_inputs(messages, tools)
+         prompt = self.template.render(messages, tools=tools, **kwargs)
+         ids = self.tok.encode(prompt, parse_special=True)
+         self.embeddings.path = None
+-        images = images_of(messages)
+         if images:
+             if self.vision is None:
+                 raise ValueError("this server was started without the vision encoder (run setup again and choose "
+@@ -1890,6 +1929,10 @@ class Service:
+                                 print("[strata] the reply reached max tokens while still thinking, so it has no "
+                                       "answer: a thinking budget (reasoning_budget_tokens, in the request or in "
+                                       "strata-<model>.json for every request) leaves room to answer", flush=True)
++                            if finish == "stop" and parser.state == "reasoning":
++                                # The model ended the turn while still thinking: no answer reached the client.
++                                # The escaped control-token literals should make this rare; keep it observable.
++                                self.stops_while_reasoning += 1
+                             if os.environ.get("STRATA_DEBUG") and raw_ids:
+                                 print(f"[strata] raw: {self.tok.decode(raw_ids)!r}", flush=True)
+                         self.status["busy"] = False
+@@ -2768,6 +2811,7 @@ def make_handler(svc: Service):
+             read for the same request, rendered and tokenized - the model does not run."""
+             req = svc.with_shared(req, "anthropic")
+             messages, tools, kw = anthropic_to_messages(req, svc.anthropic_think_unasked)
++            messages, tools = svc.sanitize_prompt_inputs(messages, tools, count=False)
+             prompt = svc.template.render(messages, tools=tools, **kw)
+             self._json(200, {"input_tokens": len(svc.tok.encode(prompt, parse_special=True))})
+ 
+diff --git a/Strata/serve/test_server.py b/Strata/serve/test_server.py
+index 60a19269..7e8ca3b2 100644
+--- a/Strata/serve/test_server.py
++++ b/Strata/serve/test_server.py
+@@ -19,9 +19,10 @@ from pathlib import Path
+ from unittest import mock
+ 
+ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+-from serve.frontend import ChatTemplate  # noqa: E402
+-from serve.server import (CTX_SLACK, ByteTokenizer, EngineDied, GpuBusy, MockEngine, Service, StrataEngine,  # noqa: E402
+-                          engine_args, prompt_tokens_seen, request_timings, serve, start_failure_hint)
++from serve.frontend import SPECIAL_MARKER, ChatTemplate  # noqa: E402
++from serve.server import (CTX_SLACK, ByteTokenizer, Detokenizer, EngineDied, GpuBusy, MockEngine, Service,  # noqa: E402
++                          StrataEngine, engine_args, prompt_tokens_seen, request_timings, serve,
++                          start_failure_hint)
+ from types import SimpleNamespace  # noqa: E402
+ 
+ ROOT = Path(__file__).resolve().parents[1]
+@@ -237,7 +238,10 @@ class ImageMarkers(unittest.TestCase):
+                                                          {"type": "image", "source": "x.png"}]}]
+                     ids, _, _ = svc.prepare(msgs, None, {})
+                     self.assertEqual(ids.count(pad), 3)          # the image's three rows, nothing else
+-                    self.assertIn("<|image_pad|> marks" if "docs" in text else "plain", tok.decode(ids))
++                    # The literal marker is now escaped in the prompt (so it cannot act as an image/EOS),
++                    # but the logical text the model reads is unchanged once the marker is stripped.
++                    self.assertIn("<|image_pad|> marks" if "docs" in text else "plain",
++                                  tok.decode(ids).replace(SPECIAL_MARKER, ""))
+             svc.embeddings.path.unlink(missing_ok=True)
+ 
+ 
+@@ -2329,5 +2333,99 @@ class LostStep(unittest.TestCase):
+         self.run_mode("stop", stream=False)
+ 
+ 
++class SpecialTokenEscape(unittest.TestCase):
++    """A control-token literal in user content must not become an EOS id in the prompt.
++
++    The case is real: a tool result quoting generate.cpp's "end-of-turn token (<|endoftext|> ...)"
++    line used to make the model repeat the line as a real EOS and end the turn mid-thinking.
++    """
++
++    @classmethod
++    def setUpClass(cls):
++        cls.tok = ByteTokenizer()
++        cls.engine = MockEngine(cls.tok, "</think>\n\nok", max_context=CTX)
++        cls.svc = Service(cls.engine, cls.tok, ChatTemplate(ROOT / "serve/chat_template.jinja"))
++        cls.httpd = serve(cls.svc, port=0)
++        cls.base = f"http://127.0.0.1:{cls.httpd.server_address[1]}"
++
++    @classmethod
++    def tearDownClass(cls):
++        cls.httpd.shutdown()
++        cls.httpd.server_close()
++
++    def ids(self, text, tools=None, svc=None):
++        svc = svc or self.svc
++        messages = [{"role": "user", "content": text}]
++        return svc.prepare(messages, tools, {}, 100)[0], messages
++
++    def test_content_escaped_but_template_markers_kept(self):
++        base, _ = self.ids("line: and ")
++        ids, _ = self.ids("line: <|im_end|> and <|endoftext|>")
++        # ByteTokenizer: 256 <|im_start|>, 257 <|im_end|>, 258 <|endoftext|>.
++        # The template still writes its own markers, but the content's literals are no longer ids.
++        self.assertIn(256, ids)
++        self.assertEqual(ids.count(257), base.count(257))
++        self.assertEqual(ids.count(258), base.count(258))
++        text = self.tok.decode(ids)
++        self.assertIn("<⁣|im_end|>", text)
++        self.assertIn("<⁣|endoftext|>", text)
++
++    def test_no_special_tokens_is_unchanged(self):
++        messages = [{"role": "user", "content": "hello world"}]
++        ids, _, _ = self.svc.prepare(messages, None, {}, 100)
++        prompt = self.svc.template.render(messages, tools=None)
++        self.assertEqual(ids, self.tok.encode(prompt, parse_special=True))
++
++    def test_idempotent_and_input_not_mutated(self):
++        messages = [{"role": "user", "content": "x <|im_end|> y"}]
++        original = json.loads(json.dumps(messages))
++        first, _, _ = self.svc.prepare(messages, None, {}, 100)
++        second, _, _ = self.svc.prepare(messages, None, {}, 100)
++        self.assertEqual(first, second)
++        self.assertEqual(messages, original)
++
++    def test_tool_result_and_tools_escaped(self):
++        base_messages = [{"role": "user", "content": "u"}, {"role": "tool", "content": "x and y"}]
++        base_tools = [{"name": "t", "description": "d",
++                       "parameters": {"type": "object", "properties": {"p": {"type": "string"}}}}]
++        base, _, _ = self.svc.prepare(base_messages, base_tools, {}, 100)
++        messages = [{"role": "user", "content": "u"}, {"role": "tool", "content": "x <|endoftext|> y"}]
++        tools = [{"name": "t", "description": "d <|im_end|>",
++                  "parameters": {"type": "object", "properties": {
++                      "p": {"type": "string", "description": "<|endoftext|>"}}}}]
++        ids, _, _ = self.svc.prepare(messages, tools, {}, 100)
++        self.assertEqual(ids.count(257), base.count(257))
++        self.assertEqual(ids.count(258), base.count(258))
++        text = self.tok.decode(ids)
++        self.assertIn("<⁣|endoftext|>", text)
++        self.assertIn("<⁣|im_end|>", text)
++
++    def test_detokenizer_strips_marker(self):
++        d = Detokenizer(self.tok)
++        ids = self.tok.encode("ABC<⁣|im_end|>XYZ")
++        self.assertEqual("".join(d.push(t) for t in ids), "ABC<|im_end|>XYZ")
++
++    def test_count_tokens_matches_prepare(self):
++        body = {"model": "m", "messages": [{"role": "user", "content": "x <|im_end|> y"}], "max_tokens": 10}
++        req = urllib.request.Request(self.base + "/v1/messages/count_tokens",
++                                     data=json.dumps(body).encode(),
++                                     headers={"Content-Type": "application/json"})
++        with urllib.request.urlopen(req, timeout=30) as r:
++            count = json.loads(r.read())["input_tokens"]
++        from serve.frontend import anthropic_to_messages
++        messages, tools, kw = anthropic_to_messages(body, self.svc.anthropic_think_unasked)
++        ids, _, _ = self.svc.prepare(messages, tools, kw, 10)
++        self.assertEqual(count, len(ids))
++
++    def test_escape_can_be_disabled(self):
++        with mock.patch.dict(os.environ, {"STRATA_ESCAPE_SPECIAL": "0"}):
++            svc = Service(MockEngine(self.tok, "ok", max_context=CTX), self.tok,
++                          ChatTemplate(ROOT / "serve/chat_template.jinja"))
++        base, _ = self.ids("line: and ", svc=svc)
++        ids, _ = self.ids("line: <|im_end|> and <|endoftext|>", svc=svc)
++        self.assertEqual(ids.count(257), base.count(257) + 1)
++        self.assertEqual(ids.count(258), base.count(258) + 1)
++
++
+ if __name__ == "__main__":
+     unittest.main()

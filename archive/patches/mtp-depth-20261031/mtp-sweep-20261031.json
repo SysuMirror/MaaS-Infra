@@ -1,0 +1,474 @@
+{
+  "A0": {
+    "arm": "A0",
+    "spec": {
+      "floor": null,
+      "max_rows": null
+    },
+    "ready_s": 459,
+    "rounds": [
+      {
+        "streams": 4,
+        "temp": 0.0,
+        "agg_tps": 44.7,
+        "per_stream": [
+          13.8,
+          14.0,
+          13.0,
+          12.2
+        ],
+        "tag": "warm"
+      },
+      {
+        "streams": 4,
+        "temp": 0.0,
+        "agg_tps": 30.1,
+        "per_stream": [
+          17.1,
+          14.2,
+          6.9,
+          8.1
+        ],
+        "tag": "warm"
+      },
+      {
+        "streams": 4,
+        "temp": 0.6,
+        "agg_tps": 20.1,
+        "per_stream": [
+          15.1,
+          10.3,
+          6.7,
+          5.0
+        ],
+        "tag": "warm"
+      },
+      {
+        "streams": 4,
+        "temp": 0.0,
+        "agg_tps": 20.1,
+        "per_stream": [
+          10.7,
+          8.0,
+          5.4,
+          5.4
+        ],
+        "tag": "greedy4"
+      },
+      {
+        "streams": 4,
+        "temp": 0.0,
+        "agg_tps": 28.7,
+        "per_stream": [
+          17.8,
+          12.4,
+          7.3,
+          7.7
+        ],
+        "tag": "greedy4"
+      },
+      {
+        "streams": 4,
+        "temp": 0.0,
+        "agg_tps": 23.5,
+        "per_stream": [
+          11.0,
+          9.7,
+          5.7,
+          6.4
+        ],
+        "tag": "greedy4"
+      },
+      {
+        "streams": 4,
+        "temp": 0.6,
+        "agg_tps": 26.0,
+        "per_stream": [
+          17.4,
+          14.9,
+          6.5,
+          7.2
+        ],
+        "tag": "sampled4"
+      },
+      {
+        "streams": 4,
+        "temp": 0.6,
+        "agg_tps": 31.1,
+        "per_stream": [
+          16.6,
+          8.2,
+          12.7,
+          8.7
+        ],
+        "tag": "sampled4"
+      },
+      {
+        "streams": 4,
+        "temp": 0.6,
+        "agg_tps": 50.7,
+        "per_stream": [
+          17.3,
+          15.1,
+          14.5,
+          11.1
+        ],
+        "tag": "sampled4"
+      },
+      {
+        "streams": 2,
+        "temp": 0.6,
+        "agg_tps": 47.8,
+        "per_stream": [
+          24.6,
+          23.9
+        ],
+        "tag": "sampled2"
+      },
+      {
+        "streams": 2,
+        "temp": 0.6,
+        "agg_tps": 43.7,
+        "per_stream": [
+          21.9,
+          22.0
+        ],
+        "tag": "sampled2"
+      },
+      {
+        "streams": 2,
+        "temp": 0.6,
+        "agg_tps": 49.9,
+        "per_stream": [
+          25.0,
+          25.2
+        ],
+        "tag": "sampled2"
+      }
+    ],
+    "measured": {
+      "greedy4": [
+        20.1,
+        28.7,
+        23.5
+      ],
+      "sampled4": [
+        26.0,
+        31.1,
+        50.7
+      ],
+      "sampled2": [
+        47.8,
+        43.7,
+        49.9
+      ]
+    },
+    "windows": {
+      "chain|S4|L2": {
+        "n": 2533,
+        "ms_med": 74.2,
+        "tok_per_ms": 0.0882,
+        "toks_per_win": 6.55,
+        "acc_per_win": 2.8,
+        "wait": 40.1,
+        "pool": 31.0,
+        "drain": 27.9,
+        "miss/win": 435.6,
+        "why": {}
+      },
+      "chain|S3|L2": {
+        "n": 267,
+        "ms_med": 55.1,
+        "tok_per_ms": 0.0869,
+        "toks_per_win": 4.79,
+        "acc_per_win": 1.97,
+        "wait": 29.4,
+        "pool": 23.7,
+        "drain": 21.5,
+        "miss/win": 330.8,
+        "why": {}
+      },
+      "chain|S2|L3": {
+        "n": 93,
+        "ms_med": 48.9,
+        "tok_per_ms": 0.0478,
+        "toks_per_win": 2.33,
+        "acc_per_win": 1.31,
+        "wait": 26.4,
+        "pool": 21.1,
+        "drain": 19.0,
+        "miss/win": 292.2,
+        "why": {}
+      },
+      "chain|S1|L4": {
+        "n": 40,
+        "ms_med": 30.0,
+        "tok_per_ms": 0.0909,
+        "toks_per_win": 2.73,
+        "acc_per_win": 1.73,
+        "wait": 17.4,
+        "pool": 13.3,
+        "drain": 12.0,
+        "miss/win": 187.2,
+        "why": {}
+      },
+      "batch|S3|L1": {
+        "n": 837,
+        "ms_med": 31.9,
+        "tok_per_ms": 0.0689,
+        "toks_per_win": 2.2,
+        "acc_per_win": 0.0,
+        "wait": 18.0,
+        "pool": 12.1,
+        "drain": 11.2,
+        "miss/win": 196.5,
+        "why": {
+          "varlen_l1": 837
+        }
+      }
+    }
+  },
+  "A2": {
+    "arm": "A2",
+    "spec": {
+      "floor": 2,
+      "max_rows": 8,
+      "max_t": null
+    },
+    "ready_s": 435,
+    "rounds": [
+      {
+        "streams": 4,
+        "temp": 0.0,
+        "agg_tps": 47.8,
+        "per_stream": [
+          12.4,
+          13.7,
+          13.4,
+          12.9
+        ],
+        "tag": "warm"
+      },
+      {
+        "streams": 4,
+        "temp": 0.0,
+        "agg_tps": 48.2,
+        "per_stream": [
+          12.9,
+          13.7,
+          13.8,
+          13.4
+        ],
+        "tag": "warm"
+      },
+      {
+        "streams": 4,
+        "temp": 0.6,
+        "agg_tps": 49.0,
+        "per_stream": [
+          13.1,
+          13.8,
+          13.5,
+          13.7
+        ],
+        "tag": "warm"
+      },
+      {
+        "streams": 4,
+        "temp": 0.0,
+        "agg_tps": 49.6,
+        "per_stream": [
+          13.1,
+          14.1,
+          14.0,
+          13.5
+        ],
+        "tag": "greedy4"
+      },
+      {
+        "streams": 4,
+        "temp": 0.0,
+        "agg_tps": 51.1,
+        "per_stream": [
+          13.6,
+          14.8,
+          14.6,
+          14.0
+        ],
+        "tag": "greedy4"
+      },
+      {
+        "streams": 4,
+        "temp": 0.0,
+        "agg_tps": 52.3,
+        "per_stream": [
+          14.0,
+          15.5,
+          14.3,
+          14.6
+        ],
+        "tag": "greedy4"
+      },
+      {
+        "streams": 4,
+        "temp": 0.6,
+        "agg_tps": 55.9,
+        "per_stream": [
+          14.6,
+          14.8,
+          14.3,
+          14.4
+        ],
+        "tag": "sampled4"
+      },
+      {
+        "streams": 4,
+        "temp": 0.6,
+        "agg_tps": 55.0,
+        "per_stream": [
+          14.2,
+          15.7,
+          15.9,
+          15.2
+        ],
+        "tag": "sampled4"
+      },
+      {
+        "streams": 4,
+        "temp": 0.6,
+        "agg_tps": 56.8,
+        "per_stream": [
+          14.0,
+          15.3,
+          17.3,
+          16.9
+        ],
+        "tag": "sampled4"
+      },
+      {
+        "streams": 2,
+        "temp": 0.6,
+        "agg_tps": 60.7,
+        "per_stream": [
+          31.6,
+          30.4
+        ],
+        "tag": "sampled2"
+      },
+      {
+        "streams": 2,
+        "temp": 0.6,
+        "agg_tps": 61.8,
+        "per_stream": [
+          32.1,
+          30.9
+        ],
+        "tag": "sampled2"
+      },
+      {
+        "streams": 2,
+        "temp": 0.6,
+        "agg_tps": 61.8,
+        "per_stream": [
+          31.8,
+          30.9
+        ],
+        "tag": "sampled2"
+      }
+    ],
+    "measured": {
+      "greedy4": [
+        49.6,
+        51.1,
+        52.3
+      ],
+      "sampled4": [
+        55.9,
+        55.0,
+        56.8
+      ],
+      "sampled2": [
+        60.7,
+        61.8,
+        61.8
+      ]
+    },
+    "windows": {
+      "chain|S1|L2": {
+        "n": 31,
+        "ms_med": 29.0,
+        "tok_per_ms": 0.0589,
+        "toks_per_win": 1.71,
+        "acc_per_win": 0.71,
+        "wait": 14.5,
+        "pool": 12.9,
+        "drain": 12.2,
+        "miss/win": 184.7,
+        "why": {}
+      },
+      "chain|S2|L2": {
+        "n": 462,
+        "ms_med": 40.0,
+        "tok_per_ms": 0.0865,
+        "toks_per_win": 3.46,
+        "acc_per_win": 1.46,
+        "wait": 20.8,
+        "pool": 17.7,
+        "drain": 16.3,
+        "miss/win": 250.3,
+        "why": {}
+      },
+      "chain|S4|L2": {
+        "n": 859,
+        "ms_med": 91.0,
+        "tok_per_ms": 0.0684,
+        "toks_per_win": 6.22,
+        "acc_per_win": 2.58,
+        "wait": 44.5,
+        "pool": 40.8,
+        "drain": 37.7,
+        "miss/win": 605.3,
+        "why": {}
+      },
+      "chain|S1|L3": {
+        "n": 14,
+        "ms_med": 35.4,
+        "tok_per_ms": 0.0545,
+        "toks_per_win": 1.93,
+        "acc_per_win": 0.93,
+        "wait": 17.6,
+        "pool": 16.0,
+        "drain": 14.9,
+        "miss/win": 222.0,
+        "why": {}
+      }
+    }
+  },
+  "A3": {
+    "arm": "A3",
+    "spec": {
+      "floor": 3,
+      "max_rows": 12,
+      "max_t": 3
+    },
+    "failed": "RuntimeError('probe requests failing ([]/4 ok) — engine likely dead')"
+  },
+  "A4": {
+    "arm": "A4",
+    "spec": {
+      "floor": 4,
+      "max_rows": 16,
+      "max_t": 4
+    },
+    "failed": "RuntimeError('probe requests failing ([]/4 ok) — engine likely dead')"
+  },
+  "A5": {
+    "arm": "A5",
+    "spec": {
+      "floor": 5,
+      "max_rows": 20,
+      "max_t": 5
+    },
+    "failed": "RuntimeError('probe requests failing ([]/4 ok) — engine likely dead')"
+  }
+}

@@ -1,0 +1,557 @@
+diff --git a/Strata/serve/server.py b/Strata/serve/server.py
+index d61068ab..5f12917b 100644
+--- a/Strata/serve/server.py
++++ b/Strata/serve/server.py
+@@ -51,8 +51,9 @@ from urllib.parse import parse_qs, urlsplit
+ ROOT = Path(__file__).resolve().parents[1]
+ sys.path.insert(0, str(ROOT / "tools"))
+ sys.path.insert(0, str(ROOT))   # run as a script (run-<model>.bat) as well as a module
+-from serve.frontend import (ChatTemplate, Event, OutputParser, anthropic_to_messages,  # noqa: E402
+-                            images_of, openai_to_messages)
++from serve.frontend import (ChatTemplate, Event, OutputParser, SPECIAL_MARKER,  # noqa: E402
++                            anthropic_to_messages, control_token_literals, images_of,
++                            openai_to_messages, sanitize_prompt_inputs)
+ from serve.mcp import McpCancelled, hub_from_config  # noqa: E402
+ from serve.winjob import contain  # noqa: E402
+ from serve.structured import StructuredOutputError, prepare_format, validated_json  # noqa: E402
+@@ -330,10 +331,27 @@ class StrataEngine:
+         self.prefill_tok_s_mean = None
+         self.progress = None             # (read, total) prompt tokens while a prompt is read, from PP lines
+         self.silent_note = None
+-        try:                            # a ready-made engine's BUILD.json says its version
+-            self.info["version"] = json.loads((Path(exe).parent / "BUILD.json").read_text()).get("version")
++        try:                            # the engine's BUILD.json (next to the binary) identifies this exact build
++            meta = json.loads((Path(exe).parent / "BUILD.json").read_text())
+         except (OSError, ValueError):
+-            self.info["version"] = None
++            meta = {}
++        self.info["version"] = meta.get("version")
++        self.info["build"] = meta.get("build")            # auto-incremented by the build wrapper
++        self.info["build_at"] = meta.get("built_at")
++        self.info["build_sha"] = meta.get("sha256")
++        self.info["engine_name"] = meta.get("engine") or (
++            "ssebed" if "SSEStraBed" in str(exe) else "legacy")
++        if not self.info.get("build_sha"):                 # legacy builds may not have a BUILD.json yet
++            try:
++                self.info["build_sha"] = hashlib.sha256(Path(exe).read_bytes()).hexdigest()
++            except OSError:
++                self.info["build_sha"] = None
++        if not self.info.get("build_at"):
++            try:
++                self.info["build_at"] = time.strftime("%Y-%m-%d %H:%M:%S",
++                                                      time.localtime(Path(exe).stat().st_mtime))
++            except OSError:
++                self.info["build_at"] = None
+         if lazy:
+             return
+         self.unloaded = False            # `ended` stays True until READY (below): not alive while starting (#344)
+@@ -1218,13 +1236,16 @@ class Detokenizer:
+ 
+     def push(self, t: int) -> str:
+         if self.inc is not None:
+-            return self.inc.decode(self.tok.token_bytes(t))
+-        self.ids.append(t)
+-        text = self.tok.decode(self.ids)
+-        if text.endswith("�"):
+-            return ""
+-        delta, self.sent = text[self.sent:], len(text)
+-        return delta
++            delta = self.inc.decode(self.tok.token_bytes(t))
++        else:
++            self.ids.append(t)
++            text = self.tok.decode(self.ids)
++            if text.endswith("�"):
++                return ""
++            delta, self.sent = text[self.sent:], len(text)
++        # The prompt escaped control-token literals with SPECIAL_MARKER (frontend.py).  If the model repeats
++        # the escaped text, remove the marker so the client/tool arguments see the original literal.
++        return delta.replace(SPECIAL_MARKER, "")
+ 
+ 
+ class Service:
+@@ -1233,6 +1254,13 @@ class Service:
+                  fit_max_tokens: bool = False):
+         self.engine, self.tok, self.template, self.model, self.vision = engine, tokenizer, template, model_name, vision
+         self.fit_max_tokens = fit_max_tokens          # --fit-max-tokens: clamp the output cap instead of 400
++        # Control-token literals in user content are escaped before tokenizing (see frontend.py): a model
++        # that quotes "<|im_end|>" must not be able to emit the real EOS id and end the turn mid-thinking.
++        self.prompt_specials = control_token_literals(tokenizer)
++        self.escape_special = os.environ.get("STRATA_ESCAPE_SPECIAL", "1").strip().lower() not in (
++            "0", "false", "off", "no")
++        self.escaped = {"calls": 0, "literals": 0}    # requests / literals escaped since start
++        self.stops_while_reasoning = 0                # finishes in the reasoning state with no answer (#...)
+         self.aliases: list[str] = []                  # #297: other names of the model (the config's `aliases`)
+         self.sampling_defaults = dict(sampling_defaults or {})   # the run config's `sampling` block
+         self.shared = {}                              # the web app's Chat settings for every client (POST /settings)
+@@ -1299,6 +1327,30 @@ class Service:
+     def model_names(self) -> list[str]:
+         return [self.model, *self.aliases]
+ 
++    def engine_identity(self) -> dict:
++        """The exact engine build behind this server: profile name, semantic version, auto build number,
++        build time and binary hash.  This is what tells a developer whether a rebuild/switch actually
++        took effect (the semantic version 0.1.38 is the same for legacy and ssebed)."""
++        info = getattr(self.engine, "info", {}) or {}
++        return {
++            "name": info.get("engine_name"),
++            "version": info.get("version"),
++            "build": info.get("build"),
++            "built_at": info.get("build_at"),
++            "sha256": info.get("build_sha"),
++        }
++
++    def engine_version(self) -> str:
++        """One human-readable string, e.g. `ssebed-0.1.38-b17` (legacy without a manifest: `legacy-0.1.38-sha.xxxx`)."""
++        ident = self.engine_identity()
++        name = str(ident.get("name") or "engine")
++        version = str(ident.get("version") or "unknown")
++        build = ident.get("build")
++        if build is not None:
++            return f"{name}-{version}-b{build}"
++        sha = ident.get("sha256")
++        return f"{name}-{version}-sha.{str(sha)[:8]}" if sha else f"{name}-{version}"
++
+     def model_for(self, req) -> str:
+         """The name to answer with: the request's own when it is the model's name or an alias (#297), else the model's.
+         Other names are still served, as before."""
+@@ -1558,6 +1610,8 @@ class Service:
+             s = dict(self.status)
+             hist = list(self.history)
+             totals = dict(self.totals)
++            escaped = dict(self.escaped)
++            stops_while_reasoning = self.stops_while_reasoning
+         now = time.time()
+         progress = getattr(self.engine, "progress", None)
+         if s.get("busy") and s.get("first_token") is None:
+@@ -1583,8 +1637,9 @@ class Service:
+                   **dict(getattr(self.engine, "info", {}) or {})}
+         tel = self.telemetry.snapshot() if getattr(self, "telemetry", None) else {"now": {}, "history": {}, "static": {}}
+         return {"engine": engine, "live": live, "requests": hist[::-1][:None if all_requests else 12],
+-                "requests_kept": len(hist), "totals": totals, "hardware": tel["now"],
+-                "hardware_static":
++                "requests_kept": len(hist), "totals": totals, "prompt_escapes": escaped,
++                "stops_while_reasoning": stops_while_reasoning,
++                "hardware": tel["now"], "hardware_static":
+                 tel["static"], "history": tel["history"], "time": now}
+ 
+     def v1_status(self) -> dict:
+@@ -1593,6 +1648,8 @@ class Service:
+         the APIs, what is running, and the last request's timings in llama.cpp's names.  /metrics has the rest."""
+         with self.status_lock:
+             s, totals = dict(self.status), dict(self.totals)
++            escaped = dict(self.escaped)
++            stops_while_reasoning = self.stops_while_reasoning
+             last_t, last_at = (dict(self.last_timings) if self.last_timings else None), self.last_request_at
+         tel = self.telemetry.snapshot() if getattr(self, "telemetry", None) else {"now": {}, "static": {}}
+         hw, static = tel.get("now") or {}, tel.get("static") or {}
+@@ -1605,6 +1662,8 @@ class Service:
+         return {
+             "service": "strata", "model": self.model,
+             "loaded": self.loaded(), "auto_load": hasattr(self.engine, "restart"),
++            "engine_version": self.engine_version(), "engine_build": self.engine_identity(),
++            "prompt_escapes": escaped, "stops_while_reasoning": stops_while_reasoning,
+             "structured_output": {"formats": ["json_object", "json_schema"], "method": "prompt_and_validate",
+                                   "constrained_decoding": False, "stream_buffered": True},
+             "engine": (getattr(self.engine, "info", {}) or {}).get("version"),
+@@ -1627,13 +1686,35 @@ class Service:
+                 "ram": {"used_gib": scaled(hw.get("ram_used"), 2 ** 30, 1),
+                         "total_gib": scaled(hw.get("ram_total"), 2 ** 30, 1)} if hw.get("ram_total") else None}}
+ 
++    def sanitize_prompt_inputs(self, messages, tools, count=True):
++        """Escape control-token literals in user content before the chat template is rendered.
++
++        Without this a tool result quoting "<|im_end|>" becomes the real CONTROL token in the prompt;
++        the model repeating that line can emit the EOS id and the engine ends the turn mid-thinking
++        ("only thinking, no answer") or truncates a tool call.  `count=False` is for the token-count
++        endpoint, whose result must match the prompt but should not inflate the per-request metric.
++        """
++        if not self.escape_special or not self.prompt_specials:
++            return messages, tools
++        messages, tools, n = sanitize_prompt_inputs(messages, tools, self.prompt_specials)
++        if n and count:
++            with self.status_lock:
++                self.escaped["calls"] += 1
++                self.escaped["literals"] += n
++            if os.environ.get("STRATA_DEBUG"):
++                print(f"[strata] escaped {n} special-token literal(s) in the prompt", flush=True)
++        return messages, tools
++
+     def prepare(self, messages, tools, kwargs, max_new=None):
+         """-> (ids, thinking, max_new). An unset or non-positive max_new (some clients send -1) means "unlimited":
+         the rest of the context."""
++        # Compute the image sources from the original messages: sanitizing must not touch a data URL or
++        # base64 blob.  Then escape control-token literals so the model cannot emit a real EOS by quoting.
++        images = images_of(messages)
++        messages, tools = self.sanitize_prompt_inputs(messages, tools)
+         prompt = self.template.render(messages, tools=tools, **kwargs)
+         ids = self.tok.encode(prompt, parse_special=True)
+         self.embeddings.path = None
+-        images = images_of(messages)
+         if images:
+             if self.vision is None:
+                 raise ValueError("this server was started without the vision encoder (run setup again and choose "
+@@ -1890,6 +1971,10 @@ class Service:
+                                 print("[strata] the reply reached max tokens while still thinking, so it has no "
+                                       "answer: a thinking budget (reasoning_budget_tokens, in the request or in "
+                                       "strata-<model>.json for every request) leaves room to answer", flush=True)
++                            if finish == "stop" and parser.state == "reasoning":
++                                # The model ended the turn while still thinking: no answer reached the client.
++                                # The escaped control-token literals should make this rare; keep it observable.
++                                self.stops_while_reasoning += 1
+                             if os.environ.get("STRATA_DEBUG") and raw_ids:
+                                 print(f"[strata] raw: {self.tok.decode(raw_ids)!r}", flush=True)
+                         self.status["busy"] = False
+@@ -2044,12 +2129,15 @@ def openai_chunks(svc: Service, req: dict, ids, thinking, tools, max_new, cancel
+     an empty delta and a `strata_mcp` field, which only the web app reads."""
+     cid, created = "chatcmpl-" + uuid.uuid4().hex[:24], int(time.time())
+     model = svc.model_for(req)
++    engine_version, engine_build = svc.engine_version(), svc.engine_identity()
+ 
+     def chunk(delta, finish=None):
+         return {"id": cid, "object": "chat.completion.chunk", "created": created, "model": model,
+                 "choices": [{"index": 0, "delta": delta, "finish_reason": finish}]}
+ 
+-    yield chunk({"role": "assistant", "content": ""})
++    first = chunk({"role": "assistant", "content": ""})
++    first["engine_version"], first["engine_build"] = engine_version, engine_build
++    yield first
+     calls = 0
+     streamed = {}                                  # tool call id -> index, for calls sent piece by piece
+     finished = set()                               # ... and the ones whose final tool_call came (#211)
+@@ -2085,6 +2173,7 @@ def openai_chunks(svc: Service, req: dict, ids, thinking, tools, max_new, cancel
+             whole = calls and streamed.keys() <= finished
+             finish = "tool_calls" if whole and x["finish"] == "stop" else {"cancel": "stop"}.get(x["finish"], x["finish"])
+             last = chunk({}, finish)
++            last["engine_version"], last["engine_build"] = engine_version, engine_build
+             pt = x.get("prompt_tokens", len(ids))     # after MCP rounds: the last round's prompt
+             last["usage"] = {"prompt_tokens": pt, "completion_tokens": x["completion_tokens"],
+                              "total_tokens": pt + x["completion_tokens"],
+@@ -2168,7 +2257,8 @@ def anthropic_events(svc: Service, req: dict, ids, thinking, tools, max_new, can
+     mid = "msg_" + uuid.uuid4().hex[:24]
+     yield "message_start", {"type": "message_start", "message": {
+         "id": mid, "type": "message", "role": "assistant", "model": svc.model_for(req), "content": [],
+-        "stop_reason": None, "stop_sequence": None, "usage": {"input_tokens": len(ids), "output_tokens": 0}}}
++        "stop_reason": None, "stop_sequence": None, "usage": {"input_tokens": len(ids), "output_tokens": 0},
++        "engine_version": svc.engine_version(), "engine_build": svc.engine_identity()}}
+     index, open_kind, used_tool = -1, None, False
+ 
+     def close():
+@@ -2468,7 +2558,8 @@ def make_handler(svc: Service):
+             elif path in ("/health", "/api/health"):
+                 self._json(200, {"status": "ok", "max_context": svc.engine.max_context, "model": svc.model,
+                                  "images": svc.vision is not None, "api_key": bool(svc.api_key),
+-                                 "loaded": svc.loaded(), "service": "strata"})
++                                 "loaded": svc.loaded(), "service": "strata",
++                                 "engine_version": svc.engine_version(), "engine_build": svc.engine_identity()})
+             elif path == "/status":
+                 if not self._authorized():                  # #212: it shows the end of the last answer
+                     return
+@@ -2736,7 +2827,9 @@ def make_handler(svc: Service):
+                 chunks = structured_chunks(chunks, validator)
+             chunks = self._capture(chunks, "openai")
+             if not req.get("stream"):
+-                return self._json(200, openai_collect(chunks))
++                out = openai_collect(chunks)
++                out["engine_version"], out["engine_build"] = svc.engine_version(), svc.engine_identity()
++                return self._json(200, out)
+             self._sse()
+             try:
+                 for c in chunks:
+@@ -2768,6 +2861,7 @@ def make_handler(svc: Service):
+             read for the same request, rendered and tokenized - the model does not run."""
+             req = svc.with_shared(req, "anthropic")
+             messages, tools, kw = anthropic_to_messages(req, svc.anthropic_think_unasked)
++            messages, tools = svc.sanitize_prompt_inputs(messages, tools, count=False)
+             prompt = svc.template.render(messages, tools=tools, **kw)
+             self._json(200, {"input_tokens": len(svc.tok.encode(prompt, parse_special=True))})
+ 
+@@ -2784,7 +2878,9 @@ def make_handler(svc: Service):
+             events = anthropic_events(svc, req, ids, thinking, tools, max_new, cancel)
+             events = self._capture(events, "anthropic")
+             if not req.get("stream"):
+-                return self._json(200, anthropic_collect(events))
++                msg = anthropic_collect(events)
++                msg["engine_version"], msg["engine_build"] = svc.engine_version(), svc.engine_identity()
++                return self._json(200, msg)
+             self._sse()
+             try:
+                 for item in events:
+diff --git a/Strata/serve/test_server.py b/Strata/serve/test_server.py
+index 60a19269..ef40f612 100644
+--- a/Strata/serve/test_server.py
++++ b/Strata/serve/test_server.py
+@@ -19,9 +19,10 @@ from pathlib import Path
+ from unittest import mock
+ 
+ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+-from serve.frontend import ChatTemplate  # noqa: E402
+-from serve.server import (CTX_SLACK, ByteTokenizer, EngineDied, GpuBusy, MockEngine, Service, StrataEngine,  # noqa: E402
+-                          engine_args, prompt_tokens_seen, request_timings, serve, start_failure_hint)
++from serve.frontend import SPECIAL_MARKER, ChatTemplate  # noqa: E402
++from serve.server import (CTX_SLACK, ByteTokenizer, Detokenizer, EngineDied, GpuBusy, MockEngine, Service,  # noqa: E402
++                          StrataEngine, engine_args, prompt_tokens_seen, request_timings, serve,
++                          start_failure_hint)
+ from types import SimpleNamespace  # noqa: E402
+ 
+ ROOT = Path(__file__).resolve().parents[1]
+@@ -237,7 +238,10 @@ class ImageMarkers(unittest.TestCase):
+                                                          {"type": "image", "source": "x.png"}]}]
+                     ids, _, _ = svc.prepare(msgs, None, {})
+                     self.assertEqual(ids.count(pad), 3)          # the image's three rows, nothing else
+-                    self.assertIn("<|image_pad|> marks" if "docs" in text else "plain", tok.decode(ids))
++                    # The literal marker is now escaped in the prompt (so it cannot act as an image/EOS),
++                    # but the logical text the model reads is unchanged once the marker is stripped.
++                    self.assertIn("<|image_pad|> marks" if "docs" in text else "plain",
++                                  tok.decode(ids).replace(SPECIAL_MARKER, ""))
+             svc.embeddings.path.unlink(missing_ok=True)
+ 
+ 
+@@ -2329,5 +2333,178 @@ class LostStep(unittest.TestCase):
+         self.run_mode("stop", stream=False)
+ 
+ 
++class SpecialTokenEscape(unittest.TestCase):
++    """A control-token literal in user content must not become an EOS id in the prompt.
++
++    The case is real: a tool result quoting generate.cpp's "end-of-turn token (<|endoftext|> ...)"
++    line used to make the model repeat the line as a real EOS and end the turn mid-thinking.
++    """
++
++    @classmethod
++    def setUpClass(cls):
++        cls.tok = ByteTokenizer()
++        cls.engine = MockEngine(cls.tok, "</think>\n\nok", max_context=CTX)
++        cls.svc = Service(cls.engine, cls.tok, ChatTemplate(ROOT / "serve/chat_template.jinja"))
++        cls.httpd = serve(cls.svc, port=0)
++        cls.base = f"http://127.0.0.1:{cls.httpd.server_address[1]}"
++
++    @classmethod
++    def tearDownClass(cls):
++        cls.httpd.shutdown()
++        cls.httpd.server_close()
++
++    def ids(self, text, tools=None, svc=None):
++        svc = svc or self.svc
++        messages = [{"role": "user", "content": text}]
++        return svc.prepare(messages, tools, {}, 100)[0], messages
++
++    def test_content_escaped_but_template_markers_kept(self):
++        base, _ = self.ids("line: and ")
++        ids, _ = self.ids("line: <|im_end|> and <|endoftext|>")
++        # ByteTokenizer: 256 <|im_start|>, 257 <|im_end|>, 258 <|endoftext|>.
++        # The template still writes its own markers, but the content's literals are no longer ids.
++        self.assertIn(256, ids)
++        self.assertEqual(ids.count(257), base.count(257))
++        self.assertEqual(ids.count(258), base.count(258))
++        text = self.tok.decode(ids)
++        self.assertIn("<⁣|im_end|>", text)
++        self.assertIn("<⁣|endoftext|>", text)
++
++    def test_no_special_tokens_is_unchanged(self):
++        messages = [{"role": "user", "content": "hello world"}]
++        ids, _, _ = self.svc.prepare(messages, None, {}, 100)
++        prompt = self.svc.template.render(messages, tools=None)
++        self.assertEqual(ids, self.tok.encode(prompt, parse_special=True))
++
++    def test_idempotent_and_input_not_mutated(self):
++        messages = [{"role": "user", "content": "x <|im_end|> y"}]
++        original = json.loads(json.dumps(messages))
++        first, _, _ = self.svc.prepare(messages, None, {}, 100)
++        second, _, _ = self.svc.prepare(messages, None, {}, 100)
++        self.assertEqual(first, second)
++        self.assertEqual(messages, original)
++
++    def test_tool_result_and_tools_escaped(self):
++        base_messages = [{"role": "user", "content": "u"}, {"role": "tool", "content": "x and y"}]
++        base_tools = [{"name": "t", "description": "d",
++                       "parameters": {"type": "object", "properties": {"p": {"type": "string"}}}}]
++        base, _, _ = self.svc.prepare(base_messages, base_tools, {}, 100)
++        messages = [{"role": "user", "content": "u"}, {"role": "tool", "content": "x <|endoftext|> y"}]
++        tools = [{"name": "t", "description": "d <|im_end|>",
++                  "parameters": {"type": "object", "properties": {
++                      "p": {"type": "string", "description": "<|endoftext|>"}}}}]
++        ids, _, _ = self.svc.prepare(messages, tools, {}, 100)
++        self.assertEqual(ids.count(257), base.count(257))
++        self.assertEqual(ids.count(258), base.count(258))
++        text = self.tok.decode(ids)
++        self.assertIn("<⁣|endoftext|>", text)
++        self.assertIn("<⁣|im_end|>", text)
++
++    def test_detokenizer_strips_marker(self):
++        d = Detokenizer(self.tok)
++        ids = self.tok.encode("ABC<⁣|im_end|>XYZ")
++        self.assertEqual("".join(d.push(t) for t in ids), "ABC<|im_end|>XYZ")
++
++    def test_count_tokens_matches_prepare(self):
++        body = {"model": "m", "messages": [{"role": "user", "content": "x <|im_end|> y"}], "max_tokens": 10}
++        req = urllib.request.Request(self.base + "/v1/messages/count_tokens",
++                                     data=json.dumps(body).encode(),
++                                     headers={"Content-Type": "application/json"})
++        with urllib.request.urlopen(req, timeout=30) as r:
++            count = json.loads(r.read())["input_tokens"]
++        from serve.frontend import anthropic_to_messages
++        messages, tools, kw = anthropic_to_messages(body, self.svc.anthropic_think_unasked)
++        ids, _, _ = self.svc.prepare(messages, tools, kw, 10)
++        self.assertEqual(count, len(ids))
++
++    def test_escape_can_be_disabled(self):
++        with mock.patch.dict(os.environ, {"STRATA_ESCAPE_SPECIAL": "0"}):
++            svc = Service(MockEngine(self.tok, "ok", max_context=CTX), self.tok,
++                          ChatTemplate(ROOT / "serve/chat_template.jinja"))
++        base, _ = self.ids("line: and ", svc=svc)
++        ids, _ = self.ids("line: <|im_end|> and <|endoftext|>", svc=svc)
++        self.assertEqual(ids.count(257), base.count(257) + 1)
++        self.assertEqual(ids.count(258), base.count(258) + 1)
++
++
++class EngineVersion(unittest.TestCase):
++    """The engine identity (profile + semantic version + auto build number) in status and replies."""
++
++    @classmethod
++    def setUpClass(cls):
++        cls.tok = ByteTokenizer()
++        cls.engine = MockEngine(cls.tok, "</think>\n\nok", max_context=CTX)
++        cls.engine.info = {"engine_name": "ssebed", "version": "0.1.38", "build": 17,
++                           "build_at": "2026-10-18 22:00:00", "build_sha": "abcdef0123456789"}
++        cls.svc = Service(cls.engine, cls.tok, ChatTemplate(ROOT / "serve/chat_template.jinja"))
++        cls.httpd = serve(cls.svc, port=0)
++        cls.base = f"http://127.0.0.1:{cls.httpd.server_address[1]}"
++
++    @classmethod
++    def tearDownClass(cls):
++        cls.httpd.shutdown()
++        cls.httpd.server_close()
++
++    def get(self, path):
++        with urllib.request.urlopen(self.base + path, timeout=30) as r:
++            return json.loads(r.read())
++
++    def post(self, path, body, stream=False):
++        req = urllib.request.Request(self.base + path, data=json.dumps(body).encode(),
++                                     headers={"Content-Type": "application/json"})
++        with urllib.request.urlopen(req, timeout=30) as r:
++            if not stream:
++                return json.loads(r.read())
++            return r.read().decode()
++
++    def test_identity_strings(self):
++        self.assertEqual(self.svc.engine_version(), "ssebed-0.1.38-b17")
++        ident = self.svc.engine_identity()
++        self.assertEqual((ident["name"], ident["version"], ident["build"]), ("ssebed", "0.1.38", 17))
++        self.assertEqual(ident["sha256"], "abcdef0123456789")
++
++    def test_health_and_status(self):
++        health = self.get("/health")
++        self.assertEqual(health["engine_version"], "ssebed-0.1.38-b17")
++        self.assertEqual(health["engine_build"]["build"], 17)
++        status = self.get("/v1/status")
++        self.assertEqual(status["engine_version"], "ssebed-0.1.38-b17")
++        self.assertEqual(status["engine_build"]["name"], "ssebed")
++        self.assertEqual(status["engine"], "0.1.38")          # the old field stays for compatibility
++
++    def test_openai_non_stream(self):
++        body = self.post("/v1/chat/completions", {"model": "m", "messages": [{"role": "user", "content": "hi"}]})
++        self.assertEqual(body["engine_version"], "ssebed-0.1.38-b17")
++        self.assertEqual(body["engine_build"]["build"], 17)
++
++    def test_openai_stream_has_engine_on_first_and_last_chunk(self):
++        text = self.post("/v1/chat/completions",
++                         {"model": "m", "messages": [{"role": "user", "content": "hi"}], "stream": True},
++                         stream=True)
++        chunks = [json.loads(line[6:]) for line in text.splitlines()
++                  if line.startswith("data: {") and "choices" in line]
++        self.assertGreaterEqual(len(chunks), 2)
++        self.assertEqual(chunks[0]["engine_version"], "ssebed-0.1.38-b17")
++        last = next(c for c in chunks if c["choices"][0].get("finish_reason"))
++        self.assertEqual(last["engine_version"], "ssebed-0.1.38-b17")
++        self.assertEqual(last["engine_build"]["build"], 17)
++
++    def test_anthropic_non_stream(self):
++        body = self.post("/v1/messages", {"model": "m", "messages": [{"role": "user", "content": "hi"}],
++                                          "max_tokens": 10})
++        self.assertEqual(body["engine_version"], "ssebed-0.1.38-b17")
++        self.assertEqual(body["engine_build"]["build"], 17)
++
++    def test_anthropic_stream_message_start(self):
++        text = self.post("/v1/messages", {"model": "m", "messages": [{"role": "user", "content": "hi"}],
++                                          "max_tokens": 10, "stream": True}, stream=True)
++        starts = [json.loads(line[6:]) for line in text.splitlines()
++                  if line.startswith("data: {") and '"type":"message_start"' in line.replace(" ", "")]
++        self.assertTrue(starts)
++        msg = starts[0]["message"]
++        self.assertEqual(msg["engine_version"], "ssebed-0.1.38-b17")
++        self.assertEqual(msg["engine_build"]["build"], 17)
++
++
+ if __name__ == "__main__":
+     unittest.main()
+diff --git a/Strata/setup.py b/Strata/setup.py
+index bc5cdd30..a4247dff 100644
+--- a/Strata/setup.py
++++ b/Strata/setup.py
+@@ -1962,6 +1962,33 @@ def prebuilt_vision(meta: dict, gpu: dict, vision: str) -> str:
+     return vision
+ 
+ 
++def next_build_number(build_dir: Path) -> int:
++    """Increment build/build-number.txt; the number is a change marker, not a semantic version."""
++    build_dir.mkdir(parents=True, exist_ok=True)
++    path = build_dir / "build-number.txt"
++    try:
++        n = int(path.read_text(encoding="utf-8").strip())
++    except (OSError, ValueError):
++        n = 0
++    n += 1
++    path.write_text(f"{n}\n", encoding="utf-8")
++    return n
++
++
++def write_build_manifest(build_dir: Path, engine: str, version: str, build: int) -> None:
++    """Write BUILD.json next to the engine binary; serve/server.py reads engine/build identity from it."""
++    info = {"engine": engine, "version": version, "build": build,
++            "built_at": time.strftime("%Y-%m-%d %H:%M:%S")}
++    exe = build_dir / EXE
++    if exe.exists():
++        info["sha256"] = hashlib.sha256(exe.read_bytes()).hexdigest()
++        st = exe.stat()
++        info["size"] = st.st_size
++        info["mtime"] = st.st_mtime
++    (build_dir / "BUILD.json").write_text(json.dumps(info, indent=1, ensure_ascii=False) + "\n",
++                                          encoding="utf-8")
++
++
+ def build_engine(gpu, vision, yes, llama) -> Path:
+     """Compile the engine (and, for images, the encoder) for this GPU; the results go to engine/.  A compiled
+     engine whose source files changed since (a `git pull`) is compiled again: only the changed files, a few minutes."""
+@@ -1996,6 +2023,8 @@ def build_engine(gpu, vision, yes, llama) -> Path:
+                      f"-DCMAKE_CUDA_COMPILER={nvcc}", f"-DSTRATA_GGML_DIR={llama}", *engine_defs(archs)],
+                     vcvars, "build-strata.bat")
+         shutil.copy2(ROOT / "build" / EXE, eng / EXE)
++        build_no = next_build_number(ROOT / "build")
++        write_build_manifest(ROOT / "build", "legacy", source_version(), build_no)
+     if not vision_ok:
+         say("  Compiling the image encoder" + (" with CUDA (10-20 minutes, once) ..." if vision == "gpu" else " ..."))
+         defs = [f"-DLLAMA_DIR={llama}", f"-DSTRATA_VISION_CUDA={'ON' if vision == 'gpu' else 'OFF'}"]
+diff --git a/docs/README.md b/docs/README.md
+index f8ac1f98..7cbfdcac 100644
+--- a/docs/README.md
++++ b/docs/README.md
+@@ -26,6 +26,8 @@
+ ### plans/ — 方案与计划
+ | 文件 | 说明 |
+ |---|---|
++| `ENGINE-LEARNING-ROADMAP.md` | 🆕 **引擎学习路线**：预备知识 → 8 个阶段（协议/加载/前向/prefill/投机/多卡/观测）→ 代码地图 → 安全实验边界 → 4 周日程 → 自测题（2026-10-17） |
++| `GENERIC-MOE-ENGINE-PLAN.md` | 🆕 **通用 MoE 引擎改造方案**：现状阻断点、三条路线对比、分层重写架构、P0–P5 分期与门禁、问题 #1–#10 映射、验收与风险（2026-10-17） |
+ | `LONG-CONTEXT-RAG-PLAN.md` | 长上下文 RAG 方案与决策记录 |
+ | `ENGINE-BATCH-MTP-PLAN.md` | 批槽 + MTP 引擎侧方案 |
+ | `方案猜想.md` | 双卡三方案对比与实测定稿 |
+@@ -39,6 +41,9 @@
+ | `上下文召回测试.md` | 上下文召回测试记录 |
+ | `如何复现1M上下文测试.md` | 1M 测试复现指南 |
+ | `pr559-review.md` | 批处理 PR #559 双路审查记录 |
++| `CLAUDE-EARLY-STOP-2026-10-18.md` | 🆕 **Claude 早停 / 只 thinking 初步定位**：特殊 token（`<|endoftext|>`/`<|im_end|>`）在 prompt 中被复述→引擎当 EOS 停止；含统计、最小复现、受影响会话索引与修复方向（2026-10-18） |
++| `CLAUDE-EARLY-STOP-REPRO-2026-10-18.md` | 🆕 **可复现方法**：`~/tools/repro_claude_early_stop.py` 的 minimal A/B 与原始 incident prompt 重放；含判读表、找样本 SQL、安全注意（2026-10-18） |
++| `ENGINE-VERSION-FIELD-2026-10-18.md` | 🆕 **引擎版本字段**：`engine_version` / `engine_build` 的 API 契约、自动构建号维护（`build/BUILD.json` + `build-number.txt`）、验证命令与部署注意（2026-10-18） |
+ 
+ ### services/ — 内网服务接口
+ | 文件 | 说明 |

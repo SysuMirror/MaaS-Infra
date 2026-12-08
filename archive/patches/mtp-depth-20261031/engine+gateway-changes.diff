@@ -1,0 +1,1241 @@
+diff --git a/Strata/serve/server.py b/Strata/serve/server.py
+index d61068ab..1dbda422 100644
+--- a/Strata/serve/server.py
++++ b/Strata/serve/server.py
+@@ -51,8 +51,9 @@ from urllib.parse import parse_qs, urlsplit
+ ROOT = Path(__file__).resolve().parents[1]
+ sys.path.insert(0, str(ROOT / "tools"))
+ sys.path.insert(0, str(ROOT))   # run as a script (run-<model>.bat) as well as a module
+-from serve.frontend import (ChatTemplate, Event, OutputParser, anthropic_to_messages,  # noqa: E402
+-                            images_of, openai_to_messages)
++from serve.frontend import (ChatTemplate, Event, OutputParser, SPECIAL_MARKER,  # noqa: E402
++                            anthropic_to_messages, control_token_literals, images_of,
++                            openai_to_messages, sanitize_prompt_inputs)
+ from serve.mcp import McpCancelled, hub_from_config  # noqa: E402
+ from serve.winjob import contain  # noqa: E402
+ from serve.structured import StructuredOutputError, prepare_format, validated_json  # noqa: E402
+@@ -326,14 +327,32 @@ class StrataEngine:
+         self.max_context = int(args[args.index("--max-context") + 1]) if "--max-context" in args else 4096
+         self.can_stop = False            # the engine honours a STOP line mid-request (READY <ctx> stop)
+         self.last = {}
++        self.eos_ids = set(EOS_IDS)      # [SSE merge 2026-10-26] per-engine stop ids (DeepSeek: {1}, set from the config's tokenizer.json)
+         self.info = {}                   # INFO key=value facts (engine 0.1.8+): kv, expert slots, ... (Monitor tab)
+         self.prefill_tok_s_mean = None
+         self.progress = None             # (read, total) prompt tokens while a prompt is read, from PP lines
+         self.silent_note = None
+-        try:                            # a ready-made engine's BUILD.json says its version
+-            self.info["version"] = json.loads((Path(exe).parent / "BUILD.json").read_text()).get("version")
++        try:                            # the engine's BUILD.json (next to the binary) identifies this exact build
++            meta = json.loads((Path(exe).parent / "BUILD.json").read_text())
+         except (OSError, ValueError):
+-            self.info["version"] = None
++            meta = {}
++        self.info["version"] = meta.get("version")
++        self.info["build"] = meta.get("build")            # auto-incremented by the build wrapper
++        self.info["build_at"] = meta.get("built_at")
++        self.info["build_sha"] = meta.get("sha256")
++        self.info["engine_name"] = meta.get("engine") or (
++            "ssebed" if "SSEStraBed" in str(exe) else "legacy")
++        if not self.info.get("build_sha"):                 # legacy builds may not have a BUILD.json yet
++            try:
++                self.info["build_sha"] = hashlib.sha256(Path(exe).read_bytes()).hexdigest()
++            except OSError:
++                self.info["build_sha"] = None
++        if not self.info.get("build_at"):
++            try:
++                self.info["build_at"] = time.strftime("%Y-%m-%d %H:%M:%S",
++                                                      time.localtime(Path(exe).stat().st_mtime))
++            except OSError:
++                self.info["build_at"] = None
+         if lazy:
+             return
+         self.unloaded = False            # `ended` stays True until READY (below): not alive while starting (#344)
+@@ -432,7 +451,9 @@ class StrataEngine:
+             if "issue #29" in line:
+                 return ("The engine stopped itself because it had stopped making progress - a hang it caught. Its log "
+                         "line: " + line.strip() + " - please report it at github.com/Niko1221/Strata/issues.")
+-        rc = self.proc.poll()
++        rc = self.proc.poll() if self.proc is not None else None   # [SSE 2026-10-31] restart 竞态里 proc 可能已被置
++                                                                    # None：原先在此抛 AttributeError，把"引擎死后
++                                                                    # 报告死因"这条路径整个打死（宽窗实验期间实测）
+         last = next((x.strip() for x in reversed(tail.splitlines()) if x.strip().startswith(("strata", "ERR"))), "")
+         if rc is not None and rc >= 0 and last:          # it ended by itself: its own last words say why (#215)
+             return (f"The engine exited (code {rc}). Its last log line: {last} - if that does not explain it, please "
+@@ -695,7 +716,7 @@ class StrataEngine:
+                     yield t
+                 finish = (self.last or {}).get("finish") if isinstance(self.last, dict) else None
+                 left = int(max_new) - len(out)
+-                if cancel.is_set() or left <= 0 or finish in ("stop", "length") or (out and out[-1] in EOS_IDS):
++                if cancel.is_set() or left <= 0 or finish in ("stop", "length") or (out and out[-1] in self.eos_ids):
+                     return
+                 prompt = list(ids) + out                # promoted: it continues in a batch slot from here
+             # a free slot (they free themselves at BDONE, which needs no control lines)
+@@ -1218,13 +1239,16 @@ class Detokenizer:
+ 
+     def push(self, t: int) -> str:
+         if self.inc is not None:
+-            return self.inc.decode(self.tok.token_bytes(t))
+-        self.ids.append(t)
+-        text = self.tok.decode(self.ids)
+-        if text.endswith("�"):
+-            return ""
+-        delta, self.sent = text[self.sent:], len(text)
+-        return delta
++            delta = self.inc.decode(self.tok.token_bytes(t))
++        else:
++            self.ids.append(t)
++            text = self.tok.decode(self.ids)
++            if text.endswith("�"):
++                return ""
++            delta, self.sent = text[self.sent:], len(text)
++        # The prompt escaped control-token literals with SPECIAL_MARKER (frontend.py).  If the model repeats
++        # the escaped text, remove the marker so the client/tool arguments see the original literal.
++        return delta.replace(SPECIAL_MARKER, "")
+ 
+ 
+ class Service:
+@@ -1233,10 +1257,21 @@ class Service:
+                  fit_max_tokens: bool = False):
+         self.engine, self.tok, self.template, self.model, self.vision = engine, tokenizer, template, model_name, vision
+         self.fit_max_tokens = fit_max_tokens          # --fit-max-tokens: clamp the output cap instead of 400
++        # Control-token literals in user content are escaped before tokenizing (see frontend.py): a model
++        # that quotes "<|im_end|>" must not be able to emit the real EOS id and end the turn mid-thinking.
++        self.prompt_specials = control_token_literals(tokenizer)
++        self.escape_special = os.environ.get("STRATA_ESCAPE_SPECIAL", "1").strip().lower() not in (
++            "0", "false", "off", "no")
++        self.escaped = {"calls": 0, "literals": 0}    # requests / literals escaped since start
++        self.stops_while_reasoning = 0                # finishes in the reasoning state with no answer (#...)
+         self.aliases: list[str] = []                  # #297: other names of the model (the config's `aliases`)
+         self.sampling_defaults = dict(sampling_defaults or {})   # the run config's `sampling` block
+         self.shared = {}                              # the web app's Chat settings for every client (POST /settings)
+         self.shared_path = None                       # where they are kept between starts (next to the config)
++        # [SSE merge 2026-10-26] the model family ("deepseek41" or None): set_family() switches the output parser
++        # and the reasoning_effort words; the Qwen lanes' behavior is unchanged when it is None
++        self.family = None
++        self.parser_cls = None
+         self.fifo = threading.Lock()
+         self.embeddings = threading.local()           # the current request's image embeddings file (GENI)
+         self.api_key = ""                              # when set, /v1/* needs it (Bearer or x-api-key)
+@@ -1281,6 +1316,39 @@ class Service:
+     def loaded(self) -> bool:
+         return not hasattr(self.engine, "alive") or self.engine.alive()
+ 
++    def set_family(self, family) -> None:
++        """[SSE merge 2026-10-26] the model family (mirrors upstream serve/server.py 3926-3949): "deepseek41"
++        routes the streamed text through the DSML tool-call parser (serve/dsml.py), stops on DeepSeek's own end
++        token, and turns the DS effort words into the numbers its template expects. None = today's behavior."""
++        self.family = family if family in (None, "deepseek41") else None
++        if self.family == "deepseek41":
++            from serve import dsml
++            self.parser_cls = dsml.DsmlOutputParser
++            ds_end = self.tok.encode("<｜end▁of▁sentence｜>", parse_special=True) if hasattr(self.tok, "encode") else []
++            if len(ds_end) == 1:                       # DeepSeek's end token is one id; a literal would be text
++                self.stop_ids = {ds_end[0]}
++        else:
++            self.parser_cls = None
++
++    def ds_kwargs(self, kwargs: dict) -> dict:
++        """[SSE merge 2026-10-26] DeepSeek's chat template takes reasoning_effort as 1..100; the request may use
++        the model card's words (low 50 / medium 62 / high 75 / max 100, default high); "none" = no thinking."""
++        if self.family != "deepseek41":
++            return kwargs
++        kw = dict(kwargs)
++        eff = kw.get("reasoning_effort")
++        # "xhigh" is OUR frontend's normalization of "high" (Qwen dialect, frontend.py ~217): the DeepSeek
++        # template rejects it, so it maps back to the DS card's high (75). 2026-10-26 speed test found this.
++        words = {"low": 50, "medium": 62, "high": 75, "xhigh": 75, "max": 100}
++        if isinstance(eff, str) and eff.strip().lower() == "none":
++            kw.pop("reasoning_effort", None)
++            kw["enable_thinking"] = False
++        elif isinstance(eff, str) and eff.strip().lower() in words:
++            kw["reasoning_effort"] = words[eff.strip().lower()]
++        elif isinstance(eff, str) and eff.strip().isdigit():
++            kw["reasoning_effort"] = int(eff.strip())
++        return kw
++
+     def set_aliases(self, aliases) -> None:
+         """#297: the config's `aliases` - a list of names (or one comma-separated string), like llama-server's --alias.
+         ValueError for anything else."""
+@@ -1299,6 +1367,30 @@ class Service:
+     def model_names(self) -> list[str]:
+         return [self.model, *self.aliases]
+ 
++    def engine_identity(self) -> dict:
++        """The exact engine build behind this server: profile name, semantic version, auto build number,
++        build time and binary hash.  This is what tells a developer whether a rebuild/switch actually
++        took effect (the semantic version 0.1.38 is the same for legacy and ssebed)."""
++        info = getattr(self.engine, "info", {}) or {}
++        return {
++            "name": info.get("engine_name"),
++            "version": info.get("version"),
++            "build": info.get("build"),
++            "built_at": info.get("build_at"),
++            "sha256": info.get("build_sha"),
++        }
++
++    def engine_version(self) -> str:
++        """One human-readable string, e.g. `ssebed-0.1.38-b17` (legacy without a manifest: `legacy-0.1.38-sha.xxxx`)."""
++        ident = self.engine_identity()
++        name = str(ident.get("name") or "engine")
++        version = str(ident.get("version") or "unknown")
++        build = ident.get("build")
++        if build is not None:
++            return f"{name}-{version}-b{build}"
++        sha = ident.get("sha256")
++        return f"{name}-{version}-sha.{str(sha)[:8]}" if sha else f"{name}-{version}"
++
+     def model_for(self, req) -> str:
+         """The name to answer with: the request's own when it is the model's name or an alias (#297), else the model's.
+         Other names are still served, as before."""
+@@ -1558,6 +1650,8 @@ class Service:
+             s = dict(self.status)
+             hist = list(self.history)
+             totals = dict(self.totals)
++            escaped = dict(self.escaped)
++            stops_while_reasoning = self.stops_while_reasoning
+         now = time.time()
+         progress = getattr(self.engine, "progress", None)
+         if s.get("busy") and s.get("first_token") is None:
+@@ -1583,8 +1677,9 @@ class Service:
+                   **dict(getattr(self.engine, "info", {}) or {})}
+         tel = self.telemetry.snapshot() if getattr(self, "telemetry", None) else {"now": {}, "history": {}, "static": {}}
+         return {"engine": engine, "live": live, "requests": hist[::-1][:None if all_requests else 12],
+-                "requests_kept": len(hist), "totals": totals, "hardware": tel["now"],
+-                "hardware_static":
++                "requests_kept": len(hist), "totals": totals, "prompt_escapes": escaped,
++                "stops_while_reasoning": stops_while_reasoning,
++                "hardware": tel["now"], "hardware_static":
+                 tel["static"], "history": tel["history"], "time": now}
+ 
+     def v1_status(self) -> dict:
+@@ -1593,6 +1688,8 @@ class Service:
+         the APIs, what is running, and the last request's timings in llama.cpp's names.  /metrics has the rest."""
+         with self.status_lock:
+             s, totals = dict(self.status), dict(self.totals)
++            escaped = dict(self.escaped)
++            stops_while_reasoning = self.stops_while_reasoning
+             last_t, last_at = (dict(self.last_timings) if self.last_timings else None), self.last_request_at
+         tel = self.telemetry.snapshot() if getattr(self, "telemetry", None) else {"now": {}, "static": {}}
+         hw, static = tel.get("now") or {}, tel.get("static") or {}
+@@ -1605,6 +1702,8 @@ class Service:
+         return {
+             "service": "strata", "model": self.model,
+             "loaded": self.loaded(), "auto_load": hasattr(self.engine, "restart"),
++            "engine_version": self.engine_version(), "engine_build": self.engine_identity(),
++            "prompt_escapes": escaped, "stops_while_reasoning": stops_while_reasoning,
+             "structured_output": {"formats": ["json_object", "json_schema"], "method": "prompt_and_validate",
+                                   "constrained_decoding": False, "stream_buffered": True},
+             "engine": (getattr(self.engine, "info", {}) or {}).get("version"),
+@@ -1627,13 +1726,36 @@ class Service:
+                 "ram": {"used_gib": scaled(hw.get("ram_used"), 2 ** 30, 1),
+                         "total_gib": scaled(hw.get("ram_total"), 2 ** 30, 1)} if hw.get("ram_total") else None}}
+ 
++    def sanitize_prompt_inputs(self, messages, tools, count=True):
++        """Escape control-token literals in user content before the chat template is rendered.
++
++        Without this a tool result quoting "<|im_end|>" becomes the real CONTROL token in the prompt;
++        the model repeating that line can emit the EOS id and the engine ends the turn mid-thinking
++        ("only thinking, no answer") or truncates a tool call.  `count=False` is for the token-count
++        endpoint, whose result must match the prompt but should not inflate the per-request metric.
++        """
++        if not self.escape_special or not self.prompt_specials:
++            return messages, tools
++        messages, tools, n = sanitize_prompt_inputs(messages, tools, self.prompt_specials)
++        if n and count:
++            with self.status_lock:
++                self.escaped["calls"] += 1
++                self.escaped["literals"] += n
++            if os.environ.get("STRATA_DEBUG"):
++                print(f"[strata] escaped {n} special-token literal(s) in the prompt", flush=True)
++        return messages, tools
++
+     def prepare(self, messages, tools, kwargs, max_new=None):
+         """-> (ids, thinking, max_new). An unset or non-positive max_new (some clients send -1) means "unlimited":
+         the rest of the context."""
++        kwargs = self.ds_kwargs(kwargs)   # [SSE merge 2026-10-26] DS effort words -> numbers / "none" -> no thinking
++        # Compute the image sources from the original messages: sanitizing must not touch a data URL or
++        # base64 blob.  Then escape control-token literals so the model cannot emit a real EOS by quoting.
++        images = images_of(messages)
++        messages, tools = self.sanitize_prompt_inputs(messages, tools)
+         prompt = self.template.render(messages, tools=tools, **kwargs)
+         ids = self.tok.encode(prompt, parse_special=True)
+         self.embeddings.path = None
+-        images = images_of(messages)
+         if images:
+             if self.vision is None:
+                 raise ValueError("this server was started without the vision encoder (run setup again and choose "
+@@ -1727,7 +1849,7 @@ class Service:
+         if defaults:                   # the request's own fields win (explicit 0 stays greedy)
+             req_values = {k: v for k, v in (sampling or {}).items() if v is not None}
+             sampling = {**defaults, **req_values}
+-        parser = OutputParser(thinking=thinking, tools=tools, stream_tools=True)
++        parser = (self.parser_cls or OutputParser)(thinking=thinking, tools=tools, stream_tools=True)  # [SSE] DS lane -> DsmlOutputParser
+         detok, n, finish = Detokenizer(self.tok), 0, "length"
+         timings, before = None, None                    # this request's timings; the engine's `last` before it
+         raw_ids = []                                    # every generated id (STRATA_DEBUG: dump raw model text)
+@@ -1890,6 +2012,10 @@ class Service:
+                                 print("[strata] the reply reached max tokens while still thinking, so it has no "
+                                       "answer: a thinking budget (reasoning_budget_tokens, in the request or in "
+                                       "strata-<model>.json for every request) leaves room to answer", flush=True)
++                            if finish == "stop" and parser.state == "reasoning":
++                                # The model ended the turn while still thinking: no answer reached the client.
++                                # The escaped control-token literals should make this rare; keep it observable.
++                                self.stops_while_reasoning += 1
+                             if os.environ.get("STRATA_DEBUG") and raw_ids:
+                                 print(f"[strata] raw: {self.tok.decode(raw_ids)!r}", flush=True)
+                         self.status["busy"] = False
+@@ -2044,12 +2170,15 @@ def openai_chunks(svc: Service, req: dict, ids, thinking, tools, max_new, cancel
+     an empty delta and a `strata_mcp` field, which only the web app reads."""
+     cid, created = "chatcmpl-" + uuid.uuid4().hex[:24], int(time.time())
+     model = svc.model_for(req)
++    engine_version, engine_build = svc.engine_version(), svc.engine_identity()
+ 
+     def chunk(delta, finish=None):
+         return {"id": cid, "object": "chat.completion.chunk", "created": created, "model": model,
+                 "choices": [{"index": 0, "delta": delta, "finish_reason": finish}]}
+ 
+-    yield chunk({"role": "assistant", "content": ""})
++    first = chunk({"role": "assistant", "content": ""})
++    first["engine_version"], first["engine_build"] = engine_version, engine_build
++    yield first
+     calls = 0
+     streamed = {}                                  # tool call id -> index, for calls sent piece by piece
+     finished = set()                               # ... and the ones whose final tool_call came (#211)
+@@ -2085,6 +2214,7 @@ def openai_chunks(svc: Service, req: dict, ids, thinking, tools, max_new, cancel
+             whole = calls and streamed.keys() <= finished
+             finish = "tool_calls" if whole and x["finish"] == "stop" else {"cancel": "stop"}.get(x["finish"], x["finish"])
+             last = chunk({}, finish)
++            last["engine_version"], last["engine_build"] = engine_version, engine_build
+             pt = x.get("prompt_tokens", len(ids))     # after MCP rounds: the last round's prompt
+             last["usage"] = {"prompt_tokens": pt, "completion_tokens": x["completion_tokens"],
+                              "total_tokens": pt + x["completion_tokens"],
+@@ -2168,7 +2298,8 @@ def anthropic_events(svc: Service, req: dict, ids, thinking, tools, max_new, can
+     mid = "msg_" + uuid.uuid4().hex[:24]
+     yield "message_start", {"type": "message_start", "message": {
+         "id": mid, "type": "message", "role": "assistant", "model": svc.model_for(req), "content": [],
+-        "stop_reason": None, "stop_sequence": None, "usage": {"input_tokens": len(ids), "output_tokens": 0}}}
++        "stop_reason": None, "stop_sequence": None, "usage": {"input_tokens": len(ids), "output_tokens": 0},
++        "engine_version": svc.engine_version(), "engine_build": svc.engine_identity()}}
+     index, open_kind, used_tool = -1, None, False
+ 
+     def close():
+@@ -2468,7 +2599,8 @@ def make_handler(svc: Service):
+             elif path in ("/health", "/api/health"):
+                 self._json(200, {"status": "ok", "max_context": svc.engine.max_context, "model": svc.model,
+                                  "images": svc.vision is not None, "api_key": bool(svc.api_key),
+-                                 "loaded": svc.loaded(), "service": "strata"})
++                                 "loaded": svc.loaded(), "service": "strata",
++                                 "engine_version": svc.engine_version(), "engine_build": svc.engine_identity()})
+             elif path == "/status":
+                 if not self._authorized():                  # #212: it shows the end of the last answer
+                     return
+@@ -2568,14 +2700,16 @@ def make_handler(svc: Service):
+                         result = "loaded"
+                     self._json(200, {"status": result, **svc.v1_status()})
+                     return
+-                if path in ("/v1/chat/completions", "/v1/messages"):
++                if path in ("/v1/chat/completions", "/v1/messages", "/v1/chat/completions/batch"):
+                     self.record = svc.begin_request(path, req)
+-                if path == "/v1/chat/completions":
++                if path == "/v1/chat/completions/batch":
++                    self._batch(req)          # [SSE 2026-10-27] N 条一次喂进引擎批槽的批量端点
++                elif path == "/v1/chat/completions":
+                     self._openai(req)
+                 elif path == "/v1/messages":
+                     self._anthropic(req)
+-                elif path == "/v1/messages/count_tokens":
+-                    self._count_tokens(req)
++                elif path in ("/v1/messages/count_tokens", "/v1/chat/completions/count_tokens"):
++                    self._count_tokens(req, "openai" if path.startswith("/v1/chat") else "anthropic")
+                 else:
+                     self._json(404, {"error": {"message": "not found"}})
+             except ValueError as e:
+@@ -2707,6 +2841,59 @@ def make_handler(svc: Service):
+             finally:
+                 items.close()
+ 
++        def _batch(self, req):
++            """[SSE 2026-10-27] POST /v1/chat/completions/batch - 批量推理：
++            {"model"?, "requests": [<chat body> × 1..16]}。N 条一起 fan-out 到本机的单请求端点：
++            引擎的批槽把它们并进同一执行窗口（(batch, seq, dim) 的那一维就是窗口行数），
++            结果按请求顺序返回。不支持逐条 stream（离线/评测语义）。逐条独立计费/计量。"""
++            items = req.get("requests")
++            if not isinstance(items, list) or not (1 <= len(items) <= 16):
++                raise ValueError('requests: expected a list of 1..16 chat completion bodies')
++            model = req.get("model")
++            port = self.server.server_address[1]
++            auth = {}
++            for h in ("Authorization", "x-api-key"):
++                v = self.headers.get(h)
++                if v:
++                    auth[h] = v
++            out = [None] * len(items)
++
++            def one(i, item):
++                if not isinstance(item, dict):
++                    out[i] = {"index": i, "status": 400, "body": {"error": {"message": "each request must be an object"}}}
++                    return
++                body = dict(item)
++                if model and not body.get("model"):
++                    body["model"] = model
++                body["stream"] = False      # batch never streams: aggregate at the end
++                r = urllib.request.Request(f"http://127.0.0.1:{port}/v1/chat/completions",
++                                           data=json.dumps(body).encode(), method="POST",
++                                           headers={**auth, "Content-Type": "application/json"})
++                try:
++                    with urllib.request.urlopen(r, timeout=900) as resp:
++                        out[i] = {"index": i, "status": resp.status, "body": json.loads(resp.read())}
++                except urllib.error.HTTPError as e:
++                    try:
++                        b = json.loads(e.read())
++                    except Exception:
++                        b = {"error": {"message": f"HTTP {e.code}"}}
++                    out[i] = {"index": i, "status": e.code, "body": b}
++                except Exception as e:
++                    out[i] = {"index": i, "status": 504, "body": {"error": {"message": f"batch item failed: {e!r}"}}}
++
++            ths = [threading.Thread(target=one, args=(i, it), daemon=True) for i, it in enumerate(items)]
++            [t.start() for t in ths]
++            [t.join() for t in ths]
++            usage = {}
++            for o in out:
++                u = o["body"].get("usage") if isinstance(o.get("body"), dict) else None
++                if isinstance(u, dict):
++                    for k, v in u.items():
++                        if isinstance(v, int) and not isinstance(v, bool):
++                            usage[k] = usage.get(k, 0) + v
++            self._json(200, {"object": "list", "model": model or (items[0].get("model") if isinstance(items[0], dict) else None),
++                             "data": out, "usage": usage})
++
+         def _openai(self, req):
+             req = svc.with_shared(req, "openai")
+             messages, tools, kw = openai_to_messages(req)
+@@ -2736,7 +2923,9 @@ def make_handler(svc: Service):
+                 chunks = structured_chunks(chunks, validator)
+             chunks = self._capture(chunks, "openai")
+             if not req.get("stream"):
+-                return self._json(200, openai_collect(chunks))
++                out = openai_collect(chunks)
++                out["engine_version"], out["engine_build"] = svc.engine_version(), svc.engine_identity()
++                return self._json(200, out)
+             self._sse()
+             try:
+                 for c in chunks:
+@@ -2763,12 +2952,19 @@ def make_handler(svc: Service):
+                 self._note(error=err["error"])
+                 self.wfile.write(b"data: " + json.dumps(err).encode() + b"\n\ndata: [DONE]\n\n")
+ 
+-        def _count_tokens(self, req):
++        def _count_tokens(self, req, dialect="anthropic"):
+             """Anthropic's token count, which Claude Code asks for its context figures: the prompt this server would
+-            read for the same request, rendered and tokenized - the model does not run."""
+-            req = svc.with_shared(req, "anthropic")
+-            messages, tools, kw = anthropic_to_messages(req, svc.anthropic_think_unasked)
+-            prompt = svc.template.render(messages, tools=tools, **kw)
++            read for the same request, rendered and tokenized - the model does not run. `dialect="openai"` counts a
++            /v1/chat/completions body the way _openai would render it - the relay converts Claude Code traffic to
++            OpenAI before the gateway, and an anthropic-only count left that gateway's window precheck blind
++            (2026-10-19 billing/count investigation)."""
++            req = svc.with_shared(req, dialect)
++            if dialect == "openai":
++                messages, tools, kw = openai_to_messages(req)
++            else:
++                messages, tools, kw = anthropic_to_messages(req, svc.anthropic_think_unasked)
++            messages, tools = svc.sanitize_prompt_inputs(messages, tools, count=False)
++            prompt = svc.template.render(messages, tools=tools, **svc.ds_kwargs(kw))  # [SSE] same effort mapping as prepare()
+             self._json(200, {"input_tokens": len(svc.tok.encode(prompt, parse_special=True))})
+ 
+         def _anthropic(self, req):
+@@ -2784,7 +2980,9 @@ def make_handler(svc: Service):
+             events = anthropic_events(svc, req, ids, thinking, tools, max_new, cancel)
+             events = self._capture(events, "anthropic")
+             if not req.get("stream"):
+-                return self._json(200, anthropic_collect(events))
++                msg = anthropic_collect(events)
++                msg["engine_version"], msg["engine_build"] = svc.engine_version(), svc.engine_identity()
++                return self._json(200, msg)
+             self._sse()
+             try:
+                 for item in events:
+@@ -3176,6 +3374,7 @@ def main() -> int:
+         a.tokenizer = cfg["tokenizer"]
+     tok = ByteTokenizer()
+     tpath = Path(a.tokenizer)
++    tcfg = {}
+     if a.engine == "strata" and not (tpath / "vocab.json").exists():
+         ap.error(f"the model's tokenizer is missing ({tpath / 'vocab.json'}); run setup again")
+     if (tpath / "vocab.json").exists():
+@@ -3186,14 +3385,27 @@ def main() -> int:
+             tokens[i] = t
+         merges = (tpath / "merges.txt").read_text(encoding="utf-8").split("\n")
+         types = json.loads((tpath / "token_type.json").read_text())
+-        tok = ST.Tokenizer(tokens, merges, types)
++        # [SSE merge 2026-10-26] the pack's pre-tokenizer name and special ids (DeepSeek's differ from Qwen's);
++        # a Qwen pack has no tokenizer.json and keeps the old defaults
++        try:
++            tcfg = json.loads((tpath / "tokenizer.json").read_text(encoding="utf-8"))
++        except (OSError, ValueError):
++            pass
++        tok = ST.Tokenizer(tokens, merges, types, tcfg.get("pre") or "qwen35", tcfg.get("special_ids") or None)
+     hub = hub_from_config(cfg, a.mcp_config)            # before the minutes of loading: a bad entry stops here
+     if a.engine == "strata":
+         if not cfg:
+             ap.error("--engine strata needs --config")
+         vision = None
+         env = child_env(cfg)
++        # [SSE merge 2026-10-26] DeepSeek-V4.1 lane (config "arch": "deepseek41"): the engine keeps parked
++        # conversations in ds4-slots next to the run log (upstream serve/server.py 3489-3513); "ds4_slots": false
++        # in the config turns the persistence off.  Nothing here touches the Qwen lanes' environment.
++        if cfg.get("arch") == "deepseek41" and cfg.get("ds4_slots", True) and cfg.get("log"):
++            env.setdefault("STRATA_DS4_SLOT_DIR", str(Path(cfg["log"]).parent / "ds4-slots"))
+         sampling_defaults = sampling_defaults_from_config(cfg)
++        if cfg.get("arch") == "deepseek41" and not sampling_defaults:
++            sampling_defaults = {"temperature": 1.0, "top_p": 1.0}   # the DeepSeek model card's own defaults
+         if sampling_defaults:
+             pretty = ", ".join(f"{k}={v}" for k, v in sampling_defaults.items())
+             print(f"[strata] sampling defaults from the config: {pretty}", flush=True)
+@@ -3231,6 +3443,13 @@ def main() -> int:
+             "Thinking about it.</think>\n\nHello from the mock engine."]), None, {}
+     # the model's own chat template (exported with its tokenizer), else the original model's
+     tpl = tpath / "chat_template.jinja"
++    if cfg.get("arch") == "deepseek41":
++        # [SSE merge 2026-10-26] the DSML-spelling guard (serve/dsml.py): an old V4-Flash template in the pack would
++        # make the model see one call spelling and write another; pick_template swaps in the V4.1 fixture then
++        from serve import dsml
++        tpl, swapped = dsml.pick_template(tpl if tpl.exists() else None)
++        if swapped:
++            print("[strata] the pack's chat template spells the DSML call block in the old form; using serve/fixtures/deepseek41/chat_template.jinja", flush=True)
+     svc = Service(engine, tok, ChatTemplate(tpl if tpl.exists() else ROOT / "serve/chat_template.jinja"),
+                   model_name=cfg.get("model_name", "qwen3.8-flash-next"), vision=vision,
+                   sampling_defaults=sampling_defaults,
+@@ -3241,6 +3460,12 @@ def main() -> int:
+         raise SystemExit(f"[strata] config {e}")
+     if svc.aliases:
+         print(f"[strata] model aliases: {', '.join(svc.aliases)}", flush=True)
++    if cfg.get("arch") == "deepseek41":                 # [SSE merge 2026-10-26] the DeepSeek lane, config-gated
++        svc.set_family("deepseek41")
++        eos = (tcfg.get("special_ids") or {}).get("eos")
++        if eos is not None and hasattr(engine, "eos_ids"):
++            engine.eos_ids = {int(eos)}                 # DeepSeek's end token (1), not Qwen's {248044, 248046}
++        print('[strata] family deepseek41: DSML 工具调用解析、effort 词映射、model-card 采样默认 (1.0/1.0)、ds4-slots 对话槽', flush=True)
+     if ("STRATA_API_KEY" in os.environ and not os.environ["STRATA_API_KEY"].strip()) or             any(x == "--api-key" and i + 1 < len(sys.argv) and not sys.argv[i + 1].strip() or x.strip() == "--api-key="
+                 for i, x in enumerate(sys.argv)):
+         # #213: an empty key would switch authentication off without a word
+diff --git a/rag-proxy/rag_proxy.py b/rag-proxy/rag_proxy.py
+index 69eb7315..d7da6a4f 100644
+--- a/rag-proxy/rag_proxy.py
++++ b/rag-proxy/rag_proxy.py
+@@ -35,6 +35,7 @@ import json
+ import os
+ import queue
+ import re
++import socket
+ import sys
+ import threading
+ import time
+@@ -47,6 +48,7 @@ from pathlib import Path
+ 
+ import ssecho_auth                      # 集市 OAuth 登录 + 会话 Cookie（同目录，见 ssecho_auth.py）
+ import infer_store                      # 推理记录：元信息 + 全部内容留档（对象存储为主，本机做缓存）
++import doc_extract                      # 文档自动识别/抽取：PDF/DOCX/XLSX/XLS/CSV/文本 -> 可读文本或页面图
+ 
+ import numpy as np
+ 
+@@ -56,11 +58,33 @@ DEFAULTS = {
+     "listen_host": "0.0.0.0",
+     "listen_port": 8081,
+     "upstream": "http://127.0.0.1:8080",
++    # 人脸服务（独立进程，只监听回环；公网只从 /face/* 进来）
++    "face_upstream": "http://127.0.0.1:8095",
++    "face_max_body_mb": 64,
+     "api_key_file": "/home/cloud/logs/strata-api-key.txt",
+     "embed_url": "http://10.42.0.233:8080/v1/embeddings",
+     "embed_model": "bge-m3",
+     "rerank_url": "http://10.42.0.71:8080/v1/rerank",
+     # 窗口与预算（token）
++    "rag_enabled": True,                    # false = 关闭检索组装，纯透传；有效上下文回到引擎原生 256K
++    # 文档预处理（与 RAG 开关无关，RAG 关闭时也生效）：上游直接发 PDF/DOCX/XLSX 时在网关抽成文本，
++    # 扫描件渲染成页面图，并按剩余上下文预算截断——引擎从不截断，超窗即 400。
++    "documents": {
++        "enabled": True,
++        "allow_urls": False,                 # 公网网关默认不替客户端抓 URL（防 SSRF）；用 base64/file_data
++        "max_file_mb": 20,
++        "max_tokens": 120000,               # 单个请求里文档文本的总预算上限
++        "reserve_tokens": 4096,             # 给对话/系统提示留的安全余量
++        "truncate_head_ratio": 0.7,         # 超预算时保留头部 70% + 尾部 30%
++        "min_text_chars": 200,              # 多页 PDF 文字层过少的辅助判据（单页短文本不会误判为扫描件）
++        "pdf_render_scanned": True,
++        "max_pages": 8,                     # 扫描件最多渲染页数（每页约 1024 image token）
++        "page_tokens": 1024,
++        "pdf_dpi": 150,
++        "max_image_side": 2048,
++        "max_xlsx_rows": 500,
++        "max_xlsx_cols": 30,
++    },
+     "max_context": 262144,
+     "ctx_slack": 8,
+     "gen_reserve_default": 8192,
+@@ -135,11 +159,14 @@ START_TS = time.time()
+ # ----------------------------------------------------------------------------- 统计与日志
+ 
+ COUNTERS = {
+-    "requests": 0, "passthrough": 0, "assembled": 0, "degraded": 0,
++    "requests": 0, "passthrough": 0, "assembled": 0, "degraded": 0, "no_rag": 0,
+     "embeds_queued": 0, "embeds_done": 0, "embed_errors": 0,
+     "rerank_calls": 0, "rerank_cache_hits": 0,
+     "assembly_reused": 0, "assembly_rebuilt": 0, "block_rebuilds": 0,
+-    "upstream_errors": 0, "overfit_retries": 0, "overfit_failures": 0,
++    "upstream_errors": 0, "upstream_failover": 0, "overfit_retries": 0, "overfit_failures": 0,
++    "window_guard_rejects": 0,
++    "documents_parsed": 0, "documents_chars": 0, "documents_truncated": 0,
++    "documents_images": 0, "documents_errors": 0,
+ }
+ 
+ 
+@@ -168,12 +195,52 @@ def upstreams() -> list[str]:
+     return [str(u).rstrip("/") for u in us]
+ 
+ 
++_STICKY: dict[str, tuple[str, float]] = {}     # 会话键 → (定的道, 最后使用时间)；S1a 最少负载路由的粘性账本
++_STICKY_LOCK = threading.Lock()
++_STICKY_MAX = 4096
++
++
++def _lane_load(u: str) -> float:
++    """道上的负载估计（LANE_CACHE 的 live，2 秒一拉）：queued + 正在生成 1；数据过期/缺失 → 保守值 99。"""
++    with LANE_LOCK:
++        c = LANE_CACHE.get(u)
++    if not c or (time.time() - c.get("ts", 0)) > 15:
++        return 99.0
++    st = c.get("status") or {}
++    live = st.get("live") or {}
++    if live.get("state") in ("generating", "reading", "busy"):
++        return float(live.get("queued") or 0) + 1.0
++    return float(live.get("queued") or 0)
++
++
+ def pick_upstream(key: str) -> str:
+-    """按会话键**粘性**选实例：同一会话永远落同一个引擎（前缀缓存/停车快照都在那台，换实例=整段重读）。"""
++    """会话键粘性选实例：同一会话永远落同一台（前缀缓存/停车快照在那台，换实例=整段重读）。
++
++    [SSE 2026-10-27 S1a] 首次见到的会话不再 sha1 撞硬币（50% 概率两会话挤同一条道互相拖慢），
++    而是在活着的路里挑 live 负载最小的道，结果记进粘性表；表过期/重启后按原哈希兜底（行为向后兼容）。
++    配置 `"least_load_routing": false` 一键回纯哈希粘性。"""
+     us = upstreams()
+     if len(us) == 1:
+         return us[0]
+-    return us[int(sha1(key), 16) % len(us)]
++    if not CFG.get("least_load_routing", True):
++        return us[int(sha1(key), 16) % len(us)]
++    now = time.time()
++    ttl = float(CFG.get("sticky_ttl_s") or 1800)
++    with _STICKY_LOCK:
++        hit = _STICKY.get(key)
++        if hit and (now - hit[1]) < ttl and hit[0] in us and upstream_ok(hit[0]):  # [SSE 10-31] 粘性道在重载则重选
++            _STICKY[key] = (hit[0], now)
++            return hit[0]
++        chosen = min([u for u in us if upstream_ok(u)] or us, key=lambda u: (_lane_load(u), int(sha1(u), 16)))
++        chosen = chosen if upstream_ok(chosen) else next((u for u in us if upstream_ok(u)), chosen)
++        if len(_STICKY) >= _STICKY_MAX:   # 简单防膨胀：过期件先清，再不行清最旧一半
++            for k in [k for k, (_, ts) in _STICKY.items() if now - ts > ttl]:
++                _STICKY.pop(k, None)
++            if len(_STICKY) >= _STICKY_MAX:
++                for k, _ in sorted(_STICKY.items(), key=lambda kv: kv[1][1])[_STICKY_MAX // 2:]:
++                    _STICKY.pop(k, None)
++        _STICKY[key] = (chosen, now)
++        return chosen
+ 
+ 
+ def route_upstream(model: str | None, key: str) -> str:
+@@ -181,14 +248,79 @@ def route_upstream(model: str | None, key: str) -> str:
+     （普道），没配默认才退回会话粘性。中转处按模型 ID 限流，网关只认 ID 不做并发限制。"""
+     routes = CFG.get("model_routes") or {}
+     m = (model or "").strip()
+-    if m in routes:
+-        return str(routes[m]).rstrip("/")
++    if m in routes:                      # 显式登记的模型保持钉道（快道/普道是产品语义，不参与均衡）
++        u = str(routes[m]).rstrip("/")
++        if not lane_ready(u):            # [SSE 10-31] 钉的道在重载（监听但 hold）→ 改投就绪兄弟道
++            alt = next((x for x in upstreams() if x != u and upstream_ok(x)), None)
++            if alt:
++                return alt
++        return u
++    if CFG.get("least_load_routing", True):
++        # [SSE 2026-10-27 S1a] 未登记模型不再钉死 default_upstream（那条硬管把 B 道喂到 813 条而 A 道
++        # 空转）：新会话按最少负载定道、老会话粘性跟随（前缀缓存在哪就留在哪）。关掉开关回到旧行为。
++        return pick_upstream(key)
+     d = CFG.get("default_upstream")
+     if d:
+         return str(d).rstrip("/")
+     return pick_upstream(key)
+ 
+ 
++def lane_ready(u: str) -> bool:
++    """[SSE 2026-10-31] 引擎就绪门：读 LANE_CACHE 里 /v1/status.loaded。
++    数据缺失/过期/非 dict 一律视为就绪——本门只管一种事故：引擎在重载时 serve **照常监听并
++    hold 请求到 loaded**（换二进制/重启的 6-10 分钟），TCP 探活看不出来，粘在这条道上的请求
++    会整批挂住。没配 model_routes 的新会话走 pick_upstream，同样优先就绪道。
++    `"lane_ready_gate": false` 一键回到旧行为。"""
++    if not CFG.get("lane_ready_gate", True):
++        return True
++    with LANE_LOCK:
++        c = LANE_CACHE.get(u)
++    if not c or (time.time() - c.get("ts", 0)) > 15:
++        return True
++    st = c.get("status")
++    if not isinstance(st, dict):
++        return True
++    return bool(st.get("loaded", True))
++
++
++def upstream_ok(u: str) -> bool:
++    return upstream_alive(u) and lane_ready(u)
++
++
++_up_ok_cache: dict[str, tuple[float, bool]] = {}
++
++
++def upstream_alive(u: str, ttl: float = 2.0, timeout: float = 0.4) -> bool:
++    """上游端口能不能连上（2 秒内复用结果，避免每个请求都探测一次）。"""
++    now = time.monotonic()
++    hit = _up_ok_cache.get(u)
++    if hit is not None and now - hit[0] < ttl:
++        return hit[1]
++    ok = False
++    try:
++        sp = urllib.parse.urlsplit(u)
++        with socket.create_connection((sp.hostname, sp.port or 80), timeout=timeout):
++            ok = True
++    except OSError:
++        ok = False
++    _up_ok_cache[u] = (now, ok)
++    return ok
++
++
++def failover_upstream(dead: str) -> str | None:
++    """给一个不可达的上游找一台活着的兄弟实例；没有就返回 None。
++
++    2026-10-21 加的：模型按 ID 路由（`qwen3.8-flash-fast` → 8091），而 8091 换引擎要冷启动
++    6~10 分钟（专家 arena 从盘重建）。以前这段时间该模型的请求全是
++    `502 rag proxy: upstream failed: ConnectionRefusedError`，对外就是"服务挂了"。
++    现在换到活着的 lane 继续服务——用户宁可慢一点，也不要一个红叉。
++    """
++    dead = dead.rstrip("/")
++    cands = [u for u in upstreams() if u != dead and upstream_alive(u)]
++    ready = [u for u in cands if lane_ready(u)]   # [SSE 10-31] 优先投就绪道，全在 hold 才退回活道
++    return (ready or cands or [None])[0]
++
++
+ _CJK_RE = re.compile(r"[　-〿぀-ヿ㐀-䶿一-鿿豈-﫿＀-￯]")
+ _DIGIT_RE = re.compile(r"[0-9]")
+ _IMAGE_TYPES = ("image", "image_url")
+@@ -347,6 +479,53 @@ def patch_max_tokens(raw: bytes, room: int) -> bytes | None:
+     return json.dumps(req, ensure_ascii=False).encode("utf-8")
+ 
+ 
++_PROMPT_TOK_RE = re.compile(r"prompt \((\d+) tokens\)")
++_CTX_WIN_RE = re.compile(r"the context \((\d+)\)")
++
++
++def overfit_info(payload: bytes) -> dict | None:
++    """从引擎/serve 的超窗 400 里解析出结构化数字（实测 prompt、窗口、最多可给的输出）。
++    覆盖两种措辞：`prompt (N) + max tokens (M) exceeds the context (W) … at most X here`（#545）和
++    `prompt (N) leaves no room to answer in the context (W)`（fit_max_tokens 打开后、prompt 独占窗口时）。
++    不是超窗错误返回 None——别的 400（坏图片之类）绝不在这被当成窗口问题。"""
++    try:
++        msg = json.loads(payload.decode("utf-8", "replace")).get("error", {}).get("message", "")
++    except Exception:
++        msg = payload.decode("utf-8", "replace")
++    if "exceeds the context" not in msg and "leaves no room" not in msg:
++        return None
++    info: dict = {}
++    m = _PROMPT_TOK_RE.search(msg)
++    info["prompt"] = int(m.group(1)) if m else None
++    m = _CTX_WIN_RE.search(msg)
++    info["window"] = int(m.group(1)) if m else None
++    m = _OVERFIT_RE.search(msg)
++    info["room"] = int(m.group(1)) if m else None
++    return info
++
++
++def overfit_error(info: dict) -> dict:
++    """把 serve 的内部文案（#545 那种写给运维看的句子）换成客户端能直接读的干净错误：
++    message 照 Anthropic 原生 `prompt is too long: N tokens > M maximum` 的口径，结构化字段带上
++    实测 prompt / 窗口 / 最大可用输出——中转、计费、客户端都别再解析英文句子。2026-10-19 书稿会话
++    把 #545 原文透传给了终端用户，这是要修的最后一步。"""
++    window = info.get("window") or CFG["max_context"]
++    prompt = info.get("prompt")
++    room = info.get("room")
++    if room is None and prompt is not None:
++        room = max(0, window - CFG["ctx_slack"] - prompt - count_margin(prompt))
++    avail = max(0, window - CFG["ctx_slack"])
++    if prompt is not None and prompt >= avail:
++        msg = f"prompt is too long: {prompt} tokens > {avail} maximum"
++    else:
++        msg = f"request does not fit: prompt {prompt} tokens plus desired output exceeds the {avail}-token window"
++    return {"type": "error", "error": {"type": "invalid_request_error", "message": msg,
++                                       "prompt_tokens": prompt, "max_context": window,
++                                       "max_output_tokens": max(0, room or 0),
++                                       "hint": "提示词本身已超窗，压 max_tokens 救不了；"
++                                               "请压缩对话（/compact）或开新会话后重试"}}
++
++
+ def log_ctx(req: dict, prompt_tokens: int, mode: str, extra: dict | None = None,
+             was_total: int | None = None, clamped: bool = False):
+     """每请求一行窗口算术：窗口 = 提示词 + 输出预留 + 安全边界，一眼看出有没有临窗/压缩。"""
+@@ -384,21 +563,26 @@ _COUNT_CACHE: dict[str, int] = {}
+ _COUNT_LOCK = threading.Lock()
+ 
+ 
+-def count_tokens(messages: list, extra: dict | None = None, up: str | None = None) -> int | None:
+-    """精确计数（走本机 /v1/messages/count_tokens，不跑模型）；失败返回 None。
++def count_tokens(messages: list, extra: dict | None = None, up: str | None = None,
++                 dialect: str = "anthropic") -> int | None:
++    """精确计数（走本机 serve 的 /v1/{…}/count_tokens，不跑模型）；失败返回 None。
+ 
+     `extra` 必须带上**同请求里影响渲染的字段**（`tools`、Anthropic 的 `system`）。漏掉它们会严重
+-    低估提示词——Claude Code 这类客户端的工具定义就有上万 token，曾导致"网关以为装得下、引擎 400 拒绝"。"""
++    低估提示词——Claude Code 这类客户端的工具定义就有上万 token，曾导致"网关以为装得下、引擎 400 拒绝"。
++    `dialect="openai"` 数 `/v1/chat/completions` 格式的请求：中转把 Claude Code 的 Anthropic 请求转成
++    OpenAI 再进网关，两种方言的渲染不同，数错格式等于没数（2026-10-19 计数口径排查）。"""
+     body = {"model": "strata", "messages": messages}
+     for k in ("system", "tools"):
+         if extra and extra.get(k):
+             body[k] = extra[k]
+-    key = sha1(json.dumps(body, ensure_ascii=False, sort_keys=True))
++    key = sha1(dialect + json.dumps(body, ensure_ascii=False, sort_keys=True))
+     with _COUNT_LOCK:
+         if key in _COUNT_CACHE:
+             return _COUNT_CACHE[key]
++    path = ("/v1/chat/completions/count_tokens" if dialect == "openai"
++            else "/v1/messages/count_tokens")
+     try:
+-        r = http_json(f"{up or CFG['upstream']}/v1/messages/count_tokens", body,
++        r = http_json(f"{up or CFG['upstream']}{path}", body,
+                       CFG["count_timeout_s"], {"x-api-key": API_KEY})
+         n = int(r.get("input_tokens", 0))
+     except Exception as e:
+@@ -1592,7 +1776,8 @@ class Handler(BaseHTTPRequestHandler):
+ 
+     def _proxy(self, method: str, path: str, body: bytes | None, extra_headers: dict | None = None,
+                stream_back: bool = True, new_body: bytes | None = None, up: str | None = None,
+-               fitted: bool = False, model: str | None = None, entry: dict | None = None):
++               fitted: bool = False, model: str | None = None, entry: dict | None = None,
++               failover: bool = True):
+         """转发到上游并（默认）原样流回响应。多实例时 up 指定落哪一台（会话粘性）。
+ 
+         推理请求（/v1/chat/completions、/v1/messages）在这里登记进并发表：**一处登记**，
+@@ -1623,6 +1808,7 @@ class Handler(BaseHTTPRequestHandler):
+             req.add_header("Content-Length", str(len(new_body)))
+         for k, v in (extra_headers or {}).items():
+             req.add_header(k, v)
++        sent = False               # 是否已给客户端写过响应头：写过就不能再改投另一台上游
+         try:
+             t_fwd = time.perf_counter()
+             with urllib.request.urlopen(req, timeout=600) as r:
+@@ -1643,6 +1829,7 @@ class Handler(BaseHTTPRequestHandler):
+                     self.send_header(k, v)
+                 self.send_header("Connection", "close")
+                 self.end_headers()
++                sent = True
+                 if not stream_back:
+                     return
+                 first = True
+@@ -1679,25 +1866,37 @@ class Handler(BaseHTTPRequestHandler):
+         except urllib.error.HTTPError as e:
+             exc = e
+             payload = e.read()
++            raw_payload = payload
+             # 窗口守卫的最后一道网：网关的计数与引擎自己数到的 prompt 长度之间总有残差（图片展开、
+             # 缓存里的旧计数、Anthropic/OpenAI 模板差）。残差把请求放到窗口外时，引擎报的 400 里
+             # 已经写了"这里最多还能给多少 max_tokens"——照它压一次重发，客户端就不该看见这个 400。
+-            if e.code == 400 and not fitted and CFG.get("retry_on_overfit"):
+-                room = overfit_room(payload)
+-                sent = new_body if new_body is not None else body
+-                if room is not None and sent:
+-                    patched = patch_max_tokens(sent, room)
+-                    if patched is not None:
+-                        COUNTERS["overfit_retries"] += 1
+-                        infer_store.note_retry(rec)
+-                        log(f"引擎 400 超窗：按引擎报的余量 {room} 压 max_tokens 后重试一次")
+-                        return self._proxy(method, path, body, extra_headers, stream_back, patched, up, True,
+-                                           model=model, entry=entry)
+-            if fitted:
+-                COUNTERS["overfit_failures"] += 1
+-                log("引擎重试后仍报超窗：提示词本身就超出窗口，压 max_tokens 救不了")
+-            if rec:                                # 引擎给的那段错误正文也要留档（错误分析主要看它）
+-                infer_store.capture(rec, payload)
++            # 但"提示词本身就超窗"另说：压 max_tokens 救不了它，重试只是白烧一个上游来回，还会把
++            # serve 写给运维看的内部文案（#545）原样漏给终端用户——2026-10-19 书稿会话的三连 400。
++            info = overfit_info(payload) if e.code == 400 else None
++            if info is not None:
++                window, prompt, room = info.get("window"), info.get("prompt"), info.get("room")
++                prompt_over = window is not None and (
++                    (prompt is not None and prompt + CFG["ctx_slack"] >= window)
++                    or (room is not None and room < 1))
++                if not prompt_over and not fitted and CFG.get("retry_on_overfit"):
++                    sent = new_body if new_body is not None else body
++                    if room is not None and sent:
++                        patched = patch_max_tokens(sent, room)
++                        if patched is not None:
++                            COUNTERS["overfit_retries"] += 1
++                            infer_store.note_retry(rec)
++                            log(f"引擎 400 超窗：按引擎报的余量 {room} 压 max_tokens 后重试一次")
++                            return self._proxy(method, path, body, extra_headers, stream_back, patched, up, True,
++                                               model=model, entry=entry)
++                if fitted:
++                    COUNTERS["overfit_failures"] += 1
++                    log("引擎重试后仍报超窗：提示词本身就超出窗口，压 max_tokens 救不了")
++                elif prompt_over:
++                    COUNTERS["overfit_failures"] += 1
++                    log(f"引擎 400 超窗且提示词本身出界（实测 prompt {prompt} / 窗口 {window}）：不重试")
++                payload = json.dumps(overfit_error(info), ensure_ascii=False).encode("utf-8")
++            if rec:                                # 引擎原文留档（错误分析要看它），发客户端的是改写后的
++                infer_store.capture(rec, raw_payload)
+                 infer_store.note_route(rec, http_status=e.code)
+             self.send_response(e.code)
+             self.send_header("Content-Type", e.headers.get("Content-Type", "application/json"))
+@@ -1705,6 +1904,22 @@ class Handler(BaseHTTPRequestHandler):
+             self.send_header("Connection", "close")
+             self.end_headers()
+             self.wfile.write(payload)
++        except urllib.error.URLError as e:
++            # 连不上上游（拒绝/超时/DNS）。此时还没给客户端发过任何字节 → 可以换一台活着的 lane 重试一次。
++            # 典型场景：换引擎重启期间，被 model_routes 钉到这条 lane 的请求；以前直接 502。
++            cur = (up or CFG["upstream"]).rstrip("/")
++            alt = failover_upstream(cur) if (failover and not sent) else None
++            if alt is not None:
++                COUNTERS["upstream_failover"] += 1
++                log(f"upstream {cur} 不可达（{e!r}），改投 {alt}")
++                if entry is not None:
++                    entry["upstream"] = alt
++                return self._proxy(method, path, body, extra_headers, stream_back, new_body, alt,
++                                   fitted, model=model, entry=entry, failover=False)
++            exc = e
++            COUNTERS["upstream_errors"] += 1
++            log("upstream error:", repr(e))
++            self._send_json(502, {"error": {"message": f"rag proxy: upstream failed: {e!r}"}})
+         except Exception as e:
+             exc = e
+             COUNTERS["upstream_errors"] += 1
+@@ -1744,11 +1959,93 @@ class Handler(BaseHTTPRequestHandler):
+         log_ctx(req2, est, "透传(降级·上界估算)", clamped=True)
+         return json.dumps(req2, ensure_ascii=False).encode("utf-8")
+ 
++    # ---- face service (independent process on loopback, public path /face/*)
++    #
++    # The face API has its own API-key system and must NOT inherit the LLM auth/RAG/window
++    # logic.  Route it before _gate and before any body parsing so images pass through
++    # untouched.  Everything is streamed back; only the hop-by-hop headers are dropped.
++    _FACE_PREFIX = "/face"
++
++    def _is_face_path(self) -> bool:
++        p = self.path.split("?")[0]
++        return p == self._FACE_PREFIX or p.startswith(self._FACE_PREFIX + "/")
++
++    def _read_body_limited(self, max_bytes: int) -> bytes | None:
++        n = int(self.headers.get("Content-Length") or 0)
++        if n > max_bytes:
++            self._send_json(413, {"ok": False, "error": {
++                "code": "payload_too_large", "message": f"body exceeds {max_bytes} bytes"}})
++            return None
++        if self.headers.get("Transfer-Encoding", "").lower() == "chunked":
++            self._send_json(411, {"ok": False, "error": {
++                "code": "length_required", "message": "Content-Length is required for /face requests"}})
++            return None
++        return self.rfile.read(n) if n else b""
++
++    def _face_proxy(self, method: str):
++        max_body = int(CFG.get("face_max_body_mb", 64)) * 1024 * 1024
++        body = self._read_body_limited(max_body) if method in ("POST", "PUT", "PATCH", "DELETE") else b""
++        if body is None:
++            return
++        up = str(CFG.get("face_upstream") or "http://127.0.0.1:8095").rstrip("/")
++        req = urllib.request.Request(up + self.path, data=(body or None), method=method)
++        allowed = ("content-type", "accept", "accept-language", "authorization", "x-api-key",
++                   "x-admin-key", "x-request-secret", "idempotency-key", "x-request-id", "user-agent",
++                   "origin", "access-control-request-method", "access-control-request-headers")
++        for k, v in self.headers.items():
++            if k.lower() in allowed:
++                req.add_header(k, v)
++        # The face service binds loopback and trusts this header for rate limiting/audit.
++        prior = self.headers.get("X-Forwarded-For", "")
++        client = self.client_address[0] if self.client_address else ""
++        req.add_header("X-Forwarded-For", (prior + ", " + client).strip(", ") if prior else client)
++        req.add_header("X-Forwarded-Proto", "https")
++        req.add_header("X-Forwarded-Host", self.headers.get("Host", ""))
++        t0 = time.perf_counter()
++        try:
++            with urllib.request.urlopen(req, timeout=300) as r:
++                self.send_response(r.status)
++                for k, v in r.headers.items():
++                    if k.lower() in ("transfer-encoding", "connection", "content-length"):
++                        continue
++                    self.send_header(k, v)
++                self.send_header("Connection", "close")
++                self.end_headers()
++                while True:
++                    chunk = r.read1(65536)
++                    if not chunk:
++                        break
++                    self.wfile.write(chunk)
++            COUNTERS["face_requests"] = COUNTERS.get("face_requests", 0) + 1
++        except urllib.error.HTTPError as e:
++            # Face service errors are JSON; pass them through verbatim.
++            payload = e.read()
++            self.send_response(e.code)
++            self.send_header("Content-Type", e.headers.get("Content-Type", "application/json"))
++            for k, v in e.headers.items():
++                if k.lower() not in ("transfer-encoding", "connection", "content-length", "content-type"):
++                    self.send_header(k, v)
++            self.send_header("Content-Length", str(len(payload)))
++            self.send_header("Connection", "close")
++            self.end_headers()
++            self.wfile.write(payload)
++        except Exception as exc:  # noqa: BLE001 - never take the LLM gateway down for /face
++            log(f"face proxy error {method} {self.path.split('?')[0]}: {exc!r}")
++            self._send_json(502, {"ok": False, "error": {
++                "code": "face_upstream_unavailable",
++                "message": "face service is unavailable; retry shortly"}})
++        finally:
++            dbg(f"face: {method} {self.path.split('?')[0]} "
++                f"{(time.perf_counter() - t0) * 1000:.0f}ms")
++
+     # ---- routes
+     def do_GET(self):
+         # HTTP/1.1 keep-alive 下同一个 Handler 实例会连着服务多个请求，而 self._rec 是实例属性 ——
+         # 不在这里清掉，上一条对话的记录会被后面的（比如 /metrics）继续写进去。必须按请求复位。
+         self._rec = None
++        if self._is_face_path():
++            self._face_proxy("GET")
++            return
+         path0 = self.path.split("?")[0]
+         if self._is_auth_path(path0):
+             self._auth_get(path0, self._query())
+@@ -1838,6 +2135,9 @@ class Handler(BaseHTTPRequestHandler):
+ 
+     def do_POST(self):
+         self._rec = None                      # 见 do_GET 里的说明：连接复用时要按请求复位
++        if self._is_face_path():
++            self._face_proxy("POST")
++            return
+         path = self.path.split("?")[0]
+         if self._is_auth_path(path):
+             self._auth_get(path, self._query())
+@@ -1882,6 +2182,40 @@ class Handler(BaseHTTPRequestHandler):
+         self._proxy("POST", self.path, body,
+                     up=pick_upstream(self.headers.get("X-Strata-Session") or self.path))
+ 
++    def do_DELETE(self):
++        self._rec = None
++        if self._is_face_path():
++            self._face_proxy("DELETE")
++            return
++        self._send_json(405, {"error": {"code": "method_not_allowed",
++                                        "message": "only /face supports DELETE"}})
++
++    def do_PUT(self):
++        self._rec = None
++        if self._is_face_path():
++            self._face_proxy("PUT")
++            return
++        self._send_json(405, {"error": {"code": "method_not_allowed",
++                                        "message": "only /face supports PUT"}})
++
++    def do_PATCH(self):
++        self._rec = None
++        if self._is_face_path():
++            self._face_proxy("PATCH")
++            return
++        self._send_json(405, {"error": {"code": "method_not_allowed",
++                                        "message": "only /face supports PATCH"}})
++
++    def do_OPTIONS(self):
++        self._rec = None
++        if self._is_face_path():
++            self._face_proxy("OPTIONS")
++            return
++        self.send_response(204)
++        self.send_header("Allow", "GET, POST, DELETE, PUT, PATCH, OPTIONS")
++        self.send_header("Content-Length", "0")
++        self.end_headers()
++
+     # ---- the RAG path
+     def _rag_request(self, path: str, body: bytes):
+         COUNTERS["requests"] += 1
+@@ -1894,21 +2228,109 @@ class Handler(BaseHTTPRequestHandler):
+             self._proxy("POST", self.path, body)
+             return
+         messages = req.get("messages") or []
++        orig_req = req
+         if not messages:
+             infer_store.note_route(rec, mode="direct")
+             self._proxy("POST", self.path, body)
+             return
+-        sess = get_session(session_key(self.headers, req))
+-        up = route_upstream(req.get("model"), sess.key)   # 模型 ID 定通道；没登记的模型走默认通道
++        sess_key = session_key(self.headers, req)
++        up = route_upstream(req.get("model"), sess_key)   # 模型 ID 定通道；没登记的模型走默认通道
+         self._up = up
+         infer_store.note_route(rec, model=req.get("model"), lane=up, lane_label=lane_label(up),
+-                               session=sess.key[:24])
++                               session=sess_key[:24])
+         t_parse = time.perf_counter()
+         # 思考预算守卫：客户端没表达过思考偏好时，给"答复"留一份预算（见 thinking_guard 的说明）
+         req, tj_injected = thinking_guard(req)
++        # 文档预处理：PDF/DOCX/XLSX/XLS/CSV/文本 part 在网关抽出可读文本（扫描 PDF 渲染成页面图），
++        # 并按 256K 窗口的剩余预算截断，避免整份文档一次性把 prompt 顶爆（引擎从不截断，超窗即 400）。
++        doc_info = None
++        body_changed = tj_injected
++        if CFG.get("documents", {}).get("enabled", True):
++            try:
++                parts = doc_extract.find_documents(req, path, CFG)
++                if parts:
++                    base_req = doc_extract.without_documents(req, parts)
++                    base_msgs = base_req.get("messages") or []
++                    base_extra = (str(base_req.get("system") or "") +
++                                  json.dumps(base_req.get("tools") or [], ensure_ascii=False))
++                    other = est_prompt_tokens(base_msgs, base_extra, count_image_blocks(base_msgs))
++                    # Reserve what the client actually asked to generate: in RAG-off mode the request
++                    # is forwarded unchanged, so a huge max_tokens must not be hidden by gen_reserve_max.
++                    try:
++                        max_new = int(req.get("max_tokens") or req.get("max_completion_tokens")
++                                      or CFG["gen_reserve_default"])
++                    except (TypeError, ValueError):
++                        max_new = int(CFG["gen_reserve_default"])
++                    max_new = max(0, min(max_new, CFG["max_context"]))
++                    docs_cfg = CFG.get("documents") or {}
++                    room = (CFG["max_context"] - CFG["ctx_slack"] - other - max_new -
++                            int(docs_cfg.get("reserve_tokens", 4096)))
++                    doc_budget = min(int(docs_cfg.get("max_tokens", 120000)), room)
++                    if doc_budget < 256:
++                        raise doc_extract.DocumentError(
++                            "document + conversation leaves no room in the 256K context; "
++                            "shorten the conversation or lower max_tokens")
++                    req, doc_info = doc_extract.transform(req, path, parts, doc_budget, CFG)
++                    body_changed = True
++                    COUNTERS["documents_parsed"] += len(parts)
++                    COUNTERS["documents_chars"] += int(doc_info.get("chars") or 0)
++                    if doc_info.get("truncated"):
++                        COUNTERS["documents_truncated"] += 1
++                    if doc_info.get("images"):
++                        COUNTERS["documents_images"] += 1
++                    log(f"document: {len(parts)} part(s) -> {doc_info['mode']} "
++                        f"({doc_info.get('chars', 0)} chars, {doc_info.get('images', 0)} page images, "
++                        f"budget {doc_budget} tok)")
++            except doc_extract.DocumentError as e:
++                COUNTERS["documents_errors"] += 1
++                infer_store.note_route(rec, mode="doc_error", error=str(e))
++                self._send_json(400, {"error": {"type": "invalid_request_error", "message": str(e)}})
++                return
++        messages = req.get("messages") or []
++        # RAG 关闭模式：不检索、不组装、不建会话，纯透传；窗口交给引擎原生 256K + 400/overfit 重试。
++        # 用户明确要求“去掉 RAG、回调成 256K”；外面（客户端/中转）会自己控制上下文。
++        if not CFG.get("rag_enabled", True):
++            COUNTERS["no_rag"] += 1
++            infer_store.note_route(rec, mode=(doc_info or {}).get("mode", "no_rag"))
++            send_body = json.dumps(req, ensure_ascii=False).encode("utf-8") if body_changed else None
++            # 窗口预检（2026-10-19 书稿会话复盘）：透传模式以前完全不数 token，超窗请求要等引擎自己
++            # 400 才知道，客户端看见的是一串注定失败的往返。现在：上界估算说"可能装不下"→ 向 serve
++            # 要一次精确计数（同一条渲染/编码管线，只 tokenize 不跑模型）——
++            #   提示词真装不下 → 就地 400，带实测数字，不进引擎、不重试；
++            #   装得下但客户端要的 max_tokens 超余量 → 按实测压输出（旧逻辑连这个都没做）；
++            #   计数接口不可用 → 原样透传，引擎 400 的改写网兜底。
++            # 上界估算装得下的小请求仍然零开销直通。
++            window, slack = CFG["max_context"], CFG["ctx_slack"]
++            extra = {"system": req.get("system"), "tools": req.get("tools")}
++            extra_text = str(req.get("system") or "") + json.dumps(req.get("tools") or [], ensure_ascii=False)
++            est = est_prompt_tokens(messages, extra_text)
++            if est + count_margin(est) > window - slack:
++                dialect = "openai" if self.path.split("?")[0].startswith("/v1/chat/completions") else "anthropic"
++                n = count_tokens(messages, extra, up, dialect)
++                if n is not None:
++                    n += image_allowance(messages)      # count_tokens 把一张图只数 1 个 pad，引擎会展开成几百
++                    if n + slack + count_margin(n) >= window:
++                        COUNTERS["window_guard_rejects"] += 1
++                        log(f"窗口预检(no_rag): prompt 实测 {n} + 残差 ≥ 窗口 {window}，本地拒绝（不进引擎、不浪费 GPU）")
++                        infer_store.note_route(rec, http_status=400, mode="window_guard",
++                                               est=n, error=f"prompt {n} tokens 超出窗口 {window}（网关实测计数）")
++                        self._send_json(400, overfit_error({"prompt": n, "window": window, "room": 0}))
++                        return
++                    req2, clamped = clamp_max_tokens(req, n)
++                    if clamped:
++                        if tj_injected:
++                            req2 = refit_thinking_budget(req2)   # 输出被压，补过的思考预算跟着压
++                        send_body = json.dumps(req2, ensure_ascii=False).encode("utf-8")
++                    log_ctx(req2 if clamped else req, n, "透传(no_rag·精确计数)", clamped=clamped)
++                else:
++                    log("窗口预检(no_rag): 精确计数不可用，按原样透传（残差由引擎 400 改写网兜底）")
++            self._proxy("POST", self.path, body, new_body=send_body, up=up, model=req.get("model"))
++            return
+         gen_reserve = min(int(req.get("max_tokens") or CFG["gen_reserve_default"]), CFG["gen_reserve_max"])
+         budget = CFG["max_context"] - CFG["ctx_slack"] - gen_reserve
+ 
++        sess = get_session(sess_key)
++
+         # 会话级串行锁：**从这里到组装结束**都不允许同一会话键上的第二个请求插进来。守卫比历史、
+         # 分块入库、计数前缀缓存、组装块复用共享同一份会话状态，交错执行会让两个分叉的对话互相
+         # 检索到对方的内容。转发放在锁外（上游是几十秒的长尾，不该占着锁）。
+@@ -1941,8 +2363,8 @@ class Handler(BaseHTTPRequestHandler):
+                 COUNTERS["passthrough"] += 1
+                 infer_store.note_route(rec, mode="est", est=est)
+                 log_ctx(req, est, "透传(快通道·上界估算)")
+-                # 只有真的注入了思考预算才重编码；否则一个字节都不动（保住"短请求原样透传"）
+-                if tj_injected:
++                # 只有真的改了请求（注入思考预算 / 抽出文档）才重编码；否则一个字节都不动
++                if body_changed:
+                     send_body = json.dumps(req, ensure_ascii=False).encode("utf-8")
+             else:
+                 # 精确计数（前缀复用）：客户端逐轮追加时，上次请求的 messages 是本次的前缀——只精算新增轮，
+@@ -1983,7 +2405,7 @@ class Handler(BaseHTTPRequestHandler):
+                     if clamped and tj_injected:      # max_tokens 被压小 → 补的思考预算也要跟着压
+                         req2 = refit_thinking_budget(req2)
+                     log_ctx(req2, total, "透传(精确计数)", clamped=clamped)
+-                    if clamped or tj_injected:
++                    if clamped or body_changed:
+                         send_body = json.dumps(req2, ensure_ascii=False).encode("utf-8")
+                 else:
+                     new_req, info = assemble(sess, req, messages, total, up)
+@@ -2011,10 +2433,11 @@ class Handler(BaseHTTPRequestHandler):
+         # 记下「客户端原始请求」与「真正发往引擎的请求」——超窗组装后两者不同，错误分析要看这个差。
+         # send_body is None = 一个字节都没动，发出去的就是客户端那份。
+         try:
+-            sent = json.loads(send_body.decode("utf-8")) if send_body is not None else req
++            sent = json.loads(send_body.decode("utf-8")) if send_body is not None else orig_req
+         except ValueError:
+             sent = None
+-        infer_store.note_request(rec, req, sent, client_bytes=len(body),
++        # client = 客户端原始请求（文档抽取/思考预算注入之前的版本），sent = 真正发往引擎的请求
++        infer_store.note_request(rec, orig_req, sent, client_bytes=len(body),
+                                  sent_bytes=len(send_body) if send_body is not None else len(body))
+         self._proxy("POST", self.path, body, new_body=send_body, up=up, model=req.get("model"))
+ 
+@@ -2170,11 +2593,12 @@ def health() -> dict:
+             "infer_store": infer_store.status(),
+             "sessions": sess_info, "embed_cache": emb, "embed_dim": EMB_DIM,
+             "embed_queue": EMB_QUEUE.qsize(), "counters": dict(COUNTERS),
+-            "config": {k: CFG[k] for k in ("max_context", "recent_window_tokens", "chunk_tokens",
++            "config": {k: CFG[k] for k in ("rag_enabled", "max_context", "recent_window_tokens", "chunk_tokens",
+                                            "assembly_ttl_s", "score_w_rerank",
+                                            "structure_chunking", "context_expand_ratio",
+                                            "block_drift_rebuild", "block_relevance_min",
+-                                           "image_tokens", "clamp_margin_tokens", "retry_on_overfit")}}
++                                           "image_tokens", "clamp_margin_tokens", "retry_on_overfit",
++                                           "documents")}}
+ 
+ 
+ def main():
+@@ -2194,8 +2618,8 @@ def main():
+     threading.Thread(target=lane_poller, daemon=True).start()   # 并发监控：后台轮询各通道引擎状态
+     infer_store.init(CFG)                                       # 推理记录：元信息 + 内容留档（后台写盘/上传）
+     srv = ThreadingHTTPServer((CFG["listen_host"], CFG["listen_port"]), Handler)
+-    log(f"rag proxy on :{CFG['listen_port']} -> {CFG['upstream']} (embed {CFG['embed_url']}, "
+-        f"rerank {CFG['rerank_url']})")
++    log(f"rag proxy on :{CFG['listen_port']} -> {CFG['upstream']} (rag_enabled={CFG.get('rag_enabled', True)}, "
++        f"embed {CFG['embed_url']}, rerank {CFG['rerank_url']})")
+     try:
+         srv.serve_forever()
+     except KeyboardInterrupt:
+?? tools/attribution_probe.py
+?? tools/mtp_depth_sweep.py
+?? tools/win_stats.py

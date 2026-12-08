@@ -1,0 +1,232 @@
+diff --git a/rag-proxy/README.md b/rag-proxy/README.md
+index 4a989124..a96b309f 100644
+--- a/rag-proxy/README.md
++++ b/rag-proxy/README.md
+@@ -7,6 +7,20 @@
+ > **鉴权严格透传**：不替客户端补 API key（8080 即入口，补 key 等于绕过引擎鉴权）；代理自身的
+ > count_tokens 调用显式带 key，不经此路径。
+ 
++> **2026-10-19 运行模式：RAG 已关闭（`rag_enabled=false`）**
++> 代理不再检索/组装，纯透传；有效上下文回到引擎原生 **262144 token（256K）**。
++> 超窗由引擎 400 / 代理 `retry_on_overfit` 压 max_tokens 重试处理；外部客户端需自行控制在 256K 内。
++> 回滚：把 `config.json` 的 `"rag_enabled"` 改回 `true` 并重启代理。
++> 详见 `~/docs/reports/RAG-DISABLED-256K-2026-10-19.md`。
++
++> **2026-10-19 新增：文档自动识别/抽取（与 RAG 开关无关）**
++> 上游直接发 PDF/DOCX/XLSX/XLS/CSV/文本时，网关在转发前抽成可读文本；扫描 PDF 用 `pymupdf`
++> 渲染页面图走 vision；超过剩余上下文预算时保留**头部 70% + 尾部 30%**并加截断标记。
++> 真正的图片 part 不受影响，仍走原来的 vision 路径。实现：`doc_extract.py`；测试：
++> `test_doc_extract.py`；配置：`config.json → documents`（`enabled=false` 可整体回滚）。
++> 默认**不读本地路径、不抓 URL**（防 SSRF），只接受 base64 / `file_data`。
++> 详见 `~/docs/reports/DOCUMENT-GATEWAY-EXTRACT-2026-10-19.md`。
++
+ ## 1. 它解决什么
+ 
+ 模型窗口 262144。对话/资料超过窗口时，本代理把"更早的历史"换成**检索出来的片段**，
+@@ -30,8 +44,10 @@
+ | 文件 | 作用 |
+ |---|---|
+ | `rag_proxy.py` | 代理本体（单文件，分节：config / 计数 / 抽取分块 / 嵌入 / 重排 / 会话 / 检索组装 / HTTP） |
+-| `config.json` | 全部可调项（端口、上游、两个内网服务地址、预算、分块、检索参数、TTL） |
++| `doc_extract.py` | 文档自动识别/抽取：PDF/DOCX/XLSX/XLS/CSV/文本；扫描 PDF 渲染页面图；按 token 预算头尾截断；不读本地路径/URL |
++| `config.json` | 全部可调项（端口、上游、两个内网服务地址、预算、分块、检索参数、TTL、`documents`） |
+ | `test_rag_proxy.py` | 测试台：T1 透传一致性 / T2 嵌入管线 / T3 长上下文组装+召回+复用 / T4 降级 /（`--full` 时 T5 全窗口） |
++| `test_doc_extract.py` | 文档抽取单测（12 项，无 GPU）：格式识别、两种协议、扫描件、截断、安全边界 |
+ | `config-test-*.json` | 测试实例的临时配置（测试自动生成，可删） |
+ 
+ ## 4. 运行与观测
+diff --git a/rag-proxy/rag_proxy.py b/rag-proxy/rag_proxy.py
+index 69eb7315..e8d2f641 100644
+--- a/rag-proxy/rag_proxy.py
++++ b/rag-proxy/rag_proxy.py
+@@ -47,6 +47,7 @@ from pathlib import Path
+ 
+ import ssecho_auth                      # 集市 OAuth 登录 + 会话 Cookie（同目录，见 ssecho_auth.py）
+ import infer_store                      # 推理记录：元信息 + 全部内容留档（对象存储为主，本机做缓存）
++import doc_extract                      # 文档自动识别/抽取：PDF/DOCX/XLSX/XLS/CSV/文本 -> 可读文本或页面图
+ 
+ import numpy as np
+ 
+@@ -61,6 +62,25 @@ DEFAULTS = {
+     "embed_model": "bge-m3",
+     "rerank_url": "http://10.42.0.71:8080/v1/rerank",
+     # 窗口与预算（token）
++    "rag_enabled": True,                    # false = 关闭检索组装，纯透传；有效上下文回到引擎原生 256K
++    # 文档预处理（与 RAG 开关无关，RAG 关闭时也生效）：上游直接发 PDF/DOCX/XLSX 时在网关抽成文本，
++    # 扫描件渲染成页面图，并按剩余上下文预算截断——引擎从不截断，超窗即 400。
++    "documents": {
++        "enabled": True,
++        "allow_urls": False,                 # 公网网关默认不替客户端抓 URL（防 SSRF）；用 base64/file_data
++        "max_file_mb": 20,
++        "max_tokens": 120000,               # 单个请求里文档文本的总预算上限
++        "reserve_tokens": 4096,             # 给对话/系统提示留的安全余量
++        "truncate_head_ratio": 0.7,         # 超预算时保留头部 70% + 尾部 30%
++        "min_text_chars": 200,              # 多页 PDF 文字层过少的辅助判据（单页短文本不会误判为扫描件）
++        "pdf_render_scanned": True,
++        "max_pages": 8,                     # 扫描件最多渲染页数（每页约 1024 image token）
++        "page_tokens": 1024,
++        "pdf_dpi": 150,
++        "max_image_side": 2048,
++        "max_xlsx_rows": 500,
++        "max_xlsx_cols": 30,
++    },
+     "max_context": 262144,
+     "ctx_slack": 8,
+     "gen_reserve_default": 8192,
+@@ -135,11 +155,13 @@ START_TS = time.time()
+ # ----------------------------------------------------------------------------- 统计与日志
+ 
+ COUNTERS = {
+-    "requests": 0, "passthrough": 0, "assembled": 0, "degraded": 0,
++    "requests": 0, "passthrough": 0, "assembled": 0, "degraded": 0, "no_rag": 0,
+     "embeds_queued": 0, "embeds_done": 0, "embed_errors": 0,
+     "rerank_calls": 0, "rerank_cache_hits": 0,
+     "assembly_reused": 0, "assembly_rebuilt": 0, "block_rebuilds": 0,
+     "upstream_errors": 0, "overfit_retries": 0, "overfit_failures": 0,
++    "documents_parsed": 0, "documents_chars": 0, "documents_truncated": 0,
++    "documents_images": 0, "documents_errors": 0,
+ }
+ 
+ 
+@@ -1894,21 +1916,78 @@ class Handler(BaseHTTPRequestHandler):
+             self._proxy("POST", self.path, body)
+             return
+         messages = req.get("messages") or []
++        orig_req = req
+         if not messages:
+             infer_store.note_route(rec, mode="direct")
+             self._proxy("POST", self.path, body)
+             return
+-        sess = get_session(session_key(self.headers, req))
+-        up = route_upstream(req.get("model"), sess.key)   # 模型 ID 定通道；没登记的模型走默认通道
++        sess_key = session_key(self.headers, req)
++        up = route_upstream(req.get("model"), sess_key)   # 模型 ID 定通道；没登记的模型走默认通道
+         self._up = up
+         infer_store.note_route(rec, model=req.get("model"), lane=up, lane_label=lane_label(up),
+-                               session=sess.key[:24])
++                               session=sess_key[:24])
+         t_parse = time.perf_counter()
+         # 思考预算守卫：客户端没表达过思考偏好时，给"答复"留一份预算（见 thinking_guard 的说明）
+         req, tj_injected = thinking_guard(req)
++        # 文档预处理：PDF/DOCX/XLSX/XLS/CSV/文本 part 在网关抽出可读文本（扫描 PDF 渲染成页面图），
++        # 并按 256K 窗口的剩余预算截断，避免整份文档一次性把 prompt 顶爆（引擎从不截断，超窗即 400）。
++        doc_info = None
++        body_changed = tj_injected
++        if CFG.get("documents", {}).get("enabled", True):
++            try:
++                parts = doc_extract.find_documents(req, path, CFG)
++                if parts:
++                    base_req = doc_extract.without_documents(req, parts)
++                    base_msgs = base_req.get("messages") or []
++                    base_extra = (str(base_req.get("system") or "") +
++                                  json.dumps(base_req.get("tools") or [], ensure_ascii=False))
++                    other = est_prompt_tokens(base_msgs, base_extra, count_image_blocks(base_msgs))
++                    # Reserve what the client actually asked to generate: in RAG-off mode the request
++                    # is forwarded unchanged, so a huge max_tokens must not be hidden by gen_reserve_max.
++                    try:
++                        max_new = int(req.get("max_tokens") or req.get("max_completion_tokens")
++                                      or CFG["gen_reserve_default"])
++                    except (TypeError, ValueError):
++                        max_new = int(CFG["gen_reserve_default"])
++                    max_new = max(0, min(max_new, CFG["max_context"]))
++                    docs_cfg = CFG.get("documents") or {}
++                    room = (CFG["max_context"] - CFG["ctx_slack"] - other - max_new -
++                            int(docs_cfg.get("reserve_tokens", 4096)))
++                    doc_budget = min(int(docs_cfg.get("max_tokens", 120000)), room)
++                    if doc_budget < 256:
++                        raise doc_extract.DocumentError(
++                            "document + conversation leaves no room in the 256K context; "
++                            "shorten the conversation or lower max_tokens")
++                    req, doc_info = doc_extract.transform(req, path, parts, doc_budget, CFG)
++                    body_changed = True
++                    COUNTERS["documents_parsed"] += len(parts)
++                    COUNTERS["documents_chars"] += int(doc_info.get("chars") or 0)
++                    if doc_info.get("truncated"):
++                        COUNTERS["documents_truncated"] += 1
++                    if doc_info.get("images"):
++                        COUNTERS["documents_images"] += 1
++                    log(f"document: {len(parts)} part(s) -> {doc_info['mode']} "
++                        f"({doc_info.get('chars', 0)} chars, {doc_info.get('images', 0)} page images, "
++                        f"budget {doc_budget} tok)")
++            except doc_extract.DocumentError as e:
++                COUNTERS["documents_errors"] += 1
++                infer_store.note_route(rec, mode="doc_error", error=str(e))
++                self._send_json(400, {"error": {"type": "invalid_request_error", "message": str(e)}})
++                return
++        messages = req.get("messages") or []
++        # RAG 关闭模式：不检索、不组装、不建会话，纯透传；窗口交给引擎原生 256K + 400/overfit 重试。
++        # 用户明确要求“去掉 RAG、回调成 256K”；外面（客户端/中转）会自己控制上下文。
++        if not CFG.get("rag_enabled", True):
++            COUNTERS["no_rag"] += 1
++            infer_store.note_route(rec, mode=(doc_info or {}).get("mode", "no_rag"))
++            send_body = json.dumps(req, ensure_ascii=False).encode("utf-8") if body_changed else None
++            self._proxy("POST", self.path, body, new_body=send_body, up=up, model=req.get("model"))
++            return
+         gen_reserve = min(int(req.get("max_tokens") or CFG["gen_reserve_default"]), CFG["gen_reserve_max"])
+         budget = CFG["max_context"] - CFG["ctx_slack"] - gen_reserve
+ 
++        sess = get_session(sess_key)
++
+         # 会话级串行锁：**从这里到组装结束**都不允许同一会话键上的第二个请求插进来。守卫比历史、
+         # 分块入库、计数前缀缓存、组装块复用共享同一份会话状态，交错执行会让两个分叉的对话互相
+         # 检索到对方的内容。转发放在锁外（上游是几十秒的长尾，不该占着锁）。
+@@ -1941,8 +2020,8 @@ class Handler(BaseHTTPRequestHandler):
+                 COUNTERS["passthrough"] += 1
+                 infer_store.note_route(rec, mode="est", est=est)
+                 log_ctx(req, est, "透传(快通道·上界估算)")
+-                # 只有真的注入了思考预算才重编码；否则一个字节都不动（保住"短请求原样透传"）
+-                if tj_injected:
++                # 只有真的改了请求（注入思考预算 / 抽出文档）才重编码；否则一个字节都不动
++                if body_changed:
+                     send_body = json.dumps(req, ensure_ascii=False).encode("utf-8")
+             else:
+                 # 精确计数（前缀复用）：客户端逐轮追加时，上次请求的 messages 是本次的前缀——只精算新增轮，
+@@ -1983,7 +2062,7 @@ class Handler(BaseHTTPRequestHandler):
+                     if clamped and tj_injected:      # max_tokens 被压小 → 补的思考预算也要跟着压
+                         req2 = refit_thinking_budget(req2)
+                     log_ctx(req2, total, "透传(精确计数)", clamped=clamped)
+-                    if clamped or tj_injected:
++                    if clamped or body_changed:
+                         send_body = json.dumps(req2, ensure_ascii=False).encode("utf-8")
+                 else:
+                     new_req, info = assemble(sess, req, messages, total, up)
+@@ -2011,10 +2090,11 @@ class Handler(BaseHTTPRequestHandler):
+         # 记下「客户端原始请求」与「真正发往引擎的请求」——超窗组装后两者不同，错误分析要看这个差。
+         # send_body is None = 一个字节都没动，发出去的就是客户端那份。
+         try:
+-            sent = json.loads(send_body.decode("utf-8")) if send_body is not None else req
++            sent = json.loads(send_body.decode("utf-8")) if send_body is not None else orig_req
+         except ValueError:
+             sent = None
+-        infer_store.note_request(rec, req, sent, client_bytes=len(body),
++        # client = 客户端原始请求（文档抽取/思考预算注入之前的版本），sent = 真正发往引擎的请求
++        infer_store.note_request(rec, orig_req, sent, client_bytes=len(body),
+                                  sent_bytes=len(send_body) if send_body is not None else len(body))
+         self._proxy("POST", self.path, body, new_body=send_body, up=up, model=req.get("model"))
+ 
+@@ -2170,11 +2250,12 @@ def health() -> dict:
+             "infer_store": infer_store.status(),
+             "sessions": sess_info, "embed_cache": emb, "embed_dim": EMB_DIM,
+             "embed_queue": EMB_QUEUE.qsize(), "counters": dict(COUNTERS),
+-            "config": {k: CFG[k] for k in ("max_context", "recent_window_tokens", "chunk_tokens",
++            "config": {k: CFG[k] for k in ("rag_enabled", "max_context", "recent_window_tokens", "chunk_tokens",
+                                            "assembly_ttl_s", "score_w_rerank",
+                                            "structure_chunking", "context_expand_ratio",
+                                            "block_drift_rebuild", "block_relevance_min",
+-                                           "image_tokens", "clamp_margin_tokens", "retry_on_overfit")}}
++                                           "image_tokens", "clamp_margin_tokens", "retry_on_overfit",
++                                           "documents")}}
+ 
+ 
+ def main():
+@@ -2194,8 +2275,8 @@ def main():
+     threading.Thread(target=lane_poller, daemon=True).start()   # 并发监控：后台轮询各通道引擎状态
+     infer_store.init(CFG)                                       # 推理记录：元信息 + 内容留档（后台写盘/上传）
+     srv = ThreadingHTTPServer((CFG["listen_host"], CFG["listen_port"]), Handler)
+-    log(f"rag proxy on :{CFG['listen_port']} -> {CFG['upstream']} (embed {CFG['embed_url']}, "
+-        f"rerank {CFG['rerank_url']})")
++    log(f"rag proxy on :{CFG['listen_port']} -> {CFG['upstream']} (rag_enabled={CFG.get('rag_enabled', True)}, "
++        f"embed {CFG['embed_url']}, rerank {CFG['rerank_url']})")
+     try:
+         srv.serve_forever()
+     except KeyboardInterrupt:

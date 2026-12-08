@@ -1,0 +1,13 @@
+# Face service runtime dependencies (Python 3.12, CPU only).
+# Install with the platform mirror:
+#   pip install --break-system-packages -i https://mirrors.aliyun.com/pypi/simple -r requirements.txt
+fastapi==0.162.0
+uvicorn==0.54.0
+python-multipart==0.0.32
+numpy==2.5.4
+pillow==13.0.0
+opencv-python-headless==5.0.0.93
+onnxruntime==1.31.0
+insightface==2.1
+minio==7.2.20
+urllib3==2.8.0

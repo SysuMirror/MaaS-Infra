@@ -1,0 +1,525 @@
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -923,6 +923,12 @@
+   target_link_libraries(gdn_parity PRIVATE strata_kernels ${_strata_gpu_runtime_target})  # 需要 GPU toolkit 头文件
+   add_test(NAME gdn_parity COMMAND gdn_parity --selftest)
+ 
++  # P2：宽校验窗口（T > 8）的 kernel 一致性测试：每一行必须与单独跑 8 行块的结果逐位相同
++  add_executable(verify_wide_t_test tests/cuda/verify_wide_t_test.cpp)
++  target_include_directories(verify_wide_t_test PRIVATE ${_strata_gpu_include_directories})
++  target_link_libraries(verify_wide_t_test PRIVATE strata_kernels ${_strata_gpu_runtime_target})
++  add_test(NAME verify_wide_t_test COMMAND verify_wide_t_test)
++
+   # S2 专家 GEMV 的 Q8 激活量化版本 parity 测试
+   add_executable(s2_gemv_q8_parity src/kernels/s2_gemv_q8_parity.cpp)
+   target_include_directories(s2_gemv_q8_parity PRIVATE ${_strata_gpu_include_directories})  # 需要 GPU toolkit 头文件
+--- a/include/strata/core/expert_source.hpp
++++ b/include/strata/core/expert_source.hpp
+@@ -269,6 +269,13 @@
+     unsigned long long staging = 0;        // 暂存区设备地址
+     int64_t staging_cap = 0;               // 暂存槽数量
+     int64_t cap = 0;                       // 条目容量
++    /// P2：同一专家最多多少条（行）放进一个组；超出就拆成多组（**不再截断**）。
++    /// 原生 grouped kernel 按 grp_start 区间任意长度都能算，所以原生布局下可以取到整个窗口
++    /// （一条 blob 只读一次）；legacy S2 kernel 的每组容量是 GMAX=8，那里必须停在 8。
++    /// P2: entries of one expert per group; a longer run spills into further groups (never truncated).
++    /// The native grouped kernel walks [grp_start[g], grp_start[g+1]) for any length, so a native pack can keep
++    /// a whole window in one group (one blob read); the legacy S2 kernel's per-group capacity is GMAX=8.
++    int32_t group_entries = 8;
+     void (*publish)(void* ctx) = nullptr;  // 发布计划给 GPU 的回调
+     /// 启动 `n` 个主机 blob（页锁定）到暂存槽 0..n-1 的 DMA 拷贝，并在完成时通知 GPU。
+     /// Starts the DMA copies of `n` host blobs (pinned) into staging slots 0..n-1 and signals the GPU when they land.
+--- a/include/strata/kernels/verify_kernels.hpp
++++ b/include/strata/kernels/verify_kernels.hpp
+@@ -25,7 +25,14 @@
+ 
+ namespace strata::kernels {  // kernel 接口命名空间
+ 
+-inline constexpr int kVerifyMaxT = 8;  // 校验窗口允许的最大 token 数 T（一次最多验证 8 个）
++// 校验窗口的**编译期容量**（不是运行时上限）：所有按 T 定长的数组、图缓存、计划缓冲都按它分配。
++// 运行时真正的行数上限是 `--max-rows`（默认 8），引擎按它决定窗口 T；容量放大的目的是让 P2 能验证
++// 「同一专家一次吃到超过 8 行」的路径——旧代码把 8 当成双重身份（容量 + 上限），一旦 T>8 就会
++// 静默截断（s2_expert_grouped.cu 的 GMAX、CPU 的 MAXT），所以这里的改动必须与那两处一起做。
++inline constexpr int kVerifyMaxT = 32;  // 校验窗口的编译期容量（运行时上限见 --max-rows）
++// 逐 token 展开的 kernel 一次只保持这么多累加器（寄存器预算），T 超过它就在 kernel 内分块，
++// 与旧的 T<=8 实现逐位一致。
++inline constexpr int kVerifyUnrollT = 8;
+ 
+ /// For token t of T: conv over [history(3) | qkv_0 .. qkv_t] -> SiLU -> L2 norm of the q/k heads -> h[t].
+ /// `history` is NOT written.  Bitwise `fused_gdn_conv_l2` per token.
+@@ -78,7 +85,7 @@
+ // 若满足「全部常驻」条件，则 *skip 写入 ring 值，否则写 0
+ void resident_plan(const int32_t* ids, int n_entries, int k, const int32_t* res_layer, int n_expert,  // 路由 id、条目数、top-k、驻留层掩码、专家总数
+                    const uint8_t* cache_base, const unsigned long long* slot_off, long long blob, int32_t* plan,  // 显存缓存基址、槽位偏移表、单专家字节数、输出计划
+-                   long long capx, uint32_t* skip, uint32_t ring, void* stream);  // 计划容量、跳过标志、ring 值、stream
++                   long long capx, uint32_t* skip, uint32_t ring, int group_entries, void* stream);  // 计划容量、跳过标志、ring 值、每组条目上限、stream
+ 
+ /// wait_flag_ge that also returns when *skip == value (device memory).
+ // 与 wait_flag_ge 类似，但当设备内存中的 *skip == value 时也立即返回
+--- a/src/core/expert_source.cpp
++++ b/src/core/expert_source.cpp
+@@ -27,6 +27,8 @@
+ #include "strata/kernels/elementwise.hpp"
+ // 激活量化算子
+ #include "strata/kernels/quantize_act.hpp"
++// 校验窗口容量常量（kVerifyMaxT）：窗口行数上限决定专家分发的逐条目表大小
++#include "strata/kernels/verify_kernels.hpp"
+ // S2 分组专家计算算子（MoE 按专家分组）
+ #include "strata/kernels/s2_expert_grouped.hpp"
+ // AVX2 k-quant 反量化内核（CPU 路径）
+@@ -3262,16 +3264,75 @@
+ // are fixed arrays of this many entries: MAXT tokens of the model's 10 routed experts must fit, and a larger k is
+ // refused at run time rather than written past them.
+ // 多 token 分发函数的逐条目表（kind/distinct/first_of）是固定大小数组：
+-// MAXT 个 token × 10 个路由专家必须装得下；更大的 k 在运行时拒绝，而不是越界写。
+-constexpr int64_t kMaxWindowEntries = 128;
++// 窗口行数上限 × 每个 token 最多 10 个路由专家必须装得下；更大的 k 在运行时拒绝，而不是越界写。
++// P2：窗口行数上限从 8 提到 kVerifyMaxT(32)，所以这里是 32×10；表在栈上，每个条目 12 字节，代价可忽略。
++constexpr int64_t kMaxWindowEntries = (int64_t) strata::kernels::kVerifyMaxT * 10;
+ // GMAX in kernels/cuda/s2_expert_grouped.cu: the grouped kernels keep at most this many entries per group (their
+ // shared staging is sized for it).  A window longer than GMAX rows can put more than GMAX entries of one expert in
+ // the plan, so the planner spills the run into further groups - same blob, the next slice of entries.
+ // 与 kernels/cuda/s2_expert_grouped.cu 的 GMAX 对应：分组内核每组最多保留这么多条目
+ // （其共享暂存按此大小分配）。同一专家的连续行超过 GMAX 时，计划器把剩余条目拆到后续组——同一 blob，下一段条目。
++// 与 kernels/cuda/s2_expert_grouped.cu 的 GMAX 对应：legacy S2 分组内核每组最多保留这么多条目
++// （其共享暂存按此大小分配）。同一专家的连续行超过它时，计划器把剩余条目拆到后续组——同一 blob，下一段条目。
++// P2：真正的拆组上限是 `GpuPlanSink::group_entries`（原生布局可放到整个窗口，legacy 布局停在 8）；
++// 这个常量只作为默认值来源，不再直接参与比较。
+ constexpr int64_t kPlanGroupEntries = 8;
+-// 编译期断言：MAXT × 10 不能超过窗口表容量
+-static_assert(strata::kernels::cpu::MAXT * 10 <= kMaxWindowEntries, "a verify window's entries overflow the tables");
++// 编译期断言：窗口行数上限 × 10 正好是表容量（k = 10 的极端情况也装得下）
++static_assert(strata::kernels::kVerifyMaxT * 10 <= kMaxWindowEntries, "a verify window's entries overflow the tables");
++
++// ---- P2：计划校验（STRATA_PLAN_CHECK=1，默认关；每窗口 O(条目数)，只在实验里开）----
++// 旧实现把“每组 GMAX=8 条”当成“每专家最多 8 行”，超出的行会被内核 min() 静默丢掉。P2 改成拆组后，
++// 这里给出**在真实路由上**的证据：每个 GPU 条目恰好出现一次、每组不超过 group_entries，并统计
++// “同一专家一次多少行”的分布（wide_runs = 超过旧上限 8 行的专家次数）。
++const bool g_plan_check = std::getenv("STRATA_PLAN_CHECK") != nullptr;
++struct PlanStats {
++    std::atomic<int64_t> windows{0}, runs{0}, wide_runs{0}, max_rows{0}, wide_max_rows{0};
++};
++PlanStats g_plans;
++
++void note_run(int32_t rows) {
++    if (rows <= 0) return;
++    g_plans.runs.fetch_add(1, std::memory_order_relaxed);
++    int64_t m = g_plans.max_rows.load(std::memory_order_relaxed);
++    while (rows > m && !g_plans.max_rows.compare_exchange_weak(m, rows, std::memory_order_relaxed)) {}
++    if (rows > 8) {
++        g_plans.wide_runs.fetch_add(1, std::memory_order_relaxed);
++        int64_t wm = g_plans.wide_max_rows.load(std::memory_order_relaxed);
++        while (rows > wm && !g_plans.wide_max_rows.compare_exchange_weak(wm, rows, std::memory_order_relaxed)) {}
++    }
++}
++
++bool check_plan(const GpuPlanSink& P, const int32_t* kind, int64_t n, int groups, int pg, int64_t entries, int layer) {
++    int32_t seen[kMaxWindowEntries] = {};
++    int64_t gpu = 0;
++    for (int64_t i = 0; i < n; ++i) if (kind[i] >= 0) ++gpu;
++    bool ok = entries == gpu;   // 计划条目数 == 交给 GPU 的行数
++    auto walk = [&](const int32_t* start, int ng) {
++        for (int g = 0; g < ng && ok; ++g) {
++            const int32_t a = start[g], b = start[g + 1];
++            if (b < a || b - a > P.group_entries) { ok = false; return; }
++            for (int32_t e = a; e < b; ++e) {
++                const int32_t i = P.dst[e];
++                if (i < 0 || i >= n || kind[i] < 0 || seen[i] != 0) { ok = false; return; }
++                ++seen[i];
++            }
++        }
++    };
++    walk(P.start, groups);
++    if (ok) walk(P.start2, pg);
++    for (int64_t i = 0; i < n && ok; ++i) ok = (kind[i] < 0) ? (seen[i] == 0) : (seen[i] == 1);
++    if (!ok)
++        std::fprintf(stderr, "strata plan: layer %d has dropped or duplicated rows (entries %lld, gpu %lld, groups %d, "
++                             "pcie %d, group_entries %d)\n", layer, (long long) entries, (long long) gpu, groups, pg,
++                     (int) P.group_entries);
++    const int64_t w = g_plans.windows.fetch_add(1, std::memory_order_relaxed) + 1;
++    if (w % 2048 == 0)
++        std::fprintf(stderr, "strata plan: %lld windows checked, %lld expert runs, %lld runs wider than 8 rows "
++                             "(max %lld, widest %lld rows)\n", (long long) w, (long long) g_plans.runs.load(),
++                     (long long) g_plans.wide_runs.load(), (long long) g_plans.max_rows.load(),
++                     (long long) g_plans.wide_max_rows.load());
++    return ok;
++}
+ }  // namespace
+ 
+ // 多 token（verify window）专家分发：一次处理 n_tok 个 token 的 k 个专家
+@@ -3281,12 +3342,14 @@
+     using namespace strata::kernels::cpu;
+     // 已有失败则不再继续
+     if (d.failed) return;
+-    // token 数必须在 [1, MAXT]
+-    if (n_tok < 1 || n_tok > MAXT) {
++    // P2：窗口行数只受编译期容量限制。旧代码在这里拒绝 n_tok > MAXT(8)——那是 CPU 任务每块的**切块大小**，
++    // 不是窗口上限；现在同一专家的行会切成 ≤MAXT 的多块（见下面的任务构建），窗口可以更大。
++    const bool plan_check = g_plan_check;
++    if (n_tok < 1 || n_tok > (int64_t) strata::kernels::kVerifyMaxT) {
+         // 标记失败
+         d.failed = true;
+         // 记录 token 超限
+-        d.fail = "a verify window has more tokens than the multi-token expert kernel takes";
++        d.fail = "a verify window has more tokens than the expert pool's compiled capacity";
+         // 记录失败层
+         d.fail_layer = d.layers;
+         // 返回
+@@ -3305,18 +3368,19 @@
+         // 返回
+         return;
+     }
+-    // 激活缓冲至少容纳 n_tok 个 token（按 MAXT 预留）
+-    if ((int64_t) d.act_multi.size() < n_tok) d.act_multi.resize((size_t) MAXT);
++    // 激活缓冲按**实际**行数分配（P2：窗口可以超过 MAXT 行，旧代码错缩到 MAXT 会越界）
++    if ((int64_t) d.act_multi.size() < n_tok) d.act_multi.resize((size_t) n_tok);
+     // 当前专家布局
+     const ExpertLayout& lay = expert_layout();
+     // 是否原生量化布局
+     const bool native = lay.native;
+-    // 原生布局需要额外的激活缓冲（每 token 多段）
+-    if (native && d.nact_multi.size() < (size_t) MAXT * kNativeActBytes) d.nact_multi.resize((size_t) MAXT * kNativeActBytes);
++    // 原生布局需要额外的激活缓冲（每 token 多段），同样按实际行数
++    if (native && (int64_t) d.nact_multi.size() < n_tok * kNativeActBytes)
++        d.nact_multi.resize((size_t) n_tok * kNativeActBytes);
+     // 每个专家对应哪个任务：初始化为 -1
+     if (d.job_of.size() != (size_t) d.n_expert) d.job_of.assign((size_t) d.n_expert, (int16_t) -1);
+-    // 多 token 任务数组至少 n_tok×k，按 MAXT×k 预留
+-    if (d.jobs_multi.size() < (size_t) (n_tok * k)) d.jobs_multi.resize((size_t) (MAXT * k));
++    // 多 token 任务数组：每个任务最多服务 MAXT 行，所以最坏情况是每个条目一个任务（P2 的切块）
++    if (d.jobs_multi.size() < (size_t) (n_tok * k)) d.jobs_multi.resize((size_t) (n_tok * k));
+     // 是否开启池调试跟踪（环境变量 STRATA_POOL_TRACE）
+     static const bool ptrace = std::getenv("STRATA_POOL_TRACE") != nullptr;
+     // 跟踪输出辅助函数
+@@ -3438,12 +3502,14 @@
+             // 记录该组的 blob 指针与起始条目
+             P.ptr[groups] = ptr;
+             P.start[groups] = entries;
++            // P2 校验用：本专家在这次计划里一共有多少行（后面会拆成 ceil(rows/group_entries) 组）
++            const int32_t run_begin = (int32_t) entries;
+             // 把该专家的所有条目加入组
+             for (int64_t i = i0; i < n; ++i)
+                 // 只处理属于该专家的条目
+                 if (first_of[i] == i0) {
+                     // 超过 GMAX 时拆到下一组（同一 blob）
+-                    if (entries - P.start[groups] == kPlanGroupEntries) {   // GMAX: spill into a further group
++                    if (entries - P.start[groups] >= P.group_entries) {   // GMAX: spill into a further group
+                         // 新组起点
+                         P.start[++groups] = entries;
+                         // 新组使用同一 blob
+@@ -3457,6 +3523,8 @@
+                 }
+             // 组数加一
+             ++groups;
++            // P2 校验：记录“同一专家一次吃到很多行”的实际情况（只有开了 STRATA_PLAN_CHECK 才统计）
++            if (plan_check) note_run((int32_t) (entries - run_begin));
+         // 去重专家遍历结束
+         }
+         // 关闭 VRAM 组表（哨兵）
+@@ -3480,7 +3548,7 @@
+                 // 只处理属于该专家的条目
+                 if (first_of[i] == i0) {
+                     // 超过 GMAX 时拆组
+-                    if (entries - P.start2[pg] == kPlanGroupEntries) {
++                    if (entries - P.start2[pg] >= P.group_entries) {
+                         // 新 PCIe 组起点
+                         P.start2[++pg] = entries;
+                         // 新组源指针不变
+@@ -3500,6 +3568,16 @@
+         }
+         // 关闭 PCIe 组表（哨兵）
+         P.start2[pg] = entries;
++        // P2 校验：行不能丢、组不能超容。STRATA_PLAN_CHECK=1 时逐窗口验证——
++        //   (a) 每个 GPU 条目（VRAM + PCIe）在计划里**恰好出现一次**（旧代码超过 GMAX 会静默丢弃）；
++        //   (b) 每组条目数 <= group_entries（内核的每组容量）。
++        // 违反就置 d.failed 并打印现场，宁可失败也不让半套结果继续算。
++        if (plan_check && !check_plan(P, kind, n, groups, pg, entries, (int) d.layers)) {
++            d.failed = true;
++            d.fail = "the GPU plan dropped or overfilled rows (STRATA_PLAN_CHECK)";
++            d.fail_layer = d.layers;
++            return;
++        }
+         // 发布计数：VRAM 组数、总条目数、PCIe 组数
+         P.counts[0] = groups;
+         P.counts[1] = entries;
+@@ -3661,6 +3739,15 @@
+                 // 初始 token 数
+                 nj.nt = 0;
+             }
++            // P2：一个任务只装 MAXT 行（ExpertJobMulti 的定长数组）。同一专家的第 MAXT+1 行起另开一个
++            // 同 blob 的任务——切块**不丢行**，与把 16 行一次算完的数值结果完全相同（每行运算顺序不变）。
++            if (d.jobs_multi[(size_t) jo].nt >= (int) strata::kernels::cpu::MAXT) {
++                // 同一专家，新任务槽
++                const uint8_t* same = d.jobs_multi[(size_t) jo].blob;
++                jo = (int16_t) njobs++;
++                d.jobs_multi[(size_t) jo].blob = same;
++                d.jobs_multi[(size_t) jo].nt = 0;
++            }
+             // 把该 token 的激活/输出挂到任务上
+             ExpertJobMulti& jb = d.jobs_multi[(size_t) jo];
+             // 记录激活指针
+--- a/src/core/verify.cpp
++++ b/src/core/verify.cpp
+@@ -226,7 +226,9 @@
+     last_pos_rows_.assign((size_t) max_t, 0);   // 上一窗口每行的绝对位置
+     sampling_.greedy = true;      // a fresh verifier samples greedily until set_sampling says otherwise   // 默认贪心采样
+     sampling_.temperature = 0.0f;   // 温度为 0，配合贪心
+-    if (max_t < 2 || max_t > strata::kernels::kVerifyMaxT || max_t > strata::kernels::cpu::MAXT) {   // 窗口长度必须落在内核支持范围
++    // P2：窗口长度只受编译期容量限制。旧代码还要求 max_t <= cpu::MAXT(8)，那是把 CPU 任务每次最多 8 行的
++    // **切块大小**误当成窗口上限；现在分发层会把同一专家的行切成 ≤8 的多块，窗口可以更大。
++    if (max_t < 2 || max_t > strata::kernels::kVerifyMaxT) {   // 窗口长度必须落在内核支持范围
+         err = "verify: the window must hold 2.." + std::to_string(strata::kernels::kVerifyMaxT) + " tokens";   // 越界错误信息
+         return false;   // 初始化失败
+     }   // 结束窗口长度检查
+@@ -363,6 +365,9 @@
+     carve(real);   // 第二次遍历：按同样顺序切出指针
+     sink_.staging = (unsigned long long) staging_;   // 告知专家池暂存区地址
+     sink_.staging_cap = kStagingBlobs;   // 暂存区可容纳的 blob 数
++    // P2：同一专家一个窗口能进多少行。原生分组内核按 grp_start 区间遍历、长度不限，所以原生包可以让
++    // 整个窗口的行留在同一组（一条 blob 只读一次）；legacy S2 内核每组容量是 GMAX=8，必须在那里拆组。
++    sink_.group_entries = strata::kernels::cpu::expert_layout().native ? (int32_t) max_t_ : 8;
+     (void) TS;   // TS 在此函数内未使用，显式忽略
+     if (cudaStreamCreateWithFlags(&copy_, cudaStreamNonBlocking) != cudaSuccess) {   // 创建非阻塞 DMA 拷贝流
+         err = "verify: copy stream create failed";   // 创建失败
+@@ -784,7 +789,7 @@
+             resident_plan(ids_ + tb * K, n * (int) K, (int) K, hits_.d_res + l * g.n_expert, (int) g.n_expert,   // 设备端计划内核
+                           hits_.cache_base, slot_off_d_, (long long) hits_.blob,   // 缓存基址、槽偏移、blob 大小
+                           plan_ + (size_t) grp * (size_t) (plan_i32_ + 16), (long long) max_t_ * K, skip_ + grp,   // 计划输出与跳过标志
+-                          (uint32_t) ((l - lb_) * G + grp + 1), cs);   // 门铃序号与流
++                          (uint32_t) ((l - lb_) * G + grp + 1), sink_.group_entries, cs);   // 门铃序号与流；P2 每组条目上限
+         doorbell_publish(xm, ids_ + tb * K, w_ + tb * K, (int64_t) n * N, (int64_t) n * K, m_x_ + tb * N,   // 把本组输入/路由发布到映射内存并敲响门铃
+                          m_ids_ + tb * K, m_w_ + tb * K, m_seq_, cs);   // 映射目标与门铃
+         stamp(l, 17, grp);   // 阶段 17：路由与门铃完成
+--- a/src/kernels/cuda/s2_expert_grouped.cu
++++ b/src/kernels/cuda/s2_expert_grouped.cu
+@@ -1361,8 +1361,10 @@
+ // （英文注释：组条目数被 min(..., GMAX) 截断，更长的窗口会静默丢弃条目）
+ // a group holds one entry per token of the window routed to its expert, and the kernels below keep at
+ // most GMAX of them (`min(..., GMAX)`): a longer window would drop entries without a word.
+-// 编译期断言：验证窗口的组条目数不能超过 GMAX
+-static_assert(GMAX >= kVerifyMaxT, "a verify window's group can exceed GMAX entries");
++// P2：GMAX 不再是“窗口上限”，而是**每组容量**。计划构建端（expert_source.cpp + resident_plan_kernel）
++// 负责把同一专家超过 GMAX 的行拆成多组，因此这里的 min 只是防御性截断，正常路径不会触发。
++// 旧断言 GMAX >= kVerifyMaxT 把两件事混为一谈，T 容量放大后必须去掉；改为断言拆分端确实按 GMAX 拆。
++static_assert(GMAX >= 1, "a grouped call needs room for at least one entry per group");
+ // GU_ROWS：每个 block 处理 gate/up 的 32 行（每 warp 4 行）
+ constexpr int GU_ROWS = 32;                      // gate/up rows per block: 4 per warp
+ // D_ROWS：每个 block 处理 down 的 64 行（每 warp 8 行）
+--- a/src/kernels/cuda/verify_kernels.cu
++++ b/src/kernels/cuda/verify_kernels.cu
+@@ -100,43 +100,51 @@
+     const int r = is_beta ? row - h_v : row;                                 // 在本组内的行号
+     const uint4* w4 = reinterpret_cast<const uint4*>((is_beta ? wb : wa) + (size_t) r * n);
+                                                                              // 指向所选权重的第 r 行，按 uint4 向量化
+-    float acc[kVerifyMaxT];                                                  // 每个 token 一个累加器
++    // 每 kVerifyUnrollT 个 token 一块：T <= 8 时与旧实现完全一致（权重只读一次、8 个累加器），
++    // T 更大时按块复用同一段代码，寄存器占用不随 T 增长。每个 token 的累加顺序不变，结果逐位一致。
++    constexpr int kB = kVerifyUnrollT;
++    for (int t0 = 0; t0 < T; t0 += kB) {                                     // 按块推进 token
++        const int te = t0 + kB < T ? t0 + kB : T;                             // 本块的有效 token 终点
++        float acc[kB];                                                        // 每块 8 个累加器
+ #pragma unroll
+-    for (int t = 0; t < kVerifyMaxT; ++t) acc[t] = 0.0f;                     // 累加器清零
+-    for (int j = lane; j < n / 8; j += 32) {                                 // 32 个 lane 跨步遍历每 8 个权重的块
+-        const uint4 wv = __ldg(w4 + j);                                      // 只读缓存加载 4 个 uint32（共 8 个 BF16）
++        for (int t = 0; t < kB; ++t) acc[t] = 0.0f;                           // 累加器清零
++        for (int j = lane; j < n / 8; j += 32) {                              // 32 个 lane 跨步遍历每 8 个权重的块
++            const uint4 wv = __ldg(w4 + j);                                   // 只读缓存加载 4 个 uint32（共 8 个 BF16）
+ #pragma unroll
+-        for (int t = 0; t < kVerifyMaxT; ++t) {                              // 对每个 token 展开
+-            if (t >= T) break;                                               // 只处理有效 token
+-            const float* xt = x + (size_t) t * n;                            // 第 t 个 token 的输入行
+-            const float4 xa = *reinterpret_cast<const float4*>(xt + j * 8);  // 输入前 4 个 float
+-            const float4 xb = *reinterpret_cast<const float4*>(xt + j * 8 + 4);
+-                                                                             // 输入后 4 个 float
+-            float a = acc[t];                                                // 取当前累加值
+-            a = fmaf(__uint_as_float(wv.x << 16), xa.x, a); a = fmaf(__uint_as_float(wv.x & 0xffff0000u), xa.y, a);
+-                                                                             // 两个 BF16 权重复用 wv.x 的高低 16 位做 FMA
+-            a = fmaf(__uint_as_float(wv.y << 16), xa.z, a); a = fmaf(__uint_as_float(wv.y & 0xffff0000u), xa.w, a);
+-                                                                             // wv.y 对应后两个输入
+-            a = fmaf(__uint_as_float(wv.z << 16), xb.x, a); a = fmaf(__uint_as_float(wv.z & 0xffff0000u), xb.y, a);
+-                                                                             // wv.z 对应第三组
+-            a = fmaf(__uint_as_float(wv.w << 16), xb.z, a); a = fmaf(__uint_as_float(wv.w & 0xffff0000u), xb.w, a);
+-                                                                             // wv.w 对应第四组
+-            acc[t] = a;                                                      // 写回累加值
++            for (int t = 0; t < kB; ++t) {                                    // 对本块的每个 token 展开
++                const int tt = t0 + t;                                        // 全局 token 下标
++                if (tt >= te) break;                                          // 只处理本块有效 token
++                const float* xt = x + (size_t) tt * n;                        // 第 tt 个 token 的输入行
++                const float4 xa = *reinterpret_cast<const float4*>(xt + j * 8);  // 输入前 4 个 float
++                const float4 xb = *reinterpret_cast<const float4*>(xt + j * 8 + 4);
++                                                                              // 输入后 4 个 float
++                float a = acc[t];                                             // 取当前累加值
++                a = fmaf(__uint_as_float(wv.x << 16), xa.x, a); a = fmaf(__uint_as_float(wv.x & 0xffff0000u), xa.y, a);
++                                                                              // 两个 BF16 权重复用 wv.x 的高低 16 位做 FMA
++                a = fmaf(__uint_as_float(wv.y << 16), xa.z, a); a = fmaf(__uint_as_float(wv.y & 0xffff0000u), xa.w, a);
++                                                                              // wv.y 对应后两个输入
++                a = fmaf(__uint_as_float(wv.z << 16), xb.x, a); a = fmaf(__uint_as_float(wv.z & 0xffff0000u), xb.y, a);
++                                                                              // wv.z 对应第三组
++                a = fmaf(__uint_as_float(wv.w << 16), xb.z, a); a = fmaf(__uint_as_float(wv.w & 0xffff0000u), xb.w, a);
++                                                                              // wv.w 对应第四组
++                acc[t] = a;                                                   // 写回累加值
++            }
+         }
+-    }
+ #pragma unroll
+-    for (int t = 0; t < kVerifyMaxT; ++t) {                                  // 对每个 token 做归约与激活
+-        if (t >= T) break;                                                   // 只处理有效 token
+-        float a = acc[t];                                                    // 当前 token 的点积部分和
+-        for (int o = 16; o > 0; o >>= 1) a += __shfl_xor_sync(0xffffffffu, a, o);
+-                                                                             // warp 内归约
+-        if (lane != 0) continue;                                             // 仅 lane 0 写结果
+-        if (is_beta) {
+-            beta[(size_t) t * h_v + r] = 1.0f / (1.0f + __expf(-a));         // beta 投影做 sigmoid
+-        } else {
+-            const float v = a + dt[r];                                       // alpha 投影先加 dt
+-            const float sp = v > 20.0f ? v : log1pf(__expf(v));              // softplus（大值时避免溢出）
+-            gate[(size_t) t * h_v + r] = sp * ssm_a[r];                      // 再乘 ssm_a 得到门控
++        for (int t = 0; t < kB; ++t) {                                        // 对本块每个 token 做归约与激活
++            const int tt = t0 + t;                                            // 全局 token 下标
++            if (tt >= te) break;                                              // 只处理有效 token
++            float a = acc[t];                                                 // 当前 token 的点积部分和
++            for (int o = 16; o > 0; o >>= 1) a += __shfl_xor_sync(0xffffffffu, a, o);
++                                                                              // warp 内归约
++            if (lane != 0) continue;                                          // 仅 lane 0 写结果
++            if (is_beta) {
++                beta[(size_t) tt * h_v + r] = 1.0f / (1.0f + __expf(-a));     // beta 投影做 sigmoid
++            } else {
++                const float v = a + dt[r];                                    // alpha 投影先加 dt
++                const float sp = v > 20.0f ? v : log1pf(__expf(v));           // softplus（大值时避免溢出）
++                gate[(size_t) tt * h_v + r] = sp * ssm_a[r];                  // 再乘 ssm_a 得到门控
++            }
+         }
+     }
+ }
+@@ -512,7 +520,7 @@
+ __global__ void resident_plan_kernel(const int32_t* __restrict__ ids, int n, int k, const int32_t* __restrict__ res,
+                                      int n_expert, const uint8_t* cache_base, const unsigned long long* slot_off,
+                                      long long blob, int32_t* __restrict__ pl, long long capx, uint32_t* skip,
+-                                     uint32_t ring) {                        // 单线程复现 host 端的分组规划逻辑
++                                     uint32_t ring, int group_entries) {     // 单线程复现 host 端的分组规划逻辑
+     // one thread: at most kVerifyMaxT * 10 entries, the host's exact loop
+     for (int i = 0; i < n; ++i) {                                            // 先校验所有专家 id 都有常驻槽位
+         const int32_t e = ids[i];                                            // 当前专家 id
+@@ -541,7 +549,7 @@
+             if (ids[i] == ids[i0]) {
+                 // an entry belongs to i0's group when its first occurrence is i0: the same expert id.  A run longer
+                 // than GMAX (s2_expert_grouped.cu's per-group staging, = kVerifyMaxT) spills into a further group.
+-                if (entries - start[groups] == kVerifyMaxT) {                // 单组条目数达到上限
++                if (entries - start[groups] >= group_entries) {              // 单组条目数达到上限（P2：运行时给出）
+                     start[++groups] = entries;                               // 溢出到新组
+                     ptr[groups] = gp;                                        // 新组沿用同一显存地址
+                 }
+@@ -582,10 +590,10 @@
+ 
+ void resident_plan(const int32_t* ids, int n_entries, int k, const int32_t* res_layer, int n_expert,
+                    const uint8_t* cache_base, const unsigned long long* slot_off, long long blob, int32_t* plan,
+-                   long long capx, uint32_t* skip, uint32_t ring, void* stream) {
++                   long long capx, uint32_t* skip, uint32_t ring, int group_entries, void* stream) {
+                                                                              // resident 专家规划 host 端封装
+     resident_plan_kernel<<<1, 1, 0, (cudaStream_t) stream>>>(ids, n_entries, k, res_layer, n_expert, cache_base, slot_off,
+-                                                             blob, plan, capx, skip, ring);
++                                                             blob, plan, capx, skip, ring, group_entries);
+                                                                              // 单线程启动，完整复现 host 循环
+     check("resident_plan");                                                  // 检查错误
+ }
+--- a/src/program/generate.cpp
++++ b/src/program/generate.cpp
+@@ -390,6 +390,10 @@
+     /// spec-1 drafts); 0 = plain decode.  `spec_oracle` drafts from a token file (the expected continuation, for
+     /// the exactness test); `spec_corrupt` N > 0 replaces every Nth draft with a wrong token.
+     int spec = 0;  // 投机解码的校验窗口长度（0 = 普通解码）
++    /// P2：运行时窗口行数上限（默认 8）。编译期容量是 kVerifyMaxT(=32)：数组/图缓存按容量分配，
++    /// 真正的窗口 T（spec / batch / 链式行数）受这个上限约束。调大它才能让同一专家一次吃到 >8 行。
++    /// P2: the runtime row cap (default 8).  kVerifyMaxT is the compile-time capacity; this is the real limit.
++    int max_rows = 8;
+     /// --serve runs up to this many sequences at once, one token each per batch window (0 = off).  A request
+     /// sent as `BGEN <slot> <max_new> ...` reads its prompt and its first token through the usual path, then
+     /// continues in slot <slot> of the batch windows (`BT <slot> <id>` lines, then `BDONE <slot> ...`).
+@@ -1426,6 +1430,7 @@
+         else if (a == "--prefill-until") o.prefill_until = std::atoll(next("--prefill-until"));
+         else if (a == "--dump-final-r") o.dump_final_r = next("--dump-final-r");
+         else if (a == "--spec") o.spec = std::atoi(next("--spec"));  // 投机解码窗口 T（T>=2 才启用）
++        else if (a == "--max-rows") o.max_rows = std::atoi(next("--max-rows"));  // P2：运行时窗口行数上限
+         else if (a == "--batch") o.batch = std::atoi(next("--batch"));
+         else if (a == "--trim-stage-weights") o.trim_stage_weights = true;
+         else if (a == "--batch-groups") o.batch_groups = std::atoi(next("--batch-groups"));
+@@ -1813,13 +1818,29 @@
+         return 2;
+     }
+     strata::core::qsa_set_kv_resident(o.kv_resident);
++    // P2: --max-rows is the runtime row cap (kVerifyMaxT is the compiled capacity).  It must cover --spec, because
++    // the solo windows are `--spec` rows long; a spec above the cap is clamped (with a word), never silently run
++    // past the arrays that were sized for it.
++    if (o.max_rows < 1 || o.max_rows > (int) strata::kernels::kVerifyMaxT) {
++        std::fprintf(stderr, "strata generate: --max-rows must be 1..%d\n", (int) strata::kernels::kVerifyMaxT);
++        return 2;
++    }
++    if (o.spec > o.max_rows) {
++        std::fprintf(stderr, "strata generate: --spec %d clamped to --max-rows %d\n", o.spec, o.max_rows);
++        o.spec = o.max_rows;
++    }
++    // Same for --batch: one batch window carries one row per active slot, so the slot count may not exceed the cap.
++    if (o.batch > o.max_rows) {
++        std::fprintf(stderr, "strata generate: --batch %d clamped to --max-rows %d\n", o.batch, o.max_rows);
++        o.batch = o.max_rows;
++    }
+     // Prompt lookup (the suffix drafter, on by default): the MTP keeps its --spec windows and a lookup window may be
+     // up to 2 tokens longer; the draft policy (strata/spec/draft_policy.hpp) takes one only where it pays. Code
+     // edits +6-11%, ordinary text unchanged (bench/results/2026-09-27-spec). --suffix-draft 0 turns it off.
+     if (o.suffix_draft > 0 && o.spec >= 2 && o.mtp_max_t == 0) {
+     // 中文：提示词查找草稿（默认开）：MTP 保住自己的 --spec 窗口，查找窗口最多比它长 2 个 token，是否采用由 draft_policy 决定。--suffix-draft 0 关掉。
+         o.mtp_max_t = o.spec;
+-        o.spec = std::min(o.spec + 2, 8);   // kVerifyMaxT
++        o.spec = std::min(o.spec + 2, o.max_rows);   // P2：运行时行数上限（默认 8）
+     }
+     strata::core::layer_set_shared_early(!o.shared_late);
+     if (!o.native_preset.empty()) {
+@@ -4904,15 +4925,15 @@
+         const int chain_slots = o.batch_groups > 1 ? o.batch / o.batch_groups : o.batch;
+         const int chain_rows_per_slot = o.mtp_max_t > 0 ? std::min(o.mtp_max_t, o.spec) : o.spec;
+         const int chain_rows = (o.batch_mtp && o.batch >= 2)   // worst case: every slot active in one window
+-                                   ? std::min(o.batch * chain_rows_per_slot, (int) strata::kernels::kVerifyMaxT)
++                                   ? std::min(o.batch * chain_rows_per_slot, o.max_rows)
+                                    : 0;
+-        const int verify_max_t = std::max(std::max(o.spec, o.batch), chain_rows);
++        const int verify_max_t = std::min(std::max(std::max(o.spec, o.batch), chain_rows), o.max_rows);
+         // 中文：verify 窗口的行预算 = max(单请求 spec 窗口, 批处理槽数, 链式窗口行数)，上限 kVerifyMaxT：GPU 专家 kernel 每个专家最多 GMAX(=8) 条分组，超出会被静默丢掉。
+         std::fprintf(stderr, "strata serve: verify window budget %d rows (spec %d, batch %d, chains %d)\n", verify_max_t,
+                      o.spec, o.batch, chain_rows);
+         // ---- 切分时的 verify 链与交接缓冲 ----
+         if (n_stages > 1) {
+-            const size_t hb = (size_t) strata::kernels::kVerifyMaxT *
++            const size_t hb = (size_t) verify_max_t *
+                               (size_t) strata::core::Verifier::handoff_floats(g) * sizeof(float);
+             std::vector<float*> hand((size_t) n_stages - 1, nullptr);  // 每段交接一块 mapped+portable 的 pinned 缓冲，起始清零
+             for (float*& h : hand) {
+@@ -5613,7 +5634,7 @@
+         // STRATA_SCHED_CHECK=1: each decision is compared with the window the executor actually ran.
+         // ---- 调度策略：P1 只解耦、不改行为；窗口 trace 与自检由两个环境变量打开。
+         strata::sched::PolicyConfig sched_cfg;
+-        sched_cfg.row_budget = (int) strata::kernels::kVerifyMaxT;
++        sched_cfg.row_budget = o.max_rows;
+         sched_cfg.chain_rows_per_slot = chain_rows_per_slot;
+         sched_cfg.chain = o.batch_mtp;
+         sched_cfg.batched = o.batch > 0;
+@@ -5706,7 +5727,7 @@
+         auto sched_inputs = [&] {
+             strata::sched::PolicyInputs in;
+             in.layer_count = (int) g.n_layers;
+-            in.row_budget = (int) strata::kernels::kVerifyMaxT;
++            in.row_budget = o.max_rows;
+             in.control_pending = line_pending();
+             in.slots.resize(bs.size());
+             for (size_t k = 0; k < bs.size(); ++k) {
+@@ -6235,8 +6256,8 @@
+                 const long lc = std::strtol(e1, &e2, 10);
+                 std::vector<int64_t> tids;
+                 std::string pe;
+-                if (bs.empty() || b < 0 || b >= (long) bs.size() || lc < 2 || lc > strata::kernels::kVerifyMaxT ||
+-                    (b + 1) * lc > (long) strata::kernels::kVerifyMaxT ||   // rows are at slot*L: keep them in range
++                if (bs.empty() || b < 0 || b >= (long) bs.size() || lc < 2 || lc > (long) o.max_rows ||
++                    (b + 1) * lc > (long) o.max_rows ||   // rows are at slot*L: keep them in range
+                     !parse_i64_list(e2, tids, pe) || (long) tids.size() != lc - 1) {
+                     std::printf("ERR BCHAIN: bad slot, L or token list (needs L-1 tokens)\n");
+                     std::fflush(stdout);

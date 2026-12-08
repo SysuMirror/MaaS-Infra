@@ -1,0 +1,10 @@
+{
+ "engine": "legacy",
+ "version": "0.1.38",
+ "build": 0,
+ "built_at": "2026-10-07 18:53:38",
+ "sha256": "0f495a5ff413e0f41b9766ab6a04d277379803181a5d563b8e806a440bb84a9d",
+ "size": 44649064,
+ "mtime": 1791370418.9810553,
+ "source": "local"
+}

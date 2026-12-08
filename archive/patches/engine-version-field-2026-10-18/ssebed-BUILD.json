@@ -1,0 +1,10 @@
+{
+ "engine": "ssebed",
+ "version": "0.1.38",
+ "build": 0,
+ "built_at": "2026-10-17 23:17:15",
+ "sha256": "3d3f3c9de7a6ca38f0e183290bcdddacdf40b2c5b50e6935dd151ee9ed1a880f",
+ "size": 44664064,
+ "mtime": 1792250235.8690364,
+ "source": "local"
+}

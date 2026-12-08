@@ -1,0 +1,80 @@
+--- /home/cloud/archive/patches/rag-off-256k-2026-10-19/rag_proxy.py.before	2026-10-19 05:04:15.490688347 +0000
++++ /home/cloud/archive/patches/rag-off-256k-2026-10-19/rag_proxy.py.after	2026-10-19 05:07:32.779438808 +0000
+@@ -61,6 +61,7 @@
+     "embed_model": "bge-m3",
+     "rerank_url": "http://10.42.0.71:8080/v1/rerank",
+     # 窗口与预算（token）
++    "rag_enabled": True,                    # false = 关闭检索组装，纯透传；有效上下文回到引擎原生 256K
+     "max_context": 262144,
+     "ctx_slack": 8,
+     "gen_reserve_default": 8192,
+@@ -135,7 +136,7 @@
+ # ----------------------------------------------------------------------------- 统计与日志
+ 
+ COUNTERS = {
+-    "requests": 0, "passthrough": 0, "assembled": 0, "degraded": 0,
++    "requests": 0, "passthrough": 0, "assembled": 0, "degraded": 0, "no_rag": 0,
+     "embeds_queued": 0, "embeds_done": 0, "embed_errors": 0,
+     "rerank_calls": 0, "rerank_cache_hits": 0,
+     "assembly_reused": 0, "assembly_rebuilt": 0, "block_rebuilds": 0,
+@@ -1898,17 +1899,27 @@
+             infer_store.note_route(rec, mode="direct")
+             self._proxy("POST", self.path, body)
+             return
+-        sess = get_session(session_key(self.headers, req))
+-        up = route_upstream(req.get("model"), sess.key)   # 模型 ID 定通道；没登记的模型走默认通道
++        sess_key = session_key(self.headers, req)
++        up = route_upstream(req.get("model"), sess_key)   # 模型 ID 定通道；没登记的模型走默认通道
+         self._up = up
+         infer_store.note_route(rec, model=req.get("model"), lane=up, lane_label=lane_label(up),
+-                               session=sess.key[:24])
++                               session=sess_key[:24])
+         t_parse = time.perf_counter()
+         # 思考预算守卫：客户端没表达过思考偏好时，给"答复"留一份预算（见 thinking_guard 的说明）
+         req, tj_injected = thinking_guard(req)
++        # RAG 关闭模式：不检索、不组装、不建会话，纯透传；窗口交给引擎原生 256K + 400/overfit 重试。
++        # 用户明确要求“去掉 RAG、回调成 256K”；外面（客户端/中转）会自己控制上下文。
++        if not CFG.get("rag_enabled", True):
++            COUNTERS["no_rag"] += 1
++            infer_store.note_route(rec, mode="no_rag")
++            send_body = json.dumps(req, ensure_ascii=False).encode("utf-8") if tj_injected else None
++            self._proxy("POST", self.path, body, new_body=send_body, up=up, model=req.get("model"))
++            return
+         gen_reserve = min(int(req.get("max_tokens") or CFG["gen_reserve_default"]), CFG["gen_reserve_max"])
+         budget = CFG["max_context"] - CFG["ctx_slack"] - gen_reserve
+ 
++        sess = get_session(sess_key)
++
+         # 会话级串行锁：**从这里到组装结束**都不允许同一会话键上的第二个请求插进来。守卫比历史、
+         # 分块入库、计数前缀缓存、组装块复用共享同一份会话状态，交错执行会让两个分叉的对话互相
+         # 检索到对方的内容。转发放在锁外（上游是几十秒的长尾，不该占着锁）。
+@@ -2170,7 +2181,7 @@
+             "infer_store": infer_store.status(),
+             "sessions": sess_info, "embed_cache": emb, "embed_dim": EMB_DIM,
+             "embed_queue": EMB_QUEUE.qsize(), "counters": dict(COUNTERS),
+-            "config": {k: CFG[k] for k in ("max_context", "recent_window_tokens", "chunk_tokens",
++            "config": {k: CFG[k] for k in ("rag_enabled", "max_context", "recent_window_tokens", "chunk_tokens",
+                                            "assembly_ttl_s", "score_w_rerank",
+                                            "structure_chunking", "context_expand_ratio",
+                                            "block_drift_rebuild", "block_relevance_min",
+@@ -2194,8 +2205,8 @@
+     threading.Thread(target=lane_poller, daemon=True).start()   # 并发监控：后台轮询各通道引擎状态
+     infer_store.init(CFG)                                       # 推理记录：元信息 + 内容留档（后台写盘/上传）
+     srv = ThreadingHTTPServer((CFG["listen_host"], CFG["listen_port"]), Handler)
+-    log(f"rag proxy on :{CFG['listen_port']} -> {CFG['upstream']} (embed {CFG['embed_url']}, "
+-        f"rerank {CFG['rerank_url']})")
++    log(f"rag proxy on :{CFG['listen_port']} -> {CFG['upstream']} (rag_enabled={CFG.get('rag_enabled', True)}, "
++        f"embed {CFG['embed_url']}, rerank {CFG['rerank_url']})")
+     try:
+         srv.serve_forever()
+     except KeyboardInterrupt:
+--- /home/cloud/archive/patches/rag-off-256k-2026-10-19/config.json.before	2026-10-19 05:04:15.494280070 +0000
++++ /home/cloud/archive/patches/rag-off-256k-2026-10-19/config.json.after	2026-10-19 05:07:32.783377276 +0000
+@@ -6,6 +6,7 @@
+  "embed_url": "http://10.42.0.67:8080/embeddings",
+  "embed_model": "bge-m3",
+  "rerank_url": "http://10.42.0.91:8080/v1/rerank",
++ "rag_enabled": false,
+  "max_context": 262144,
+  "ctx_slack": 8,
+  "gen_reserve_default": 8192,

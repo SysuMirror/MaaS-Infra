@@ -1,0 +1,1215 @@
+// =============================================================================
+// 文件职责：MTP（Multi-Token Prediction，多 token 预测）草稿器 MtpDrafter 的实现。
+// 它加载草稿层（dense 权重 + 512 个常驻路由专家）、管理逐序列 K/V 状态与滑动窗口，
+// 用 CUDA Graph 捕获 prefill / round / step / batch-chain 计算图，快速生成若干推测
+// token（draft）供主模型验证（推测解码），并支持耦合采样、KV ring 与专家常驻缓存。
+// 属于 Strata 0.1.38 MoE 引擎的投机解码子系统。
+// =============================================================================
+// src/core/mtp.cpp - see include/strata/core/mtp.hpp.
+#include "strata/core/mtp.hpp"                       // MtpDrafter 类声明与成员定义
+#include "strata/core/conversation_snapshot.hpp"     // 会话快照（草稿状态恢复）
+#include "strata/core/coupled_draft.hpp"             // 耦合草稿采样（与目标模型共享随机链）
+#include "strata/core/on_device.hpp"                 // OnDevice：临时切换 CUDA 设备的作用域守卫
+
+#include "strata/core/native_head.hpp"               // NativeHead / NativeEmbed 原生输出头与嵌入
+#include "strata/core/peer_experts.hpp"              // peer_portable() 等跨 GPU 共享内存判断
+#include "strata/kernels/bf16_gemv.hpp"              // BF16 GEMV kernel（router 等）
+#include "strata/kernels/cpu/expert.hpp"             // CPU 专家块常量 BLOB
+#include "strata/kernels/elementwise.hpp"            // 逐元素运算 kernel
+#include "strata/kernels/fused_gr.hpp"               // 融合门控残差（GR）读写
+#include "strata/kernels/gr.hpp"                     // 门控残差基础操作
+#include "strata/kernels/kv_q4.hpp"                  // Q4_0 格式 KV 追加 / 读取
+#include "strata/kernels/kv_q8.hpp"                  // INT8(Q8) 格式 KV 追加 / 读取
+#include "strata/kernels/native_moe.hpp"             // 原生 MoE 组合 kernel
+#include "strata/kernels/native_mmvq.hpp"            // 原生量化矩阵乘 kernel
+#include "strata/kernels/native_qsa.hpp"             // 原生 QSA（稀疏注意力）kernel
+#include "strata/kernels/native_rope.hpp"            // 原生 RoPE 旋转位置编码
+#include "strata/kernels/native_router.hpp"          // 原生 top-k 路由 kernel
+#include "strata/kernels/qsa.hpp"                    // QSA 状态/池管理
+#include "strata/kernels/qsa_decode_attn.hpp"        // decode 阶段 QSA 注意力
+#include "strata/kernels/quantize_act.hpp"           // 激活量化（Q8_1 等）
+#include "strata/kernels/rope.hpp"                   // 通用 RoPE 实现
+#include "strata/kernels/router_top10.hpp"           // top-10 路由选择
+#include "strata/kernels/s2_expert_grouped.hpp"      // S2 量化专家的分组矩阵乘
+#include "strata/kernels/sampler.hpp"                // 采样器（argmax / 温度 / top-p 等）
+#include "strata/kernels/shared_expert.hpp"          // 共享专家计算
+#include "strata/kernels/verify_kernels.hpp"         // 推测解码验证 kernel
+
+#include <algorithm>   // std::min / std::fill
+#include <atomic>      // std::atomic_thread_fence 内存栅栏
+#include <chrono>      // 计时
+#include <cstdio>      // std::fprintf / std::snprintf / FILE
+#include <cstdlib>     // std::atoi / std::getenv / std::exit
+#include <cstring>     // std::memset
+#include <exception>   // std::exception
+#include <fstream>     // std::ifstream
+#include <sstream>     // std::istringstream（解析 dense.txt）
+#include <vector>      // std::vector
+
+namespace strata::core {   // 引擎核心命名空间
+namespace {                // 匿名命名空间：本文件私有辅助
+
+constexpr float EPS = 1e-6f;   // RMSNorm 等数值稳定项
+constexpr int GGML_Q8_0 = 8;   // GGML 类型码 8 = Q8_0
+using Clock = std::chrono::steady_clock;   // 单调时钟别名
+// 返回从时间点 t 到现在的毫秒数
+double ms_since(Clock::time_point t) { return std::chrono::duration<double, std::milli>(Clock::now() - t).count(); }
+
+// 线性 bump 分配器：在一块显存/内存上顺序切分，不回收
+struct Bump {
+    uint8_t* base = nullptr;   // 起始地址（nullptr 时仅统计大小）
+    uint64_t used = 0;         // 已用字节数
+    template <typename T> T* take(uint64_t n) {   // 取 n 个 T 元素，256 字节对齐
+        T* p = base ? (T*) (base + used) : nullptr;   // 有基址才返回真实指针
+        used += (n * sizeof(T) + 255) & ~255ull;      // 向上取整到 256 字节并对齐
+        return p;   // 返回切片起点
+    }
+};
+
+// 分配可被设备映射访问的锁页主机内存，并取得设备指针；成功返回 true
+bool mapped(size_t bytes, void** h, void** d) {
+    if (cudaHostAlloc(h, bytes, cudaHostAllocMapped | (peer_portable() ? cudaHostAllocPortable : 0)) != cudaSuccess) return false;   // 分配映射锁页内存，必要时加 portable
+    std::memset(*h, 0, bytes);   // 清零，避免脏数据
+    return cudaHostGetDevicePointer(d, *h, 0) == cudaSuccess;   // 取得设备侧别名
+}
+
+// 由模型几何参数构造 QSA 注意力形状描述
+strata::kernels::QsaShapes shapes_of(const ModelGeometry& g) {
+    strata::kernels::QsaShapes s = strata::kernels::qsa_real_shapes();   // 先取真实模型的默认形状
+    s.n_head = g.n_head;         // 查询头数
+    s.n_head_kv = g.n_head_kv;   // KV 头数（GQA）
+    s.head_dim = g.head_dim;     // 每头维度
+    s.idx_n_head = g.idx_q_heads;   // 索引器查询头数
+    s.idx_dim = g.idx_key_dim;      // 索引器键维度
+    return s;   // 返回组装好的形状
+}
+
+// 64-bit seek/tell on a `FILE*`: `fseek`/`ftell` take a 32-bit `long` on Windows and would wrap past 2 GiB.
+// Windows 下 fseek/ftell 的 long 只有 32 位，超过 2 GiB 会溢出，因此用 64 位封装。
+#if defined(_WIN32)   // Windows 分支
+#define STRATA_FILE_SEEK64(f, o, w) _fseeki64((f), (long long) (o), (w))   // 64 位定位
+#define STRATA_FILE_TELL64(f) _ftelli64(f)                                  // 64 位取位置
+#else   // POSIX 分支
+#define STRATA_FILE_SEEK64(f, o, w) fseeko((f), (off_t) (o), (w))   // 64 位定位
+#define STRATA_FILE_TELL64(f) ftello(f)                              // 64 位取位置
+#endif
+
+// 一次性读入整个文件到字节向量；成功返回 true
+bool read_file(const std::string& path, std::vector<uint8_t>& out) {
+    // Loader fix (0.1.15+loaderfix.2): `ifstream::read` reaches the disk as 4095-byte reads on MSVC - the same
+    // split `load_experts_ranges` had - so the drafter's 111 MiB dense blob paid 4 KiB per operation on a cold
+    // start.  `fread` passes a request bigger than the stream buffer straight to `ReadFile()`.
+    // 加载器修复：MSVC 的 ifstream::read 会退化成 4095 字节小读，改用 fread 直通大块读取。
+    FILE* f = std::fopen(path.c_str(), "rb");   // 以二进制只读打开
+    if (f == nullptr) return false;              // 打开失败
+    // A `FILE*` has no destructor and the short-read path below returns early: the guard closes on every path.
+    // FILE* 没有析构函数，用 RAII 守卫保证任何返回路径都会关闭文件。
+    struct Closer {
+        FILE* f;   // 待关闭的文件句柄
+        ~Closer() { if (f != nullptr) std::fclose(f); }   // 析构时关闭
+    } closer{f};
+    if (STRATA_FILE_SEEK64(f, 0, SEEK_END) != 0) return false;   // 定位到文件末尾
+    const long long n = (long long) STRATA_FILE_TELL64(f);       // 取得文件大小
+    if (n < 0 || STRATA_FILE_SEEK64(f, 0, SEEK_SET) != 0) return false;   // 大小非法或回到开头失败
+    out.resize((size_t) n);   // 按文件大小分配缓冲区
+    return n == 0 || std::fread(out.data(), 1, (size_t) n, f) == (size_t) n;   // 空文件或完整读入则成功
+}
+
+}  // namespace   // 结束匿名命名空间
+
+// 析构函数：等待流空闲并释放所有 CUDA Graph、显存、锁页内存与流
+MtpDrafter::~MtpDrafter() {
+    if (cs_) cudaStreamSynchronize(cs_);   // 先确保私有流上的工作全部结束
+    for (auto& e : prefill_exec_) if (e) cudaGraphExecDestroy(e);   // 销毁 prefill 图执行体
+    for (auto& e : prefill_dev_exec_) if (e) cudaGraphExecDestroy(e);   // 销毁设备输入版 prefill 图执行体
+    if (pf_dev_) cudaFree(pf_dev_);   // 释放 prefill 输入记录缓冲
+    for (auto& e : round_exec_) if (e) cudaGraphExecDestroy(e);   // 销毁 round 图执行体（旧接口）
+    for (auto& e : step_exec_) if (e) cudaGraphExecDestroy(e);    // 销毁 step 图执行体（旧接口）
+    for (auto& e : round_exec_c_) if (e) cudaGraphExecDestroy(e);   // 销毁耦合采样 round 图
+    for (auto& e : step_exec_c_) if (e) cudaGraphExecDestroy(e);    // 销毁耦合采样 step 图
+    for (auto& kv : round_chain_) if (kv.second) cudaGraphExecDestroy(kv.second);   // 销毁按 T 缓存的 round 链图
+    for (auto& kv : step_chain_) if (kv.second) cudaGraphExecDestroy(kv.second);    // 销毁按 j 缓存的 step 链图
+    for (auto& kv : round_chain_c_) if (kv.second) cudaGraphExecDestroy(kv.second); // 销毁耦合版 round 链图
+    for (auto& kv : step_chain_c_) if (kv.second) cudaGraphExecDestroy(kv.second);  // 销毁耦合版 step 链图
+    if (cparams_) cudaFree(cparams_);       // 释放采样参数显存
+    if (cring_) cudaFree(cring_);           // 释放惩罚历史环
+    if (dinv_) cudaFree(dinv_);             // 释放 token→子集反查表
+    if (cscratch_) cudaFree(cscratch_);     // 释放耦合采样 scratch
+    if (h_cparams_) cudaFreeHost(h_cparams_);   // 释放采样参数锁页主机副本
+    if (h_chist_) cudaFreeHost(h_chist_);       // 释放历史锁页主机缓冲
+    if (cs_) cudaStreamDestroy(cs_);   // 销毁私有流
+    if (dense_) cudaFree(dense_);      // 释放 dense 权重显存
+    if (experts_) cudaFree(experts_);  // 释放 512 个常驻专家显存
+    for (void* a : state_arenas_) if (a) cudaFree(a);   // 释放各序列的 QSA 状态 arena
+    for (float* r : r_owned_) if (r) cudaFree(r);       // 释放各槽位自有的 R 暂存
+    if (arena_) cudaFree(arena_);          // 释放统一 bump 分配的 arena
+    if (head_logits_) cudaFree(head_logits_);   // 释放草稿 logits 缓冲
+    if (dhead_) cudaFree(dhead_);          // 释放裁剪后的草稿头权重
+    if (dvocab_) cudaFree(dvocab_);        // 释放草稿词表子集映射
+    void* hosts[] = {h_tok_, h_step_, h_pos_, h_row_, h_out_, h_prob_};   // 需要释放的锁页主机缓冲列表
+    for (void* h : hosts) if (h) cudaFreeHost(h);   // 逐个释放
+}
+
+// 按名字查找 f32 张量在 dense 显存中的地址
+const float* MtpDrafter::f32(const char* name) const {
+    for (const auto& t : tensors_) if (t.name == name && t.kind == "f32") return (const float*) (dense_ + t.off);   // 命中名字且类型为 f32
+    return nullptr;   // 未找到
+}
+// 按名字查找 bf16 张量地址
+const uint16_t* MtpDrafter::bf16(const char* name) const {
+    for (const auto& t : tensors_) if (t.name == name && t.kind == "bf16") return (const uint16_t*) (dense_ + t.off);   // 命中 bf16 张量
+    return nullptr;   // 未找到
+}
+// 按名字查找 q8_0 张量地址
+const void* MtpDrafter::q8(const char* name) const {
+    for (const auto& t : tensors_) if (t.name == name && t.kind == "q8_0") return dense_ + t.off;   // 命中 q8_0 张量
+    return nullptr;   // 未找到
+}
+
+// 加载草稿层：读取 dense.txt 索引、dense.bin 权重、experts.bin 常驻专家，再分配状态与工作缓冲
+bool MtpDrafter::load(const std::string& rt_dir, const ModelGeometry& g, SessionState& ss, int max_t, std::string& err,
+                      int64_t window) {
+    cudaGetDevice(&device_);   // a layer split's last stage on another GPU: the drafter lives there   // 记录当前设备（层切分末级所在 GPU）
+    g_ = &g;        // 保存模型几何参数
+    ss_ = &ss;      // 保存会话状态
+    max_t_ = max_t; // 保存最大批行数
+    rt_dir_ = rt_dir;   // 保存草稿运行时文件目录
+    if (max_t < 1 || max_t > strata::kernels::kVerifyMaxT) { err = "mtp: max_t out of range"; return false; }   // 批大小需在验证器上限内
+    // Loader fix (0.1.15+loaderfix.2): the two reads below are the whole “drafter files” cost; reporting
+    // them apart from the rest of the stage is what makes the next regression visible.
+    // 加载器修复：下面两次读取构成“草稿文件”全部耗时，单独计时便于发现回归。
+    const auto t_files = std::chrono::steady_clock::now();   // 文件读取计时起点
+    // ---- the index and the dense weights
+    // ---- 读取张量索引与 dense 权重
+    {
+        std::ifstream idx(rt_dir + "/dense.txt");   // 打开张量索引文件
+        if (!idx) { err = "mtp: cannot open " + rt_dir + "/dense.txt (run tools/mtp_rt.py)"; return false; }   // 索引缺失提示生成工具
+        std::string line;   // 当前文本行
+        while (std::getline(idx, line)) {   // 逐行读取索引
+            if (line.empty()) continue;     // 跳过空行
+            std::istringstream is(line);    // 以字符串流解析该行
+            Tensor t;                       // 一个张量描述
+            is >> t.name >> t.kind >> t.rows >> t.cols >> t.off >> t.bytes;   // 依次解析名字/类型/行/列/偏移/字节数
+            if (!is) { err = "mtp: malformed dense.txt line: " + line; return false; }   // 解析失败说明格式错误
+            tensors_.push_back(t);   // 记录张量描述
+        }
+        std::vector<uint8_t> blob;   // dense.bin 的完整内容
+        if (!read_file(rt_dir + "/dense.bin", blob)) { err = "mtp: cannot read dense.bin"; return false; }   // 读入 dense 权重
+        const cudaError_t alloc = cudaMalloc((void**) &dense_, blob.size());   // 为 dense 权重分配显存
+        if (alloc != cudaSuccess) {   // 分配失败：报告请求量与剩余显存
+            size_t free_bytes = 0, total_bytes = 0;   // 显存空闲/总量
+            const cudaError_t info = cudaMemGetInfo(&free_bytes, &total_bytes);   // 查询显存信息
+            err = "mtp: dense weights allocation failed (" + std::string(cudaGetErrorString(alloc)) +   // CUDA 错误串
+                  "), requested " + std::to_string(blob.size() >> 20) + " MiB, CUDA0 free " +            // 请求 MiB 数
+                  (info == cudaSuccess ? std::to_string(free_bytes >> 20) + " MiB" : "unknown");          // 剩余显存
+            return false;   // 返回失败
+        }
+        cudaMemcpy(dense_, blob.data(), blob.size(), cudaMemcpyHostToDevice);   // 主机→设备上传 dense 权重
+        vram_ += blob.size();   // 累计显存占用
+    }
+    // ---- the 512 routed experts, one blob each
+    // ---- 512 个路由专家，每个专家一个数据块
+    {
+        const uint64_t bytes = (uint64_t) g.n_expert * strata::kernels::cpu::BLOB;   // 专家总字节数 = 专家数 × 单块大小
+        // Loader fix (0.1.15+loaderfix.2): each 64 MiB read below reached the disk as ~16k 4095-byte reads under
+        // MSVC's `basic_filebuf::xsgetn`, which is what made 675 MiB of drafter experts take minutes.
+        // 加载器修复：MSVC 的流缓冲会把 64 MiB 读拆成约 1.6 万次 4095 字节小读，改 fread 大块读取提速。
+        FILE* f = std::fopen((rt_dir + "/experts.bin").c_str(), "rb");   // 打开专家数据文件
+        if (f == nullptr) { err = "mtp: cannot open experts.bin"; return false; }   // 打开失败
+        struct Closer {
+            FILE* f;   // 文件句柄
+            ~Closer() { if (f != nullptr) std::fclose(f); }   // RAII 关闭
+        } closer{f};
+        if (cudaMalloc((void**) &experts_, bytes) != cudaSuccess) { err = "mtp: the 512 experts do not fit in VRAM"; return false; }   // 为全部专家分配显存
+        std::vector<uint8_t> chunk(64u << 20);   // 64 MiB 中转缓冲
+        for (uint64_t off = 0; off < bytes;) {   // 分块读取
+            const uint64_t n = std::min<uint64_t>(chunk.size(), bytes - off);   // 本次读取字节数
+            if (std::fread(chunk.data(), 1, (size_t) n, f) != (size_t) n) { err = "mtp: experts.bin is truncated"; return false; }   // 短读说明文件截断
+            cudaMemcpy(experts_ + off, chunk.data(), n, cudaMemcpyHostToDevice);   // 上传本块到显存对应偏移
+            off += n;   // 推进偏移
+        }
+        vram_ += bytes;   // 累计显存占用
+    }
+    // 草稿层必须存在的 q8_0 张量清单
+    const char* required[] = {"fc_embedding.weight", "fc_hidden.weight", "self_attn.q_proj.weight", "self_attn.k_proj.weight",
+                              "self_attn.v_proj.weight", "self_attn.o_proj.weight", "mlp.shared_expert.gate_proj.weight",
+                              "mlp.shared_expert.up_proj.weight", "mlp.shared_expert.down_proj.weight"};
+    for (const char* n : required) if (!q8(n)) { err = std::string("mtp: ") + n + " is missing (q8_0)"; return false; }   // 逐个确认存在
+
+    // ---- the layer's own K/V (dense attention: no indexer state is read).  One state per sequence: index 0 is the
+    // session's (the solo path); allocate_slots() adds one per batch slot afterwards.
+    // ---- 草稿层自己的 K/V（稠密注意力，不读取索引器状态）。每序列一份状态：0 号属于会话（单路），
+    //      之后 allocate_slots() 为每个批槽再增加一份。
+    const strata::kernels::QsaShapes s = shapes_of(g);   // 由模型几何构造 QSA 形状
+    window_param_ = window;   // 记录窗口参数
+    const int64_t pl0 = prompt_len_.empty() ? 0 : prompt_len_[0];   // set_prompt_len may have run before load()   // 保留此前设置的提示长度
+    states_.assign(1, QsaState{});        // 初始化 0 号 QSA 状态
+    state_arenas_.assign(1, nullptr);     // 0 号状态 arena 指针
+    arena_bytes_.assign(1, 0);            // 0 号 arena 字节数
+    prompt_len_.assign(1, pl0);           // 0 号提示长度
+    window_R_v_.assign(1, nullptr);       // 0 号窗口 R 指针（由 bind 设置为验证器 R）
+    r_owned_.assign(1, nullptr);          // 0 号自有 R 缓冲（会话不拥有）
+    if (!alloc_state(0, window, err)) return false;   // 分配 0 号状态与 K/V
+
+    // ---- buffers
+    // ---- 工作缓冲：先用计数 Bump 求总大小，再用真实 Bump 切分
+    const int64_t max_cells = ss.qsa_states[ss.qsa_primary()].max_cells;   // 主 QSA 状态支持的最大单元数
+    window_ = (window > 0 && window < max_cells) ? window : 0;   // 有效窗口（0 表示整段常驻）
+    cap_ = (((window_ > 0 ? window_ : max_cells) + 63) / 64) * 64;   // 单元容量向上对齐到 64
+    attn_scratch_floats_ = (int64_t) strata::kernels::qsa_decode_attn_scratch_floats(cap_, s);   // 每行注意力 scratch 浮点数
+    const uint64_t T = (uint64_t) max_t, N = (uint64_t) g.n_embd, HC = (uint64_t) g.hc, K = (uint64_t) ss.k;   // 常用维度别名
+    const uint64_t NH = (uint64_t) g.n_head, HD = (uint64_t) g.head_dim, NKV = (uint64_t) g.n_head_kv;   // 头数与头维
+    const uint64_t R2 = 2 * T;   // step/pos rows: T catch-up rows + up to T-2 chain steps   // 需要的行记录数
+    bool ok = mapped(T * 4 + 64, (void**) &h_tok_, (void**) &m_tok_) &&   // token 输入锁页映射
+              mapped(R2 * 4 * 4 + 64, (void**) &h_step_, (void**) &m_step_) &&   // step 记录映射
+              mapped(R2 * NH * 4 + 64, (void**) &h_pos_, (void**) &m_pos_) &&     // 位置记录映射
+              mapped(64, (void**) &h_row_, (void**) &m_row_) &&                   // 行号映射
+              mapped(T * 4 + 64, (void**) &h_out_, (void**) &m_out_) &&           // 输出 token 映射
+              mapped(T * 4 + 64, (void**) &h_prob_, (void**) &m_prob_) &&         // 输出概率映射
+              mapped(2 * T * 4 + 64, (void**) &h_bidx_, (void**) &m_bidx_);       // 批链索引映射
+    if (!ok) { err = "mtp: mapped staging failed"; return false; }   // 任一映射失败即报错
+    auto carve = [&](Bump& b) {   // 用给定 Bump 切分全部缓冲（计数与真实分配共用同一布局）
+        tok_ = b.take<int32_t>(T); step_ = b.take<int32_t>(R2 * 4); pos_ = b.take<int32_t>(R2 * NH); row_ = b.take<int32_t>(4);   // token/step/位置/行号
+        ident_ = b.take<int32_t>(T * (uint64_t) cap_);   // 每行的 0..cap-1 单元索引
+        Rin_ = b.take<float>(T * HC * N); R_ = b.take<float>(T * HC * N);   // 输入残差流与工作残差流
+        emb_ = b.take<float>(T * N); en_ = b.take<float>(T * N); e2_ = b.take<float>(T * N);   // 嵌入与两路投影
+        hn_ = b.take<float>(T * HC * N); h2_ = b.take<float>(T * HC * N);   // hidden 分支的归一化与投影
+        mixed_ = b.take<float>(T * N); inj_ = b.take<float>(T * HC); inj2_ = b.take<float>(T * HC);   // 混合输入与两处注入
+        lo_ = b.take<float>(T * (uint64_t) g.hc_lr); rs_ = b.take<float>(T * HC); bo_ = b.take<float>(T * N);   // GR 低秩/缩放/注意力输出
+        xn_ = b.take<float>(T * HC * N);   // 归一化后的残差
+        xq_ = b.take<uint8_t>(strata::kernels::native_q8_1_bytes((int) (NH * HD), 8));   // Q8_1 量化激活
+        qfull_ = b.take<float>(T * NH * 2 * HD); qcur_ = b.take<float>(T * NH * HD);   // 含门控的 Q 与拆出的 Q
+        kcur_ = b.take<float>(T * NKV * HD); vcur_ = b.take<float>(T * NKV * HD);     // 当前 K/V
+        attn_ = b.take<float>(T * NH * HD); attn32_ = b.take<float>(T * NH * HD);      // 注意力输出与门控后输出
+        attn_scratch_ = b.take<float>((uint64_t) attn_scratch_floats_ * T);   // one slice per row (batched chains)   // 每行一片 scratch
+        logits_ = b.take<float>(T * (uint64_t) g.n_expert); w_ = b.take<float>(T * K); ids_ = b.take<int32_t>(T * K);   // 路由 logits / 权重 / 专家 id
+        shared_ = b.take<float>(T * N); parts_ = b.take<float>(T * K * N); y_ = b.take<float>(T * N);   // 共享专家输出 / 各专家部分和 / 汇总
+        sample_ = b.take<float>(T * N);   // 最终 mixer 输出
+        hit_slot_ = b.take<int32_t>(T * K); hit_dst_ = b.take<int32_t>(T * K); hit_count_ = b.take<int32_t>(4);   // 分组命中槽/目的地/计数
+        grp_ptr_ = b.take<unsigned long long>(T * K); grp_start_ = b.take<int32_t>(T * K + 1);   // 分组指针与起始
+        grp_counts_ = b.take<int32_t>(4);   // 分组数量
+        hit_xq_ = b.take<uint8_t>(T * (N / 32) * 34); hit_xs_ = b.take<float>(T * (N / 32));   // 分组量化激活与 scale
+        hit_scratch_ = b.take<uint8_t>(strata::kernels::moe_hit_grouped_scratch_bytes((int64_t) (T * K), g.n_embd, g.n_ff));   // 分组 MoE scratch
+        sh_scratch_ = (float*) b.take<uint8_t>(strata::kernels::shared_expert_scratch_bytes(g.n_ff));   // 共享专家 scratch
+        x_bf16_ = b.take<uint16_t>(N);   // BF16 格式的单行输入
+        out_ids_ = b.take<int32_t>(T + 4);   // 采样得到的 token id
+        probs_ = b.take<float>(T + 4);       // 对应概率
+        dummy_inj_ = b.take<float>(HC);      // 占位注入向量
+        bidx_ = b.take<int32_t>(2 * T);   // the batched chain's per-slot row indices (mapped staging)   // 批链每槽行索引
+    };
+    Bump count;   // 计数用 Bump（base 为空）
+    carve(count);   // 只累计所需字节数
+    if (cudaMalloc(&arena_, count.used) != cudaSuccess) { err = "mtp: buffers do not fit"; return false; }   // 一次性分配 arena
+    cudaMemset(arena_, 0, count.used);   // 清零 arena
+    Bump real;   // 真实分配用 Bump
+    real.base = (uint8_t*) arena_;   // 以 arena 为基址
+    carve(real);   // 按同一布局切分指针
+    vram_ += count.used;   // 累计 arena 显存
+    {
+        std::vector<int32_t> id((size_t) (T * (uint64_t) cap_));   // 单元索引表
+        for (uint64_t t = 0; t < T; ++t)   // 每一行
+            for (int64_t i = 0; i < cap_; ++i) id[(size_t) (t * (uint64_t) cap_ + (uint64_t) i)] = (int32_t) i;   // 填入 0..cap-1
+        cudaMemcpy(ident_, id.data(), id.size() * 4, cudaMemcpyHostToDevice);   // 上传索引表
+    }
+    if (cudaStreamCreateWithFlags(&cs_, cudaStreamNonBlocking) != cudaSuccess) { err = "mtp: stream"; return false; }   // 创建非阻塞私有流
+    const double files_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_files).count();   // 文件读取总耗时
+    std::fprintf(stderr, "strata mtp: draft layer loaded, %.0f MiB of VRAM (experts %.0f, dense %.0f), files read in %.2f s (%.0f MiB/s)\n",   // 打印加载统计
+                 (double) vram_ / 1048576.0, (double) g.n_expert * strata::kernels::cpu::BLOB / 1048576.0,   // 总显存与专家显存
+                 (double) tensors_.back().off / 1048576.0, files_s,   // dense 大小与读取耗时
+                 files_s > 0 ? ((double) g.n_expert * strata::kernels::cpu::BLOB + (double) tensors_.back().off) /   // 计算读取带宽
+                                   1048576.0 / files_s : 0.0);
+    return true;   // 加载成功
+}
+
+// 估算 bind() 阶段还需要多少显存（用于调度器提前判断能否容纳草稿层）
+uint64_t MtpDrafter::bind_bytes(uint64_t head_row_bytes, int64_t n_vocab) const {
+    uint64_t bytes = head_logits_ ? 0 : (uint64_t) max_t_ * (uint64_t) n_vocab * sizeof(float);   // 草稿 logits 缓冲（未分配时计入）
+    if (dhead_ == nullptr) {   // 尚未分配裁剪草稿头
+        if (FILE* f = std::fopen((rt_dir_ + "/draft_vocab.bin").c_str(), "rb")) {   // 若存在草稿词表子集文件
+            std::fseek(f, 0, SEEK_END);          // 移到末尾
+            const long size = std::ftell(f);     // 取得文件大小
+            std::fclose(f);                      // 关闭文件
+            if (size >= 4 && size % 4 == 0) bytes += (uint64_t) (size / 4) * head_row_bytes + (uint64_t) size;   // 子集头权重 + id 映射表
+        }
+    }
+    // coupled draft sampling (STRATA_SPEC_COUPLED=1 only): an upper bound - the id -> subset map, the penalty ring,
+    // the split scratch (64 lists of 64 entries at most) and the parameters
+    // 耦合草稿采样（仅 STRATA_SPEC_COUPLED=1）：id→子集映射、惩罚环、拆分 scratch 与参数的上界。
+    if (coupled_draft_env() && cparams_ == nullptr)
+        bytes += (uint64_t) n_vocab * 4 + (uint64_t) (kCoupledHistCap + max_t_) * 4 + 64ull * 64ull * 8ull + 4096;   // 各部分上界之和
+    return bytes;   // 返回估算字节数
+}
+
+// 初始化耦合草稿采样所需的显存/锁页缓冲
+bool MtpDrafter::setup_coupled(std::string& err) {
+    const int64_t nv = dhead_ != nullptr ? n_dvocab_ : n_vocab_;   // 草稿 logits 宽度（裁剪头或全词表）
+    const size_t scratch = strata::kernels::coupled_draft_scratch_bytes((int) nv);   // 采样器 scratch 大小
+    if (scratch == 0) {   // 词表过宽，采样器不支持
+        std::fprintf(stderr, "strata mtp: STRATA_SPEC_COUPLED: %lld draft logits are too wide for the coupled sampler; "   // 告警
+                             "argmax drafts\n", (long long) nv);   // 回退 argmax 草稿
+        return true;   // 非致命，继续运行
+    }
+    const size_t ring = (size_t) (kCoupledHistCap + max_t_) * sizeof(int32_t);   // 惩罚历史环大小
+    if (cudaMalloc((void**) &cparams_, sizeof(strata::kernels::SamplerParams)) != cudaSuccess ||   // 分配采样参数
+        cudaMalloc((void**) &cring_, ring) != cudaSuccess || cudaMalloc(&cscratch_, scratch) != cudaSuccess ||   // 分配历史环与 scratch
+        !mapped(sizeof(strata::kernels::SamplerParams), (void**) &h_cparams_, (void**) &m_cparams_) ||   // 映射参数主机副本
+        !mapped((size_t) kCoupledHistCap * sizeof(int32_t), (void**) &h_chist_, (void**) &m_chist_)) {   // 映射历史主机副本
+        err = "mtp: the coupled draft sampler's buffers do not fit";   // 任一分配失败
+        return false;   // 返回失败
+    }
+    cudaMemset(cring_, 0xff, ring);   // -1: no token   // 历史环初始化为 -1
+    std::fill(h_chist_, h_chist_ + kCoupledHistCap, -1);   // 主机历史同样置 -1
+    vram_ += sizeof(strata::kernels::SamplerParams) + ring + scratch;   // 累计显存
+    if (dhead_ != nullptr) {   // token id -> subset index (-1: not in the draft head), for the penalties   // 裁剪头需要反查表
+        std::vector<int32_t> sub((size_t) n_dvocab_), inv((size_t) n_vocab_, -1);   // 子集 id 与全词表反查表
+        cudaMemcpy(sub.data(), dvocab_, sub.size() * sizeof(int32_t), cudaMemcpyDeviceToHost);   // 取回子集 id
+        for (size_t i = 0; i < sub.size(); ++i)   // 构建 id→子集下标
+            if (sub[i] >= 0 && sub[i] < n_vocab_ && inv[(size_t) sub[i]] < 0) inv[(size_t) sub[i]] = (int32_t) i;   // 首次出现才记录
+        if (cudaMalloc((void**) &dinv_, inv.size() * sizeof(int32_t)) != cudaSuccess) {   // 分配反查表
+            err = "mtp: the coupled draft sampler's token map does not fit";   // 分配失败
+            return false;   // 返回失败
+        }
+        cudaMemcpy(dinv_, inv.data(), inv.size() * sizeof(int32_t), cudaMemcpyHostToDevice);   // 上传反查表
+        vram_ += inv.size() * sizeof(int32_t);   // 累计显存
+    }
+    if (cudaDeviceSynchronize() != cudaSuccess) {   // 确保初始化全部落盘
+        err = std::string("mtp: coupled setup: ") + cudaGetErrorString(cudaGetLastError());   // 包装 CUDA 错误
+        return false;   // 返回失败
+    }
+    coupled_ok_ = true;   // 标记耦合采样可用
+    std::fprintf(stderr, "strata mtp: coupled draft sampling on (STRATA_SPEC_COUPLED): sampled requests draft with the "   // 打印启用信息
+                         "target's chain and Philox draw over %lld tokens\n", (long long) nv);
+    return true;   // 初始化成功
+}
+
+// 设置本次请求的草稿采样参数；非贪心且温度 > 0 时才启用耦合采样
+void MtpDrafter::set_draft_sampling(const strata::kernels::SamplerParams& sp) {
+    coupled_active_ = coupled_ok_ && !sp.greedy && sp.temperature > 0.0f;   // 仅采样请求走耦合路径
+    if (!coupled_active_) return;   // 贪心请求不需要
+    *h_cparams_ = sp;   // read by the next round graph (after the previous one has synced)   // 写入下一轮图读取的参数
+    std::fill(h_chist_, h_chist_ + kCoupledHistCap, -1);   // 清空历史
+}
+
+// 用目标模型已接受 token 的尾部初始化草稿惩罚历史
+void MtpDrafter::set_draft_history(const int32_t* tail, int64_t n_tail, int32_t next) {
+    if (!coupled_active_) return;   // 未启用耦合采样则忽略
+    const int h = coupled_hist_len(h_cparams_->penalty_last_n, kCoupledHistCap);   // 计算有效历史长度
+    coupled_hist_base(tail, n_tail, next, h, h_chist_ + (kCoupledHistCap - h));   // 把尾部放到历史环末尾
+}
+
+namespace {   // 文件私有辅助
+// #474: what to change when the draft head's token subset does not fit the VRAM left - a smaller subset that setup
+// ships (data/draft_vocab_*.bin; their token counts below), and how to pick it.  The start used to stop at "the draft
+// head does not fit" with no hint.  Text only, after the failure: nothing changes for a start that fits.
+// #474：草稿头子集放不下显存时，提示可换用的更小子集与用法（仅打印文本，不影响成功启动）。
+void draft_head_hint(int64_t n_tokens, int64_t row_bytes) {
+    size_t free_b = 0, total_b = 0;   // 空闲/总显存
+    const bool have_free = cudaMemGetInfo(&free_b, &total_b) == cudaSuccess;   // 查询显存信息
+    auto mib = [&](int64_t n) { return (double) (n * row_bytes) / 1048576.0; };   // 把 token 数换算为 MiB
+    std::string free_s;   // 剩余显存描述
+    if (have_free) {
+        char b[64];   // 格式化缓冲
+        std::snprintf(b, sizeof(b), " and %.0f MiB is free", (double) free_b / 1048576.0);   // 生成“剩余 X MiB”
+        free_s = b;
+    }
+    std::fprintf(stderr, "strata mtp: the draft head over %lld tokens needs %.0f MiB of VRAM%s.\n",   // 报告所需显存
+                 (long long) n_tokens, mib(n_tokens), free_s.c_str());
+    struct Subset { const char* name; int64_t tokens; const char* what; };   // 可选子集描述
+    static const Subset smaller[] = {{"cyrillic", 58963, "English, code and the Cyrillic script"},   // 含西里尔字母的子集
+                                     {"en", 40525, "English and code"}};   // 最小英文+代码子集
+    std::string opts;   // 拼接后的选项文本
+    for (const Subset& s : smaller)   // 遍历候选子集
+        if (s.tokens < n_tokens) {   // 只提示比当前更小的子集
+            char b[160];   // 格式化缓冲
+            std::snprintf(b, sizeof(b), "%s--draft-vocab %s (%s, ~%.0f MiB)", opts.empty() ? "" : " or ", s.name,   // 生成选项文本
+                          s.what, mib(s.tokens));
+            opts += b;
+        }
+    if (!opts.empty())   // 存在更小选项
+        std::fprintf(stderr, "strata mtp: hint: a smaller draft vocabulary needs less VRAM: %s. Start once with it - "   // 打印用法提示
+                             "START-HERE.bat --draft-vocab en (Windows) or ./setup.sh --draft-vocab en - and the model "
+                             "keeps it (\"draft_vocab\" in its strata-*.json config); or a smaller --context in "
+                             "setup.\n",
+                     opts.c_str());
+    else   // 已经是最小子集
+        std::fprintf(stderr, "strata mtp: hint: this is already the smallest shipped draft vocabulary: a smaller "   // 建议减小上下文
+                             "--context (or closing what else uses the GPU) leaves it room.\n");
+}
+}  // namespace
+
+// 绑定权重表与原生输出头，分配 logits/裁剪草稿头，初始化耦合采样
+bool MtpDrafter::bind(const WeightTable& wt, const NativeHead* head, const float* window_R, std::string& err) {
+    const OnDevice on_device(device_);   // 确保后续 CUDA 调用在草稿层所在设备
+    wt_ = &wt;        // 保存权重表
+    head_ = head;     // 保存原生输出头
+    window_R_v_[0] = window_R;   // the session's rows are the verifier's R   // 会话行即验证器的 R
+    const WeightRef* wo = wt.find("output.weight");   // 查找输出头权重
+    if (!wo) { err = "mtp: output.weight is missing"; return false; }   // 缺失则失败
+    n_vocab_ = wo->ne1;   // 记录词表大小
+    if (head == nullptr || !head->loaded()) { err = "mtp: the draft layer needs the native head (--native)"; return false; }   // 必须启用原生头
+    if (head_logits_ == nullptr &&   // 尚未分配 logits 缓冲
+        cudaMalloc((void**) &head_logits_, (size_t) max_t_ * (size_t) n_vocab_ * sizeof(float)) != cudaSuccess) {   // 分配 max_t 行 logits
+        err = "mtp: the draft logits do not fit";   // 分配失败
+        return false;   // 返回失败
+    }
+    // the draft head's token subset, when tools/draft_vocab.py wrote one
+    // 若 tools/draft_vocab.py 写入了草稿词表子集，则按其裁剪输出头
+    if (dhead_ == nullptr) {   // 尚未裁剪
+        std::vector<uint8_t> raw;   // 子集文件原始内容
+        if (read_file(rt_dir_ + "/draft_vocab.bin", raw) && raw.size() >= 4 && raw.size() % 4 == 0) {   // 成功读入合法子集文件
+            n_dvocab_ = (int64_t) (raw.size() / 4);   // 子集 token 数
+            const int64_t row_bytes = (int64_t) head->row_bytes();   // a vocabulary row of the native head   // 每个词表行的字节数
+            if (cudaMalloc((void**) &dvocab_, raw.size()) != cudaSuccess ||   // 分配子集 id 表
+                cudaMalloc((void**) &dhead_, (size_t) (n_dvocab_ * row_bytes)) != cudaSuccess) {   // 分配裁剪头权重
+                err = "mtp: the draft head does not fit";   // 放不下
+                draft_head_hint(n_dvocab_, row_bytes);      // 给出更小子集提示
+                return false;   // 返回失败
+            }
+            cudaMemcpy(dvocab_, raw.data(), raw.size(), cudaMemcpyHostToDevice);   // 上传子集 id 表
+            strata::kernels::gather_rows((const uint8_t*) head->weights(), row_bytes, dvocab_, n_dvocab_, dhead_, nullptr);   // 按 id 聚集行形成裁剪头
+            cudaDeviceSynchronize();   // 等待聚集完成
+            vram_ += (uint64_t) (n_dvocab_ * row_bytes) + raw.size();   // 累计显存
+            std::fprintf(stderr, "strata mtp: draft head over %lld tokens (%.1f MiB)\n", (long long) n_dvocab_,   // 打印裁剪头信息
+                         (double) (n_dvocab_ * row_bytes) / 1048576.0);
+        }
+    }
+    if (coupled_draft_env() && cparams_ == nullptr && !setup_coupled(err)) return false;   // 环境变量启用时初始化耦合采样
+    return true;   // 绑定成功
+}
+
+// The layer for T rows.  full = false stops after the K/V append (the prompt only needs the cache).
+// 对 T 行执行草稿层的单层前向；full=false 时只做 K/V 追加（预填充只需要缓存）。
+bool MtpDrafter::record_forward(int T, int step_row0, cudaStream_t cs, std::string& err) {
+    using namespace strata::kernels;   // 简化 kernel 命名空间
+    const ModelGeometry& g = *g_;       // 模型几何参数
+    SessionState& ss = *ss_;            // 会话状态
+    // step_row0 >= 0: the full layer on step rows [step_row0, +T); step_row0 < 0: K/V only on rows [-1 - step_row0, +T)
+    // step_row0 >= 0：在 [step_row0, +T) 行执行完整层；< 0：仅在对应行做 K/V 追加。
+    const bool full = step_row0 >= 0;              // 是否执行完整层
+    const int row0 = full ? step_row0 : -1 - step_row0;   // 实际起始行号
+    if (full && T != 1 && row_slots_.empty()) {   // 非批链时完整层只能一次一行
+        err = "mtp: the full layer runs one row at a time outside a batched chain";
+        return false;   // 参数不合法
+    }
+    const int64_t N = g.n_embd, HC = g.hc, K = ss.k, NH = g.n_head, HD = g.head_dim, NKV = g.n_head_kv;   // 维度别名
+    const QsaShapes s = shapes_of(g);          // QSA 形状
+    const GrShapes gs{g.n_embd, g.hc, g.hc_lr};   // 门控残差形状
+    const int32_t* step = step_ + row0 * 4;    // 本批的 step 记录指针
+    const int32_t* pos = pos_ + row0 * NH;     // 本批的位置记录指针
+    try {
+        // ---- the two input branches
+        // ---- 输入的两条分支：token 嵌入与已有 hidden 残差
+        const WeightRef* we = wt_->find("token_embd.weight");   // 查找词嵌入权重
+        if (!we) { err = "mtp: token_embd.weight is missing"; return false; }   // 缺失则失败
+        if (const NativeEmbed* ne = native_embed()) {   // plan v0.3 P6: the GGUF-form table   // 优先使用原生嵌入表
+            ne->gather_dev(tok_, T, emb_, cs);   // 按 token id 聚集嵌入
+        } else {   // 回退到打包量化表
+            const auto* codes = (const uint8_t*) we->data;   // 编码区
+            const auto* scales = (const float*) (codes + we->codes_bytes);   // scale 区
+            const auto* offsets = we->has_offset ? (const float*) (codes + we->codes_bytes + we->scales_bytes) : nullptr;   // 可选 offset 区
+            embedding_gather_dev(codes, scales, offsets, tok_, T, we->ne0, we->code_bits, we->code_bias, we->group_elems,   // 量化嵌入聚集
+                                 (uint64_t) (we->ne0 / (8 / we->code_bits)), (uint64_t) (we->ne0 / we->group_elems), emb_, cs);
+        }
+        native_qsa_rms_norm_weighted(emb_, f32("pre_fc_norm_embedding.weight"), en_, (int) N, T, EPS, cs);   // 嵌入分支 RMSNorm
+        native_quantize_q8_1(en_, xq_, (int) N, T, cs);   // 量化为 Q8_1
+        native_mmvq(GGML_Q8_0, q8("fc_embedding.weight"), xq_, e2_, (int) N, (int) N, T, cs);   // 嵌入分支线性投影
+        native_qsa_rms_norm_weighted(Rin_, f32("pre_fc_norm_hidden.weight"), hn_, (int) (HC * N), T, EPS, cs);   // hidden 分支 RMSNorm
+        for (int c0 = 0; c0 < T * HC; c0 += 8) {   // 按 8 行一组处理（受量化批大小限制）
+            const int nc = (int) std::min<int64_t>(8, T * HC - c0);   // 本组行数
+            native_quantize_q8_1(hn_ + (size_t) c0 * N, xq_, (int) N, nc, cs);   // 量化本组
+            native_mmvq(GGML_Q8_0, q8("fc_hidden.weight"), xq_, h2_ + (size_t) c0 * N, (int) N, (int) N, nc, cs);   // hidden 分支投影
+        }
+        add_streams_broadcast(h2_, e2_, R_, N, (int) HC, T, cs);   // 两分支相加并广播到 HC 个残差流
+        // ---- the attention hyper-connection
+        // ---- 注意力超连接（hyper-connection）：读取 R 得到混合输入
+        {
+            FusedGrArgs fa[kFusedGrMaxT];   // 每行的融合 GR 参数
+            for (int t = 0; t < T; ++t) {   // 逐行填充参数
+                fa[t].R = R_ + (size_t) t * HC * N; fa[t].R_out = R_ + (size_t) t * HC * N; fa[t].apply = false;   // 原地读、不写回
+                fa[t].w_norm = f32("attn_hyper_connection.hc_norm.weight");   // 归一化权重
+                fa[t].w_down = bf16("attn_hyper_connection.input_mix_weight_down.weight");   // 下投影权重
+                fa[t].w_up = bf16("attn_hyper_connection.input_mix_weight_up.weight");       // 上投影权重
+                fa[t].w_inject = bf16("attn_hyper_connection.block_inject_weight.weight");   // 注入权重
+                fa[t].eps = EPS; fa[t].lo = lo_ + t * g.hc_lr; fa[t].rs = rs_ + t * HC;   // 数值项与低秩/缩放缓冲
+                fa[t].inject_out = inj_ + t * HC; fa[t].mixed = mixed_ + t * N;   // 注入输出与混合输出
+            }
+            fused_gr_read_multi(fa, T, xn_, cs);   // 批量执行融合 GR 读取
+        }
+        // ---- attention: K/V into the layer's own cache, then (full) dense attention over every cell
+        // ---- 注意力：先把 K/V 写入本层缓存，再（full 时）对所有单元做稠密注意力
+        auto norm_rope = [&](float* data, const float* gamma, int rows, int cols, const int32_t* p) {   // 归一化 + RoPE 的局部辅助
+            native_qsa_rms_norm_weighted(data, gamma, data, cols, rows, EPS, cs);   // 原地 RMSNorm
+            if (native_rope_enabled()) native_rope_apply(data, data, rows, cols, (int) s.n_rot, rope_scaling(), p, cs);   // 原生 RoPE
+            else rope_neox_apply(data, data, rows, cols, (int) s.n_rot, st().cos_tab, st().sin_tab, p, cs);   // 回退 Neox RoPE
+        };
+        native_quantize_q8_1(mixed_, xq_, (int) N, T, cs);   // 量化注意力输入
+        native_mmvq(GGML_Q8_0, q8("self_attn.k_proj.weight"), xq_, kcur_, (int) N, (int) (NKV * HD), T, cs);   // K 投影
+        native_mmvq(GGML_Q8_0, q8("self_attn.v_proj.weight"), xq_, vcur_, (int) N, (int) (NKV * HD), T, cs);   // V 投影
+        for (int t = 0; t < T; ++t) {   // 逐行归一化、RoPE 并写入 KV
+            const QsaState& sx = row_st(t);   // a batched chain's row belongs to its own slot   // 批链行使用所属槽位状态
+            norm_rope(kcur_ + t * NKV * HD, f32("self_attn.k_norm.weight"), (int) NKV, (int) HD, pos + t * NH);   // K 归一化 + RoPE
+            if (sx.kv_rot) {   // rotated K and V (kv_q4.hpp): Q4_0, and INT8 with STRATA_KV_ROT=1   // 旋转后再量化
+                fwht256_inplace_cuda(kcur_ + t * NKV * HD, NKV, cs);   // K 做 FWHT 旋转
+                fwht256_inplace_cuda(vcur_ + t * NKV * HD, NKV, cs);   // V 做 FWHT 旋转
+            }
+            // stored in the state's own format (#293 appended rotated INT8 K/V as Q4_0, into pools INT8 never has)
+            // 按状态自身的格式存储（#293：旋转后的 INT8 K/V 曾被错误追加为 Q4_0）。
+            if (sx.kv_q4)   // Q4_0 格式
+                kv_append_q4_step(sx.k_q4, sx.v_q4, sx.page_table, step + t * 4, kcur_ + t * NKV * HD,   // 追加 Q4 KV
+                                  vcur_ + t * NKV * HD, s, cs, &sx.host);
+            else if (sx.kv_int8)   // INT8 格式
+                kv_append_q8_step(sx.k_q, sx.v_q, sx.k_scale, sx.v_scale, sx.page_table, step + t * 4,   // 追加 INT8 KV
+                                  kcur_ + t * NKV * HD, vcur_ + t * NKV * HD, s, cs, &sx.host);
+            else   // 原始 f16 格式
+                kv_append_step(sx.k_pool, sx.v_pool, sx.page_table, step + t * 4, kcur_ + t * NKV * HD,   // 追加原始 KV
+                               vcur_ + t * NKV * HD, s, cs, &sx.host);
+        }
+        if (!full) return true;   // 只做 K/V 的路径到此结束
+        native_mmvq(GGML_Q8_0, q8("self_attn.q_proj.weight"), xq_, qfull_, (int) N, (int) (NH * 2 * HD), T, cs);   // Q 投影，输出含门控（2 倍头维）
+        for (int t = 0; t < T; ++t) {   // 逐行拆分 Q 与门控部分
+            float* qc = qcur_ + t * NH * HD;   // 当前行的纯 Q
+            if (cudaMemcpy2DAsync(qc, (size_t) HD * 4, qfull_ + t * NH * 2 * HD, (size_t) HD * 2 * 4, (size_t) HD * 4,   // 2D 跨步拷贝拆出前半
+                                  (size_t) NH, cudaMemcpyDeviceToDevice, cs) != cudaSuccess) {
+                err = "mtp: q split failed";   // 拷贝失败
+                return false;   // 返回失败
+            }
+            norm_rope(qc, f32("self_attn.q_norm.weight"), (int) NH, (int) HD, pos + t * NH);   // Q 的 RMSNorm + RoPE
+            if (st().kv_rot) fwht256_inplace_cuda(qc, NH, cs);   // 旋转 KV 模式下 Q 也做 FWHT
+        }
+        if (window_ > 0) window_ids(const_cast<int32_t*>(step), T, (int) window_, ident_, cap_, cs);   // 生成滑动窗口内的单元 id
+        if (row_slots_.empty()) {   // 单路：整批一次注意力
+            const QsaAttnPools pools = qsa_attn_pools(st());   // 当前状态的注意力池
+            qsa_decode_attn_batch(qcur_, pools, ident_, step, cap_, s, attn_scratch_, attn_, T, cs);   // 批量 decode 注意力
+        } else {
+            // a batched chain: each row attends over its own slot's K/V - one small launch a row, inside the graph
+            // (the verifier's batch windows do the same per-row bookkeeping)
+            // 批链：每行只对自己槽位的 K/V 做注意力，逐行小 launch（验证器批窗口同理）。
+            for (int t = 0; t < T; ++t) {
+                const QsaAttnPools px = qsa_attn_pools(row_st(t));   // 该行所属槽位的池
+                qsa_decode_attn_batch(qcur_ + (size_t) t * NH * HD, px, ident_ + (size_t) t * cap_, step + t * 4, cap_,   // 单行注意力
+                                      s, attn_scratch_ + (size_t) t * attn_scratch_floats_, attn_ + (size_t) t * NH * HD,
+                                      1, cs);
+            }
+        }
+        if (st().kv_rot) fwht256_inplace_cuda(attn_, (int64_t) T * NH, cs);   // 逆旋转注意力输出
+        for (int t = 0; t < T; ++t)   // 逐行应用 Q 门控
+            native_qsa_gate_apply(attn_ + t * NH * HD, qfull_ + t * NH * 2 * HD, attn32_ + t * NH * HD, (int) NH, (int) HD, cs);
+        native_quantize_q8_1(attn32_, xq_, (int) (NH * HD), T, cs);   // 量化注意力输出
+        native_mmvq(GGML_Q8_0, q8("self_attn.o_proj.weight"), xq_, bo_, (int) (NH * HD), (int) N, T, cs);   // 输出投影
+        // ---- the MLP hyper-connection (the attention write folded in)
+        // ---- MLP 超连接（把注意力写回合并进来）
+        {
+            FusedGrArgs fa[kFusedGrMaxT];   // 每行的融合 GR 参数
+            for (int t = 0; t < T; ++t) {
+                fa[t].R = R_ + (size_t) t * HC * N; fa[t].R_out = R_ + (size_t) t * HC * N; fa[t].apply = true;   // 本次需要写回
+                fa[t].bo_prev = bo_ + t * N; fa[t].inj_prev = inj_ + t * HC;   // 上一步注意力输出与注入
+                fa[t].w_norm = f32("mlp_hyper_connection.hc_norm.weight");   // 归一化权重
+                fa[t].w_down = bf16("mlp_hyper_connection.input_mix_weight_down.weight");   // 下投影
+                fa[t].w_up = bf16("mlp_hyper_connection.input_mix_weight_up.weight");       // 上投影
+                fa[t].w_inject = bf16("mlp_hyper_connection.block_inject_weight.weight");   // 注入权重
+                fa[t].eps = EPS; fa[t].lo = lo_ + t * g.hc_lr; fa[t].rs = rs_ + t * HC;   // 数值项与低秩/缩放
+                fa[t].inject_out = inj2_ + t * HC; fa[t].mixed = mixed_ + t * N;   // 注入输出与混合输出
+            }
+            fused_gr_read_multi(fa, T, xn_, cs);   // 批量读取 MLP 输入
+        }
+        // ---- MoE: router, the 512 resident experts, the shared expert, the combine, the write
+        // ---- MoE：路由、512 个常驻专家、共享专家、加权组合、写回残差
+        for (int t = 0; t < T; ++t) {   // 逐行路由
+            bf16_gemv_fp32_mmvf(mixed_ + t * N, bf16("mlp.gate.weight"), logits_ + t * g.n_expert, (int) N, (int) g.n_expert, cs);   // 计算路由 logits
+            if (native_router_enabled()) native_router_top10(logits_ + t * g.n_expert, ids_ + t * K, w_ + t * K, cs);   // 原生 top-10 路由
+            else router_top10(logits_ + t * g.n_expert, 1, (int) g.n_expert, (int) K, ids_ + t * K, w_ + t * K, cs);   // 通用 top-k 路由
+        }
+        moe_group_resident(ids_, (int) (T * K), (int) K, experts_, (int64_t) strata::kernels::cpu::BLOB, grp_ptr_,   // 按专家分组常驻权重
+                           grp_start_, grp_counts_, hit_dst_, hit_slot_, cs);
+        quantize_q8_0_scaled(mixed_, hit_xq_, hit_xs_, (int64_t) T * N, cs);   // 带 scale 地量化激活
+        moe_grouped_s2(grp_ptr_, grp_start_, grp_counts_, hit_dst_, hit_slot_, (int64_t) T * K, (int64_t) T * K, hit_xq_,   // 分组 S2 专家矩阵乘
+                       hit_xs_, hit_scratch_, parts_, cs);
+        NativeSharedWeights nsw;   // 共享专家权重描述
+        nsw.gate_type = GGML_Q8_0; nsw.gate_data = q8("mlp.shared_expert.gate_proj.weight");   // gate 投影
+        nsw.up_type = GGML_Q8_0; nsw.up_data = q8("mlp.shared_expert.up_proj.weight");         // up 投影
+        nsw.down_type = GGML_Q8_0; nsw.down_data = q8("mlp.shared_expert.down_proj.weight");   // down 投影
+        nsw.q8_1 = xq_;   // 共用 Q8_1 激活缓冲
+        const SForm none{};   // 空量化格式（共享专家使用 q8_0 路径）
+        for (int t = 0; t < T; ++t) {   // 逐行执行共享专家与组合
+            f32_to_bf16_bulk(mixed_ + t * N, x_bf16_, N, cs);   // 输入转 BF16
+            shared_expert(nullptr, nullptr, x_bf16_, none, nullptr, nullptr, nullptr, none, nullptr, nullptr, nullptr, none,   // 共享专家 FFN
+                          nullptr, nullptr, nullptr, bf16("mlp.shared_expert_gate.weight"), sh_scratch_, shared_ + t * N,
+                          N, g.n_ff, 32, cs, mixed_ + t * N, &nsw);
+            if (native_moe_combine_enabled())   // 原生组合 kernel
+                native_moe_combine(parts_ + (size_t) t * K * N, w_ + t * K, shared_ + t * N, y_ + t * N, N, K, cs);
+            else   // 通用组合 kernel
+                moe_combine(parts_ + (size_t) t * K * N, w_ + t * K, shared_ + t * N, y_ + t * N, N, K, cs);
+            gr_write(R_ + (size_t) t * HC * N, y_ + t * N, inj2_ + t * HC, gs, R_ + (size_t) t * HC * N, cs);   // 门控残差写回
+        }
+        // ---- the final mixer and the main model's head
+        // ---- 最终 mixer（把多路残差合成一行）并接主模型输出头
+        for (int t = 0; t < T; ++t)   // 逐行合成
+            gr_read(R_ + (size_t) t * HC * N, f32("hyper_connection_mixer.hc_norm.weight"),   // 读取残差流
+                    bf16("hyper_connection_mixer.input_mix_weight_down.weight"),
+                    bf16("hyper_connection_mixer.input_mix_weight_up.weight"), nullptr, EPS, gs, ss.block.gr,   // 无注入
+                    sample_ + t * N, dummy_inj_, cs);
+        native_quantize_q8_1(sample_, xq_, (int) N, T, cs);   // 量化 mixer 输出
+        const bool sub = dhead_ != nullptr;                    // 是否使用裁剪草稿头
+        const int64_t nv = sub ? n_dvocab_ : n_vocab_;         // 实际 logits 宽度
+        native_mmvq(head_->type(), sub ? dhead_ : head_->weights(), xq_, head_logits_, (int) N, (int) nv, T, cs);   // 输出头矩阵乘得到 logits
+        if (coupled_rec_) {   // 耦合采样捕获模式
+            // coupled draft sampling: the target's chain and Philox draw for the row that will verify this draft
+            // (counter = this cell + 1, from its step record), penalties over the ring; T == 1 (full layer)
+            // 耦合草稿采样：用目标模型的随机链与 Philox 抽样，counter 取该单元 +1；T == 1。
+            coupled_draft_sample(head_logits_, (int) nv, sub ? dvocab_ : nullptr, sub ? dinv_ : nullptr, (int) n_vocab_,   // 执行耦合采样
+                                 cparams_, cring_, kCoupledHistCap, coupled_j_, step, cscratch_, out_ids_, probs_, cs);
+            return true;   // 捕获模式下无需后续 argmax
+        }
+        SamplerParams sp;         // 采样参数
+        sp.greedy = true;         // 草稿默认贪心
+        sp.temperature = 0.0f;    // 温度 0
+        sample_tokens(head_logits_, T, (int) nv, nullptr, 0, sp, out_ids_, cs);   // 采样 token（argmax）
+        row_top_prob(head_logits_, T, (int) nv, out_ids_, probs_, cs);            // 取出所选 token 的概率
+        if (sub) map_ids(out_ids_, dvocab_, T, cs);   // 把子集 id 映射回全词表 id
+    } catch (const std::exception& e) {   // 捕获 kernel/库异常
+        err = std::string("mtp: ") + e.what();   // 包装错误
+        return false;   // 返回失败
+    }
+    return true;   // 前向完成
+}
+
+namespace {   // 文件私有辅助
+// 结束 CUDA Graph 捕获并实例化执行体；ok=false 时丢弃图
+bool finish_capture(cudaStream_t cs, bool ok, cudaGraphExec_t& exec, const char* what, std::string& err) {
+    cudaGraph_t graph = nullptr;   // 捕获得到的图
+    const cudaError_t ce = cudaStreamEndCapture(cs, &graph);   // 结束捕获
+    if (!ok) {   // 捕获过程中已失败
+        if (graph) cudaGraphDestroy(graph);   // 丢弃图
+        return false;   // 返回失败
+    }
+    if (ce != cudaSuccess || cudaGraphInstantiate(&exec, graph, 0) != cudaSuccess) {   // 结束捕获或实例化失败
+        if (graph) cudaGraphDestroy(graph);   // 丢弃图
+        err = std::string("mtp: ") + what + " capture: " + cudaGetErrorString(ce);   // 包装错误
+        return false;   // 返回失败
+    }
+    cudaGraphDestroy(graph);   // 图已实例化，销毁原始图
+    // an explicit upload: the first launch's implicit one blocked behind a device-side spin (verify.cpp)
+    // 显式上传：首次 launch 的隐式上传曾因设备侧自旋而阻塞（verify.cpp）。
+    cudaGraphUpload(exec, cs);   // 预先把图上传到设备
+    cudaStreamSynchronize(cs);   // 等待上传完成
+    return true;   // 捕获成功
+}
+}  // namespace
+
+// 捕获 prefill 图：从映射主机内存读取输入，只计算 K/V
+bool MtpDrafter::capture_prefill(int T, std::string& err) {
+    if (prefill_exec_[T]) return true;   // 已捕获则直接复用
+    using namespace strata::kernels;   // 简化命名空间
+    if (cudaStreamBeginCapture(cs_, cudaStreamCaptureModeThreadLocal) != cudaSuccess) { err = "mtp: begin capture"; return false; }   // 开始捕获
+    copy_i32_from_mapped(tok_, m_tok_, T, cs_);   // 从映射区拷入 token
+    copy_i32_from_mapped(step_, m_step_, (int64_t) T * 4, cs_);   // 拷入 step 记录
+    copy_i32_from_mapped(pos_, m_pos_, (int64_t) T * g_->n_head, cs_);   // 拷入位置记录
+    const bool ok = record_forward(T, -1, cs_, err);   // K/V only, rows [0, T)   // 仅 K/V
+    return finish_capture(cs_, ok, prefill_exec_[T], "prefill", err);   // 结束捕获
+}
+
+// 捕获设备输入版 prefill 图：输入由调用方在 launch 前直接写入设备缓冲
+bool MtpDrafter::capture_prefill_dev(int T, std::string& err) {
+    if (prefill_dev_exec_[T]) return true;   // 已捕获则复用
+    if (cudaStreamBeginCapture(cs_, cudaStreamCaptureModeThreadLocal) != cudaSuccess) { err = "mtp: begin capture"; return false; }   // 开始捕获
+    const bool ok = record_forward(T, -1, cs_, err);   // K/V only, rows [0, T); tok_/step_/pos_ filled before launch   // 仅 K/V
+    return finish_capture(cs_, ok, prefill_dev_exec_[T], "prefill (device inputs)", err);   // 结束捕获
+}
+
+// 捕获一轮草稿：窗口追赶 K/V + 一行完整层 + 第 0 个 draft
+bool MtpDrafter::capture_round(int T, bool coupled, std::string& err) {
+    cudaGraphExec_t& exec = coupled ? round_chain_c_[cur_ * 16 + T] : round_chain_[cur_ * 16 + T];   // 按槽与 T 缓存执行体
+    if (exec) return true;   // 已捕获则复用
+    using namespace strata::kernels;   // 简化命名空间
+    const int64_t HCN = g_->hc * g_->n_embd;   // 每个残差流的元素数
+    if (cudaStreamBeginCapture(cs_, cudaStreamCaptureModeThreadLocal) != cudaSuccess) { err = "mtp: begin capture"; return false; }   // 开始捕获
+    bool ok = true;   // 捕获过程状态
+    // coupled: the request's chain and the penalty history's base, for this round's drafts
+    // 耦合模式：准备本次请求的随机链与惩罚历史基准。
+    if (coupled) coupled_draft_stage(m_cparams_, m_chist_, cparams_, cring_, kCoupledHistCap, cs_);
+    copy_i32_from_mapped(tok_, m_tok_, T, cs_);   // 拷入 token
+    copy_i32_from_mapped(step_, m_step_, (int64_t) 2 * T * 4, cs_);   // 拷入 step 记录
+    copy_i32_from_mapped(pos_, m_pos_, (int64_t) 2 * T * g_->n_head, cs_);   // 拷入位置记录
+    copy_i32_from_mapped(row_, m_row_, 2, cs_);   // 拷入接受行/批链行号
+    copy_from_mapped(Rin_, window_R_v_[(size_t) cur_], (int64_t) T * HCN, cs_);   // 拷入窗口 R
+    // the catch-up: K/V for the window's T cells, then the full layer for row a only (its cell's K/V is written
+    // again, identically), staged by the host in step row 2*max_t - 1; the draft chain is one graph per step
+    // (`capture_step`) so the host can stop it when a draft is unlikely
+    // 追赶阶段：先为窗口的 T 个单元写 K/V，然后只对接受行 a 执行完整层；草稿链每步一个图，
+    // 宿主可在草稿概率过低时提前停止。
+    const int ra = 2 * max_t_ - 1;   // 完整层使用的 step 行
+    ok = record_forward(T, -1, cs_, err);   // 先做 T 行 K/V 追赶
+    if (ok) mtp_select(Rin_, HCN, tok_, row_, Rin_, tok_, nullptr, 0, cs_);   // 选出接受行作为下一阶段输入
+    if (ok) {   // 继续捕获完整层
+        copy_i32_from_mapped(step_ + ra * 4, m_step_ + ra * 4, 4, cs_);   // 拷入完整层 step
+        copy_i32_from_mapped(pos_ + ra * g_->n_head, m_pos_ + ra * g_->n_head, g_->n_head, cs_);   // 拷入完整层位置
+        coupled_rec_ = coupled;   // 标记后续输出头走耦合采样
+        coupled_j_ = 0;           // 当前是第 0 个 draft
+        ok = record_forward(1, ra, cs_, err);   // 完整层单行前向
+        coupled_rec_ = false;     // 恢复标记
+    }
+    if (ok) mtp_select(R_, HCN, out_ids_, row_ + 1, Rin_, tok_, m_out_, 0, cs_, probs_, m_prob_);   // 取出 draft 0 与概率
+    return finish_capture(cs_, ok, exec, coupled ? "round (coupled)" : "round", err);   // 结束捕获
+}
+
+// Chain step j (1..max_t-2): one row at the cell staged in step row `max_t + j - 1`, from the previous step's
+// residual and token (left in Rin_[0] / tok_[0] by mtp_select); draft j and its probability to the mapped outputs.
+// 链式第 j 步：在上一步留下的残差/token 基础上预测下一个 draft。
+bool MtpDrafter::capture_step(int j, bool coupled, std::string& err) {
+    cudaGraphExec_t& exec = coupled ? step_chain_c_[cur_ * 16 + j] : step_chain_[cur_ * 16 + j];   // 按槽与 j 缓存执行体
+    if (exec) return true;   // 已捕获则复用
+    using namespace strata::kernels;   // 简化命名空间
+    const int64_t HCN = g_->hc * g_->n_embd;   // 每流元素数
+    const int row = max_t_ + j - 1;            // 本步对应的 step 行
+    if (cudaStreamBeginCapture(cs_, cudaStreamCaptureModeThreadLocal) != cudaSuccess) { err = "mtp: begin capture"; return false; }   // 开始捕获
+    copy_i32_from_mapped(step_ + row * 4, m_step_ + row * 4, 4, cs_);   // 拷入本步 step
+    copy_i32_from_mapped(pos_ + row * g_->n_head, m_pos_ + row * g_->n_head, g_->n_head, cs_);   // 拷入本步位置
+    coupled_rec_ = coupled;   // 标记采样模式
+    coupled_j_ = j;           // 当前 draft 序号
+    bool ok = record_forward(1, row, cs_, err);   // 单行完整层前向
+    coupled_rec_ = false;     // 恢复标记
+    if (ok) mtp_select(R_, HCN, out_ids_, row_ + 1, Rin_, tok_, m_out_, j, cs_, probs_, m_prob_);   // 取出 draft j 与概率
+    return finish_capture(cs_, ok, exec, coupled ? "step (coupled)" : "step", err);   // 结束捕获
+}
+
+// ---- BATCH CHAINS (draft_batch): the S slots' whole rounds as ONE graph, the same per-row arithmetic the
+// per-slot draft() calls run.  Row layout per (S, L):
+// ---- 批链（draft_batch）：把 S 个槽位的整轮草稿合并为一张图，逐行算术与单槽 draft() 相同。
+// 每个 (S, L) 的行布局：
+//   * the catch-up's S*L rows: row k*L + j = slot k's cell pos[k*L + j], K/V into the slot's own state, R from
+//     the slot's own stage (rows past its accepted row are its stage's stale tail - they write only cells at or
+//     beyond the accepted row, and every later call that reads such a cell writes it first, exactly the way the
+//     solo path's speculative rows behave);
+//   * 追赶阶段的 S*L 行：第 k*L+j 行属于槽 k 的单元 pos[k*L+j]，K/V 写入该槽自己的状态；
+//   * one full row a slot: its accepted row (the device-side index bidx_[k]), gathered out of the catch-up's
+//     block into row k, its cell written again (identically, like the solo round);
+//   * 每槽一行完整层：按设备侧索引 bidx_[k] 取出接受行，单元内容重复写入；
+//   * the chain steps j = 1 .. L-2: a row a slot at cell (its accepted row's cell + j), the previous step's
+//     residual and draft token left in row k by its select.
+//   * 链式步 j = 1..L-2：每槽一行，单元为接受行单元 + j，输入来自上一步 select 留下的残差与草稿 token。
+// The catch-up's rows are dead once its call has run, so the full rows reuse rows 0..S-1 (both their staging and
+// their records): the writes go to rows < S <= L <= the rows any later read touches.
+// 追赶行在调用结束后即失效，因此完整层复用第 0..S-1 行（暂存与记录都复用）。
+bool MtpDrafter::capture_batch_chain(int S, int L, std::string& err) {
+    cudaGraphExec_t& exec = batch_chain_[S * 16 + L];   // 按 S,L 缓存执行体
+    if (exec) return true;   // 已捕获则复用
+    using namespace strata::kernels;   // 简化命名空间
+    if (S < 1 || L < 2 || (int64_t) S * L > max_t_ || (size_t) (S + 1) > states_.size() ||   // 尺寸与状态数量校验
+        (size_t) (S + 1) > r_owned_.size()) {
+        err = "mtp: batch chain size out of range";   // 越界
+        return false;   // 返回失败
+    }
+    const OnDevice on_device(device_);   // 切到草稿层所在设备
+    const int64_t HCN = (int64_t) g_->hc * g_->n_embd, NH = g_->n_head;   // 每流元素数与头数
+    const int RL = S * L;   // 追赶阶段总行数
+    if (cudaStreamBeginCapture(cs_, cudaStreamCaptureModeThreadLocal) != cudaSuccess) { err = "mtp: begin capture"; return false; }   // 开始捕获
+    bool ok = true;   // 捕获状态
+    // ---- the catch-up over every slot's L rows (its tokens/records from the mapped staging)
+    // ---- 追赶：每个槽位 L 行的 K/V（输入来自映射暂存区）
+    copy_i32_from_mapped(tok_, m_tok_, RL, cs_);   // 拷入全部 token
+    copy_i32_from_mapped(step_, m_step_, (int64_t) RL * 4, cs_);   // 拷入全部 step 记录
+    copy_i32_from_mapped(pos_, m_pos_, (int64_t) RL * NH, cs_);    // 拷入全部位置记录
+    for (int k = 0; k < S && ok; ++k)   // 逐槽拷入各自的 R 暂存
+        ok = cudaMemcpyAsync(Rin_ + (size_t) k * L * HCN, r_owned_[(size_t) (k + 1)], (size_t) L * HCN * sizeof(float),   // 第 k 槽的 L 行 R
+                             cudaMemcpyDeviceToDevice, cs_) == cudaSuccess;
+    if (ok) {
+        row_slots_.resize((size_t) RL);   // 为每行指定所属槽位
+        for (int t = 0; t < RL; ++t) row_slots_[(size_t) t] = t / L;   // 行 t 属于槽 t/L
+        ok = record_forward(RL, -1, cs_, err);   // 批量为所有行写 K/V
+    }
+    // ---- the accepted row a slot: its R gathered by device index (the token comes from the mapped staging, the
+    // kernel's own token output goes to the unused row_ scratch)
+    // ---- 每槽的接受行：按设备索引取 R，token 由映射区提供，kernel 的 token 输出写到未使用的 row_。
+    if (ok) copy_i32_from_mapped(bidx_, m_bidx_, 2 * S, cs_);   // 拷入每槽接受行/槽索引
+    for (int k = 0; k < S && ok; ++k)   // 逐槽 gather 接受行
+        mtp_select(Rin_ + (size_t) k * L * HCN, HCN, tok_ + (size_t) k * L, bidx_ + k, Rin_ + (size_t) k * HCN,
+                   row_, nullptr, 0, cs_);
+    if (ok) {
+        // the full rows' own tokens and records (rows 0..S-1 of the call), then the full layer for every slot
+        // 完整层各行的 token/记录（调用中的第 0..S-1 行），然后对每个槽执行完整层。
+        copy_i32_from_mapped(tok_, m_tok_ + RL, S, cs_);   // 拷入完整层 token
+        copy_i32_from_mapped(step_ + (size_t) RL * 4, m_step_ + (size_t) RL * 4, (int64_t) S * 4, cs_);   // 拷入完整层 step
+        copy_i32_from_mapped(pos_ + (size_t) RL * NH, m_pos_ + (size_t) RL * NH, (int64_t) S * NH, cs_);   // 拷入完整层位置
+        row_slots_.resize((size_t) S);   // 每行一个槽
+        for (int t = 0; t < S; ++t) row_slots_[(size_t) t] = t;   // 行 t 属于槽 t
+        ok = record_forward(S, RL, cs_, err);   // 对所有槽执行完整层
+    }
+    // draft 0 a slot to the mapped outputs, its residual and token staged in row k for the chain
+    // 每槽的 draft 0 写入映射输出，残差与 token 留在第 k 行供链式步使用。
+    for (int k = 0; k < S && ok; ++k)
+        mtp_select(R_, HCN, out_ids_, bidx_ + S + k, Rin_ + (size_t) k * HCN, tok_ + k, m_out_, k, cs_, probs_,   // 取 draft 0
+                   m_prob_);
+    for (int j = 1; j <= L - 2 && ok; ++j) {   // 链式步
+        const int64_t rb = (int64_t) (RL + S + (j - 1) * S);   // 本步起始行
+        copy_i32_from_mapped(step_ + rb * 4, m_step_ + rb * 4, (int64_t) S * 4, cs_);   // 拷入本步 step
+        copy_i32_from_mapped(pos_ + rb * NH, m_pos_ + rb * NH, (int64_t) S * NH, cs_);   // 拷入本步位置
+        row_slots_.resize((size_t) S);   // 每行一个槽
+        for (int t = 0; t < S; ++t) row_slots_[(size_t) t] = t;   // 行 t 属于槽 t
+        ok = record_forward(S, (int) rb, cs_, err);   // 对 S 个槽执行完整层
+        for (int k = 0; k < S && ok; ++k)   // 逐槽取出 draft j
+            mtp_select(R_, HCN, out_ids_, bidx_ + S + k, Rin_ + (size_t) k * HCN, tok_ + k,   // 写入草稿与概率
+                       m_out_ + (size_t) j * S, k, cs_, probs_, m_prob_ + (size_t) j * S);
+    }
+    row_slots_.clear();   // 清除行到槽的映射
+    return finish_capture(cs_, ok, exec, "batch chain", err);   // 结束捕获
+}
+
+// 为第 idx 个序列分配 QSA 状态与 K/V（优先 ring + 主机副本，放不下则整段落 VRAM）
+bool MtpDrafter::alloc_state(int idx, int64_t window, std::string& err) {
+    const OnDevice on_device(device_);   // 切到草稿层设备
+    const ModelGeometry& g = *g_;         // 模型几何
+    const int64_t max_cells = ss_->qsa_states[ss_->qsa_primary()].max_cells;   // 主状态的最大单元数
+    // KV streaming: the drafter only reads its last `window` cells, so with streaming on its K/V is a ring of the
+    // window (plus the cells a round writes ahead of its queries) over a host copy, refilled on a resume. The host
+    // copy is pinned after the expert arena has pinned what it could: if it does not fit, the K/V stays whole in VRAM.
+    // KV 流式：草稿器只读最近 window 个单元，因此用 ring 缓冲 + 主机副本；锁页内存不足时整段落 VRAM。
+    int64_t ring = (window > 0 && window < max_cells) ? window + 4 * (int64_t) max_t_ + 64 : 0;   // ring 单元数（含预写余量）
+    // K8V4 never applies to the drafter: its own attention paths handle whole formats only, whatever ring shape it
+    // takes (0, a window, or the -1 fully-resident fallback).
+    // K8V4 不适用于草稿器：其注意力路径只处理完整格式。
+    const bool kv_hybrid_was = qsa_kv_hybrid();   // 保存原混合 KV 设置
+    const bool kv_int8_was = qsa_kv_int8();       // 保存原 INT8 KV 设置
+    qsa_set_kv_hybrid(false);   // 草稿器临时关闭混合 KV
+    if (kv_hybrid_was) qsa_set_kv_int8(true);   // the drafter under --kv k8v4: plain INT8   // 混合模式退化为纯 INT8
+    QsaState& stx = states_[(size_t) idx];   // 目标状态引用
+    uint64_t sb = qsa_state_bytes(g, max_cells, false, ring);   // 计算状态字节数
+    if (cudaMalloc(&state_arenas_[(size_t) idx], sb) != cudaSuccess) {   // 分配状态 arena
+        err = "mtp: the K/V state does not fit";   // 放不下
+        return false;   // 返回失败
+    }
+    if (qsa_state_init(g, max_cells, state_arenas_[(size_t) idx], stx, &ss_->qsa_states[ss_->qsa_primary()], ring) == 0) {   // 初始化状态
+        if (stx.kv_mode == 0) { err = "mtp: state init failed"; return false; }   // 初始化彻底失败
+        std::fprintf(stderr, "strata mtp: no pinned RAM left for the draft layer's K/V copy; keeping it in VRAM\n");   // 锁页内存不足告警
+        cudaGetLastError();   // 清除此前错误
+        cudaFree(state_arenas_[(size_t) idx]);   // 释放 ring 版 arena
+        stx = QsaState{};   // 重置状态
+        ring = -1;   // fully resident   // 改为整段常驻
+        sb = qsa_state_bytes(g, max_cells, false, ring);   // 重新计算字节数
+        if (cudaMalloc(&state_arenas_[(size_t) idx], sb) != cudaSuccess) { err = "mtp: the K/V state does not fit"; return false; }   // 重新分配
+        if (qsa_state_init(g, max_cells, state_arenas_[(size_t) idx], stx, &ss_->qsa_states[ss_->qsa_primary()], ring) == 0) {   // 重新初始化
+            err = "mtp: state init failed";   // 仍失败
+            return false;   // 返回失败
+        }
+    }
+    qsa_set_kv_int8(kv_int8_was);     // 恢复 INT8 设置
+    qsa_set_kv_hybrid(kv_hybrid_was); // 恢复混合设置
+    qsa_state_zero(stx, g, nullptr);  // 清零状态
+    cudaDeviceSynchronize();          // 等待初始化完成
+    vram_ += sb;                      // 累计显存
+    arena_bytes_[(size_t) idx] = sb;  // 记录 arena 字节数
+    if (idx > 0) prompt_len_[(size_t) idx] = 0;   // 新槽位提示长度为 0
+    // a slot's own R staging (the session's window_R_ is the verifier's R, set by bind)
+    // 槽位自己的 R 暂存（会话 0 号使用验证器的 R，由 bind 设置）。
+    if (idx > 0) {
+        float* rbuf = nullptr;   // R 缓冲指针
+        if (cudaMalloc(&rbuf, (size_t) max_t_ * g.hc * g.n_embd * sizeof(float)) != cudaSuccess) {   // 分配 max_t 行 R
+            err = "mtp: the slot's R staging does not fit";   // 放不下
+            return false;   // 返回失败
+        }
+        r_owned_[(size_t) idx] = rbuf;           // 记录所有权
+        window_R_v_[(size_t) idx] = rbuf;        // 该槽的 R 指针
+    }
+    return true;   // 分配成功
+}
+
+// 为额外批槽分配状态（0 号已由 load 分配）
+bool MtpDrafter::allocate_slots(int n_slots, std::string& err) {
+    const OnDevice on_device(device_);   // 切到草稿层设备
+    if (g_ == nullptr || wt_ == nullptr || states_.empty()) { err = "mtp: allocate_slots before load"; return false; }   // 必须先 load
+    for (int i = 0; i < n_slots; ++i) {   // 逐个槽位扩展
+        states_.push_back(QsaState{});        // 新状态
+        state_arenas_.push_back(nullptr);     // 新 arena 指针
+        arena_bytes_.push_back(0);            // 新 arena 大小
+        prompt_len_.push_back(0);             // 新提示长度
+        window_R_v_.push_back(nullptr);       // 新 R 指针
+        r_owned_.push_back(nullptr);          // 新自有 R 指针
+        std::fprintf(stderr, "strata mtp: allocating draft slot %d...\n", i + 1);   // 打印进度
+        std::fflush(stderr);   // 立即刷新
+        if (!alloc_state((int) states_.size() - 1, window_param_, err)) return false;   // 分配该槽状态
+        std::fprintf(stderr, "strata mtp: draft slot %d allocated\n", i + 1);   // 完成提示
+        std::fflush(stderr);   // 立即刷新
+    }
+    std::fprintf(stderr, "strata mtp: %d draft slots allocated (%lld cells of K/V window each)\n", n_slots,   // 汇总
+                 (long long) window_);
+    return true;   // 全部分配成功
+}
+
+// 把一个槽位的状态整体复制到另一个槽位（用于会话切换/分支）
+bool MtpDrafter::copy_state(int from, int to, std::string& err) {
+    const OnDevice on_device(device_);   // 切到草稿层设备
+    if (from < 0 || to < 0 || from >= (int) states_.size() || to >= (int) states_.size()) {   // 下标越界
+        err = "mtp: copy_state slots out of range";
+        return false;   // 返回失败
+    }
+    if (from == to) return true;   // 同一槽无需复制
+    // The states are clones of one another (same init, same ring), so the whole arena - the K/V pools, the page
+    // table, the step/pos staging and the tiny indexer state - copies as one block; the host pool is left to the
+    // destination (slots never resume from the parking cache, the only reader of it).
+    // 各状态布局一致，整块 arena 一次性复制；主机池留给目标槽自行管理。
+    const QsaState& src = states_[(size_t) from];   // 源状态
+    const QsaState& dst = states_[(size_t) to];     // 目标状态
+    if (src.kv_mode != dst.kv_mode || src.max_cells != dst.max_cells || src.n_slots != dst.n_slots ||   // 布局必须完全一致
+        src.kv_int8 != dst.kv_int8 || src.kv_q4 != dst.kv_q4 || src.kv_hybrid != dst.kv_hybrid ||
+        arena_bytes_[(size_t) from] != arena_bytes_[(size_t) to]) {
+        err = "mtp: copy_state between differently laid-out draft states";   // 布局不同
+        return false;   // 返回失败
+    }
+    if (cudaMemcpy(state_arenas_[(size_t) to], state_arenas_[(size_t) from], arena_bytes_[(size_t) from],   // 设备→设备整块复制
+                   cudaMemcpyDeviceToDevice) != cudaSuccess) {
+        err = std::string("mtp: copy_state: ") + cudaGetErrorString(cudaGetLastError());   // 包装错误
+        return false;   // 返回失败
+    }
+    prompt_len_[(size_t) to] = prompt_len_[(size_t) from];   // 同步提示长度
+    return true;   // 复制成功
+}
+
+// 从主机副本恢复 ring 中 upto 之前若干块的 K/V（检查点恢复后使用）
+void MtpDrafter::kv_restore(int64_t upto) {
+    const OnDevice on_device(device_);   // 切到草稿层设备
+    if (st().kv_mode != 2 || upto <= 0) return;   // 仅 ring 模式且已有内容时恢复
+    // the ring's blocks below `upto`, from the host copy: a checkpoint resume may have left later cells in them
+    // 从主机副本恢复 upto 以下的块（检查点恢复可能留下更晚的脏单元）。
+    const strata::kernels::QsaShapes s = shapes_of(*g_);   // QSA 形状
+    const int64_t b1 = (upto + s.page_size - 1) / s.page_size, b0 = std::max<int64_t>(0, b1 - st().n_slots);   // 计算块范围
+    strata::kernels::kv_ring_restore(qsa_attn_pools(st()), st().host, qsa_kv_format(st()), b0, b1, st().n_slots, s, cs_);   // 执行 ring 恢复
+    cudaStreamSynchronize(cs_);   // 等待恢复完成
+}
+
+// 预填充：为 n 个 prompt 行写入草稿层 K/V（只算 K/V，不算 logits）
+bool MtpDrafter::prefill(const float* R_rows, const int32_t* next_tokens, int64_t n, int64_t cell0, std::string& err) {
+    const OnDevice on_device(device_);   // 切到草稿层设备
+    const Clock::time_point t0 = Clock::now();   // 计时起点
+    const int64_t HCN = g_->hc * g_->n_embd;     // 每个残差流的元素数
+    // cells the window can never reach again need no K/V
+    // 窗口永远无法再访问的旧单元不需要写 K/V。
+    const int64_t first_needed =
+        (window_ > 0 && prompt_len_[(size_t) cur_] > 0) ? prompt_len_[(size_t) cur_] - window_ - 64 : 0;   // 仍需保留的起始单元
+    // E-4: every group's token / step / position records uploaded at once; each group is then device copies and a
+    // graph on the one stream, with a single sync at the end (a group of <= max_t rows used to be staged in mapped
+    // memory and synced before the next: ~5,500 host round trips on a 32K prompt).  The same work in the same
+    // order.  STRATA_MTP_PREFILL_SYNC=1 keeps the old loop, =0 forces E-4.
+    // E-4：一次性上传所有分组的输入记录，每组只做设备拷贝 + 图启动，末尾统一同步，避免大量主机往返。
+    // HIP defaults to the old loop.  This pass runs whenever E-9 (Prefill::draft_kv) declines, which it does for the
+    // drafter's ring (KV streaming, --kv-resident), and on gfx1201 / ROCm 7.2.4 the E-4 queue (a graph launch and four
+    // device copies per group, ~2,000 groups per 8192-token chunk, no sync) sometimes never completes: the prompt hangs
+    // in hipGraphLaunch or the final sync until the watchdog ends the engine.  R9700, full IQ3_XXS, --kv-resident
+    // 32768, mixed load (chats, 32K and 7K prompts, deep follow-ups): E-4 hung in the first round on 2 of 2 tries,
+    // the old loop ran 30 of 30 rounds clean, prompt speed unchanged.
+    // HIP/ROCm 默认走旧的逐组同步循环：E-4 队列在 gfx1201 上可能卡死（实测 2/2 失败），旧循环 30/30 正常。
+    static const bool per_group_sync = [] {   // 是否逐组同步（首次调用时确定）
+        if (const char* v = std::getenv("STRATA_MTP_PREFILL_SYNC")) return std::atoi(v) != 0;   // 环境变量优先
+#if defined(STRATA_USE_HIP)   // HIP 后端
+        return true;   // 默认逐组同步
+#else   // CUDA 后端
+        return false;  // 默认使用 E-4 批量队列
+#endif
+    }();
+    const int64_t NHp = g_->n_head, per_row = 1 + 4 + NHp;   // 每行记录数：token + 4 个 step + 每头位置
+    if (!per_group_sync && n > 0) {   // E-4 路径：一次性上传全部记录
+        if (pf_cap_ < n * per_row) {   // 现有缓冲不够
+            if (pf_dev_) cudaFree(pf_dev_);   // 释放旧缓冲
+            pf_dev_ = nullptr;                // 置空
+            pf_cap_ = 0;                      // 容量清零
+            if (cudaMalloc((void**) &pf_dev_, (size_t) (n * per_row) * sizeof(int32_t)) != cudaSuccess) {   // 重新分配
+                err = "mtp prefill: the input records do not fit";   // 分配失败
+                return false;   // 返回失败
+            }
+            pf_cap_ = n * per_row;   // 记录新容量
+        }
+        std::vector<int32_t> rec((size_t) (n * per_row));   // 主机端记录缓冲
+        int32_t* tk = rec.data();         // token 区
+        int32_t* stp = tk + n;            // step 区
+        int32_t* ps = stp + 4 * n;        // 位置区
+        for (int64_t i = 0; i < n; ++i) {   // 逐行填充记录
+            const int64_t cell = cell0 + i;   // 当前单元号
+            tk[i] = next_tokens[i];           // 该行的下一个 token
+            stp[i * 4 + 0] = (int32_t) cell;          // step[0] = pos（当前单元号）
+            stp[i * 4 + 1] = (int32_t) (cell + 1);    // step[1] = n_kv（已缓存单元数 = pos+1）
+            stp[i * 4 + 2] = (int32_t) ((cell + 1) / 4);   // step[2] = n_bid（已完成块数 = n_kv/4）
+            stp[i * 4 + 3] = (int32_t) (cell + 1);    // step[3] = width（选择宽度，此处等于 n_kv）
+            for (int64_t h = 0; h < NHp; ++h) ps[i * NHp + h] = (int32_t) cell;   // 每头位置 = 单元号
+        }
+        if (cudaMemcpyAsync(pf_dev_, rec.data(), rec.size() * sizeof(int32_t), cudaMemcpyHostToDevice, cs_) != cudaSuccess) {   // 一次性上传
+            err = "mtp prefill: the input records upload failed";   // 上传失败
+            return false;   // 返回失败
+        }
+        const int32_t* d_tk = pf_dev_;         // 设备端 token 区
+        const int32_t* d_stp = d_tk + n;       // 设备端 step 区
+        const int32_t* d_ps = d_stp + 4 * n;   // 设备端位置区
+        for (int64_t c = 0; c < n; c += max_t_) {   // 按 max_t 分组
+            const int T = (int) std::min<int64_t>(max_t_, n - c);   // 本组行数
+            if (cell0 + c + T <= first_needed) continue;   // 整组都在窗口外则跳过
+            if (!capture_prefill_dev(T, err)) return false;   // 确保捕获设备输入图
+            if (cudaMemcpyAsync(tok_, d_tk + c, (size_t) T * 4, cudaMemcpyDeviceToDevice, cs_) != cudaSuccess ||   // 拷入 token
+                cudaMemcpyAsync(step_, d_stp + c * 4, (size_t) T * 16, cudaMemcpyDeviceToDevice, cs_) != cudaSuccess ||   // 拷入 step
+                cudaMemcpyAsync(pos_, d_ps + c * NHp, (size_t) (T * NHp) * 4, cudaMemcpyDeviceToDevice, cs_) != cudaSuccess ||   // 拷入位置
+                cudaMemcpyAsync(Rin_, R_rows + (size_t) c * HCN, (size_t) T * HCN * sizeof(float), cudaMemcpyDeviceToDevice,   // 拷入 R
+                                cs_) != cudaSuccess ||
+                cudaGraphLaunch(prefill_dev_exec_[T], cs_) != cudaSuccess) {   // 启动图
+                err = std::string("mtp prefill: ") + cudaGetErrorString(cudaGetLastError());   // 包装错误
+                return false;   // 返回失败
+            }
+        }
+        if (cudaStreamSynchronize(cs_) != cudaSuccess) {   // 末尾统一同步
+            err = std::string("mtp prefill: ") + cudaGetErrorString(cudaGetLastError());   // 包装错误
+            return false;   // 返回失败
+        }
+        ms_prefill += ms_since(t0);   // 累计预填充耗时
+        return true;   // E-4 路径完成
+    }
+    for (int64_t c = 0; c < n; c += max_t_) {   // 旧路径：逐组暂存并同步
+        const int T = (int) std::min<int64_t>(max_t_, n - c);   // 本组行数
+        if (cell0 + c + T <= first_needed) continue;   // 窗口外的组跳过
+        if (!capture_prefill(T, err)) return false;   // 确保捕获映射输入图
+        for (int t = 0; t < T; ++t) {   // 逐行填充映射主机缓冲
+            const int64_t cell = cell0 + c + t;   // 当前单元号
+            h_tok_[t] = next_tokens[c + t];       // token
+            h_step_[t * 4 + 0] = (int32_t) cell;          // step[0]（pos）
+            h_step_[t * 4 + 1] = (int32_t) (cell + 1);    // step[1]（n_kv = pos+1）
+            h_step_[t * 4 + 2] = (int32_t) ((cell + 1) / 4);   // step[2]（n_bid = n_kv/4）
+            h_step_[t * 4 + 3] = (int32_t) (cell + 1);    // step[3]（width = 选择宽度）
+            for (int64_t h = 0; h < g_->n_head; ++h) h_pos_[t * g_->n_head + h] = (int32_t) cell;   // 每头位置
+        }
+        if (cudaMemcpyAsync(Rin_, R_rows + (size_t) c * HCN, (size_t) T * HCN * sizeof(float), cudaMemcpyDeviceToDevice,   // 拷入 R
+                            cs_) != cudaSuccess ||
+            cudaGraphLaunch(prefill_exec_[T], cs_) != cudaSuccess ||   // 启动图
+            cudaStreamSynchronize(cs_) != cudaSuccess) {               // 立即同步
+            err = std::string("mtp prefill: ") + cudaGetErrorString(cudaGetLastError());   // 包装错误
+            return false;   // 返回失败
+        }
+    }
+    ms_prefill += ms_since(t0);   // 累计预填充耗时
+    return true;   // 预填充完成
+}
+
+// 单槽草稿：先跑一轮 round 得到 draft 0，再按概率逐 step 延长链
+bool MtpDrafter::draft(int T, const int32_t* tokens, int64_t p, int a, int32_t* drafts, std::string& err,
+                       float* probs, float min_p, int* n_drafts) {
+    const OnDevice on_device(device_);   // 切到草稿层设备
+    if (T < 1 || T > max_t_ || a < 0 || a >= T) { err = "mtp: draft arguments out of range"; return false; }   // 参数校验
+    const bool cp = coupled_active_;   // coupled draft sampling for this request: its own graphs   // 本请求是否走耦合采样
+    if (!capture_round(T, cp, err)) return false;   // 确保 round 图已捕获
+    const Clock::time_point t0 = Clock::now();      // 计时起点
+    const int64_t NH = g_->n_head;                  // 头数
+    auto put = [&](int row, int64_t cell) {   // 填写某行的 step/位置记录
+        h_step_[row * 4 + 0] = (int32_t) cell;          // step[0]（pos）
+        h_step_[row * 4 + 1] = (int32_t) (cell + 1);    // step[1]（n_kv = pos+1）
+        h_step_[row * 4 + 2] = (int32_t) ((cell + 1) / 4);   // step[2]（n_bid = n_kv/4）
+        h_step_[row * 4 + 3] = (int32_t) (cell + 1);    // step[3]（width = 选择宽度）
+        for (int64_t h = 0; h < NH; ++h) h_pos_[row * NH + h] = (int32_t) cell;   // 每头位置
+    };
+    for (int t = 0; t < T; ++t) {   // 填充追赶行
+        h_tok_[t] = tokens[t];      // 该行 token
+        put(t, p + t);              // 该行单元
+    }
+    put(2 * max_t_ - 1, coupled_draft_cell(p, a, 0));   // p + a: draft 0's cell   // draft 0 的单元
+    h_row_[0] = a;   // 接受行
+    h_row_[1] = 0;   // 批链行号占位
+    std::atomic_thread_fence(std::memory_order_seq_cst);   // 保证主机写入对设备可见的顺序
+    if (cudaGraphLaunch(cp ? round_chain_c_[cur_ * 16 + T] : round_chain_[cur_ * 16 + T], cs_) != cudaSuccess ||   // 启动 round 图
+        cudaStreamSynchronize(cs_) != cudaSuccess) {   // 等待完成
+        err = std::string("mtp draft: ") + cudaGetErrorString(cudaGetLastError());   // 包装错误
+        return false;   // 返回失败
+    }
+    drafts[0] = ((volatile int32_t*) h_out_)[0];   // 读取 draft 0
+    float pj = ((volatile float*) h_prob_)[0];     // 读取其概率
+    if (probs) probs[0] = pj;   // 输出概率
+    int n = 1;   // 已生成 draft 数
+    // the chain continues while the last draft is likely enough to be verified
+    // 只要最后一个 draft 的概率不低于 min_p，就继续延长链。
+    for (int j = 1; j < std::min(max_t_ - 1, max_drafts_) && pj >= min_p; ++j) {   // 逐 step 延长
+        if (!capture_step(j, cp, err)) return false;   // 确保第 j 步图已捕获
+        put(max_t_ + j - 1, coupled_draft_cell(p, a, j));   // p + a + j; coupled: drawn at counter cell + 1   // 第 j 步单元
+        std::atomic_thread_fence(std::memory_order_seq_cst);   // 写序栅栏
+        if (cudaGraphLaunch(cp ? step_chain_c_[cur_ * 16 + j] : step_chain_[cur_ * 16 + j], cs_) != cudaSuccess ||   // 启动 step 图
+            cudaStreamSynchronize(cs_) != cudaSuccess) {   // 等待完成
+            err = std::string("mtp draft step: ") + cudaGetErrorString(cudaGetLastError());   // 包装错误
+            return false;   // 返回失败
+        }
+        drafts[j] = ((volatile int32_t*) h_out_)[j];   // 读取 draft j
+        pj = ((volatile float*) h_prob_)[j];           // 读取其概率
+        if (probs) probs[j] = pj;   // 输出概率
+        ++n;   // 计数增加
+    }
+    for (int j = n; j < max_t_ - 1; ++j) { drafts[j] = 0; if (probs) probs[j] = 0.0f; }   // 未生成的位置清零
+    if (n_drafts) *n_drafts = n;   // 返回 draft 数
+    ms_draft += ms_since(t0);      // 累计草稿耗时
+    ++rounds;                      // 轮数统计
+    return true;   // 草稿成功
+}
+
+// 批链草稿：S 个槽位共用一个图，一次生成每槽 L 个 draft
+bool MtpDrafter::draft_batch(int S, int L, const int32_t* tokens, const int64_t* pos, const int* accept,
+                             int32_t* drafts, float min_p, int* n_drafts, std::string& err) {
+    const OnDevice on_device(device_);   // 切到草稿层设备
+    if (S < 1 || L < 2 || (int64_t) S * L > max_t_ || S > max_t_) {   // 尺寸校验
+        err = "mtp: draft_batch arguments out of range";
+        return false;   // 返回失败
+    }
+    const int RL = S * L;   // 追赶行数
+    if (!capture_batch_chain(S, L, err)) return false;   // the first call captures the graph (a one-off)   // 首次调用捕获图
+    const Clock::time_point t0 = Clock::now();   // 计时起点
+    const int64_t NH = g_->n_head;               // 头数
+    auto put = [&](int row, int64_t cell) {   // 填某行 step/位置
+        h_step_[row * 4 + 0] = (int32_t) cell;          // step[0]（pos）
+        h_step_[row * 4 + 1] = (int32_t) (cell + 1);    // step[1]（n_kv = pos+1）
+        h_step_[row * 4 + 2] = (int32_t) ((cell + 1) / 4);   // step[2]（n_bid = n_kv/4）
+        h_step_[row * 4 + 3] = (int32_t) (cell + 1);    // step[3]（width = 选择宽度）
+        for (int64_t h = 0; h < NH; ++h) h_pos_[row * NH + h] = (int32_t) cell;   // 每头位置
+    };
+    // the catch-up's rows: row k*L + j = slot k, the window's cell and token (the accepted rows' tokens are the
+    // window's own; rows past a slot's accepted row only write cells the next rounds overwrite)
+    // 追赶行：第 k*L+j 行属于槽 k，使用窗口内的单元与 token。
+    for (int i = 0; i < RL; ++i) {
+        h_tok_[i] = tokens[i];   // 该行 token
+        put(i, pos[i]);          // 该行单元
+    }
+    // the full rows and the chain steps: slot k's accepted cell c = its window row accept[k]
+    // 完整层与链式步：槽 k 的接受单元 c 取自其窗口行 accept[k]。
+    for (int k = 0; k < S; ++k) {
+        const int a = (accept[k] >= 0 && accept[k] < L) ? accept[k] : 0;   // 接受行（越界则取 0）
+        const int64_t c = pos[k * L + a];   // 接受行单元
+        h_tok_[RL + k] = tokens[k * L + a];   // 接受行 token
+        put(RL + k, c);                       // 完整层第 k 行记录
+        for (int j = 1; j <= L - 2; ++j) put(RL + S + (j - 1) * S + k, c + j);   // 链式步记录：单元 c+j
+        h_bidx_[k] = a;         // 槽 k 的接受行
+        h_bidx_[S + k] = k;     // 槽 k 的行号
+    }
+    std::atomic_thread_fence(std::memory_order_seq_cst);   // 写序栅栏
+    if (cudaGraphLaunch(batch_chain_[S * 16 + L], cs_) != cudaSuccess || cudaStreamSynchronize(cs_) != cudaSuccess) {   // 启动并等待批链图
+        err = std::string("mtp draft_batch: ") + cudaGetErrorString(cudaGetLastError());   // 包装错误
+        return false;   // 返回失败
+    }
+    // per slot, the solo rule: draft 0 always, step j while the draft before it holds up (and inside the caps)
+    // 每槽沿用单槽规则：draft 0 必有，之后只要前一 draft 概率达标就继续。
+    const int max_n = std::min(std::min(L, max_t_ - 1), max_drafts_);   // 每槽最多 draft 数
+    for (int k = 0; k < S; ++k) {   // 逐槽整理结果
+        int n = 1;   // 至少一个 draft
+        while (n < max_n && ((volatile float*) h_prob_)[(size_t) (n - 1) * S + k] >= min_p) ++n;   // 按概率延长
+        for (int j = 0; j < n; ++j) drafts[k * L + j] = ((volatile int32_t*) h_out_)[(size_t) j * S + k];   // 取出 draft
+        for (int j = n; j < L; ++j) drafts[k * L + j] = 0;   // 其余位置清零
+        if (n_drafts) n_drafts[k] = n;   // 记录每槽 draft 数
+    }
+    ms_draft += ms_since(t0);   // 累计草稿耗时
+    ++rounds;                   // 轮数统计
+    return true;   // 批链草稿成功
+}
+
+// 从首个真实残差行开始草稿（把同一行复制 T 份作为追赶输入）
+bool MtpDrafter::draft_first(int T, const float* R_row, int32_t token, int64_t cell, int32_t* drafts, std::string& err,
+                             float* probs, float min_p, int* n_drafts) {
+    const OnDevice on_device(device_);   // 切到草稿层设备
+    // row 0 is the real pair; rows 1.. repeat it and only write cells the next round overwrites
+    // 第 0 行是真实输入；其余行重复它，只写入下一轮会被覆盖的单元。
+    const int64_t HCN = g_->hc * g_->n_embd;   // 每流元素数
+    for (int t = 0; t < T; ++t)   // 逐行复制 R
+        if (cudaMemcpy((void*) (window_R_v_[(size_t) cur_] + (size_t) t * HCN), R_row, (size_t) HCN * sizeof(float),   // 复制同一行
+                       cudaMemcpyDeviceToDevice) != cudaSuccess) {
+            err = "mtp: staging the first residual failed";   // 复制失败
+            return false;   // 返回失败
+        }
+    std::vector<int32_t> toks((size_t) T, token);   // T 份相同 token
+    return draft(T, toks.data(), cell, 0, drafts, err, probs, min_p, n_drafts);   // 复用单槽草稿
+}
+
+}  // namespace strata::core   // 结束引擎核心命名空间

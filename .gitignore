@@ -99,6 +99,11 @@ tools/refs/
 # 改造工作副本（从 Strata 复制；独立演进，不随主仓库提交）
 /SSEStraBed/
 
+# 内嵌独立 git 仓库（各自提交，不作为 gitlink 进主仓库）
+/llm-lab/
+/llm-study-lab/
+/minillm-course/
+
 # 引擎切换的 profile / active env（含 API key，绝不提交）
 /deploy/engines/
 

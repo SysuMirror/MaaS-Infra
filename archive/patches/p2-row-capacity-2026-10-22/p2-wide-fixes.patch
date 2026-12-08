@@ -1,0 +1,147 @@
+--- SSEStraBed-engine/src/core/verify.cpp	2026-10-21 13:29:38.995739817 +0000
++++ SSEStraBed/src/core/verify.cpp	2026-10-21 18:34:22.145400729 +0000
+@@ -527,9 +527,14 @@
+             pending = false;   // PLE 已写回，无需再折叠旧 FFN
+         }   // 结束 PLE 分支
+         auto gr_read_group = [&](int half, bool apply, float* inj_prev, float* inj_out) {   // 半组 GR 读：down/up + 注入
++            // P2：融合 GR 多 token kernel 的参数数组与 shared memory 都按 kFusedGrMaxT(=8) 行静态分配，
++            // 所以宽窗口（--max-rows > 8）在这里按 8 行一块调用。各行相互独立（每行只读自己的残差流、
++            // 写自己的 mixed 行），分块与整窗调用逐位等价，只是多几次 launch。
++            for (int t0 = tb; t0 < te; t0 += kFusedGrMaxT) {   // 逐 8 行块
++            const int t1 = std::min<int>(te, t0 + kFusedGrMaxT);   // 本块的行尾（不含）
+             FusedGrArgs fa[kFusedGrMaxT];   // 每行的融合 GR 参数
+-            for (int t = tb; t < te; ++t) {   // 填每行参数
+-                FusedGrArgs& a = fa[t - tb];   // 当前行参数
++            for (int t = t0; t < t1; ++t) {   // 填本块每行参数
++                FusedGrArgs& a = fa[t - t0];   // 当前行参数
+                 a.R = Rt(t); a.R_out = Rt(t); a.apply = apply;   // 输入/输出残差流，是否应用待写 FFN
+                 a.bo_prev = bo_ + t * N; a.inj_prev = inj_prev + t * HC;   // 上一层输出与注入向量
+                 a.w_norm = (const float*) wn[half]->data; a.w_down = (const uint16_t*) wd[half]->data;   // norm/down 权重
+@@ -537,8 +542,9 @@
+                 a.eps = EPS; a.lo = lo_ + t * g.hc_lr; a.rs = rs_ + t * HC;   // eps、低秩分量、缩放
+                 a.inject_out = inj_out + t * HC; a.mixed = mixed_ + t * N;   // 注入输出与混合结果
+             }   // 结束逐行参数填充
+-            fused_gr_read_multi(fa, n, xn_ + (size_t) tb * HC * N, cs, (prof_on_ && grp == 0) ? prof_ : nullptr,   // 批量执行融合 GR 读
++            fused_gr_read_multi(fa, t1 - t0, xn_ + (size_t) t0 * HC * N, cs, (prof_on_ && grp == 0) ? prof_ : nullptr,   // 批量执行本块融合 GR 读
+                                 (int) (l * kProfPer + (half == 0 ? 27 : 30)));   // 时间戳槽位
++            }   // 结束逐块调用
+         };   // 结束 gr_read_group lambda
+         gr_read_group(0, pending, inj2_, inj_);   // 前半（attn 侧）读，可能顺带应用上一层 FFN 写
+         stamp(l, 1, grp);   // 阶段 1：前半 GR 读完成
+@@ -808,8 +814,15 @@
+             if (dec_batch) f32_to_bf16_bulk(mixed_ + tb * N, sh_bf16_ + tb * N, (int64_t) n * N, cs);   // contiguous rows   // 批量转 BF16
+             else for (int t = tb; t < te; ++t) f32_to_bf16_bulk(mixed_ + t * N, sh_bf16_ + t * N, N, cs);   // 逐行转 BF16
+             try {   // 共享专家异常保护
+-                shared_expert_multi(n, xm, sh_bf16_ + tb * N, nsw, (const uint16_t*) wgi->data, sh_gate_ + (size_t) tb * g.n_ff,   // 执行共享专家
+-                                    sh_up_ + (size_t) tb * g.n_ff, sh_g_ + tb, shared_ + tb * N, N, g.n_ff, cs);   // 其余参数
++                // P2：shared_expert_multi 的 Q8_1 激活缓冲与 MMVQ 一次最多吃 8 个 token，
++                // 宽窗口在这里按 8 行一块调用；各行互相独立，结果与整窗调用逐位相同。
++                constexpr int kSharedMaxT = 8;   // 与 shared_expert_multi 内部的 1..8 限制一致
++                for (int t0 = tb; t0 < te; t0 += kSharedMaxT) {   // 逐 8 行块
++                    const int w = std::min<int>(te, t0 + kSharedMaxT) - t0;   // 本块行数
++                    shared_expert_multi(w, mixed_ + (size_t) t0 * N, sh_bf16_ + t0 * N, nsw, (const uint16_t*) wgi->data,   // 执行本块共享专家
++                                        sh_gate_ + (size_t) t0 * g.n_ff, sh_up_ + (size_t) t0 * g.n_ff, sh_g_ + t0,   // 门/上投影与本块门控标量
++                                        shared_ + (size_t) t0 * N, N, g.n_ff, cs);   // 输出行与其余参数
++                }   // 结束逐块共享专家
+             } catch (const std::exception& e) {   // 捕获异常
+                 err = std::string("verify shared expert: ") + e.what();   // 共享专家异常
+                 return false;   // 返回失败
+--- SSEStraBed-engine/src/kernels/cuda/native_mmvq.cu	2026-10-17 14:26:21.000000000 +0000
++++ SSEStraBed/src/kernels/cuda/native_mmvq.cu	2026-10-21 18:01:06.847784378 +0000
+@@ -49,6 +49,10 @@
+ #include <stdexcept>
+ // std::string，用于拼接错误信息
+ #include <string>
++// P2 调试：列数超限时打印调用栈，定位是谁把宽窗口直接送进了单格式入口
++#include <execinfo.h>
++// std::fprintf，用于把调试信息写到 stderr
++#include <cstdio>
+ 
+ // 进入项目 kernel 命名空间
+ namespace strata::kernels {
+@@ -2104,8 +2108,10 @@
+         throw std::invalid_argument("native MMVQ requires n_in > 0 and divisible by its block element count");
+     // 宽度校验结束
+     }
+-    // 列数必须在 1..MAX_NCOLS
+-    if (ncols < 1 || ncols > MAX_NCOLS) throw std::invalid_argument("native MMVQ requires 1 <= ncols <= 8");
++    // 列数必须在 1..MAX_NCOLS（这是多列点积 kernel 的编译期特化上限）
++    if (ncols < 1 || ncols > MAX_NCOLS) {
++        throw std::invalid_argument("native MMVQ requires 1 <= ncols <= 8");
++    }
+ // validate_shape 结束
+ }
+ // 校验设备指针非空且 4 字节对齐
+@@ -2227,8 +2233,13 @@
+ 
+ // 计算 Q8_1 激活缓冲所需字节数
+ std::size_t native_q8_1_bytes(int n_in, int ncols) {
+-    // 校验输入宽度与列数
+-    validate_shape(n_in, ncols);
++    // P2：这里只算缓冲尺寸，本身与「多列点积 kernel 的编译期列数上限」无关——列是连续存放的，
++    // 宽窗口（ncols > MAX_NCOLS）的激活缓冲同样按 ncols × 每列块数 计算。所以只校验宽度整除
++    // 与列数 ≥ 1；真正的列数上限由各 MMVQ 入口 / native_mmvq 的 8 列切块负责。
++    if (n_in <= 0 || n_in % Q8K != 0) {
++        throw std::invalid_argument("native MMVQ requires n_in > 0 and divisible by its block element count");
++    }
++    if (ncols < 1) throw std::invalid_argument("native MMVQ requires ncols >= 1");
+     // 列数 × 每列块数 × 单块字节数
+     return std::size_t(ncols) * std::size_t(n_in / Q8K) * sizeof(Q81Block);
+ // native_q8_1_bytes 结束
+@@ -2236,8 +2247,13 @@
+ 
+ // 把 f32 激活量化为 Q8_1（支持多列连续存放）
+ void native_quantize_q8_1(const float* x, void* x_q8_1, int n_in, int ncols, void* stream) {
+-    // 校验宽度与列数
+-    validate_shape(n_in, ncols);
++    // P2：量化 kernel 与列数无关（ncols 列当成一个 ncols*n_in 的大向量，块边界不会跨列），
++    // 所以这里只校验宽度与「至少一列」；MAX_NCOLS 只约束多列点积 kernel 的编译期特化，
++    // 更宽的窗口由 native_mmvq 按 8 列切块调用。
++    if (n_in <= 0 || n_in % Q8K != 0) {
++        throw std::invalid_argument("native MMVQ requires n_in > 0 and divisible by its block element count");
++    }
++    if (ncols < 1) throw std::invalid_argument("native MMVQ requires ncols >= 1");
+     // 校验输入指针
+     validate_pointer(x);
+     // 校验输出指针
+@@ -2861,6 +2877,27 @@
+ void native_mmvq(int ggml_type, const void* weights, const void* x_q8_1, float* y,
+                  // （参数续行）输入宽度、输出行数、列数、stream
+                  int n_in, int n_out, int ncols, void* stream) {
++    // P2：校验窗口可能超过 8 列，而多列 kernel 是按 2..8 列编译期特化的。更宽的窗口在这里
++    // 按 8 列切块、逐块递归调用：每个列块读自己的激活块（列步长 n_in/32 个 Q8_1 块）、
++    // 写自己的 y 区（列步长 n_out）。每列的点积与它单独调用逐位相等（见 launch_multi_n 的
++    // 注释与 bench/micro/native_mmvq_multi.cpp），所以切块不改变任何数值。
++    if (ncols > MAX_NCOLS) {
++        // 每列的激活块数（列间连续存放）
++        const std::size_t col_blocks = std::size_t(n_in / Q8K);
++        // 逐列块调用
++        for (int j = 0; j < ncols; j += MAX_NCOLS) {
++            // 本块的列数
++            const int w = ncols - j < MAX_NCOLS ? ncols - j : MAX_NCOLS;
++            // 递归到本入口（此时 w <= MAX_NCOLS，走正常的按类型分派）
++            native_mmvq(ggml_type,
++                        weights,
++                        static_cast<const Q81Block*>(x_q8_1) + std::size_t(j) * col_blocks,
++                        y + std::size_t(j) * std::size_t(n_out),
++                        n_in, n_out, w, stream);
++        }
++        // 切块完成
++        return;
++    }
+     // 按类型分支
+     switch (ggml_type) {
+     // Q4_0
+--- SSEStraBed-engine/src/kernels/mmvq_multi_parity.cpp	2026-10-17 14:23:14.000000000 +0000
++++ SSEStraBed/src/kernels/mmvq_multi_parity.cpp	2026-10-21 18:07:20.176882620 +0000
+@@ -83,7 +83,9 @@
+ 
+ // T = 4 is the last width where the two layouts coincide, T = 5 the first where they differ
+ // 列宽扫描列表；T=4 是两种布局仍重合的最后宽度，T=5 起开始产生差异
+-const int WIDTHS[] = {1, 2, 3, 4, 5, 6, 8};  // 局部常量声明
++// P2：加入 12/16/24 三个超过 MAX_NCOLS(=8) 的宽度——native_mmvq 会把它们按 8 列切块递归，
++// 这里验证「切块后的结果与逐列单独调用逐位相同」，即宽窗口不丢行、不串列。
++const int WIDTHS[] = {1, 2, 3, 4, 5, 6, 8, 12, 16, 24};  // 局部常量声明
+ constexpr int COINCIDE_MAX_T = 4;  // 布局重合的最大 T
+ 
+ // 检查 CUDA 调用；失败打印并返回 false
