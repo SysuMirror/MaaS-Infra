@@ -24,6 +24,8 @@ import VizLoading from "./viz/VizLoading.vue";
 // 动态 import 出来的 chunk 落在产物根下（chunk-<hash>.js，扁平、无子目录），
 // 与引擎只服务 /web/<扁平名字> 的约束一致 —— 见 README「必须知道的约束」。
 const VizView = defineAsyncComponent({ loader: () => import("./viz/VizView.vue"), loadingComponent: VizLoading, delay: 0 });
+// 训练页同样按需加载（只有在看训练曲线的人才会下载它）
+const TrainView = defineAsyncComponent({ loader: () => import("./train/TrainView.vue"), loadingComponent: VizLoading, delay: 0 });
 
 const { t, locale } = useI18n();
 const drawerOpen = ref(false);
@@ -91,6 +93,9 @@ function cycleLang() {
   setLang(LANGS[(i + 1) % LANGS.length].code);
 }
 
+// 打开服务就是对话页；LLM Lab 是从侧栏/对话里进的工作区，不占页头导航。
+const navActive = (id) => app.tab === id;
+
 const TOAST_ICON = { info: "info", success: "check", warn: "warning", error: "error" };
 
 function onHash() { setTab(location.hash.slice(1)); }
@@ -123,11 +128,13 @@ onBeforeUnmount(() => {
     <!-- 页头拉通整个宽度、内容固定：品牌永远在最左上，切标签时**一个像素都不动**。
          会话栏放到页头**下面**（见下），这样它在不在、宽窄如何，都影响不到页头。 -->
     <header class="st-header">
-      <span class="st-header__brand">
-        <img class="st-logo" :src="logoSrc" alt="" width="26" height="26">{{ NAME }}</span>
+      <button class="st-header__brand st-header__brand--home" type="button" title="回到对话" aria-label="回到对话"
+              @click="setTab('chat')">
+        <img class="st-logo" :src="logoSrc" alt="" width="26" height="26">{{ NAME }}</button>
       <nav class="st-tabs" role="tablist" :aria-label="t('nav.views')">
+        <!-- title 是给手机上准备的：≤560px 时标签只剩图标（font-size:0），长按/悬停能看到名字 -->
         <button v-for="v in VIEWS" :key="v.id" class="st-tab" role="tab" :data-view="v.id"
-                :aria-selected="app.tab === v.id" :aria-controls="`view-${v.id}`" @click="setTab(v.id)">
+                :title="t(`tab.${v.id}`)" :aria-selected="navActive(v.id)" :aria-controls="`view-${v.id}`" @click="setTab(v.id)">
           <Icon :name="v.icon" cls="st-icon st-icon--sm" />{{ t(`tab.${v.id}`) }}
         </button>
       </nav>
@@ -162,6 +169,8 @@ onBeforeUnmount(() => {
         <!-- 记录页只有元信息，没有 WebGL，不需要为它做销毁回收 -->
         <RecordsView v-if="!auth.showLogin && app.tab === 'records'" />
         <VizView v-if="!auth.showLogin && app.tab === 'viz'" />
+        <!-- 训练页：离开就卸载（轮询定时器跟着停，不在后台空转拉文件） -->
+        <TrainView v-if="!auth.showLogin && app.tab === 'train'" />
         <AboutView v-if="!auth.showLogin && app.tab === 'about'" />
         <!-- 登录页：应用内的一页，页头还在，随时能切走 -->
         <LoginView v-if="auth.showLogin" @back="backToApp" />
@@ -189,6 +198,9 @@ onBeforeUnmount(() => {
 .st-btn--lang { min-width: 46px; font-size: var(--st-fs-sm); font-weight: var(--st-fw-bold); }
 /* 品牌：图标 + 文字，与原版只多了一个图标 */
 .st-header__brand { display: inline-flex; align-items: center; gap: 9px; font-size: var(--st-fs-lg); }
+.st-header__brand--home { border: 0; padding: 0; background: none; color: inherit; font: inherit;
+                          font-size: var(--st-fs-lg); cursor: pointer; }
+.st-header__brand--home:hover { color: var(--st-accent-text); }
 .st-logo { display: block; width: 26px; height: 26px; border-radius: 7px; }
 /* 登录用户：头像 + 名字 + 退出，一整块可点区域，和页头其它按钮同一档高度 */
 .st-user { display: inline-flex; align-items: center; gap: 6px; padding-left: var(--st-s-2);

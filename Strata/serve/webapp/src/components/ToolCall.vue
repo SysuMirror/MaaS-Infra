@@ -1,7 +1,7 @@
 <script setup>
 // 一次 MCP 工具调用：紧凑的一块（名字、状态、一行预览），展开后是参数与模型读到的结果。
 // 结果可能有两万字符，所以正文只在展开时构建 —— 与原 app.js 的 toolHtml 等价。
-import { ref, computed } from "vue";
+import { ref, computed, watch, onMounted, onUnmounted } from "vue";
 import { useI18n } from "vue-i18n";
 import { fmt } from "../api.js";
 import Icon from "./Icon.vue";
@@ -30,6 +30,43 @@ const copyText = computed(() => {
 defineExpose({ copyText });
 
 function toggle(e) { e.preventDefault(); open.value = !open.value; }
+
+// 运行中实时计时：工具一多，用户需要看到「还在跑」而不是一个静止的「运行中」。
+const liveMs = ref(0);
+let liveTimer = null;
+const startLive = () => {
+  if (liveTimer) return;
+  const started = props.tool.startedAt || Date.now();
+  liveMs.value = Date.now() - started;
+  liveTimer = setInterval(() => { liveMs.value = Date.now() - started; }, 100);
+};
+const stopLive = () => {
+  if (liveTimer) { clearInterval(liveTimer); liveTimer = null; }
+};
+watch(() => props.tool.state, (s) => (s === "running" || s === "writing" ? startLive() : stopLive()), { immediate: true });
+onMounted(() => { if (props.tool.state === "running" || props.tool.state === "writing") startLive(); });
+onUnmounted(stopLive);
+
+const RUNNING_HINT = {
+  generate_image: "正在生成图片…",
+  image_search: "正在搜图…",
+  search_web: "正在联网搜索…",
+  fetch_url: "正在抓取网页…",
+  run_code: "正在运行代码…",
+  start_job: "正在启动任务…",
+  job_status: "正在读取日志…",
+  kb_search: "正在检索知识库…",
+  kb_add: "正在入库…",
+  read_file: "正在读取文件…",
+  write_file: "正在写入文件…",
+  edit_file: "正在修改文件…",
+  list_files: "正在列目录…",
+  service_status: "正在检查服务…",
+};
+const runningHint = computed(() => (props.tool.state === "running" || props.tool.state === "writing")
+  ? (RUNNING_HINT[props.tool.name] || "") : "");
+const liveText = computed(() => ((props.tool.state === "running" || props.tool.state === "writing")
+  ? `${(liveMs.value / 1000).toFixed(1)}s` : ""));
 </script>
 
 <template>
@@ -39,6 +76,9 @@ function toggle(e) { e.preventDefault(); open.value = !open.value; }
       <span class="tool-call__name" :title="tool.name || ''">{{ tool.tool || tool.name || "tool" }}</span>
       <span v-if="tool.server" class="muted small">{{ tool.server }}</span>
       <span class="tool-call__preview muted">{{ preview.slice(0, 200) }}</span>
+      <span v-if="runningHint" class="tool-call__hint muted">{{ runningHint }}</span>
+      <span v-if="liveText" class="tool-call__spin" aria-hidden="true"></span>
+      <span v-if="liveText" class="tool-call__live">{{ liveText }}</span>
       <span class="st-badge" :class="cls">{{ stateText }}</span>
       <span v-if="tool.ms != null && tool.state !== 'skipped'" class="muted small">{{ fmt(tool.ms / 1000, 1) }} s</span>
       <Icon name="chevron" cls="st-icon st-icon--sm st-chev" />
@@ -56,3 +96,11 @@ function toggle(e) { e.preventDefault(); open.value = !open.value; }
     </div>
   </details>
 </template>
+
+<style scoped>
+.tool-call__hint { flex: none; font-size: 11px; color: var(--st-ink-muted); white-space: nowrap; }
+.tool-call__spin { flex: none; width: 12px; height: 12px; border-radius: 50%; border: 2px solid var(--st-line);
+                  border-top-color: var(--st-accent); animation: toolcall-spin 900ms linear infinite; }
+.tool-call__live { flex: none; font-size: 11px; color: var(--st-ink-muted); font-variant-numeric: tabular-nums; }
+@keyframes toolcall-spin { to { transform: rotate(360deg); } }
+</style>

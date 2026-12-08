@@ -18,6 +18,10 @@ export default defineConfig({
     assetsDir: "",
     sourcemap: false,
     cssCodeSplit: false,
+    // Monaco 的 codicon 图标字体是独立 .ttf/.woff —— 引擎静态服务只发 .css/.js/.svg，
+    // 独立字体请求会 404（编辑器本身没事，但折叠/查找图标会变成方块）。调高内联阈值，
+    // 让 Vite 把字体以 data URI 打进 CSS。
+    assetsInlineLimit: 1024 * 1024,
     rollupOptions: {
       output: {
         entryFileNames: "app-[hash].js",

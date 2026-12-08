@@ -22,7 +22,7 @@ function codeBlock(lang, code) {
     `<pre><code>${esc(code)}</code></pre></div>`;
 }
 
-function blocks(text) {
+function blocks(text, doc = false) {
   const out = [], lines = text.split("\n");
   let para = [], list = null;
   const flushPara = () => { if (para.length) out.push(`<p>${para.map(inline).join("<br>")}</p>`); para = []; };
@@ -31,7 +31,13 @@ function blocks(text) {
     const l = lines[i];
     let m;
     if (!l.trim()) { flushPara(); flushList(); continue; }
-    if ((m = l.match(/^(#{1,6})\s+(.*)$/))) { flushPara(); flushList(); out.push(`<${m[1].length <= 2 ? "h3" : "h4"}>${inline(m[2])}</${m[1].length <= 2 ? "h3" : "h4"}>`); continue; }
+    if ((m = l.match(/^(#{1,6})\s+(.*)$/))) {
+      flushPara(); flushList();
+      // 聊天里标题只做「段落强调」（h3/h4）；文档预览要保留真实层级，否则文章结构全乱
+      const lv = doc ? Math.min(6, m[1].length) : (m[1].length <= 2 ? 3 : 4);
+      out.push(`<h${lv}>${inline(m[2])}</h${lv}>`);
+      continue;
+    }
     if (/^\s*([-*_])\s*\1\s*\1[\s\1]*$/.test(l)) { flushPara(); flushList(); out.push("<hr>"); continue; }
     if ((m = l.match(/^>\s?(.*)$/))) { flushPara(); flushList(); out.push(`<blockquote>${inline(m[1])}</blockquote>`); continue; }
     if (/^\s*\|.*\|\s*$/.test(l) && i + 1 < lines.length && /^\s*\|?[\s:-]+\|[\s|:-]*$/.test(lines[i + 1])) {
@@ -59,12 +65,12 @@ function blocks(text) {
   return out.join("");
 }
 
-export function markdown(text) {
+export function markdown(text, opts = {}) {
   let html = "", rest = text || "";
   for (;;) {
     const m = rest.match(/(^|\n)```([^\n`]*)\n/);
-    if (!m) { html += blocks(rest); break; }
-    html += blocks(rest.slice(0, m.index));
+    if (!m) { html += blocks(rest, !!opts.doc); break; }
+    html += blocks(rest.slice(0, m.index), !!opts.doc);
     rest = rest.slice(m.index + m[0].length);
     const end = rest.match(/(^|\n)```[ \t]*(\n|$)/);
     if (!end) { html += codeBlock(m[2].trim(), rest); break; }          // 还在流式输出

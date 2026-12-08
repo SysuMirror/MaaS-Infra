@@ -8,7 +8,9 @@ STAGE="${1:-/tmp/strata-web-build}"
 DEST="$(cd .. && pwd)/web"
 
 echo "== 构建到 $STAGE =="
-npx vite build --outDir "$STAGE" --emptyOutDir
+VITE="./node_modules/.bin/vite"
+[ -x "$VITE" ] || VITE="npx vite"
+"$VITE" build --outDir "$STAGE" --emptyOutDir
 
 echo "== 发布到 $DEST =="
 cp "$STAGE"/*.js "$STAGE"/*.css "$STAGE"/*.svg "$DEST"/
@@ -18,7 +20,7 @@ cp "$STAGE"/index.html "$DEST"/          # 切换点：写完这一份，线上�
 # 清掉本次产物里已经不在的旧哈希文件。**只删新产物里没有的**，别按通配符无差别删 ——
 # 先删后拷的写法在拷贝期间会让旧页面引用到已删除的 JS（几十毫秒的空档）。
 # 放到 index.html 之后，切换窗口就只剩「一个文件的写入」。
-for f in "$DEST"/app-*.js "$DEST"/style-*.css "$DEST"/chunk-*.js; do
+for f in "$DEST"/app-*.js "$DEST"/style-*.css "$DEST"/chunk-*.js "$DEST"/*.worker-*.js; do
   [ -e "$f" ] || continue
   base="$(basename "$f")"
   [ -e "$STAGE/$base" ] || rm -f "$f"

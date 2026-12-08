@@ -3,20 +3,9 @@
 [hidden] { display: none !important; }
 html, body { height: 100%; }
 body { display: flex; flex-direction: column; overflow: hidden; background: var(--st-bg); }
-/* 全站背景：28px 细网格 + 三层互质点阵叠出来的疏星。
-   点阵用三层不同步长是有意的 —— 单层会看出一格一格的规律，叠起来才像星星。
-   固定在视口上、压在内容之下，切视图时不重绘。 */
-body::before {
-  content: ""; position: fixed; inset: 0; pointer-events: none; z-index: 0;
-  background-image:
-    radial-gradient(circle, var(--st-star) 1px, transparent 1.4px),
-    radial-gradient(circle, var(--st-star) 1px, transparent 1.4px),
-    radial-gradient(circle, var(--st-star) 1px, transparent 1.4px),
-    linear-gradient(to right, var(--st-grid-line) 1px, transparent 1px),
-    linear-gradient(to bottom, var(--st-grid-line) 1px, transparent 1px);
-  background-size: 173px 149px, 211px 187px, 157px 223px, 28px 28px, 28px 28px;
-  background-position: 0 0, 61px 43px, 137px 97px, 0 0, 0 0;
-}
+/* 全站背景：纯色。之前是 28px 网格 + 三层点阵「星星」——那是典型的生成式模板味道，
+   控制台界面不需要装饰纹理；层级交给 surface / border / 间距来区分。 */
+body::before { display: none; }
 /* 外壳：侧栏 + 主区。整条 flex 链写全（原版没有 #app 规则，靠内容高度撑着，
    加了固定宽度的侧栏之后必须显式声明，否则侧栏高度会塌成内容高。 */
 #app { flex: 1; min-height: 0; display: flex; position: relative; z-index: 1; }
@@ -28,7 +17,10 @@ body::before {
 .app { flex: 1; min-width: 0; min-height: 0; display: flex; flex-direction: column; }
 .app__body { flex: 1; min-width: 0; min-height: 0; display: flex; }
 main { flex: 1; min-width: 0; min-height: 0; display: flex; }
-.view { flex: 1; min-height: 0; display: flex; flex-direction: column; }
+/* min-width:0 同理不能省：.view 是 main（flex 行）的子项，默认 min-width:auto ——
+   内容里只要有一个不换行的长串（模型输出的 URL / base64 / 长词）或一条不换行的工具条，
+   整页就会按那个 min-content 布局（实测对话页被撑到 752px，页头还是 390px，右边一片空白）。 */
+.view { flex: 1; min-width: 0; min-height: 0; display: flex; flex-direction: column; }
 .view[hidden] { display: none; }
 .muted { color: var(--st-ink-muted); }
 .small { font-size: var(--st-fs-xs); }
@@ -117,7 +109,10 @@ main { flex: 1; min-width: 0; min-height: 0; display: flex; }
 }
 .st-msg { width: 100%; }
 .st-msg--assistant { align-self: flex-start; }
-.st-msg--assistant .st-bubble { width: 100%; }
+/* overflow-wrap:anywhere 两边都要有（原来只有用户那侧）：模型回答里一个不换行的长串
+   —— 长 URL、base64、连续符号 —— 会把 min-content 顶到几百 px，整页跟着被撑宽（实测 752px）。
+   anywhere 还同时把「内在最小宽」算小，flex 子项才可能真的收缩。 */
+.st-msg--assistant .st-bubble { width: 100%; overflow-wrap: anywhere; }
 .st-msg--user .st-bubble { white-space: pre-wrap; overflow-wrap: anywhere; }
 .st-bubble > :first-child { margin-top: 0; }
 .st-bubble > :last-child { margin-bottom: 0; }
@@ -132,8 +127,16 @@ main { flex: 1; min-width: 0; min-height: 0; display: flex; }
 .st-bubble blockquote { margin: 0 0 var(--st-s-3); padding-left: var(--st-s-3); border-left: 3px solid var(--st-line);
                         color: var(--st-ink-muted); }
 .st-bubble hr { border: 0; border-top: 1px solid var(--st-line); margin: var(--st-s-4) 0; }
-.st-bubble table { border-collapse: collapse; margin: 0 0 var(--st-s-3); font-size: var(--st-fs-md); }
-.st-bubble th, .st-bubble td { border: 1px solid var(--st-line); padding: 6px 10px; text-align: left; }
+/* 模型给的宽表格：让它自己在气泡里横向滚，别把整页撑宽。
+   display:block 后表格内部仍按 table 布局排版（浏览器会给 tbody/tr 造匿名 table 包裹），
+   列还是对齐的，只是这一坨变成了一个可横向滚动的块。 */
+.st-bubble table { display: block; max-width: 100%; overflow-x: auto;
+                   border-collapse: collapse; margin: 0 0 var(--st-s-3); font-size: var(--st-fs-md); }
+/* overflow-wrap 特意用 break-word 而不是继承气泡上那条 anywhere：
+   anywhere 会**参与内在宽度计算**，宽表格就不会横向滚了、而是被压成一列一个词地咬碎。
+   break-word 不影响内在宽度 —— 该宽的表格还是宽（交给上面那条横向滚），实在放不下才断词。 */
+.st-bubble th, .st-bubble td { border: 1px solid var(--st-line); padding: 6px 10px; text-align: left;
+                              overflow-wrap: break-word; }
 .msg-images { display: flex; flex-wrap: wrap; gap: var(--st-s-2); justify-content: flex-end; }
 .msg-images img { max-width: 220px; max-height: 180px; border-radius: var(--st-r-md); border: 1px solid var(--st-line); }
 .st-msg .st-collapse { width: 100%; }
@@ -172,7 +175,8 @@ main { flex: 1; min-width: 0; min-height: 0; display: flex; }
 
 /* ---------------------------------------------------------------- monitor */
 .view--monitor, .view--about { overflow-y: auto; }
-.monitor, .about { max-width: 1240px; width: 100%; margin: 0 auto; padding: var(--st-s-6); display: flex; flex-direction: column;
+/* 宽屏别把内容挤在中间：1240px 在 2K/4K 屏上左右各空出几百像素。改成跟着视口放，封顶 1760。 */
+.monitor, .about { max-width: min(1760px, 100%); width: 100%; margin: 0 auto; padding: var(--st-s-6); display: flex; flex-direction: column;
                    gap: var(--st-s-5); }
 .state-card { display: flex; flex-direction: column; gap: var(--st-s-3); }
 .state-card__head { display: flex; align-items: center; gap: var(--st-s-4); flex-wrap: wrap; }
@@ -181,7 +185,7 @@ main { flex: 1; min-width: 0; min-height: 0; display: flex; }
 .badges .st-badge.on { opacity: 1; }
 .state-card__row { display: flex; justify-content: space-between; gap: var(--st-s-4); font-size: var(--st-fs-sm);
                    font-weight: var(--st-fw-medium); font-variant-numeric: tabular-nums; }
-.metrics { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: var(--st-s-4); }
+.metrics { display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: var(--st-s-4); }
 .metric-card { padding: var(--st-s-4) var(--st-s-5); }
 .st-metric__value small { font-size: var(--st-fs-md); font-weight: var(--st-fw-medium); color: var(--st-ink-muted); margin-left: 4px; }
 .st-metric__sub { font-size: var(--st-fs-xs); color: var(--st-ink-muted); font-variant-numeric: tabular-nums; min-height: 1em; }
@@ -276,6 +280,12 @@ main { flex: 1; min-width: 0; min-height: 0; display: flex; }
   .chat { padding: var(--st-s-5) var(--st-s-4); }
   .chat-suggests { grid-template-columns: 1fr; }
   .composer-wrap { padding: 0 var(--st-s-3) var(--st-s-3); }
+  /* 输入条那一行原本写死 nowrap：四个图标 132 + 通道选择器 120 + 键盘提示 93 + 发送 38
+     + 间距 48 = 433px 的 min-content，390px 的屏根本放不下（整页被顶到 479px）。
+     手机上允许它换行（放不下时选择器与发送自己掉到第二行），并把「Shift+Enter：换行」
+     这条键盘提示收掉 —— 触屏上没有 Shift，它占的 93px 是最不该占的那一份。 */
+  .st-composer__bar { flex-wrap: wrap; }
+  .composer-hint { display: none; }
   .monitor, .about { padding: var(--st-s-4); }
   .facts { grid-template-columns: 1fr; gap: 2px; }
   .facts dd { margin-bottom: var(--st-s-2); }
@@ -287,3 +297,81 @@ main { flex: 1; min-width: 0; min-height: 0; display: flex; }
      （带文字的话「推理可视化」会把这一行顶出去。） */
   .st-tab { font-size: 0; flex: 1 1 0; justify-content: center; padding: 0 6px; height: 34px; }
 }
+
+/* 表单控件默认**不继承**字体：<button>/<input>/<select> 会用浏览器 UA 字体，
+   于是卡片里的中文和标题不是同一套字（手机上还会因为系统字体不同而大小不一）。
+   一条规则统一掉，所有新老控件都跟着界面字体走。 */
+button, input, select, textarea { font-family: inherit; }
+
+/* ------------------------------------------------ 对话模式（对话 / Agent）
+   手机上这条切换是**整行分段控件**：它必须占满一行，不能挤在输入框那一行里 ——
+   之前把按钮塞进 composer bar，输入框会被压到只剩几十像素。 */
+.mode-switch { display: inline-flex; gap: 4px; padding: 3px; margin: 0 0 8px; border-radius: var(--st-r-pill);
+               background: var(--st-surface-2); border: 1px solid var(--st-line); }
+.mode-chip { height: 28px; padding: 0 14px; border: none; background: none; border-radius: var(--st-r-pill);
+             font-size: var(--st-fs-xs); font-weight: var(--st-fw-bold); color: var(--st-ink-muted); cursor: pointer;
+             transition: background var(--st-dur), color var(--st-dur); }
+.mode-chip[data-on="true"] { background: var(--st-surface); color: var(--st-ink); box-shadow: 0 1px 2px rgba(15,23,42,.12); }
+.mode-hint { margin: 0 0 6px; font-size: var(--st-fs-xs); color: var(--st-ink-muted); line-height: 1.55; }
+
+/* 手机端重新排：触控目标 ≥ 40px、输入框不因按钮出现而变窄、底部让开安全区 */
+@media (max-width: 720px) {
+  .mode-switch { display: flex; width: 100%; }
+  .mode-chip { flex: 1 1 0; height: 40px; font-size: var(--st-fs-sm); }
+
+  .composer-wrap { padding: 0 10px calc(10px + env(safe-area-inset-bottom)); }
+  .st-composer textarea { min-height: 64px; max-height: 34vh; font-size: 16px; line-height: 1.5; }
+  .st-composer__bar { gap: 6px; }
+  .st-composer__bar .st-btn--icon { width: 40px; height: 40px; flex: none; }
+  .composer-hint { display: none; }
+  .st-btn--send { width: 44px; height: 44px; flex: none; }
+  .st-composer__bar .engine-select { min-width: 0; flex: 1 1 96px; }
+
+  /* 会话栏在手机上本来就是抽屉，这里只把它给正文让出的宽度收回来 */
+  .view--chat { padding-left: 0; padding-right: 0; }
+}
+
+/* ------------------------------------------------ 生图占位（agent 调 generate_image 时） */
+.st-msg--assistant .msg-images { justify-content: flex-start; }
+/* 生图占位：小缩略框 + 右侧文字，别再占一个正方形大块 */
+.img-skeleton { display: flex; align-items: center; gap: 10px; margin: 8px 0; max-width: 380px; width: fit-content; }
+.img-skeleton__box { position: relative; width: 64px; height: 64px; min-width: 64px; aspect-ratio: auto; flex: none;
+                     border-radius: 8px; border: 1px dashed var(--st-line); background: var(--st-surface-2);
+                     overflow: hidden; }
+.img-skeleton__body { display: grid; gap: 3px; min-width: 0; }
+.img-skeleton__spinner { position: absolute; inset: 0; margin: auto; width: 22px; height: 22px; border-radius: 50%;
+                         border: 2px solid var(--st-line); border-top-color: var(--st-accent);
+                         animation: img-spin 900ms linear infinite; }
+@keyframes img-spin { to { transform: rotate(360deg); } }
+.img-skeleton__label { display: flex; align-items: center; gap: 6px; font-size: var(--st-fs-xs); flex-wrap: wrap; min-width: 0; }
+.img-skeleton__badge { display: inline-flex; align-items: center; height: 18px; padding: 0 7px; border-radius: 999px;
+                       background: var(--st-accent-tint); color: var(--st-accent-text);
+                       font-size: 11px; font-weight: var(--st-fw-bold); }
+.img-skeleton__prompt { color: var(--st-ink-muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+                        max-width: 100%; }
+.img-skeleton__hint { margin: 0; color: var(--st-ink-muted); font-size: 11px; line-height: 1.4; opacity: .85; }
+
+/* 手机端：占位按屏宽收，不撑出横向滚动 */
+@media (max-width: 720px) {
+  .img-skeleton { max-width: 100%; }
+  .img-skeleton__box { width: 64px; height: 64px; }
+  .img-skeleton__spinner { width: 18px; height: 18px; }
+  .msg-images img { max-width: 100%; max-height: 46vh; }
+}
+
+/* ------------------------------------------------ 主页空态里的「模型广场」
+   主页不再只是对话框：下面直接摆出全部已部署的 AI 服务，点一张卡就地体验。 */
+.chat-empty { width: 100%; max-width: 860px; }
+.chat-empty .hub { margin-top: var(--st-s-6); text-align: left; }
+.chat-empty__hub-title { margin: var(--st-s-8) 0 var(--st-s-3); font-size: var(--st-fs-sm);
+                         font-weight: var(--st-fw-bold); color: var(--st-ink-muted); text-align: left; }
+@media (max-width: 720px) {
+  .chat-empty .hub { margin-top: var(--st-s-5); }
+  .chat-empty__hub-title { margin-top: var(--st-s-6); }
+}
+
+/* 对话页空态：回首页的入口（首页才是选择页，对话是选完之后的地方） */
+.chat-empty__back { display: inline-flex; align-items: center; gap: 6px; margin-top: var(--st-s-6);
+                    padding: 8px 14px; border: 1px solid var(--st-line); border-radius: var(--st-r-pill);
+                    background: var(--st-surface); color: var(--st-ink-muted); font-size: var(--st-fs-sm); cursor: pointer; }
+.chat-empty__back:hover { color: var(--st-ink); border-color: var(--st-accent); }

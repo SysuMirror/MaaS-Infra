@@ -8,6 +8,7 @@
 //  · 数值文字用墨色令牌，**不用序列色** —— 颜色只用来标记「哪条线是谁」，不承担可读性。
 //  · 缺测（通道离线那一刻没有 tok/s）断开，不要用 0 顶替：0 是个真实的值，会撒谎。
 import { computed, onBeforeUnmount, onMounted, ref } from "vue";
+import { xTicks } from "../chart-axis.js";
 
 const props = defineProps({
   /** [{ key, label, color, values: (number|null)[] }] —— 颜色由调用方给（来自 --st-chart-*） */
@@ -79,13 +80,11 @@ const ticks = computed(() => {
 
 // 24 小时制且不带 AM/PM：轴上的三个时间戳要短，不然右边的刻度会顶到边
 const clock = (t) => new Date(t).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit", hour12: false });
-/** x 轴只标三个时间点：两端 + 中间。多了就是噪声。 */
-const xLabels = computed(() => {
-  const ts = props.times;
-  if (ts.length < 2) return [];
-  const idx = [0, Math.floor((ts.length - 1) / 2), ts.length - 1];
-  return idx.map((i, k) => ({ i, x: geom.value.x(i), text: clock(ts[i]), anchor: k === 0 ? "start" : k === 2 ? "end" : "middle" }));
-});
+/** x 轴的时间戳：两端 + 中间，但**装不下就不硬塞**（选择逻辑在 src/chart-axis.js，可脱离浏览器测）。
+ *  原来这里写死三个下标，采样点只有 2 个时中间那个算出 i=0 → 同一个 x 画两遍 → 时间戳叠成乱码。 */
+const xLabels = computed(() => xTicks(props.times.length, geom.value.iw).map((t) => ({
+  i: t.i, x: geom.value.x(t.i), text: clock(props.times[t.i]), anchor: t.anchor,
+})));
 
 // ---------------------------------------------------------------- hover 十字线
 const hover = ref(null);

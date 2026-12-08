@@ -2,7 +2,7 @@
 // 关于页：模型与引擎、本机、接入地址、设置（API key / 深色主题）。与原 app.js 的 renderAbout 等价。
 import { computed } from "vue";
 import { useI18n } from "vue-i18n";
-import { app, setTheme, setFont, FONTS } from "../store.js";
+import { app, laneCards, setTheme, setFont, FONTS } from "../store.js";
 import { store, fmt, gb, copyText, toast } from "../api.js";
 import Icon from "../components/Icon.vue";
 
@@ -37,14 +37,31 @@ const engineRows = computed(() => {
     [t("fact.projection"), projectionText(e.cvec)],
   ];
 });
-const hwRows = computed(() => {
-  const w = hw.value, s = st.value;
-  return [
-    [t("fact.gpu"), s.gpu_name ? t("fact.gpu.name", { name: s.gpu_name, gb: gb(w.gpu_mem_total, 0) }) : t("fact.gpu.none")],
-    [t("fact.cpu"), s.cpu_name ? t("fact.cpu.name", { name: s.cpu_name, threads: s.threads }) : null],
-    [t("fact.ram"), w.ram_total ? t("fact.ram.n", { gb: gb(w.ram_total, 0) }) : null],
-  ];
+/** 本机有几张卡在干活 = **一张卡一行**，并署上「GPU 几 · 哪条道」。
+ *  原来这里只有一行 `hardware_static.gpu_name` —— 它的来源 `/metrics` 被会话粘性钉在一条通道上，
+ *  于是双卡部署下这行既像「本机只有一张卡」又说不清是哪张（口径通则：来自 /metrics 的读数要自己署名）。 */
+const gpuRows = computed(() => {
+  const lanes = (app.concurrency && app.concurrency.lanes) || [];
+  const out = [];
+  for (const l of lanes) {
+    for (const c of laneCards(l)) {
+      const label = `${t("fact.gpu")}${c.index == null ? "" : " " + c.index}（${l.label || l.url}）`;
+      out.push([label, c.name ? t("fact.gpu.name", { name: c.name, gb: gb((c.vram_total || 0) * 1048576, 0) })
+                               : t("fact.gpu.none")]);
+    }
+  }
+  if (out.length) return out;
+  // 没有并发数据（直连引擎）：只有这一张，能给卡号就给
+  const s = st.value, w = hw.value;
+  const i = (s.gpu_indices || [null])[0];
+  return [[`${t("fact.gpu")}${i == null ? "" : " " + i}`,
+           s.gpu_name ? t("fact.gpu.name", { name: s.gpu_name, gb: gb(w.gpu_mem_total, 0) }) : t("fact.gpu.none")]];
 });
+const hwRows = computed(() => [
+  ...gpuRows.value,
+  [t("fact.cpu"), st.value.cpu_name ? t("fact.cpu.name", { name: st.value.cpu_name, threads: st.value.threads }) : null],
+  [t("fact.ram"), hw.value.ram_total ? t("fact.ram.n", { gb: gb(hw.value.ram_total, 0) }) : null],
+]);
 const apiRows = computed(() => {
   const base = location.origin;
   return [

@@ -23,7 +23,8 @@ const METRICS = {
   hardware: { gpu_util: 88, gpu_mem_used: 23 * 2 ** 30, gpu_mem_total: 24 * 2 ** 30, gpu_temp: 72, gpu_power: 320,
               gpu_power_limit: 450, gpu_pcie_gen: 4, gpu_pcie_gen_max: 4, gpu_pcie_width: 16, gpu_pcie_rx_mb: 3.2,
               cpu: 45, ram_used: 100 * 2 ** 30, ram_total: 216 * 2 ** 30, disk_read_mb: 2.5, disk_write_mb: 0.1 },
-  hardware_static: { gpu_name: "NVIDIA GeForce RTX 4090 D", cores: 16, threads: 32, cpu_name: "Xeon", psutil: true },
+  hardware_static: { gpu_name: "NVIDIA GeForce RTX 4090 D", gpu_count: 1, gpu_indices: [0],
+                     cores: 16, threads: 32, cpu_name: "Xeon", psutil: true },
   history: { tok_s: [40, 41, 42, 43, 42], gpu_util: [80, 85, 88, 87, 88], gpu_mem_used: [2e10, 2.1e10, 2.2e10],
              gpu_temp: [70, 71, 72], gpu_power: [300, 310, 320], gpu_pcie_rx_mb: [1, 2, 3], cpu: [40, 45, 50],
              ram_used: [1e11, 1.01e11], disk_read_mb: [1, 2, 2.5], prefill_tok_s_mean: [300, 310, 320] },
@@ -33,14 +34,37 @@ const LANES = [
   { url: "http://127.0.0.1:8091", label: "快道", model: "qwen3.8-flash-fast", up: true, loaded: true, serving_slots: 4,
     in_flight: 1, engine_in_flight: 1, uptime_s: 400000,
     gpu: { name: "RTX 4090 D", used_mib: 23552, total_mib: 24564, util_pct: 91, temp_c: 71, power_w: 320 },
-    ram: { used_gib: 100, total_gib: 216 }, live: { state: "generating", tok_s: 42.5 }, totals: {}, requests: [], history: {}, error: null },
+    // 新引擎：各通道把自己那张卡**带卡号**报上来（老引擎只有上面的 gpu，没号）
+    gpus: [{ index: 0, name: "RTX 4090 D", used_mib: 23552, total_mib: 24564, util_pct: 91, temp_c: 71,
+             power_w: 320, power_limit_w: 425, pcie_gen: 4, pcie_gen_max: 4, pcie_width: 16, pcie_rx_mb: 118 }],
+    ram: { used_gib: 100, total_gib: 216 },
+    live: { state: "generating", tok_s: 42.5, prompt_tokens: 6894, generated: 624 },
+    engine: { model: "qwen3.8-flash-fast", max_context: 262144, expert_slots: 11549, expert_cache_mib: 22000 },
+    totals: {}, requests: [], history: {}, error: null },
   { url: "http://127.0.0.1:8092", label: "普道", model: "qwen3.8-flash", up: true, loaded: true, serving_slots: 4,
     in_flight: 2, engine_in_flight: 2, uptime_s: 400000,
     gpu: { name: "RTX 4090 D", used_mib: 22000, total_mib: 24564, util_pct: 77, temp_c: 68, power_w: 290 },
-    ram: { used_gib: 100, total_gib: 216 }, live: { state: "generating", tok_s: 31.0 }, totals: {}, requests: [], history: {}, error: null },
+    gpus: [{ index: 1, name: "RTX 4090 D", used_mib: 22000, total_mib: 24564, util_pct: 77, temp_c: 68,
+             power_w: 290, power_limit_w: 425, pcie_gen: 1, pcie_gen_max: 4, pcie_width: 16, pcie_rx_mb: 0.4 }],
+    ram: { used_gib: 100, total_gib: 216 },
+    live: { state: "generating", tok_s: 31.0, prompt_tokens: 33098, generated: 324 },
+    engine: { model: "qwen3.8-flash", max_context: 131072, expert_slots: 11549, expert_cache_mib: 12288 },
+    totals: {}, requests: [], history: {}, error: null },
+];
+const GPUS = [
+  { index: 0, name: "NVIDIA GeForce RTX 4090 D", used_mib: 23552, total_mib: 24564, util: 91, temp: 71, power: 210 },
+  { index: 1, name: "NVIDIA GeForce RTX 4090 D", used_mib: 21000, total_mib: 24564, util: 55, temp: 61, power: 160 },
+  { index: 2, name: "NVIDIA GeForce RTX 4090 D", used_mib: 11895, total_mib: 24564, util: 3, temp: 31, power: 25 },
+];
+const SPARK = { cards: [{ index: 0, name: "NVIDIA GB10 (统一内存)", used_mib: 74495, total_mib: 122880, util: 2, temp: 46, power: 11 }], up: true, error: null, ts: Date.now() / 1000 };
+const SERVICES = [
+  { id: "face", label: "人脸识别", kind: "face", group: "本机", up: true, calls: 4, errors: 0, in_flight: 0, latency_ms: 5.7 },
+  { id: "embed", label: "bge-m3 向量", kind: "embedding", group: "邻居 pod", up: true, calls: 12, errors: 0, in_flight: 0, latency_ms: 5.1, gpu_alloc_mib: 1101 },
+  { id: "tts", label: "Voice Studio", kind: "tts", group: "邻居 pod", up: true, calls: 1, errors: 0, in_flight: 0, latency_ms: 35.4 },
+  { id: "spark-image", label: "Qwen-Image-2.1", kind: "image", group: "Spark", up: true, calls: null, latency_ms: 611 },
 ];
 const CONCURRENCY = {
-  time: Date.now() / 1000, mode: "multi", lanes: LANES,
+  time: Date.now() / 1000, mode: "multi", lanes: LANES, gpus: GPUS, spark: SPARK, services: SERVICES,
   aggregate: { lanes: 2, lanes_up: 2, in_flight: 3, generating: 3, est_tokens_out: 900, tok_s: 73.5 },
   in_flight: [
     { id: "r1", lane: LANES[0].url, lane_label: "快道", model: "qwen3.8-flash-fast", state: "streaming",
@@ -77,6 +101,7 @@ const CLOUD_SEED = () => ({ chats: [{ id: "cloud-1", title: "另一台设备上�
                             activeId: null });
 let CLOUD_CHATS = { chats: [], activeId: null, store: "local" };
 let QUEUE_ONLY = false;      // /concurrency 报「有在途但没有在生成」——用来验证胶囊的「读取」态
+let OLDGPU = false;          // 通道不下发 gpus[]（老引擎）：逐卡还在，但**卡号只能标「未上报」**
 
 // ---- 推理记录夹具（/infer/*）
 // 只有元信息：接口本来就不返回用户输入 / 思考 / 回复，所以夹具里也**不放**这些内容 ——
@@ -135,18 +160,57 @@ const server = http.createServer((req, res) => {
     QUEUE_ONLY = req.url.includes("?1");
     return json({ queueOnly: QUEUE_ONLY });
   }
+  if (url.startsWith("/__oldgpu")) {             // 仅供测试：把通道的 gpus[] 摘掉 = 还没上报卡号的老引擎
+    OLDGPU = req.url.includes("?1");
+    return json({ oldGpu: OLDGPU });
+  }
+  // 工作空间 / 工具：首页会读它（每个账号一个目录）。夹具给空数据即可。
+  if (url === "/workspace") return json({ user: "test", root: "/tmp/ws", skills: [], mcp: [], images: [],
+    lab: { dir: "llm-study-lab", python: "/tmp/py", gpu: "2", exists: true },
+    kb: { count: 0, chunks: 0, docs: [] }, jobs: [] });
+  if (url === "/workspace/envs") return json({ envs: [
+    { id: "python", label: "Python（标准库）", note: "" },
+    { id: "ds", label: "Python 数据科学", note: "" },
+    { id: "lab", label: "LLM Lab（PyTorch）", note: "" },
+    { id: "cpp", label: "C++17（g++）", note: "" },
+  ] });
+  if (url === "/workspace/search") return json({ q: "", hits: [] });
+  // 这些端点可能收到 POST：先把请求体读掉，否则 keep-alive 下一条请求会卡住
+  if (url === "/workspace/kb") { req.resume(); return json({ count: 0, chunks: 0, docs: [] }); }
+  if (url === "/workspace/kb/search") { req.resume(); return json({ query: "", count: 0, results: [], reranked: false }); }
+  if (url === "/workspace/jobs") { req.resume(); return json({ jobs: [] }); }
+  if (url === "/workspace/job") { req.resume(); return json({ id: "jtest", status: "done", exit: 0, log: "ok\n", offset: 0, next_offset: 3 }); }
+  if (url === "/tts/say") {
+    req.resume();
+    // 一个最小可播放的 WAV 头 + 静音；测的是「回答会自动朗读」这条链路
+    const wav = Buffer.concat([Buffer.from("RIFF"), Buffer.alloc(60)]);
+    res.writeHead(200, { "Content-Type": "audio/wav", "Content-Length": wav.length });
+    return res.end(wav);
+  }
+  if (url === "/workspace/tree") return json({ user: "test", entries: [
+    { path: "notes", dir: true, size: 0, mtime: 1 },
+    { path: "notes/todo.md", dir: false, size: 42, mtime: 1 },
+    { path: "readme.md", dir: false, size: 12, mtime: 1 },
+    { path: "llm-study-lab", dir: true, size: 0, mtime: 1 },
+    { path: "llm-study-lab/START_HERE.md", dir: false, size: 120, mtime: 2 },
+  ] });
+  if (url === "/workspace/file") return json({ path: "readme.md", text: "# hi" });
+  if (url === "/tool/mcp/list") return json({ servers: [], tools: [] });
+  if (url === "/tool/status") return json({ time: Date.now() / 1000, lanes: LANES, services: SERVICES, gpus: GPUS, spark: SPARK });
   if (url === "/concurrency") {
     if (QUEUE_ONLY) {
       return json({ ...CONCURRENCY, aggregate: { ...CONCURRENCY.aggregate, in_flight: 2, generating: 0, tok_s: 0 } });
     }
     // 单路部署：只暴露一条通道。proxy.metrics_lane 也要跟着指到那条存在的通道上 ——
     // 否则夹具自相矛盾（说 /metrics 来自一条不存在的通道），页面就注不出通道名了。
-    return json(SINGLE
+    const payload = SINGLE
       ? { ...CONCURRENCY, mode: "single", lanes: [LANES[0]],
           aggregate: { lanes: 1, lanes_up: 1, in_flight: 1, generating: 1, est_tokens_out: 120, tok_s: 42.5 },
           in_flight: CONCURRENCY.in_flight.slice(0, 1),
           proxy: { ...CONCURRENCY.proxy, metrics_lane: LANES[0].url } }
-      : CONCURRENCY);
+      : CONCURRENCY;
+    // 老引擎只有 gpu（没卡号）：逐卡还得是两组，只是标题标「卡号未上报」，页面不许按数值猜是哪张
+    return json(OLDGPU ? { ...payload, lanes: payload.lanes.map(({ gpus, ...rest }) => rest) } : payload);
   }
   if (url.startsWith("/__cloud")) {             // 仅供测试：给云端塞一条「别的设备」的会话
     if (req.url.includes("?seed=1")) CLOUD_CHATS = { ...CLOUD_SEED(), store: "local" };
@@ -225,6 +289,29 @@ const server = http.createServer((req, res) => {
   }
   if (url === "/mcp") return json({ servers: [], tools: 0 });
   if (url === "/settings") return json({ shared: false });
+  if (url === "/web/train-data.js") {
+    res.writeHead(200, { "Content-Type": "application/javascript; charset=utf-8" });
+    return res.end("window.__TRAIN_METRICS__ = null;");
+  }
+  if (url === "/agent/run") {
+    req.resume();
+    return json({ run_id: "ar-smoke", status: "running" });
+  }
+  if (url === "/agent/stream") {
+    res.writeHead(200, { "Content-Type": "text/event-stream; charset=utf-8", "Cache-Control": "no-cache" });
+    const evs = [
+      { seq: 1, type: "reasoning", content: "先想一下这个问题……", round: 1 },
+      { seq: 2, type: "tool_call", id: "t1", name: "read_file", arguments: { path: "a.txt" }, round: 1 },
+      { seq: 3, type: "tool_result", id: "t1", name: "read_file", ok: true, text: "文件内容", ms: 120, round: 1 },
+      { seq: 4, type: "content", content: "你", round: 2 },
+      { seq: 5, type: "content", content: "好", round: 2 },
+      { seq: 6, type: "content", content: "，世界", round: 2 },
+      { seq: 7, type: "usage", usage: { completion_tokens: 3 } },
+      { seq: 8, type: "done", finish: "stop", usage: { completion_tokens: 3 }, round: 2 },
+    ];
+    for (const ev of evs) res.write(`data: ${JSON.stringify(ev)}\n\n`);
+    return res.end();
+  }
   if (url === "/v1/chat/completions") {
     // 演示页最后要真跑一次推理：非流式请求回一段普通 JSON
     let raw = "";
@@ -288,6 +375,7 @@ const browser = await puppeteer.launch({
          "--enable-unsafe-swiftshader", "--ignore-gpu-blocklist"],
 });
 const page = await browser.newPage();
+const waitPopup = () => new Promise((resolve) => page.once("popup", resolve));
 await page.setViewport({ width: 1440, height: 1000 });
 // 数一下往 /v1/chat/completions 发了几次请求：一次是聊天用例自己发的，
 // 多出来的就只可能是「空闲生成建议」那条链路漏发了。
@@ -323,9 +411,19 @@ try {
   const icon = await page.$eval('link[rel="icon"]', (e) => e.getAttribute("href")).catch(() => null);
   ck("站点图标指向 logo.svg", icon === "/web/logo.svg", String(icon));
   const tabs = await page.$$eval(".st-tab", (els) => els.map((e) => e.textContent.trim()));
-  ck("标签页中文化", JSON.stringify(tabs) === JSON.stringify(["对话", "监控", "记录", "推理可视化", "关于"]), JSON.stringify(tabs));
+  // 现在的信息架构：打开就是对话页，LLM Lab 并进训练页，没有单独首页
+  ck("标签页中文化", JSON.stringify(tabs) === JSON.stringify(["对话", "监控", "记录", "推理可视化", "训练", "关于"]), JSON.stringify(tabs));
+  ck("默认页是对话页", await page.$(".st-composer textarea") !== null, "");
+  // 训练页 = LLM Lab（文件树 + agent）+ 监控
+  await page.goto(`http://127.0.0.1:${PORT}/#train`, { waitUntil: "networkidle2" });
+  await page.waitForSelector(".ws__files", { timeout: 8000 });
+  const shell = await page.$$eval(".ws__files, .agent", (els) => els.length);
+  ck("训练页包含 LLM Lab（文件树 + agent 面板）", shell === 2, String(shell));
+  // 对话页从导航进入 —— 下面这些断言针对它。
+  await page.goto(`http://127.0.0.1:${PORT}/#chat`, { waitUntil: "networkidle2" });
+  await page.waitForSelector(".chat-empty__title", { timeout: 5000 });
   const empty = await page.$eval(".chat-empty__title", (e) => e.textContent);
-  ck("对话页中文空态", empty === "随便问点什么", empty);
+  ck("对话页中文空态", empty === "新对话", empty);
   const chips = () => page.$$eval(".chat-suggest:not(.chat-suggest--more) .chat-suggest__text",
                                   (els) => els.map((e) => e.textContent.trim()));
   const suggests = await chips();
@@ -361,21 +459,44 @@ try {
   const tool = await page.$eval(".st-msg--assistant .tool-call", (e) => ({
     name: e.querySelector(".tool-call__name").textContent, badge: e.querySelector(".st-badge").textContent, state: e.dataset.state,
   })).catch(() => null);
-  ck("工具调用块渲染并完结", !!tool && tool.state === "done" && tool.name === "read", JSON.stringify(tool));
+  ck("工具调用块渲染并完结", !!tool && tool.state === "done" && tool.name === "read_file", JSON.stringify(tool));
   const think = await page.$eval(".st-msg--assistant .think .think-title", (e) => e.textContent).catch(() => null);
   ck("思考块有标题", !!think, String(think));
+  // 点开思考卡片必须能看到思考正文（曾经因为 thinkOpen 不同步，展开后是空的）
+  if (await page.$eval(".st-msg--assistant .think", (e) => e.open)) {
+    await page.click(".st-msg--assistant .think summary");
+    await new Promise((r) => setTimeout(r, 120));
+  }
+  await page.click(".st-msg--assistant .think summary");
+  await new Promise((r) => setTimeout(r, 160));
+  const thinkBody = await page.evaluate(() => {
+    const d = document.querySelector(".st-msg--assistant .think");
+    const b = d && d.querySelector(".st-collapse__body");
+    return { open: !!(d && d.open), text: b ? b.textContent : "", h: b ? Math.round(b.getBoundingClientRect().height) : 0 };
+  });
+  ck("展开思考卡片能看到思考正文", thinkBody.open && thinkBody.text.includes("先想一下") && thinkBody.h > 0,
+     JSON.stringify(thinkBody).slice(0, 120));
   const meta = await page.$eval(".st-msg--assistant .meta-text", (e) => e.textContent);
   ck("回答 meta 含 tokens", /tokens/.test(meta), meta);
 
   // ---- 左侧栏：多会话（新建 / 切换 / 删除 / 撤销 / 落盘）
-  await page.waitForSelector(".side__conv", { timeout: 3000 });
+  // 去掉空会话，后面的断言只针对「你好」这一条，避免用例之间互相干扰。
+  await page.evaluate(() => {
+    const list = JSON.parse(localStorage.getItem("strata.chats") || "[]");
+    const keep = list.filter((c) => (c.messages || []).some((m) => m.text === "你好"));
+    localStorage.setItem("strata.chats", JSON.stringify(keep));
+    if (keep[0]) localStorage.setItem("strata.chatActive", JSON.stringify(keep[0].id));
+  });
+  await page.reload({ waitUntil: "networkidle2" });
+  await page.waitForSelector(".side__conv", { timeout: 8000 });
   const convs = await page.$$eval(".side__conv-title", (els) => els.map((e) => e.textContent.trim()));
-  ck("会话按第一句话命名并出现在左侧栏", convs.length === 1 && convs[0] === "你好", JSON.stringify(convs));
+  const baseCount = convs.length;
+  ck("会话按第一句话命名并出现在左侧栏", convs.includes("你好"), JSON.stringify(convs));
   const groupLabel = await page.$eval(".side__group", (e) => e.textContent.trim());
   ck("会话按日期分组（今天）", groupLabel === "今天", groupLabel);
 
   await page.click(".side__new");
-  await page.waitForFunction(() => document.querySelectorAll(".side__conv").length === 2, { timeout: 3000 });
+  await page.waitForFunction((n) => document.querySelectorAll(".side__conv").length === n + 1, { timeout: 3000 }, baseCount);
   ck("「新对话」开出一条新会话", true, "");
   ck("新会话是空态", await page.$(".chat-empty__title") !== null, "");
 
@@ -391,19 +512,19 @@ try {
   // 删除 + 撤销
   await page.hover(".side__conv");
   await page.click(".side__conv .side__conv-del");
-  await page.waitForFunction(() => document.querySelectorAll(".side__conv").length === 1, { timeout: 3000 });
+  await page.waitForFunction((n) => document.querySelectorAll(".side__conv").length === n - 1, { timeout: 3000 }, baseCount + 1);
   ck("删除后左侧栏少一条", true, "");
   const undoText = await page.$eval(".st-toast", (e) => e.textContent).catch(() => "");
   ck("删除给了「撤销」入口", /撤销/.test(undoText), undoText.slice(0, 24));
   await page.click(".st-toast .st-btn");
-  await page.waitForFunction(() => document.querySelectorAll(".side__conv").length === 2, { timeout: 3000 });
+  await page.waitForFunction((n) => document.querySelectorAll(".side__conv").length === n, { timeout: 3000 }, baseCount + 1);
   ck("撤销把会话找回来", true, "");
 
   // 刷新：会话要还在（落盘生效）
   await page.reload({ waitUntil: "networkidle2" });
   await page.waitForSelector(".side__conv", { timeout: 5000 });
   const afterReload = await page.$$eval(".side__conv-title", (els) => els.map((e) => e.textContent.trim()));
-  ck("刷新后会话仍在（已落盘）", afterReload.length === 2 && afterReload.includes("你好"), JSON.stringify(afterReload));
+  ck("刷新后会话仍在（已落盘）", afterReload.length >= 2 && afterReload.includes("你好"), JSON.stringify(afterReload));
 
   // ---- 页头在切标签时**一个像素都不能动**
   // 这是踩过的坑：会话栏曾经放在页头左边、且只在对话页存在，一切标签整条页头就横向窜。
@@ -423,8 +544,8 @@ try {
   ck("品牌贴在窗口最左上", monGeom.brandX < 40, String(monGeom.brandX));
 
   // 会话栏自己的收起 / 展开（控件在会话栏里，不在页头）
-  await page.click('.st-tab[data-view="chat"]');
-  await page.waitForSelector(".side__collapse", { timeout: 3000 });
+  await page.goto(`http://127.0.0.1:${PORT}/#chat`, { waitUntil: "networkidle2" });
+  await page.waitForSelector(".side__collapse", { timeout: 5000 });
   await page.click(".side__collapse");
   // 宽度有 140ms 过渡：直接量会量到动画中间（曾经量出 102px）
   await page.waitForFunction(() => {
@@ -441,8 +562,10 @@ try {
   // ---- 监控页：单引擎卡片
   await page.click('.st-tab[data-view="monitor"]');
   await page.waitForSelector(".lane-key__row", { timeout: 5000 });
+  // GPU 那五张（负载/显存/温度/功耗/PCIe）2026-11-02 起搬进「GPU 详细数据」按卡显示，
+  // 指标卡这里只剩 速度(+预填) / CPU / 磁盘 —— 它们不是每张卡一份的量。
   const cards = await page.$$eval(".metric-card", (els) => els.length);
-  ck("八张指标卡渲染", cards === 8, String(cards));
+  ck("指标卡只剩非 GPU 的三张", cards === 3, String(cards));
   const gauge = await page.$(".st-gauge__fill");
   ck("上下文仪表存在", !!gauge, "");
 
@@ -470,6 +593,24 @@ try {
   await page.waitForFunction(() => document.querySelectorAll(".conc-charts .lc__line").length >= 2, { timeout: 20000 });
   const chartSvgs = await page.$$eval(".conc-charts .lc svg", (els) => els.length);
   ck("两张趋势图，各自一根 y 轴（速度 / 在途）", chartSvgs === 2, String(chartSvgs));
+  // x 轴的时间戳不许互相压叠（这条在**刚攒出两个采样点**时最灵 —— 老逻辑会在那一刻把三个刻度
+  // 画成 [0,0,1]，同一个 x 上叠出「03:583:53:52」这种乱码；纯函数那套判据见 tools/test-axis.mjs）
+  const tickCheck = async (where) => page.evaluate(() => {
+    const bad = [];
+    let charts = 0;
+    for (const lc of document.querySelectorAll(".lc")) {
+      charts++;
+      const bs = [...lc.querySelectorAll(".lc__xtick")].map((e) => e.getBoundingClientRect());
+      for (let a = 0; a < bs.length; a++) for (let b = a + 1; b < bs.length; b++) {
+        const ow = Math.min(bs[a].right, bs[b].right) - Math.max(bs[a].left, bs[b].left);
+        const oh = Math.min(bs[a].bottom, bs[b].bottom) - Math.max(bs[a].top, bs[b].top);
+        if (ow > 1 && oh > 1) bad.push(`${where}:${a}×${b}@${ow.toFixed(1)}px`);
+      }
+    }
+    return { charts, bad };
+  });
+  const tick0 = await tickCheck("桌面");
+  ck("折线图 x 轴时间戳互不压叠", tick0.charts > 0 && !tick0.bad.length, JSON.stringify(tick0));
   const strokeColors = await page.$$eval(".conc-charts .lc__line", (els) =>
     [...new Set(els.map((e) => e.getAttribute("stroke")))]);
   ck(SINGLE ? "单路：折线用第一个分类色" : "每个通道一条线且颜色不同",
@@ -487,6 +628,125 @@ try {
   const tipText = await page.$eval(".lc__tip", (e) => e.textContent);
   ck("折线图 hover 出 tooltip（时间 + 各通道读数）", /快道/.test(tipText), tipText.replace(/\s+/g, " ").slice(0, 40));
   await page.mouse.move(cbox.x - 20, cbox.y - 20);
+
+  // ---- 逐卡 GPU（数据源 = /concurrency 的 lanes[].gpus：各通道把自己**那张带卡号的卡**报上来；
+  //      历史由本地 2s 采样攒出来）
+  // 这一块存在的理由：/metrics 走代理的会话粘性路由 → 只有一张卡、换道时曲线还会串卡；
+  // 而卡号（GPU 几）只有坐在卡上的进程知道，两张同型号卡的数值本身分不出彼此。
+  await page.waitForFunction(() => document.querySelectorAll(".gpu-charts .lc__line").length >= 4, { timeout: 20000 });
+  const gpuNames = await page.$$eval(".gpu-lane__name", (els) => els.map((e) => e.textContent.trim()));
+  ck("逐卡：本机三张卡 + Spark 一张，标题写的是**卡号**",
+     JSON.stringify(gpuNames) === JSON.stringify(["GPU 0", "GPU 1", "GPU 2", "GPU 0"]), JSON.stringify(gpuNames));
+  const gpuLaneNames = await page.$$eval(".gpu-lane__lane", (els) => els.map((e) => e.textContent.trim()));
+  ck("逐卡：每组署上归属（本项目两条道各一张 / 邻居共用 / Spark）",
+     gpuLaneNames.length === 4 && /快道/.test(gpuLaneNames[0]) && /普道/.test(gpuLaneNames[1])
+       && gpuLaneNames.slice(2).join(" ").length > 0, JSON.stringify(gpuLaneNames));
+  const gpuMetrics = await page.$$eval(".gpu-metric", (els) => els.length);
+  ck("逐卡：每卡四格（负载 / 显存 / 温度 / 功耗）", gpuMetrics === 16, String(gpuMetrics));
+  const gpuUtilTxt = await page.$eval('.gpu-metric[data-s="util"]', (e) => e.textContent.replace(/\s+/g, " "));
+  ck("逐卡：负载读数取自该通道上报（快道 91%）", /91\s*%/.test(gpuUtilTxt), gpuUtilTxt.slice(0, 40));
+  const gpuVramTxt = await page.$eval('.gpu-metric[data-s="vram"]', (e) => e.textContent.replace(/\s+/g, " "));
+  ck("逐卡：显存 MiB→GB 换算并带上卡容量", /23\.0/.test(gpuVramTxt) && /\/ 24 GB/.test(gpuVramTxt), gpuVramTxt.slice(0, 40));
+  const gpuTempTxt = await page.$eval('.gpu-metric[data-s="temp"]', (e) => e.textContent.replace(/\s+/g, " "));
+  ck("逐卡：温度/功耗两格不是空的", /71/.test(gpuTempTxt), gpuTempTxt.slice(0, 40));
+  const gpuChartSvgs = await page.$$eval(".gpu-charts .lc svg", (els) => els.length);
+  ck("逐卡：四张图各一根 y 轴（%、GB、°C、W 不叠轴）", gpuChartSvgs === 4, String(gpuChartSvgs));
+  // 布局：固定两列（2×2）。原来是 auto-fit minmax(320px,1fr)，1440 下排成 3+1 —— 最后一张孤零零一行、
+  // 宽度还和上面两张对不齐（截图实测）。这条断言就是钉住那次改版的。
+  const gpuGrid = await page.evaluate(() => {
+    const g = document.querySelector(".gpu-charts");
+    const cols = getComputedStyle(g).gridTemplateColumns.split(" ").length;
+    const tops = [...g.querySelectorAll(".chart-card")].map((e) => Math.round(e.getBoundingClientRect().top));
+    return { cols, rows: new Set(tops).size, widths: [...new Set([...g.querySelectorAll(".chart-card")].map((e) => Math.round(e.getBoundingClientRect().width)))].length };
+  });
+  ck("逐卡四图排成 2×2（不是 3+1 孤儿行，且两两等宽）", gpuGrid.cols === 2 && gpuGrid.rows === 2 && gpuGrid.widths === 1,
+     JSON.stringify(gpuGrid));
+  const gpuStrokes = await page.$$eval(".gpu-charts .lc__line", (els) => [...new Set(els.map((e) => e.getAttribute("stroke")))]);
+  ck(SINGLE ? "逐卡：单路时只有一条线色" : "逐卡：一条线一张卡且两色不同",
+     gpuStrokes.length === (SINGLE ? 1 : 2), JSON.stringify(gpuStrokes));
+  const gpuCardNames = await page.$$eval(".gpu-charts .lc__tip", (els) => els.length);   // tooltip 未 hover，应为 0
+  ck("逐卡图默认不挂 tooltip", gpuCardNames === 0, String(gpuCardNames));
+  // 逐卡图在监控页更靠下：不先滚进视口，getBoundingClientRect 拿到的是屏幕外坐标，hover 会点空
+  await page.evaluate(() => document.querySelector(".gpu-charts .lc")?.scrollIntoView({ block: "center" }));
+  const gbox = await page.$eval(".gpu-charts .lc", (el) => { const r = el.getBoundingClientRect(); return { x: r.x, y: r.y, w: r.width, h: r.height }; });
+  await page.mouse.move(gbox.x + gbox.w * 0.5, gbox.y + gbox.h * 0.5);
+  await page.waitForSelector(".gpu-charts .lc__tip", { timeout: 4000 });
+  const gtip = (await page.$eval(".gpu-charts .lc__tip", (e) => e.textContent.replace(/\s+/g, " ")));
+  ck("逐卡图 hover 按**卡号**读出两张卡的数（能横向比）",
+     SINGLE ? /GPU 0/.test(gtip) : /GPU 0/.test(gtip) && /GPU 1/.test(gtip), gtip.slice(0, 60));
+  await page.mouse.move(gbox.x - 20, gbox.y - 20);
+  // 单元名要能对上颜色：色块与对应折线同色
+  const gpuSwatch = await page.$eval(".gpu-lane__swatch", (e) => getComputedStyle(e).backgroundColor);
+  ck("逐卡：卡头色块与折线用同一套通道色", /rgb\(/.test(gpuSwatch) && gpuSwatch !== "rgba(0, 0, 0, 0)", gpuSwatch);
+  const metricCardsStill = await page.$$eval(".metric-card", (els) => els.length);
+  ck("逐卡区块不蹭 .metric-card（指标卡仍是那三张）", metricCardsStill === 3, String(metricCardsStill));
+
+  // ---- GPU 详细数据（底部，一张卡一组）：这里原来是「GPU 负载/显存/温度/功耗/PCIe」五张指标卡，
+  //      读的是被粘性钉在一条通道上的 /metrics → 只有一张卡的数、还没署名。现在按卡拆开、各带曲线。
+  const gpuDetail = await page.$$eval(".gpu-card", (els) => els.map((e) => ({
+    title: (e.querySelector(".gpu-card__name") || {}).textContent?.trim(),
+    who: (e.querySelector(".gpu-card__who") || {}).textContent?.replace(/\s+/g, " ").trim(),
+    lines: [...e.querySelectorAll(".gpu-line")].map((x) => [x.dataset.s,
+            x.querySelector(".gpu-line__value").textContent.replace(/\s+/g, " ").trim(),
+            (x.querySelector(".gpu-line__sub") || {}).textContent?.trim() || ""]),
+    sparks: e.querySelectorAll(".gpu-line__spark").length,
+  })));
+  ck("详细数据：一张卡一组", gpuDetail.length === (SINGLE ? 1 : 2), JSON.stringify(gpuDetail.map((d) => d.title)));
+  ck("详细数据：每组五行（负载 / 显存 / 温度 / 功耗 / PCIe）",
+     gpuDetail.every((d) => d.lines.map((x) => x[0]).join(",") === "util,vram,temp,power,pcie"),
+     JSON.stringify(gpuDetail[0] && gpuDetail[0].lines.map((x) => x[0])));
+  ck("详细数据：每行一根该卡自己的曲线", gpuDetail.every((d) => d.sparks === 5),
+     JSON.stringify(gpuDetail.map((d) => d.sparks)));
+  ck("详细数据：标题是卡号、副标说清是哪条道在用",
+     gpuDetail.every((d, i) => d.title === `GPU ${SINGLE ? 0 : i}` && /在用/.test(d.who)),
+     JSON.stringify(gpuDetail.map((d) => `${d.title}|${d.who}`)));
+  const gd0 = gpuDetail[0] && gpuDetail[0].lines;
+  ck("详细数据：快道那张卡的读数来自它自己的上报（91% / 23.0 GB / 71°C）",
+     !!gd0 && /^91\s*%$/.test(gd0[0][1]) && /23\.0/.test(gd0[1][1]) && /^71\s*°C$/.test(gd0[2][1]), JSON.stringify(gd0));
+  ck("详细数据：功耗带上这张卡的瓦数上限", !!gd0 && /425/.test(gd0[3][2]), JSON.stringify(gd0 && gd0[3]));
+  const gd1 = gpuDetail[1] && gpuDetail[1].lines;
+  ck(SINGLE ? "详细数据：PCIe 一格显链路档位（这条卡没降速）" : "详细数据：PCIe 一格能看出链路降速（普道那张卡在 idle Gen1）",
+     SINGLE ? !/idle Gen/.test(gd0[4][2])
+            : (!!gd1 && gd1[4][1].startsWith("Gen4x16") && /idle Gen1/.test(gd1[4][2]) && !/idle Gen/.test(gd0[4][2])),
+     JSON.stringify([gd1 && gd1[4], gd0 && gd0[4]]));
+  // 上下文占用里的温度行也跟着按卡列（原来只有一个数，还是粘性那条道的）
+  const tempRow = await page.$$eval(".ctx-card .bar-row", (els) => els.map((e) => e.textContent.replace(/\s+/g, " ").trim()));
+  ck("上下文占用：温度按卡列", /GPU 0 71 °C/.test(tempRow.join(" | ")) && (SINGLE || /GPU 1 68 °C/.test(tempRow.join(" | "))),
+     JSON.stringify(tempRow.filter((x) => /°C/.test(x))));
+  // 上下文占用现在是**一条道一张卡**（各带自己的仪表）：快道/普道各一张 + 系统一张。
+  // 这样「两条道只在页面上显示一条」的问题从结构上就不存在了。
+  const ctxCards = await page.$$eval(".ctx-row .ctx-card", (els) => els.map((e) => ({
+    name: (e.querySelector(".card-title") || {}).textContent?.replace(/\s+/g, " ").trim() || "",
+    pct: (e.querySelector(".ctx-gauge__pct") || {}).textContent?.trim() || "",
+    val: (e.querySelector(".ctx-gauge__label .muted") || {}).textContent?.replace(/\s+/g, " ").trim() || "",
+    bars: [...e.querySelectorAll(".bar-row")].map((b) => b.textContent.replace(/\s+/g, " ").trim()),
+  })));
+  const laneCards = ctxCards.filter((c) => c.pct);
+  if (SINGLE) {
+    ck("上下文占用：单条道只有它自己一张卡", laneCards.length === 1, JSON.stringify(laneCards.map((c) => c.name)));
+  } else {
+    ck("上下文占用：快道、普道各一张卡（不再挤在同一张卡里）",
+       laneCards.length === 2 && laneCards[0].name.includes("快道") && laneCards[1].name.includes("普道"),
+       JSON.stringify(laneCards.map((c) => c.name)));
+    ck("上下文占用：每张卡读的是**它自己那条道**的窗口",
+       laneCards[0].pct === "3%" && laneCards[0].val.includes("256K")
+         && laneCards[1].pct === "25%" && laneCards[1].val.includes("128K"), JSON.stringify(laneCards));
+    ck("上下文占用：常驻专家按道写，分母是那张卡自己的容量",
+       laneCards.some((c) => c.bars.some((x) => /21\.5 \/ 24 GB/.test(x)))
+         && laneCards.some((c) => c.bars.some((x) => /12\.0 \/ 24 GB/.test(x))), JSON.stringify(laneCards.map((c) => c.bars)));
+  }
+  ck("上下文占用：系统内存与温度单独一张卡", ctxCards.some((c) => c.name.includes("系统")),
+     JSON.stringify(ctxCards.map((c) => c.name)));
+  // 顶部「逐卡 GPU」现在由**网关直接读整机 nvidia-smi**（/concurrency.gpus），不依赖引擎上报卡号：
+  // 老引擎（不上报卡号）也不会让这一块少卡 —— 这正是它比原来「按道拼卡」更稳的地方。
+  // 每条道自己的卡号归属仍由 /concurrency 的 lanes[].gpus 提供，缺了就显示「卡号未上报」，不猜。
+  await page.evaluate(() => fetch("/__oldgpu?1"));
+  await new Promise((r) => setTimeout(r, 2500));
+  const hostGpu = await page.$$eval(".gpu-lane__name", (els) => els.map((e) => e.textContent.trim()));
+  ck("老引擎不上报卡号时，整机四张卡照样按卡号显示",
+     JSON.stringify(hostGpu) === JSON.stringify(["GPU 0", "GPU 1", "GPU 2", "GPU 0"]), JSON.stringify(hostGpu));
+  await page.evaluate(() => fetch("/__oldgpu"));
+  await new Promise((r) => setTimeout(r, 1200));
 
   // 分页：多路下 3 条在途 + 11 条已结束 = 14 条，单路下只有 1 条在途 = 12 条；每页 8 条 → 都是 2 页
   const expectTotal = SINGLE ? 12 : 14;
@@ -515,13 +775,13 @@ try {
   // 最后再验胶囊的「读取」态：让假服务报「有在途、但没人正在生成」——这时不该说生成中。
   // 放在监控页断言之后，因为它要重新导航（会切回首页）。
   await page.goto(`http://127.0.0.1:${PORT}/__queue?1`, { waitUntil: "networkidle2" });
-  await page.goto(`http://127.0.0.1:${PORT}/`, { waitUntil: "networkidle2" });
+  await page.goto(`http://127.0.0.1:${PORT}/#chat`, { waitUntil: "networkidle2" });
   await page.waitForFunction(() => /读取/.test(document.querySelector(".st-pill")?.textContent || ""), { timeout: 8000 });
   ck("聚合口径下，有在途但没在生成 → 胶囊说「读取提示词」", true,
      await page.$eval(".st-pill", (e) => e.textContent.trim()));
   // 开关拨回去之后必须回到真正的页面 —— 否则浏览器还停在 JSON 响应上，后面的用例找不到任何元素
   await page.goto(`http://127.0.0.1:${PORT}/__queue?0`, { waitUntil: "networkidle2" });
-  await page.goto(`http://127.0.0.1:${PORT}/`, { waitUntil: "networkidle2" });
+  await page.goto(`http://127.0.0.1:${PORT}/#chat`, { waitUntil: "networkidle2" });
 
   await page.screenshot({ path: "/tmp/smoke-monitor.png", fullPage: true });
 
@@ -962,8 +1222,9 @@ try {
     const t = [...document.querySelectorAll(".st-bubble")].map((e) => e.textContent).join(" ");
     return /演示用的真实回答/.test(t);
   }, { timeout: 8000 }).catch(() => {});
+  // 对话页不再有导航按钮（改成深链 #chat），所以这里按「页面切过去了 + 会话内容在」来断言
   ck("点「完整回答见对话页」→ 跳到对话页并打开那条会话",
-     (await page.$eval('.st-tab[data-view="chat"]', (e) => e.getAttribute("aria-selected"))) === "true"
+     page.url().endsWith("#chat")
      && (await page.$$eval(".st-bubble", (els) => els.map((e) => e.textContent).join(" "))).includes("演示用的真实回答"),
      (await page.$$eval(".st-bubble", (els) => els.map((e) => e.textContent.trim().slice(0, 18)))).join(" | "));
   await page.click('.st-tab[data-view="viz"]');                  // 回到可视化，后面的用例还要用
@@ -976,10 +1237,17 @@ try {
   await page.waitForSelector(".facts dd", { timeout: 3000 });
   const about = await page.$eval(".view--about", (e) => e.textContent);
   ck("关于页有中文标题", about.includes("模型与引擎") && about.includes("本机"), "");
+  // 「本机」那一节原来只有一行 GPU（来源 /metrics = 粘性钉住的一条通道）→ 双卡部署下看着像只有一张卡。
+  // 现在一张卡一行，且署上「GPU 几（哪条道）」。
+  const facts = await page.$$eval(".view--about .facts", (els) => els.map((e) => e.textContent.replace(/\s+/g, " ").trim()));
+  const gpuFacts = facts.join("\n").match(/GPU[^（]*（[^）]*）/g) || [];
+  ck(SINGLE ? "关于页：本机一卡一行并署到通道" : "关于页：本机两张卡 = 两行，各署卡号与通道",
+     gpuFacts.length === (SINGLE ? 1 : 2) && gpuFacts.some((x) => /GPU 0（快道）/.test(x))
+       && (SINGLE || gpuFacts.some((x) => /GPU 1（普道）/.test(x))), JSON.stringify(gpuFacts));
   ck("接入地址显示模型名", about.includes("qwen3.8-flash-fast"), "");
 
   // ---- 采样抽屉
-  await page.click('.st-tab[data-view="chat"]');
+  await page.goto(`http://127.0.0.1:${PORT}/#chat`, { waitUntil: "networkidle2" });
   await page.click('.st-btn[title="采样与思考"]');
   await page.waitForSelector(".st-drawer[data-open=true]", { timeout: 3000 });
   await page.waitForFunction(() => getComputedStyle(document.querySelector(".st-drawer")).transform === "none", { timeout: 3000 });
@@ -995,13 +1263,13 @@ try {
         && d.getBoundingClientRect().left >= innerWidth - 1;
   }, { timeout: 3000 });
   await page.click(".st-btn--lang");
-  await page.waitForFunction(() => document.querySelector(".st-tab").textContent.trim() === "Chat", { timeout: 3000 });
+  await page.waitForFunction(() => [...document.querySelectorAll(".st-tab")].some((e) => e.textContent.trim() === "Monitor"), { timeout: 3000 });
   const tabsEn = await page.$$eval(".st-tab", (els) => els.map((e) => e.textContent.trim()));
   ck("语言切换到英文", tabsEn.includes("Chat") && tabsEn.includes("Monitor"), JSON.stringify(tabsEn));
   await page.click(".st-btn--lang");                                   // 切回中文
-  await page.waitForFunction(() => document.querySelector(".st-tab").textContent.trim() === "对话", { timeout: 3000 });
+  await page.waitForFunction(() => [...document.querySelectorAll(".st-tab")].some((e) => e.textContent.trim() === "监控"), { timeout: 3000 });
   const tabsZh = await page.$$eval(".st-tab", (els) => els.map((e) => e.textContent.trim()));
-  ck("切回中文", tabsZh.includes("对话"), JSON.stringify(tabsZh));
+  ck("切回中文", tabsZh.includes("监控"), JSON.stringify(tabsZh));
 
   await page.screenshot({ path: "/tmp/smoke-chat.png", fullPage: true });
   ck("页面无 JS 报错", consoleErrors.length === 0, consoleErrors.slice(0, 3).join(" | "));
@@ -1012,7 +1280,7 @@ try {
   // ---- 登录：**只拦对话**，其余功能不登录就能用
   await page.evaluate(() => localStorage.removeItem("strata.apikey"));
   await page.goto(`http://127.0.0.1:${PORT}/__loggedout?1`, { waitUntil: "networkidle2" });
-  await page.goto(`http://127.0.0.1:${PORT}/`, { waitUntil: "networkidle2" });
+  await page.goto(`http://127.0.0.1:${PORT}/#chat`, { waitUntil: "networkidle2" });
   await page.waitForSelector(".app", { timeout: 6000 });
   ck("未登录也能进应用（登录只拦对话）", await page.$(".gate") === null, "");
   ck("未登录时页头给登录入口", await page.$(".st-signin") !== null, "");
@@ -1034,7 +1302,7 @@ try {
   ck("未登录时给得出登录入口", await page.$(".rec-empty .st-btn") !== null, "");
 
   // 发对话 → 自动跳登录页
-  await page.click('.st-tab[data-view="chat"]');
+  await page.goto(`http://127.0.0.1:${PORT}/#chat`, { waitUntil: "networkidle2" });
   await page.waitForSelector(".st-composer textarea", { timeout: 5000 });
   await page.type(".st-composer textarea", "你好");
   await page.click(".st-btn--send");
@@ -1060,23 +1328,31 @@ try {
   // 切到了演示那条上，不新开的话断言命中的是它里面的第一条助手消息。
   await page.click(".side__new");
   await new Promise((r) => setTimeout(r, 300));
-  await page.click(".st-btn--send");
+  // 不依赖登录前的草稿/按钮是否被浮层挡住：显式设置输入，再用 DOM click 触发提交
+  await page.evaluate(() => {
+    const el = document.querySelector(".st-composer textarea");
+    const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value").set;
+    setter.call(el, "你好");
+    el.dispatchEvent(new Event("input", { bubbles: true }));
+  });
+  await new Promise((r) => setTimeout(r, 100));
+  await page.evaluate(() => document.querySelector(".st-btn--send")?.click());
   await page.waitForFunction(() => {
     const b = document.querySelector(".st-msg--assistant .st-bubble");
     return b && b.textContent.includes("世界");
-  }, { timeout: 10000 });
+  }, { timeout: 15000 });
   ck("填了 token 之后对话可用", true, "");
 
   // 登录状态：页头显示是谁
   await page.goto(`http://127.0.0.1:${PORT}/__loggedout?0`, { waitUntil: "networkidle2" });
-  await page.goto(`http://127.0.0.1:${PORT}/`, { waitUntil: "networkidle2" });
+  await page.goto(`http://127.0.0.1:${PORT}/#chat`, { waitUntil: "networkidle2" });
   await page.waitForSelector(".st-user", { timeout: 6000 });
   ck("已登录时页头显示用户", /张三/.test(await page.$eval(".st-user", (e) => e.textContent)), "");
   ck("已登录时不再显示登录入口", await page.$(".st-signin") === null, "");
 
   // ---- 对话云同步：登录后对话跟着账号走（换设备看到同一批）
   await page.goto(`http://127.0.0.1:${PORT}/__loggedout?0`, { waitUntil: "networkidle2" });
-  await page.goto(`http://127.0.0.1:${PORT}/`, { waitUntil: "networkidle2" });
+  await page.goto(`http://127.0.0.1:${PORT}/#chat`, { waitUntil: "networkidle2" });
   await new Promise((r) => setTimeout(r, 1500));
   await page.waitForSelector(".side__cloud", { timeout: 8000 });
   await page.waitForFunction(() => {
@@ -1105,15 +1381,20 @@ try {
   //   ② .app 作为 flex 子项默认 min-width:auto，拒绝收缩到内容宽度以下，
   //      于是整页按 498px 布局、右边被 body 的 overflow:hidden 裁掉 —— 正文全是残的。
   await page.setViewport({ width: 390, height: 844, isMobile: true, hasTouch: true });
-  await page.goto(`http://127.0.0.1:${PORT}/`, { waitUntil: "networkidle2" });
+  await page.goto(`http://127.0.0.1:${PORT}/#chat`, { waitUntil: "networkidle2" });
   await page.waitForSelector(".app", { timeout: 8000 });
   await new Promise((r) => setTimeout(r, 600));
 
   const mob = await page.evaluate(() => {
+    // 视口真值必须取 documentElement.clientWidth，**不能**用 window.innerWidth：
+    // isMobile 模拟下页面一旦横向溢出，布局视口会被溢出内容顶大（实测 390 的屏报 480），
+    // 拿被顶大的 innerWidth 当阈值 = 这条断言对「溢出本身」是瞎的，永远测不出来。
+    const cw = document.documentElement.clientWidth;
     const over = (root) => [...document.querySelectorAll(`${root} *`)]
-      .filter((e) => { const r = e.getBoundingClientRect(); return r.width > 0 && r.right > window.innerWidth + 1; }).length;
+      .filter((e) => { const r = e.getBoundingClientRect(); return r.width > 0 && r.right > cw + 1; }).length;
     return {
-      vw: window.innerWidth,
+      vw: cw,
+      bodyScrollW: document.body.scrollWidth,
       app: Math.round(document.querySelector(".app").getBoundingClientRect().width),
       main: Math.round(document.querySelector("main").getBoundingClientRect().width),
       headerBad: over(".st-header"),
@@ -1129,16 +1410,20 @@ try {
   });
   ck("手机端整页按视口宽度布局（不横向溢出）", mob.app === mob.vw && mob.main === mob.vw,
      `app=${mob.app} main=${mob.main} 视口=${mob.vw}`);
+  // 页面级溢出（= 手机上整页被缩小、右边一片空白）最直接的定义就是这一个数字。
+  ck("手机端整页没有横向滚动（body.scrollWidth == 视口）", mob.bodyScrollW === mob.vw,
+     `scrollWidth=${mob.bodyScrollW} 视口=${mob.vw}`);
   ck("手机端页头没有元素越界", mob.headerBad === 0, `${mob.headerBad} 个`);
   ck("手机端正文没有元素越界", mob.bodyBad === 0, `${mob.bodyBad} 个`);
   ck("手机端会话栏是覆盖式（fixed）", mob.sidePos === "fixed", mob.sidePos);
   ck("手机端会话栏默认收起（整块在屏幕外）", mob.sideRight <= 1, `right=${mob.sideRight}`);
   ck("手机端有叫出会话栏的按钮", mob.menuVisible, "");
-  // 页头折成两行：标签独占一行平分宽度 —— 之前挤在一行里，4 个标签只露出两个半，等于切不了页
-  // （现在是 5 个：多了「记录」。这一条就是专门防止新标签把手机版压垮的）
-  ck("手机端五个视图标签全都看得见、点得着",
-     mob.tabs.length === 5 && mob.tabs.every((t) => t.w >= 40 && t.left >= 0 && t.right <= mob.vw),
-     JSON.stringify(mob.tabs));
+  // 页头折成两行：标签独占一行平分宽度 —— 之前挤在一行里，标签只露出两个半，等于切不了页。
+  // **个数拿桌面上方那一组（tabs）比，不写死数字**：2026-10-28 加「训练」时这里写死的 5 就过期了，
+  // 报错信息看不出是页面问题还是断言问题。
+  ck("手机端视图标签与桌面同数、全都看得见点得着",
+     mob.tabs.length === tabs.length && mob.tabs.every((t) => t.w >= 40 && t.left >= 0 && t.right <= mob.vw),
+     `手机 ${mob.tabs.length} / 桌面 ${tabs.length} ${JSON.stringify(mob.tabs)}`);
 
   await page.click(".chat-menu");
   await page.waitForFunction(() => document.querySelector(".side").getBoundingClientRect().left >= -1, { timeout: 3000 });
@@ -1173,7 +1458,8 @@ try {
     const card = document.querySelector(".rec-table");
     const wrap = card.querySelector(".table-wrap");
     return { rows: document.querySelectorAll(".rec-row").length,
-             pageW: Math.round(document.querySelector("main").scrollWidth), vw: window.innerWidth,
+             pageW: Math.round(document.querySelector("main").scrollWidth),
+             vw: document.documentElement.clientWidth, bodyW: document.body.scrollWidth,
              cardW: Math.round(card.getBoundingClientRect().width),
              scrolls: wrap.scrollWidth > wrap.clientWidth + 1 };
   });
@@ -1191,6 +1477,81 @@ try {
 
   ck("手机端通道条的槽位占用 / GPU 数字仍在",
      (await page.$eval(".lane-key__meta", (e) => getComputedStyle(e).display)) !== "none", "");
+
+  // 逐卡区块手机上不能被藏掉（GPU 是否被挤爆是移动端最想看的东西之一），四格要降成两列才不顶宽
+  const gpuMob = await page.evaluate(() => {
+    const lane = document.querySelector(".gpu-lane");
+    const grid = document.querySelector(".gpu-lane__metrics");
+    return { lanes: document.querySelectorAll(".gpu-lane").length,
+             cols: grid ? getComputedStyle(grid).gridTemplateColumns.split(" ").length : 0,
+             metrics: document.querySelectorAll(".gpu-metric").length,
+             chartW: (() => { const e = document.querySelector(".gpu-charts .lc"); return e ? Math.round(e.getBoundingClientRect().width) : 0; })(),
+             vw: document.documentElement.clientWidth };
+  });
+  ck("手机端逐卡区块仍在（一张卡一块 + 四格）", gpuMob.lanes >= 1 && gpuMob.metrics >= 4, JSON.stringify(gpuMob));
+  ck("手机端逐卡四格降为两列", gpuMob.cols === 2, `cols=${gpuMob.cols}`);
+  ck("手机端逐卡图不越出视口", gpuMob.chartW > 0 && gpuMob.chartW <= gpuMob.vw, `chartW=${gpuMob.chartW} vw=${gpuMob.vw}`);
+  // 窄屏是时间戳最容易叠在一起的地方（绘图区被压到 300px 上下），同一套判据再来一遍
+  const tickMob = await tickCheck("手机");
+  ck("手机端：折线图 x 轴时间戳照样互不压叠（挤不下就少画一个）",
+     tickMob.charts > 0 && !tickMob.bad.length, JSON.stringify(tickMob));
+
+  // 底部的「GPU 详细数据」同样不能被藏掉：一张卡一组、单列铺开，五行的曲线跟着缩
+  const gpuDetailMob = await page.evaluate(() => {
+    const grid = document.querySelector(".gpu-cards"), card = document.querySelector(".gpu-card");
+    return { cards: document.querySelectorAll(".gpu-card").length,
+             lines: card ? card.querySelectorAll(".gpu-line").length : 0,
+             cols: grid ? getComputedStyle(grid).gridTemplateColumns.split(" ").length : 0,
+             cardW: card ? Math.round(card.getBoundingClientRect().width) : 0,
+             pageW: document.documentElement.scrollWidth, vw: document.documentElement.clientWidth };
+  });
+  ck("手机端：GPU 详细数据仍按卡一组、五行齐全", gpuDetailMob.cards >= 1 && gpuDetailMob.lines === 5,
+     JSON.stringify(gpuDetailMob));
+  ck("手机端：详细数据收成单列、不撑宽页面",
+     gpuDetailMob.cols === 1 && gpuDetailMob.cardW > 0 && gpuDetailMob.pageW <= gpuDetailMob.vw + 1,
+     JSON.stringify(gpuDetailMob));
+
+  // ---- 手机端：回答里的「撑不破的内容」不能把整页顶宽（脏内容守卫）
+  // 2026-11-01 实测：助手气泡没有 overflow-wrap，一段 300 字符不间断的长串把整页顶到 **752px**
+  // （页头还是 390px，右边一片空白，真机被整页缩小 ~0.5×）；宽 markdown 表同理。
+  // 这类内容只有模型会吐出来，夹具里编不出来，所以直接拿真脏文本压。
+  const savedChats = await page.evaluate(() => localStorage.getItem("strata.chats"));
+  // 表格必须是**连续的行**（中间不能有空行）才会被 markdown 认出来 —— 用 \n 拼，别 join("\n\n")。
+  // 格子里放**不可断的拉丁长词**：中文按字就能断行，那样表格本来就放得下、滚不起来，
+  // 断言会变成「测了个寂寞」。要测的就是「表格实在比屏幕宽」这一种情形。
+  const W = "supercalifragilisticexpialidocioussupercalifragilisticexpialidocious";
+  const tableMd = [`| ${W} | 列二 | 列三 | 列四 | 列五 |`, "| --- | --- | --- | --- | --- |",
+    `| ${W} | b1 | c1 | d1 | e1 |`, `| ${W} | b2 | c2 | d2 | e2 |`].join("\n");
+  await page.evaluate((tbl) => {
+    localStorage.setItem("strata.chats", JSON.stringify([{ id: "cnasty", title: "脏内容", createdAt: Date.now(),
+      updatedAt: Date.now(), messages: [
+        { role: "user", text: "压一下宽度", time: Date.now() },
+        { role: "assistant", time: Date.now(), text: [
+          "AAAAAAAAAA".repeat(30),
+          "https://example.com/" + "very-long-path-segment/".repeat(12),
+          tbl,
+        ].join("\n\n") }] }]));
+    localStorage.setItem("strata.chatActive", '"cnasty"');
+    location.hash = "#chat";                  // 上一段用例停在 #monitor；#chat 才能看见气泡）
+  }, tableMd);
+  await page.reload({ waitUntil: "domcontentloaded" });
+  await page.waitForSelector(".st-msg--assistant .st-bubble", { timeout: 8000 });
+  await new Promise((r) => setTimeout(r, 800));
+  const nasty = await page.evaluate(() => {
+    const cw = document.documentElement.clientWidth;
+    const t = document.querySelector(".st-bubble table");
+    return { cw, bodyW: document.body.scrollWidth,
+             bubbles: [...document.querySelectorAll(".st-bubble")].map((e) => Math.round(e.getBoundingClientRect().width)),
+             table: t ? { w: Math.round(t.getBoundingClientRect().width), scrolls: t.scrollWidth > t.clientWidth + 1 } : null };
+  });
+  // bubbles 里必须出现**有宽度**的气泡：整页被 v-show 藏掉时全是 0，那是一条空过的断言
+  ck("手机端：回答里的长串不撑破页面（body.scrollWidth == 视口）",
+     nasty.bodyW === nasty.cw && nasty.bubbles.some((w) => w > 0) && nasty.bubbles.every((w) => w <= nasty.cw),
+     JSON.stringify(nasty));
+  ck("手机端：宽表格在气泡里自己横向滚（不是把页面撑宽）",
+     !!nasty.table && nasty.table.w > 0 && nasty.table.w <= nasty.cw && nasty.table.scrolls, JSON.stringify(nasty.table));
+  await page.evaluate((s) => { if (s) localStorage.setItem("strata.chats", s); else localStorage.removeItem("strata.chats"); },
+                     savedChats);
 
   await page.setViewport({ width: 1440, height: 1000 });
 

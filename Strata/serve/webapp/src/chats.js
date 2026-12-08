@@ -60,7 +60,11 @@ function write(key, value) {
   }
 }
 
-const dump = () => chats.list.map((c) => ({ ...c, messages: (c.messages || []).map(slim) }));
+const dump = () => chats.list.map((c) => {
+  // `busy` holds an AbortController and the live message object; it is runtime-only.
+  const { busy, ...rest } = c;
+  return { ...rest, messages: (c.messages || []).map(slim) };
+});
 
 function persistLocal() {
   if (!write("chats", dump())) {
@@ -133,6 +137,7 @@ export async function pullCloud() {
       if (!cur || (c.updatedAt || 0) > (cur.updatedAt || 0)) mine.set(c.id, c);
     }
     chats.list = [...mine.values()].sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0));
+    for (const c of chats.list) c.messages = mergeAssistantRuns(c.messages || []);
     if (!chats.list.some((c) => c.id === chats.activeId)) chats.activeId = chats.list[0].id;
     persistLocal();
     cloud.state = "on"; cloud.at = Date.now(); cloud.error = "";
@@ -174,7 +179,11 @@ export function addExternalChat({ title, question, answer, meta }) {
 // ------------------------------------------------------------------ 动作
 
 export function saveActive() {
-  const c = activeChat.value;
+  saveChat(activeChat.value);
+}
+
+/** Persist ONE chat, even if it is no longer the active one (parallel streams finish in the background). */
+export function saveChat(c) {
   if (!c) return;
   c.messages = c.messages || [];
   c.title = titleOf(c) || c.title;
@@ -242,6 +251,42 @@ export function grouped() {
 
 // ------------------------------------------------------------------ 启动
 
+/** 旧数据里 agent 每轮工具是一条 assistant 消息，界面上就是「一段一段」的。
+ *  载入时把相邻的 assistant 合并成一条：文本用空行接、工具卡 at 平移、round 重新编号，
+ *  这样旧会话也和新版一样是连续的一条消息。 */
+export function mergeAssistantRuns(messages) {
+  const out = [];
+  for (const raw of messages || []) {
+    const m = {
+      ...raw,
+      tools: (raw.tools || []).map((t) => ({ ...t })),
+      images: (raw.images || []).map((i) => ({ ...i })),
+    };
+    const prev = out[out.length - 1];
+    if (m.role === "assistant" && prev && prev.role === "assistant" && !prev.error && !m.error) {
+      const base = prev.text ? prev.text.length + 2 : 0;
+      prev.text = prev.text ? `${prev.text}\n\n${m.text || ""}` : (m.text || "");
+      prev.reasoning = [prev.reasoning, m.reasoning].filter(Boolean).join("\n\n");
+      prev.tools = prev.tools || [];
+      const maxRound = Math.max(0, ...prev.tools.map((t) => t.round || 0));
+      const roundMap = new Map();
+      let nextRound = maxRound;
+      for (const t of m.tools || []) {
+        const orig = t.round || 1;
+        if (!roundMap.has(orig)) roundMap.set(orig, ++nextRound);
+        prev.tools.push({ ...t, at: base + (t.at || 0), round: roundMap.get(orig) });
+      }
+      prev.images = [...(prev.images || []), ...(m.images || [])];
+      prev.meta = m.meta || "";
+      prev.stopped = prev.stopped || m.stopped;
+      prev.limit = prev.limit || m.limit;
+      continue;
+    }
+    out.push(m);
+  }
+  return out;
+}
+
 export function initChats() {
   const saved = store.get("chats", null);
   if (Array.isArray(saved) && saved.length) {
@@ -250,7 +295,10 @@ export function initChats() {
       title: c.title || "",
       createdAt: c.createdAt || Date.now(),
       updatedAt: c.updatedAt || c.createdAt || Date.now(),
-      messages: Array.isArray(c.messages) ? c.messages : [],
+      messages: Array.isArray(c.messages) ? mergeAssistantRuns(c.messages) : [],
+      // 刷新续跑靠它：上一轮 agent 是否还没结束
+      agentRun: c.agentRun || null,
+      lastRun: c.lastRun || null,
     }));
     const want = store.get("chatActive", null);
     chats.activeId = chats.list.some((c) => c.id === want) ? want : chats.list[0].id;

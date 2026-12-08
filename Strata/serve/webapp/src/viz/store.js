@@ -4,7 +4,7 @@
 // 消费者，多一层 store 库不划算。播放器也在这里，组件里不出现任何定时器。
 import { computed, reactive } from "vue";
 import { store } from "../api.js";
-import { app } from "../store.js";
+import { app, engine } from "../store.js";
 import { addExternalChat } from "../chats.js";
 import { fetchAnswer, fetchGraph, fetchModels, fetchSteps } from "./api.js";
 import { DEMO_TEXT } from "./mock.js";
@@ -140,7 +140,7 @@ export async function loadAnswer(text) {
   const mine = ++answerToken;
   viz.answer = { state: "loading", text: "", tokens: null, error: "" };
   try {
-    const a = await fetchAnswer(app.health.model, text);
+    const a = await fetchAnswer(engine.model, text);
     if (mine !== answerToken) return;
     // 把这次真实问答存进对话页 —— 演示里写着「完整回答见对话页」，那就得真的在那儿。
     // 同一句话再演示一次会覆盖那条会话，不会越攒越多。
