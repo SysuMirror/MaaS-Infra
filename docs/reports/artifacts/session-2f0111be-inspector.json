@@ -1,0 +1,67 @@
+{
+  "session_id": "2f0111be-54e7-445d-86a6-f7b8139bf8fc",
+  "source_files": [
+    {
+      "path": "/home/cloud/.claude/projects/-home-cloud/2f0111be-54e7-445d-86a6-f7b8139bf8fc.jsonl",
+      "record_count": 59
+    }
+  ],
+  "meta": {
+    "total_records": 59,
+    "message_count": 59,
+    "first_timestamp": "2026-10-17T15:50:56.500Z",
+    "last_timestamp": "2026-10-17T15:52:33.556Z",
+    "role_distribution": {
+      "queue-operation": 2,
+      "user": 7,
+      "attachment": 18,
+      "file-history-snapshot": 1,
+      "atis-latch": 5,
+      "last-prompt": 5,
+      "assistant": 15,
+      "ai-title": 3,
+      "cost-state": 2,
+      "mode": 1
+    },
+    "assistant_stop_reason_distribution": {
+      "tool_use": 13,
+      "end_turn": 2
+    },
+    "assistant_thinking_only_count": 2,
+    "tool_call_counts": {
+      "Read": 3,
+      "Bash": 2
+    },
+    "tool_error_count": 1
+  },
+  "early_stop_anomalies": [
+    {
+      "index": 52,
+      "indices": [
+        52
+      ],
+      "uuid": "31b00eef-cc56-4904-a9de-988bf751d8f0",
+      "message_id": "msg_mvckrprw",
+      "pattern": "thinking_only_end_turn",
+      "note": "整条助手响应只有 thinking，没有 text/tool_use，stop_reason=end_turn；客户端通常报“没有可见输出”并自动续写。常见根因：prompt/工具结果里的 <|endoftext|>/<|im_end|> 字面量被模型复述，引擎当成 EOS 提前停止。"
+    },
+    {
+      "index": 54,
+      "indices": [
+        54
+      ],
+      "uuid": "5cf94b5e-6fdd-45eb-8b9e-5fd371cd575b",
+      "message_id": "msg_mvckru19",
+      "pattern": "thinking_only_end_turn",
+      "note": "整条助手响应只有 thinking，没有 text/tool_use，stop_reason=end_turn；客户端通常报“没有可见输出”并自动续写。常见根因：prompt/工具结果里的 <|endoftext|>/<|im_end|> 字面量被模型复述，引擎当成 EOS 提前停止。"
+    }
+  ],
+  "tool_errors": [
+    {
+      "tool_use_id": "call_d034d1573f7d4f94ab1d1867",
+      "is_error": true,
+      "content": "File content (519.5KB) exceeds maximum allowed size (256KB). Use offset and limit parameters to read specific portions of the file, or search for specific content instead of reading the whole file. To read it anyway, up to what still fits in your context, call Read again with allow_large: true — only if you genuinely need all of it or the user asked for the whole file."
+    }
+  ],
+  "_note": "compact 模式已省略逐条 messages，仅保留 meta / anomalies / tool_errors"
+}

@@ -1,0 +1,9 @@
+== pid 105 ==
+Max open files            1024                 1048576              files     
+fds=1024 threads=577
+== pid 108 ==
+Max open files            1024                 1048576              files     
+fds=236 threads=430
+== pid 176 ==
+Max open files            1024                 1048576              files     
+fds=320 threads=598

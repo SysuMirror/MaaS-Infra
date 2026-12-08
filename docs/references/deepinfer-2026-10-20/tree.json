@@ -1,0 +1,3129 @@
+{
+  "sha": "774ce244b87cc0eb8d4b94ab9f5de2ab22049f01",
+  "url": "https://api.github.com/repos/deepseek-ai/DeepInfer/git/trees/774ce244b87cc0eb8d4b94ab9f5de2ab22049f01",
+  "tree": [
+    {
+      "path": ".clang-format",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "a913a2f4bf293126cc8937f7c88cb3278156b897",
+      "size": 3910,
+      "url": "https://api.github.com/repos/deepseek-ai/DeepInfer/git/blobs/a913a2f4bf293126cc8937f7c88cb3278156b897"
+    },
+    {
+      "path": ".gitignore",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "83afc595a63c834c961cb103b3316393771830e3",
+      "size": 1306,
+      "url": "https://api.github.com/repos/deepseek-ai/DeepInfer/git/blobs/83afc595a63c834c961cb103b3316393771830e3"
+    },
+    {
+      "path": ".gitmodules",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "7681328b6793c4746fdeb58f3cd321524524f417",
+      "size": 666,
+      "url": "https://api.github.com/repos/deepseek-ai/DeepInfer/git/blobs/7681328b6793c4746fdeb58f3cd321524524f417"
+    },
+    {
+      "path": "CONTRIBUTING.md",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "917fd22e2fae8ada26e2803f1e24facccd4262c6",
+      "size": 1617,
+      "url": "https://api.github.com/repos/deepseek-ai/DeepInfer/git/blobs/917fd22e2fae8ada26e2803f1e24facccd4262c6"
+    },
+    {
+      "path": "LICENSE",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "261eeb9e9f8b2b4b0d119366dda99c6fd7d35c64",
+      "size": 11357,
+      "url": "https://api.github.com/repos/deepseek-ai/DeepInfer/git/blobs/261eeb9e9f8b2b4b0d119366dda99c6fd7d35c64"
+    },
+    {
+      "path": "Makefile",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "372a948ed5c49fbfe338819c588b4a629de9d591",
+      "size": 983,
+      "url": "https://api.github.com/repos/deepseek-ai/DeepInfer/git/blobs/372a948ed5c49fbfe338819c588b4a629de9d591"
+    },
+    {
+      "path": "README.md",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "7143caadd1258f56295e2c7766889478556836b3",
+      "size": 4660,
+      "url": "https://api.github.com/repos/deepseek-ai/DeepInfer/git/blobs/7143caadd1258f56295e2c7766889478556836b3"
+    },
+    {
+      "path": "build.sh",
+      "mode": "100755",
+      "type": "blob",
+      "sha": "1122f5cbe53d4584f1d6f9650ca6ae9894069846",
+      "size": 606,
+      "url": "https://api.github.com/repos/deepseek-ai/DeepInfer/git/blobs/1122f5cbe53d4584f1d6f9650ca6ae9894069846"
+    },
+    {
+      "path": "csrc",
+      "mode": "040000",
+      "type": "tree",
+      "sha": "47d69bc601e1302b341ab6d77d9b58a70e6ab92f",
+      "url": "https://api.github.com/repos/deepseek-ai/DeepInfer/git/trees/47d69bc601e1302b341ab6d77d9b58a70e6ab92f"
+    },
+    {
+      "path": "csrc/asc_utils.cpp",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "865f8ca6b300f0ef532a4c529ae09d15dfc3d518",
+      "size": 5077,
+      "url": "https://api.github.com/repos/deepseek-ai/DeepInfer/git/blobs/865f8ca6b300f0ef532a4c529ae09d15dfc3d518"
+    },
+    {
+      "path": "csrc/cuda_utils.cpp",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "1fe46e8851d26e6c010f6904b217578d93faa59c",
+      "size": 4265,
+      "url": "https://api.github.com/repos/deepseek-ai/DeepInfer/git/blobs/1fe46e8851d26e6c010f6904b217578d93faa59c"
+    },
+    {
+      "path": "csrc/cuda_utils.hpp",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "40acc0a0dcdbf2e1e0438ec157e46b795d4030c7",
+      "size": 1443,
+      "url": "https://api.github.com/repos/deepseek-ai/DeepInfer/git/blobs/40acc0a0dcdbf2e1e0438ec157e46b795d4030c7"
+    },
+    {
+      "path": "csrc/engine",
+      "mode": "040000",
+      "type": "tree",
+      "sha": "dda1885d30464de3749e42e94fb820f6e653989a",
+      "url": "https://api.github.com/repos/deepseek-ai/DeepInfer/git/trees/dda1885d30464de3749e42e94fb820f6e653989a"
+    },
+    {
+      "path": "csrc/engine/block_manager.hpp",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "51b92aa81ead541d790dbb3ef9b317d574a37d2c",
+      "size": 7224,
+      "url": "https://api.github.com/repos/deepseek-ai/DeepInfer/git/blobs/51b92aa81ead541d790dbb3ef9b317d574a37d2c"
+    },
+    {
+      "path": "csrc/engine/flops_estimator.hpp",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "98987d402b717dc41a0ed9df938e55022b5eb5f3",
+      "size": 17958,
+      "url": "https://api.github.com/repos/deepseek-ai/DeepInfer/git/blobs/98987d402b717dc41a0ed9df938e55022b5eb5f3"
+    },
+    {
+      "path": "csrc/engine/input_metadata",
+      "mode": "040000",
+      "type": "tree",
+      "sha": "fec4ee04019455b91353b1372d62001a7fa29dd5",
+      "url": "https://api.github.com/repos/deepseek-ai/DeepInfer/git/trees/fec4ee04019455b91353b1372d62001a7fa29dd5"
+    },
+    {
+      "path": "csrc/engine/input_metadata/block_load_plan.cpp",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "bc5d5106b16a74bd395f133351dc9d20ec20ce6d",
+      "size": 2755,
+      "url": "https://api.github.com/repos/deepseek-ai/DeepInfer/git/blobs/bc5d5106b16a74bd395f133351dc9d20ec20ce6d"
+    },
+    {
+      "path": "csrc/engine/input_metadata/block_load_plan.hpp",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "bc9f87fecb652af3ea2379db7b0b9d7844d07c38",
+      "size": 1008,
+      "url": "https://api.github.com/repos/deepseek-ai/DeepInfer/git/blobs/bc9f87fecb652af3ea2379db7b0b9d7844d07c38"
+    },
+    {
+      "path": "csrc/engine/input_metadata/prepare_tensor_input.hpp",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "a2eaf996196c007fe2635ee7878ae591bcfca361",
+      "size": 2629,
+      "url": "https://api.github.com/repos/deepseek-ai/DeepInfer/git/blobs/a2eaf996196c007fe2635ee7878ae591bcfca361"
+    },
+    {
+      "path": "csrc/engine/input_metadata/prepare_tensor_input_base.cpp",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "04be7f5ba9af4bc86bcd189eeb75ad9d06f44455",
+      "size": 10206,
+      "url": "https://api.github.com/repos/deepseek-ai/DeepInfer/git/blobs/04be7f5ba9af4bc86bcd189eeb75ad9d06f44455"
+    },
+    {
+      "path": "csrc/engine/input_metadata/prepare_tensor_input_v4.cpp",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "9fd2d651039c2346aa720588fd36c5e8369cb0df",
+      "size": 32119,
+      "url": "https://api.github.com/repos/deepseek-ai/DeepInfer/git/blobs/9fd2d651039c2346aa720588fd36c5e8369cb0df"
+    },
+    {
+      "path": "csrc/engine/mtp_varlen.hpp",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "09af680aa42b724fe86315007a160d5012a1fde9",
+      "size": 12151,
+      "url": "https://api.github.com/repos/deepseek-ai/DeepInfer/git/blobs/09af680aa42b724fe86315007a160d5012a1fde9"
+    },
+    {
+      "path": "csrc/engine/outputs.hpp",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "282954503b428aeaf2ccced75e1a0c62a60a1d27",
+      "size": 15425,
+      "url": "https://api.github.com/repos/deepseek-ai/DeepInfer/git/blobs/282954503b428aeaf2ccced75e1a0c62a60a1d27"
+    },
+    {
+      "path": "csrc/engine/prepare_sample.cpp",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "836f50ad1dc64548b43ed352c80c50916f4d99e4",
+      "size": 15967,
+      "url": "https://api.github.com/repos/deepseek-ai/DeepInfer/git/blobs/836f50ad1dc64548b43ed352c80c50916f4d99e4"
+    },
+    {
+      "path": "csrc/engine/prepare_sample.hpp",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "8ff2c4ea79f0fc39f3a3d8fedd95d6c20910e236",
+      "size": 1785,
+      "url": "https://api.github.com/repos/deepseek-ai/DeepInfer/git/blobs/8ff2c4ea79f0fc39f3a3d8fedd95d6c20910e236"
+    },
+    {
+      "path": "csrc/engine/process_output.hpp",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "ea696240bd0b897f318fa0df75be5a700b62f791",
+      "size": 1624,
+      "url": "https://api.github.com/repos/deepseek-ai/DeepInfer/git/blobs/ea696240bd0b897f318fa0df75be5a700b62f791"
+    },
+    {
+      "path": "csrc/engine/pybind.cpp",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "7b63c3ef13afe26db36cad90a70396e476f9bf56",
+      "size": 244,
+      "url": "https://api.github.com/repos/deepseek-ai/DeepInfer/git/blobs/7b63c3ef13afe26db36cad90a70396e476f9bf56"
+    },
+    {
+      "path": "csrc/engine/pybind.hpp",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "cfaef89ed443d9a8c561bc975eca3e9ce10a85b2",
+      "size": 379,
+      "url": "https://api.github.com/repos/deepseek-ai/DeepInfer/git/blobs/cfaef89ed443d9a8c561bc975eca3e9ce10a85b2"
+    },
+    {
+      "path": "csrc/engine/pybind_output.cpp",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "995fd42ce68ec4fe614a4e73f2f939bb0f3e4334",
+      "size": 9033,
+      "url": "https://api.github.com/repos/deepseek-ai/DeepInfer/git/blobs/995fd42ce68ec4fe614a4e73f2f939bb0f3e4334"
+    },
+    {
+      "path": "csrc/engine/pybind_scheduler.cpp",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "a379e85b534bf803eedaf5d48328a5e0f72007a9",
+      "size": 9517,
+      "url": "https://api.github.com/repos/deepseek-ai/DeepInfer/git/blobs/a379e85b534bf803eedaf5d48328a5e0f72007a9"
+    },
+    {
+      "path": "csrc/engine/pybind_sequence.cpp",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "7d628dca1ec1fec386fab2091cd4d88db9bd2afb",
+      "size": 11935,
+      "url": "https://api.github.com/repos/deepseek-ai/DeepInfer/git/blobs/7d628dca1ec1fec386fab2091cd4d88db9bd2afb"
+    },
+    {
+      "path": "csrc/engine/scheduler.hpp",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "ed6e897fa06a71c7823b8aaf0cfa4efcfb005510",
+      "size": 66347,
+      "url": "https://api.github.com/repos/deepseek-ai/DeepInfer/git/blobs/ed6e897fa06a71c7823b8aaf0cfa4efcfb005510"
+    },
+    {
+      "path": "csrc/engine/sequence.hpp",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "82db540046750a66de40f915240f5423b2148f2f",
+      "size": 17396,
+      "url": "https://api.github.com/repos/deepseek-ai/DeepInfer/git/blobs/82db540046750a66de40f915240f5423b2148f2f"
+    },
+    {
+      "path": "csrc/engine/utils.hpp",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "ff95bc9f4f5ce45df957dfc56338c132c6de9511",
+      "size": 1065,
+      "url": "https://api.github.com/repos/deepseek-ai/DeepInfer/git/blobs/ff95bc9f4f5ce45df957dfc56338c132c6de9511"
+    },
+    {
+      "path": "csrc/engine/zos.cpp",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "949b5e14a7abc4ce83ef2928036976229ce74283",
+      "size": 15140,
+      "url": "https://api.github.com/repos/deepseek-ai/DeepInfer/git/blobs/949b5e14a7abc4ce83ef2928036976229ce74283"
+    },
+    {
+      "path": "csrc/engine/zos.hpp",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "e26aee1b75b097fef5f4ff4189b3b9a7d06c7722",
+      "size": 1323,
+      "url": "https://api.github.com/repos/deepseek-ai/DeepInfer/git/blobs/e26aee1b75b097fef5f4ff4189b3b9a7d06c7722"
+    },
+    {
+      "path": "csrc/graph_timer",
+      "mode": "040000",
+      "type": "tree",
+      "sha": "341911075e37f98af9e7d300c456fadb264368de",
+      "url": "https://api.github.com/repos/deepseek-ai/DeepInfer/git/trees/341911075e37f98af9e7d300c456fadb264368de"
+    },
+    {
+      "path": "csrc/graph_timer/graph_timer.hpp",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "92f9c79d17e4e16403dbe03f0477696622289e5a",
+      "size": 1857,
+      "url": "https://api.github.com/repos/deepseek-ai/DeepInfer/git/blobs/92f9c79d17e4e16403dbe03f0477696622289e5a"
+    },
+    {
+      "path": "csrc/graph_timer/graph_timer_asc.cpp",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "cb3c243b8cf933d2c62717ef74372e27da5cba68",
+      "size": 1871,
+      "url": "https://api.github.com/repos/deepseek-ai/DeepInfer/git/blobs/cb3c243b8cf933d2c62717ef74372e27da5cba68"
+    },
+    {
+      "path": "csrc/graph_timer/graph_timer_cuda.cpp",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "e4cfe70d0ff943f71b47d54856c2f7a721baba4e",
+      "size": 3502,
+      "url": "https://api.github.com/repos/deepseek-ai/DeepInfer/git/blobs/e4cfe70d0ff943f71b47d54856c2f7a721baba4e"
+    },
+    {
+      "path": "csrc/graph_timer/pybind.cpp",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "4189d9340a1838b8726e28c6658f97978c4b9179",
+      "size": 1921,
+      "url": "https://api.github.com/repos/deepseek-ai/DeepInfer/git/blobs/4189d9340a1838b8726e28c6658f97978c4b9179"
+    },
+    {
+      "path": "csrc/pybind.cpp",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "0c47c4dde7c7ad6183128558527008e36d4a9bba",
+      "size": 626,
+      "url": "https://api.github.com/repos/deepseek-ai/DeepInfer/git/blobs/0c47c4dde7c7ad6183128558527008e36d4a9bba"
+    },
+    {
+      "path": "csrc/utils",
+      "mode": "040000",
+      "type": "tree",
+      "sha": "d36593869e9fec3a6ec4fc4feae2607600c2e5e6",
+      "url": "https://api.github.com/repos/deepseek-ai/DeepInfer/git/trees/d36593869e9fec3a6ec4fc4feae2607600c2e5e6"
+    },
+    {
+      "path": "csrc/utils/lockable.hpp",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "183f9574283d45ac8e37bf31dfa04c247ff610f1",
+      "size": 1024,
+      "url": "https://api.github.com/repos/deepseek-ai/DeepInfer/git/blobs/183f9574283d45ac8e37bf31dfa04c247ff610f1"
+    },
+    {
+      "path": "csrc/utils/log.hpp",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "aabe17855760fb1a937b3e125cfce50af12236c6",
+      "size": 2191,
+      "url": "https://api.github.com/repos/deepseek-ai/DeepInfer/git/blobs/aabe17855760fb1a937b3e125cfce50af12236c6"
+    },
+    {
+      "path": "csrc/utils/object_pool.hpp",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "8f843c5a51027c5e4510dd83886e5610c01d2fc8",
+      "size": 1285,
+      "url": "https://api.github.com/repos/deepseek-ai/DeepInfer/git/blobs/8f843c5a51027c5e4510dd83886e5610c01d2fc8"
+    },
+    {
+      "path": "deep_cluster",
+      "mode": "040000",
+      "type": "tree",
+      "sha": "c444aec2c77119bc30a1ccecfa3bb403de7f01c5",
+      "url": "https://api.github.com/repos/deepseek-ai/DeepInfer/git/trees/c444aec2c77119bc30a1ccecfa3bb403de7f01c5"
+    },
+    {
+      "path": "deep_cluster/__init__.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391",
+      "size": 0,
+      "url": "https://api.github.com/repos/deepseek-ai/DeepInfer/git/blobs/e69de29bb2d1d6434b8b29ae775ad8c2e48c5391"
+    },
+    {
+      "path": "deep_cluster/hardware",
+      "mode": "040000",
+      "type": "tree",
+      "sha": "888a5a8f90513200badab4cf1181bf60ca89460a",
+      "url": "https://api.github.com/repos/deepseek-ai/DeepInfer/git/trees/888a5a8f90513200badab4cf1181bf60ca89460a"
+    },
+    {
+      "path": "deep_cluster/hardware/__init__.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "cc45f791bd6a42690f00920d8e6a9ac032d92d11",
+      "size": 808,
+      "url": "https://api.github.com/repos/deepseek-ai/DeepInfer/git/blobs/cc45f791bd6a42690f00920d8e6a9ac032d92d11"
+    },
+    {
+      "path": "deep_cluster/hardware/ascend.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "786b3a5f25bb2f9029cdadf621553a37bcf3e635",
+      "size": 5625,
+      "url": "https://api.github.com/repos/deepseek-ai/DeepInfer/git/blobs/786b3a5f25bb2f9029cdadf621553a37bcf3e635"
+    },
+    {
+      "path": "deep_cluster/hardware/cpu.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "f8c614f0a48816db703678a59f501b1927aa2135",
+      "size": 1519,
+      "url": "https://api.github.com/repos/deepseek-ai/DeepInfer/git/blobs/f8c614f0a48816db703678a59f501b1927aa2135"
+    },
+    {
+      "path": "deep_cluster/hardware/device.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "f64a24849b09d720198a98d06732153cff793074",
+      "size": 5476,
+      "url": "https://api.github.com/repos/deepseek-ai/DeepInfer/git/blobs/f64a24849b09d720198a98d06732153cff793074"
+    },
+    {
+      "path": "deep_cluster/hardware/nvidia.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "e6e892dfd325589559114fdfedff633ada0bbc92",
+      "size": 4549,
+      "url": "https://api.github.com/repos/deepseek-ai/DeepInfer/git/blobs/e6e892dfd325589559114fdfedff633ada0bbc92"
+    },
+    {
+      "path": "deep_cluster/topology",
+      "mode": "040000",
+      "type": "tree",
+      "sha": "487461ff119c7074c12836deab60f77a779bece0",
+      "url": "https://api.github.com/repos/deepseek-ai/DeepInfer/git/trees/487461ff119c7074c12836deab60f77a779bece0"
+    },
+    {
+      "path": "deep_cluster/topology/__init__.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "7fa7e4e52e5bca57d0471592aeb34af861753dc3",
+      "size": 191,
+      "url": "https://api.github.com/repos/deepseek-ai/DeepInfer/git/blobs/7fa7e4e52e5bca57d0471592aeb34af861753dc3"
+    },
+    {
+      "path": "deep_cluster/topology/bind.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "7d180fd5e9c8637e02ac33c15401a09039057558",
+      "size": 3553,
+      "url": "https://api.github.com/repos/deepseek-ai/DeepInfer/git/blobs/7d180fd5e9c8637e02ac33c15401a09039057558"
+    },
+    {
+      "path": "deepinfer",
+      "mode": "040000",
+      "type": "tree",
+      "sha": "2f5adcbec4ea2e090bfe41ff88dd0ab141cd4db4",
+      "url": "https://api.github.com/repos/deepseek-ai/DeepInfer/git/trees/2f5adcbec4ea2e090bfe41ff88dd0ab141cd4db4"
+    },
+    {
+      "path": "deepinfer/_C",
+      "mode": "040000",
+      "type": "tree",
+      "sha": "8ec002027c9c051c68e72c6c3573d0c8f48f7ee1",
+      "url": "https://api.github.com/repos/deepseek-ai/DeepInfer/git/trees/8ec002027c9c051c68e72c6c3573d0c8f48f7ee1"
+    },
+    {
+      "path": "deepinfer/_C/__init__.pyi",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "1fa5dec567c5ac424a9dad31175f14874e2a7821",
+      "size": 168,
+      "url": "https://api.github.com/repos/deepseek-ai/DeepInfer/git/blobs/1fa5dec567c5ac424a9dad31175f14874e2a7821"
+    },
+    {
+      "path": "deepinfer/_C/cuda_utils.pyi",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "e6ba8baf9392a86ebd598c36021f503ff3142aee",
+      "size": 699,
+      "url": "https://api.github.com/repos/deepseek-ai/DeepInfer/git/blobs/e6ba8baf9392a86ebd598c36021f503ff3142aee"
+    },
+    {
+      "path": "deepinfer/_C/engine.pyi",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "91aa482d1fe4a78e4f3378dff57afbbfce0f6212",
+      "size": 30725,
+      "url": "https://api.github.com/repos/deepseek-ai/DeepInfer/git/blobs/91aa482d1fe4a78e4f3378dff57afbbfce0f6212"
+    },
+    {
+      "path": "deepinfer/_C/graph_timer.pyi",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "49f7a5016de76346de169beb9983510f0c8f74dd",
+      "size": 1832,
+      "url": "https://api.github.com/repos/deepseek-ai/DeepInfer/git/blobs/49f7a5016de76346de169beb9983510f0c8f74dd"
+    },
+    {
+      "path": "deepinfer/__init__.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "9ac3a71b2d229d253f35361ab57b231100fa57ce",
+      "size": 2369,
+      "url": "https://api.github.com/repos/deepseek-ai/DeepInfer/git/blobs/9ac3a71b2d229d253f35361ab57b231100fa57ce"
+    },
+    {
+      "path": "deepinfer/attrdict.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "d21df9a80374948765f1d6c744be9a1a8c3913ad",
+      "size": 3628,
+      "url": "https://api.github.com/repos/deepseek-ai/DeepInfer/git/blobs/d21df9a80374948765f1d6c744be9a1a8c3913ad"
+    },
+    {
+      "path": "deepinfer/config.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "c92d49a03cbb40e32d954c34fdba4521facb6c3b",
+      "size": 9535,
+      "url": "https://api.github.com/repos/deepseek-ai/DeepInfer/git/blobs/c92d49a03cbb40e32d954c34fdba4521facb6c3b"
+    },
+    {
+      "path": "deepinfer/distributed",
+      "mode": "040000",
+      "type": "tree",
+      "sha": "d1cc252d240a3c255f35a0642dfbb4880bdaa85c",
+      "url": "https://api.github.com/repos/deepseek-ai/DeepInfer/git/trees/d1cc252d240a3c255f35a0642dfbb4880bdaa85c"
+    },
+    {
+      "path": "deepinfer/distributed/__init__.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391",
+      "size": 0,
+      "url": "https://api.github.com/repos/deepseek-ai/DeepInfer/git/blobs/e69de29bb2d1d6434b8b29ae775ad8c2e48c5391"
+    },
+    {
+      "path": "deepinfer/distributed/shm_broadcast.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "48523911ed778cdbe1ce0e797e934ec5f2a303a6",
+      "size": 20347,
+      "url": "https://api.github.com/repos/deepseek-ai/DeepInfer/git/blobs/48523911ed778cdbe1ce0e797e934ec5f2a303a6"
+    },
+    {
+      "path": "deepinfer/engine",
+      "mode": "040000",
+      "type": "tree",
+      "sha": "30fd5007ed81f52f7793b54fb239f32c663d8393",
+      "url": "https://api.github.com/repos/deepseek-ai/DeepInfer/git/trees/30fd5007ed81f52f7793b54fb239f32c663d8393"
+    },
+    {
+      "path": "deepinfer/engine/__init__.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391",
+      "size": 0,
+      "url": "https://api.github.com/repos/deepseek-ai/DeepInfer/git/blobs/e69de29bb2d1d6434b8b29ae775ad8c2e48c5391"
+    },
+    {
+      "path": "deepinfer/engine/arg_utils.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "acac8714111b55f6fb6d8f74b40870b302717359",
+      "size": 4001,
+      "url": "https://api.github.com/repos/deepseek-ai/DeepInfer/git/blobs/acac8714111b55f6fb6d8f74b40870b302717359"
+    },
+    {
+      "path": "deepinfer/engine/engine_type.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "7a7e839be7138b78ae460af0ca7b636142192e94",
+      "size": 450,
+      "url": "https://api.github.com/repos/deepseek-ai/DeepInfer/git/blobs/7a7e839be7138b78ae460af0ca7b636142192e94"
+    },
+    {
+      "path": "deepinfer/engine/llm_engine.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "cb8794109d5bf03dd25dec4fa7550dbf46aa0ab3",
+      "size": 45489,
+      "url": "https://api.github.com/repos/deepseek-ai/DeepInfer/git/blobs/cb8794109d5bf03dd25dec4fa7550dbf46aa0ab3"
+    },
+    {
+      "path": "deepinfer/engine/profile_server.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "3fd5d945ef86c1c92c4643eb19360ce5e4d5cd17",
+      "size": 14914,
+      "url": "https://api.github.com/repos/deepseek-ai/DeepInfer/git/blobs/3fd5d945ef86c1c92c4643eb19360ce5e4d5cd17"
+    },
+    {
+      "path": "deepinfer/engine/stats_logger.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "44ce6b08b37513259dfd81629731a58d4af74671",
+      "size": 20323,
+      "url": "https://api.github.com/repos/deepseek-ai/DeepInfer/git/blobs/44ce6b08b37513259dfd81629731a58d4af74671"
+    },
+    {
+      "path": "deepinfer/entrypoints",
+      "mode": "040000",
+      "type": "tree",
+      "sha": "059802caf45cbd244cd3bf67898c3c1dbf531f4c",
+      "url": "https://api.github.com/repos/deepseek-ai/DeepInfer/git/trees/059802caf45cbd244cd3bf67898c3c1dbf531f4c"
+    },
+    {
+      "path": "deepinfer/entrypoints/__init__.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391",
+      "size": 0,
+      "url": "https://api.github.com/repos/deepseek-ai/DeepInfer/git/blobs/e69de29bb2d1d6434b8b29ae775ad8c2e48c5391"
+    },
+    {
+      "path": "deepinfer/entrypoints/llm.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "aa8d5e821a333d901eda75bd9a5959b6ec8a5c12",
+      "size": 8807,
+      "url": "https://api.github.com/repos/deepseek-ai/DeepInfer/git/blobs/aa8d5e821a333d901eda75bd9a5959b6ec8a5c12"
+    },
+    {
+      "path": "deepinfer/environ.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "332064a06c80cf290e28e791eb0c09d69bdd1b16",
+      "size": 8738,
+      "url": "https://api.github.com/repos/deepseek-ai/DeepInfer/git/blobs/332064a06c80cf290e28e791eb0c09d69bdd1b16"
+    },
+    {
+      "path": "deepinfer/hugging_face",
+      "mode": "040000",
+      "type": "tree",
+      "sha": "ebdd2b77d2e4713c9bf179cf92f3828500d78702",
+      "url": "https://api.github.com/repos/deepseek-ai/DeepInfer/git/trees/ebdd2b77d2e4713c9bf179cf92f3828500d78702"
+    },
+    {
+      "path": "deepinfer/hugging_face/__init__.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "88ef257022cee74086ecb30c589fdadb2d208fb6",
+      "size": 2025,
+      "url": "https://api.github.com/repos/deepseek-ai/DeepInfer/git/blobs/88ef257022cee74086ecb30c589fdadb2d208fb6"
+    },
+    {
+      "path": "deepinfer/hugging_face/config.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "7cd6f46a51a4ce2c83fdde93ea881964d1d7dd58",
+      "size": 13018,
+      "url": "https://api.github.com/repos/deepseek-ai/DeepInfer/git/blobs/7cd6f46a51a4ce2c83fdde93ea881964d1d7dd58"
+    },
+    {
+      "path": "deepinfer/hugging_face/loading.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "5a89694ef636e3dfe8bd8f12c115e990cdd76358",
+      "size": 6046,
+      "url": "https://api.github.com/repos/deepseek-ai/DeepInfer/git/blobs/5a89694ef636e3dfe8bd8f12c115e990cdd76358"
+    },
+    {
+      "path": "deepinfer/hugging_face/names.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "417be357987b9452714b0570e8895e315563a3b9",
+      "size": 8421,
+      "url": "https://api.github.com/repos/deepseek-ai/DeepInfer/git/blobs/417be357987b9452714b0570e8895e315563a3b9"
+    },
+    {
+      "path": "deepinfer/hugging_face/parameters.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "b7eaa68860b0ffb68be166de61fba8c86fe5a900",
+      "size": 3081,
+      "url": "https://api.github.com/repos/deepseek-ai/DeepInfer/git/blobs/b7eaa68860b0ffb68be166de61fba8c86fe5a900"
+    },
+    {
+      "path": "deepinfer/hugging_face/processor.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "646f6c80171cad5f33bc9b2504d419c2383b157a",
+      "size": 2956,
+      "url": "https://api.github.com/repos/deepseek-ai/DeepInfer/git/blobs/646f6c80171cad5f33bc9b2504d419c2383b157a"
+    },
+    {
+      "path": "deepinfer/hugging_face/tokenizer.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "53b26d798fc8c0fdd5deaca79e1cc86687641fce",
+      "size": 5958,
+      "url": "https://api.github.com/repos/deepseek-ai/DeepInfer/git/blobs/53b26d798fc8c0fdd5deaca79e1cc86687641fce"
+    },
+    {
+      "path": "deepinfer/hugging_face/weights.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "8b61ade9234d97557b485ba7e5057c3926b018e6",
+      "size": 21932,
+      "url": "https://api.github.com/repos/deepseek-ai/DeepInfer/git/blobs/8b61ade9234d97557b485ba7e5057c3926b018e6"
+    },
+    {
+      "path": "deepinfer/load_class.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "26989d2d92c0940798b41b1c0a53b9d7fd0dffc0",
+      "size": 288,
+      "url": "https://api.github.com/repos/deepseek-ai/DeepInfer/git/blobs/26989d2d92c0940798b41b1c0a53b9d7fd0dffc0"
+    },
+    {
+      "path": "deepinfer/logger.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "d3b05d8b2904c951788a5462cf071941da593886",
+      "size": 5980,
+      "url": "https://api.github.com/repos/deepseek-ai/DeepInfer/git/blobs/d3b05d8b2904c951788a5462cf071941da593886"
+    },
+    {
+      "path": "deepinfer/model_config_loader.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "60b49ff8f96d2cc042829f4ba892f07155c4d5cc",
+      "size": 886,
+      "url": "https://api.github.com/repos/deepseek-ai/DeepInfer/git/blobs/60b49ff8f96d2cc042829f4ba892f07155c4d5cc"
+    },
+    {
+      "path": "deepinfer/model_executor",
+      "mode": "040000",
+      "type": "tree",
+      "sha": "5e99e1350a9cf81115d9cc1abe2e58ec4e97ee2d",
+      "url": "https://api.github.com/repos/deepseek-ai/DeepInfer/git/trees/5e99e1350a9cf81115d9cc1abe2e58ec4e97ee2d"
+    },
+    {
+      "path": "deepinfer/model_executor/__init__.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391",
+      "size": 0,
+      "url": "https://api.github.com/repos/deepseek-ai/DeepInfer/git/blobs/e69de29bb2d1d6434b8b29ae775ad8c2e48c5391"
+    },
+    {
+      "path": "deepinfer/model_executor/eplb",
+      "mode": "040000",
+      "type": "tree",
+      "sha": "5a7e18959e59351e17e72cc9c4873e22fa1f2014",
+      "url": "https://api.github.com/repos/deepseek-ai/DeepInfer/git/trees/5a7e18959e59351e17e72cc9c4873e22fa1f2014"
+    },
+    {
+      "path": "deepinfer/model_executor/eplb/__init__.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "21de4233b88f05117ca2c2369c31d34b33969738",
+      "size": 19270,
+      "url": "https://api.github.com/repos/deepseek-ai/DeepInfer/git/blobs/21de4233b88f05117ca2c2369c31d34b33969738"
+    },
+    {
+      "path": "deepinfer/model_executor/eplb/policy.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "25e7877054e4604f1e3635f23a3e47bfd3246ecd",
+      "size": 7862,
+      "url": "https://api.github.com/repos/deepseek-ai/DeepInfer/git/blobs/25e7877054e4604f1e3635f23a3e47bfd3246ecd"
+    },
+    {
+      "path": "deepinfer/model_executor/eplb/shuffle.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "0a85eaa0af6ed38962aa150a9d8bb190957169d8",
+      "size": 9718,
+      "url": "https://api.github.com/repos/deepseek-ai/DeepInfer/git/blobs/0a85eaa0af6ed38962aa150a9d8bb190957169d8"
+    },
+    {
+      "path": "deepinfer/model_executor/input_metadata",
+      "mode": "040000",
+      "type": "tree",
+      "sha": "851335b16a8890d98a95376d69018a9950cda073",
+      "url": "https://api.github.com/repos/deepseek-ai/DeepInfer/git/trees/851335b16a8890d98a95376d69018a9950cda073"
+    },
+    {
+      "path": "deepinfer/model_executor/input_metadata/__init__.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "84bda52728bae97b7b759bd60cfc7d891de20725",
+      "size": 262,
+      "url": "https://api.github.com/repos/deepseek-ai/DeepInfer/git/blobs/84bda52728bae97b7b759bd60cfc7d891de20725"
+    },
+    {
+      "path": "deepinfer/model_executor/input_metadata/dflash.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "86dab0e8cd96fe30398180a4fbf20e15feb357f8",
+      "size": 3403,
+      "url": "https://api.github.com/repos/deepseek-ai/DeepInfer/git/blobs/86dab0e8cd96fe30398180a4fbf20e15feb357f8"
+    },
+    {
+      "path": "deepinfer/model_executor/input_metadata/input_metadata.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "74687ef109f197a7732b0d3b9808600252f318c3",
+      "size": 26152,
+      "url": "https://api.github.com/repos/deepseek-ai/DeepInfer/git/blobs/74687ef109f197a7732b0d3b9808600252f318c3"
+    },
+    {
+      "path": "deepinfer/model_executor/input_metadata/prepare_tensor_input_zos.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "919a5ceaad78f567871069ef1d489ac424fac2ea",
+      "size": 16182,
+      "url": "https://api.github.com/repos/deepseek-ai/DeepInfer/git/blobs/919a5ceaad78f567871069ef1d489ac424fac2ea"
+    },
+    {
+      "path": "deepinfer/model_executor/input_metadata/yoco.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "1bb14838cad68a2d6b10d7ed630ce671662b2736",
+      "size": 10478,
+      "url": "https://api.github.com/repos/deepseek-ai/DeepInfer/git/blobs/1bb14838cad68a2d6b10d7ed630ce671662b2736"
+    },
+    {
+      "path": "deepinfer/model_executor/layer_utils.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "e3d0434b97e4cbcc1381a25915939a885484dc90",
+      "size": 717,
+      "url": "https://api.github.com/repos/deepseek-ai/DeepInfer/git/blobs/e3d0434b97e4cbcc1381a25915939a885484dc90"
+    },
+    {
+      "path": "deepinfer/model_executor/layers",
+      "mode": "040000",
+      "type": "tree",
+      "sha": "a4826d2f29ea371610cd9f220a4a44cd743e473e",
+      "url": "https://api.github.com/repos/deepseek-ai/DeepInfer/git/trees/a4826d2f29ea371610cd9f220a4a44cd743e473e"
+    },
+    {
+      "path": "deepinfer/model_executor/layers/__init__.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391",
+      "size": 0,
+      "url": "https://api.github.com/repos/deepseek-ai/DeepInfer/git/blobs/e69de29bb2d1d6434b8b29ae775ad8c2e48c5391"
+    },
+    {
+      "path": "deepinfer/model_executor/layers/attention_backend.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "84f25a42fa123de9a3e6b7b6951fc2224b85ae41",
+      "size": 6171,
+      "url": "https://api.github.com/repos/deepseek-ai/DeepInfer/git/blobs/84f25a42fa123de9a3e6b7b6951fc2224b85ae41"
+    },
+    {
+      "path": "deepinfer/model_executor/layers/layernorm.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "fbfd3e0f2a4eca193fa2b49a99a8f800ad7e3583",
+      "size": 2013,
+      "url": "https://api.github.com/repos/deepseek-ai/DeepInfer/git/blobs/fbfd3e0f2a4eca193fa2b49a99a8f800ad7e3583"
+    },
+    {
+      "path": "deepinfer/model_executor/layers/linear.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "87ce96fcebe008b8c3bc8fe86e18e0a1cf1da3af",
+      "size": 6850,
+      "url": "https://api.github.com/repos/deepseek-ai/DeepInfer/git/blobs/87ce96fcebe008b8c3bc8fe86e18e0a1cf1da3af"
+    },
+    {
+      "path": "deepinfer/model_executor/layers/mtp_info_pool.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "fe546414e83d634bd07df5c7842ab76ea30184f0",
+      "size": 3288,
+      "url": "https://api.github.com/repos/deepseek-ai/DeepInfer/git/blobs/fe546414e83d634bd07df5c7842ab76ea30184f0"
+    },
+    {
+      "path": "deepinfer/model_executor/layers/rotary_embedding.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "4666e2ab885ae22bc75b6a94320a8fed9560e572",
+      "size": 10410,
+      "url": "https://api.github.com/repos/deepseek-ai/DeepInfer/git/blobs/4666e2ab885ae22bc75b6a94320a8fed9560e572"
+    },
+    {
+      "path": "deepinfer/model_executor/layers/sampler.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "384a588a1d1380bb46c65d95b88ceff0a594a26c",
+      "size": 30729,
+      "url": "https://api.github.com/repos/deepseek-ai/DeepInfer/git/blobs/384a588a1d1380bb46c65d95b88ceff0a594a26c"
+    },
+    {
+      "path": "deepinfer/model_executor/layers/sampler_utils.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "8b5a8ed9fd668c053842cd0ef34c9376ed88490a",
+      "size": 7895,
+      "url": "https://api.github.com/repos/deepseek-ai/DeepInfer/git/blobs/8b5a8ed9fd668c053842cd0ef34c9376ed88490a"
+    },
+    {
+      "path": "deepinfer/model_executor/layers/tilelang_ops",
+      "mode": "040000",
+      "type": "tree",
+      "sha": "34669f89d9e7ad150f419531591434bf93244843",
+      "url": "https://api.github.com/repos/deepseek-ai/DeepInfer/git/trees/34669f89d9e7ad150f419531591434bf93244843"
+    },
+    {
+      "path": "deepinfer/model_executor/layers/tilelang_ops/__init__.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391",
+      "size": 0,
+      "url": "https://api.github.com/repos/deepseek-ai/DeepInfer/git/blobs/e69de29bb2d1d6434b8b29ae775ad8c2e48c5391"
+    },
+    {
+      "path": "deepinfer/model_executor/layers/tilelang_ops/asc",
+      "mode": "040000",
+      "type": "tree",
+      "sha": "91f61ac84b8cc179fcb495662b21b8f666252ea5",
+      "url": "https://api.github.com/repos/deepseek-ai/DeepInfer/git/trees/91f61ac84b8cc179fcb495662b21b8f666252ea5"
+    },
+    {
+      "path": "deepinfer/model_executor/layers/tilelang_ops/asc/__init__.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391",
+      "size": 0,
+      "url": "https://api.github.com/repos/deepseek-ai/DeepInfer/git/blobs/e69de29bb2d1d6434b8b29ae775ad8c2e48c5391"
+    },
+    {
+      "path": "deepinfer/model_executor/layers/tilelang_ops/asc/candidate_blocks.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "21d9fd4fa17553c7f5b69f191ae1896353821d52",
+      "size": 22307,
+      "url": "https://api.github.com/repos/deepseek-ai/DeepInfer/git/blobs/21d9fd4fa17553c7f5b69f191ae1896353821d52"
+    },
+    {
+      "path": "deepinfer/model_executor/layers/tilelang_ops/asc/compress.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "5f21cbb6e65beb65e38b1778007bd1714a2d0e13",
+      "size": 20936,
+      "url": "https://api.github.com/repos/deepseek-ai/DeepInfer/git/blobs/5f21cbb6e65beb65e38b1778007bd1714a2d0e13"
+    },
+    {
+      "path": "deepinfer/model_executor/layers/tilelang_ops/asc/compute_seqlens_k_zos.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "0fb707c51f6a8ea5145188b67913a81c051293b1",
+      "size": 2491,
+      "url": "https://api.github.com/repos/deepseek-ai/DeepInfer/git/blobs/0fb707c51f6a8ea5145188b67913a81c051293b1"
+    },
+    {
+      "path": "deepinfer/model_executor/layers/tilelang_ops/asc/dflash.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "4f21b65b1fcd01546ec7afef186197d912772d0f",
+      "size": 6398,
+      "url": "https://api.github.com/repos/deepseek-ai/DeepInfer/git/blobs/4f21b65b1fcd01546ec7afef186197d912772d0f"
+    },
+    {
+      "path": "deepinfer/model_executor/layers/tilelang_ops/asc/dflash_copy.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "62c3da33d0304932b087bc6f6876ed6b962f8baf",
+      "size": 8514,
+      "url": "https://api.github.com/repos/deepseek-ai/DeepInfer/git/blobs/62c3da33d0304932b087bc6f6876ed6b962f8baf"
+    },
+    {
+      "path": "deepinfer/model_executor/layers/tilelang_ops/asc/flash_mla_utils.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "38ff114fa7a44cc41a1c3c00a42b67ad791f12d4",
+      "size": 1855,
+      "url": "https://api.github.com/repos/deepseek-ai/DeepInfer/git/blobs/38ff114fa7a44cc41a1c3c00a42b67ad791f12d4"
+    },
+    {
+      "path": "deepinfer/model_executor/layers/tilelang_ops/asc/fused_sample.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "6fbd26302215f987723ca2dbda5ebea143f2f6cd",
+      "size": 44925,
+      "url": "https://api.github.com/repos/deepseek-ai/DeepInfer/git/blobs/6fbd26302215f987723ca2dbda5ebea143f2f6cd"
+    },
+    {
+      "path": "deepinfer/model_executor/layers/tilelang_ops/asc/fused_transform.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "284512eb839882c4c414198b50c83fbe53af360f",
+      "size": 49441,
+      "url": "https://api.github.com/repos/deepseek-ai/DeepInfer/git/blobs/284512eb839882c4c414198b50c83fbe53af360f"
+    },
+    {
+      "path": "deepinfer/model_executor/layers/tilelang_ops/asc/gather.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "fcf835a498e6252cf9670a0d449f35c5f86b0801",
+      "size": 4128,
+      "url": "https://api.github.com/repos/deepseek-ai/DeepInfer/git/blobs/fcf835a498e6252cf9670a0d449f35c5f86b0801"
+    },
+    {
+      "path": "deepinfer/model_executor/layers/tilelang_ops/asc/gather_engram_tokens_zos.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "6f9b623527938958b67d6346af9d5dff8aa07c12",
+      "size": 7040,
+      "url": "https://api.github.com/repos/deepseek-ai/DeepInfer/git/blobs/6f9b623527938958b67d6346af9d5dff8aa07c12"
+    },
+    {
+      "path": "deepinfer/model_executor/layers/tilelang_ops/asc/gather_input_ids_zos.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "1bc9d4d2e1274bccc53b13768be443afa74243cc",
+      "size": 3874,
+      "url": "https://api.github.com/repos/deepseek-ai/DeepInfer/git/blobs/1bc9d4d2e1274bccc53b13768be443afa74243cc"
+    },
+    {
+      "path": "deepinfer/model_executor/layers/tilelang_ops/asc/get_kv_index.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "544022b42118c93ca00ddeb84927c41de2b28d98",
+      "size": 14189,
+      "url": "https://api.github.com/repos/deepseek-ai/DeepInfer/git/blobs/544022b42118c93ca00ddeb84927c41de2b28d98"
+    },
+    {
+      "path": "deepinfer/model_executor/layers/tilelang_ops/asc/image_embed_ops.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "264676ddc8f35c30640c3ce108ab194eae104a1d",
+      "size": 21663,
+      "url": "https://api.github.com/repos/deepseek-ai/DeepInfer/git/blobs/264676ddc8f35c30640c3ce108ab194eae104a1d"
+    },
+    {
+      "path": "deepinfer/model_executor/layers/tilelang_ops/asc/kv_index_cat.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "63282065b749fa37891f5d20420f45d9819689e1",
+      "size": 3357,
+      "url": "https://api.github.com/repos/deepseek-ai/DeepInfer/git/blobs/63282065b749fa37891f5d20420f45d9819689e1"
+    },
+    {
+      "path": "deepinfer/model_executor/layers/tilelang_ops/asc/kv_quant.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "364afe491382ad70cb9f90615c45c3474d9a388b",
+      "size": 10131,
+      "url": "https://api.github.com/repos/deepseek-ai/DeepInfer/git/blobs/364afe491382ad70cb9f90615c45c3474d9a388b"
+    },
+    {
+      "path": "deepinfer/model_executor/layers/tilelang_ops/asc/load_paged_kv_cache.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "406bb179ea99271875efc1d8a1ff32b1a9a7a691",
+      "size": 20528,
+      "url": "https://api.github.com/repos/deepseek-ai/DeepInfer/git/blobs/406bb179ea99271875efc1d8a1ff32b1a9a7a691"
+    },
+    {
+      "path": "deepinfer/model_executor/layers/tilelang_ops/asc/norm.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "8a712f049b527cc9fc5b8479605c8baed9991cad",
+      "size": 24240,
+      "url": "https://api.github.com/repos/deepseek-ai/DeepInfer/git/blobs/8a712f049b527cc9fc5b8479605c8baed9991cad"
+    },
+    {
+      "path": "deepinfer/model_executor/layers/tilelang_ops/asc/prepare_cp_mirror.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "1cd52d0ec6d94844d57bea815f00d5cfde5b869e",
+      "size": 27565,
+      "url": "https://api.github.com/repos/deepseek-ai/DeepInfer/git/blobs/1cd52d0ec6d94844d57bea815f00d5cfde5b869e"
+    },
+    {
+      "path": "deepinfer/model_executor/layers/tilelang_ops/asc/prepare_v4_decode_metadata.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "0e7600321ea8d76ef41a96dca17fd379da05cd65",
+      "size": 11976,
+      "url": "https://api.github.com/repos/deepseek-ai/DeepInfer/git/blobs/0e7600321ea8d76ef41a96dca17fd379da05cd65"
+    },
+    {
+      "path": "deepinfer/model_executor/layers/tilelang_ops/asc/random_sampling.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "574020fe506da393fa4fcd412b657d8a72f28b64",
+      "size": 9968,
+      "url": "https://api.github.com/repos/deepseek-ai/DeepInfer/git/blobs/574020fe506da393fa4fcd412b657d8a72f28b64"
+    },
+    {
+      "path": "deepinfer/model_executor/layers/tilelang_ops/asc/rstd_1ulp.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "b310cfde841b5ce2209f2cc18b5b2e67232aa2f9",
+      "size": 3622,
+      "url": "https://api.github.com/repos/deepseek-ai/DeepInfer/git/blobs/b310cfde841b5ce2209f2cc18b5b2e67232aa2f9"
+    },
+    {
+      "path": "deepinfer/model_executor/layers/tilelang_ops/asc/sampler.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "4e277cc6f7ce4395b9194a781199161368545129",
+      "size": 39483,
+      "url": "https://api.github.com/repos/deepseek-ai/DeepInfer/git/blobs/4e277cc6f7ce4395b9194a781199161368545129"
+    },
+    {
+      "path": "deepinfer/model_executor/layers/tilelang_ops/asc/schedule_mtp_varlen.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "b9fd6d52e567f16afa97bed213524cbf9d3d50ef",
+      "size": 5131,
+      "url": "https://api.github.com/repos/deepseek-ai/DeepInfer/git/blobs/b9fd6d52e567f16afa97bed213524cbf9d3d50ef"
+    },
+    {
+      "path": "deepinfer/model_executor/layers/tilelang_ops/asc/state_cache.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "b6a4e6d3cd92630bf6a820e79505843c65e91f0c",
+      "size": 3580,
+      "url": "https://api.github.com/repos/deepseek-ai/DeepInfer/git/blobs/b6a4e6d3cd92630bf6a820e79505843c65e91f0c"
+    },
+    {
+      "path": "deepinfer/model_executor/layers/tilelang_ops/asc/store_kv_cache.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "7920ebcb687d1bf68811695cdf7412cacfc83c08",
+      "size": 16644,
+      "url": "https://api.github.com/repos/deepseek-ai/DeepInfer/git/blobs/7920ebcb687d1bf68811695cdf7412cacfc83c08"
+    },
+    {
+      "path": "deepinfer/model_executor/layers/tilelang_ops/asc/store_mtp_info.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "fc7924ec4a548dcf652ff4d59dc21d05a4ff2f3e",
+      "size": 3172,
+      "url": "https://api.github.com/repos/deepseek-ai/DeepInfer/git/blobs/fc7924ec4a548dcf652ff4d59dc21d05a4ff2f3e"
+    },
+    {
+      "path": "deepinfer/model_executor/layers/tilelang_ops/asc/structure_output.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "9df00b733776126462463a0386aa1b715e8b2a3b",
+      "size": 4480,
+      "url": "https://api.github.com/repos/deepseek-ai/DeepInfer/git/blobs/9df00b733776126462463a0386aa1b715e8b2a3b"
+    },
+    {
+      "path": "deepinfer/model_executor/layers/tilelang_ops/asc/sum_smaller_probs.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "33b90003509484eaad540caf85ef41168151da9b",
+      "size": 4714,
+      "url": "https://api.github.com/repos/deepseek-ai/DeepInfer/git/blobs/33b90003509484eaad540caf85ef41168151da9b"
+    },
+    {
+      "path": "deepinfer/model_executor/layers/tilelang_ops/asc/swa_index.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "2cef220a5cb593655087068cff07fccdad14f4c8",
+      "size": 2760,
+      "url": "https://api.github.com/repos/deepseek-ai/DeepInfer/git/blobs/2cef220a5cb593655087068cff07fccdad14f4c8"
+    },
+    {
+      "path": "deepinfer/model_executor/layers/tilelang_ops/cache_common.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "485563ee81d2f7a65c0bba517e9a1f76222d8be7",
+      "size": 18002,
+      "url": "https://api.github.com/repos/deepseek-ai/DeepInfer/git/blobs/485563ee81d2f7a65c0bba517e9a1f76222d8be7"
+    },
+    {
+      "path": "deepinfer/model_executor/layers/tilelang_ops/candidate_blocks.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "3624a12e7b0ca60eeaba6345789bc63e6819be78",
+      "size": 14969,
+      "url": "https://api.github.com/repos/deepseek-ai/DeepInfer/git/blobs/3624a12e7b0ca60eeaba6345789bc63e6819be78"
+    },
+    {
+      "path": "deepinfer/model_executor/layers/tilelang_ops/common.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "694c72a552052fa5945166b5671c6bf4b0561a6e",
+      "size": 2254,
+      "url": "https://api.github.com/repos/deepseek-ai/DeepInfer/git/blobs/694c72a552052fa5945166b5671c6bf4b0561a6e"
+    },
+    {
+      "path": "deepinfer/model_executor/layers/tilelang_ops/compress.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "cc56b6d70efa92fa341c0793eabe282c6f1eff0b",
+      "size": 24341,
+      "url": "https://api.github.com/repos/deepseek-ai/DeepInfer/git/blobs/cc56b6d70efa92fa341c0793eabe282c6f1eff0b"
+    },
+    {
+      "path": "deepinfer/model_executor/layers/tilelang_ops/compute_seqlens_k_zos.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "0dfee3e14726c12eb5187583deaf7e344c7d6daf",
+      "size": 4043,
+      "url": "https://api.github.com/repos/deepseek-ai/DeepInfer/git/blobs/0dfee3e14726c12eb5187583deaf7e344c7d6daf"
+    },
+    {
+      "path": "deepinfer/model_executor/layers/tilelang_ops/conftest.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "32ced106f7c7cee04a87a4dcb0f54505206a8925",
+      "size": 4668,
+      "url": "https://api.github.com/repos/deepseek-ai/DeepInfer/git/blobs/32ced106f7c7cee04a87a4dcb0f54505206a8925"
+    },
+    {
+      "path": "deepinfer/model_executor/layers/tilelang_ops/cuda",
+      "mode": "040000",
+      "type": "tree",
+      "sha": "a34a8ee1bf590eda25752c9bbf5f47228b5f039c",
+      "url": "https://api.github.com/repos/deepseek-ai/DeepInfer/git/trees/a34a8ee1bf590eda25752c9bbf5f47228b5f039c"
+    },
+    {
+      "path": "deepinfer/model_executor/layers/tilelang_ops/cuda/__init__.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391",
+      "size": 0,
+      "url": "https://api.github.com/repos/deepseek-ai/DeepInfer/git/blobs/e69de29bb2d1d6434b8b29ae775ad8c2e48c5391"
+    },
+    {
+      "path": "deepinfer/model_executor/layers/tilelang_ops/cuda/candidate_blocks.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "ffc51be4788c187d379c5328e2a0f9d6907b0e5f",
+      "size": 10892,
+      "url": "https://api.github.com/repos/deepseek-ai/DeepInfer/git/blobs/ffc51be4788c187d379c5328e2a0f9d6907b0e5f"
+    },
+    {
+      "path": "deepinfer/model_executor/layers/tilelang_ops/cuda/compress.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "dee15258b3cbbe9d5b68ba9cb27d2ddaf8a9518c",
+      "size": 14497,
+      "url": "https://api.github.com/repos/deepseek-ai/DeepInfer/git/blobs/dee15258b3cbbe9d5b68ba9cb27d2ddaf8a9518c"
+    },
+    {
+      "path": "deepinfer/model_executor/layers/tilelang_ops/cuda/compute_seqlens_k_zos.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "2569b84412b037aa3f0e25188aa0d29d98caefc9",
+      "size": 1368,
+      "url": "https://api.github.com/repos/deepseek-ai/DeepInfer/git/blobs/2569b84412b037aa3f0e25188aa0d29d98caefc9"
+    },
+    {
+      "path": "deepinfer/model_executor/layers/tilelang_ops/cuda/dflash.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "484c517e42a9fd7a9f4828b3ed4b5ed3da4cae0c",
+      "size": 3798,
+      "url": "https://api.github.com/repos/deepseek-ai/DeepInfer/git/blobs/484c517e42a9fd7a9f4828b3ed4b5ed3da4cae0c"
+    },
+    {
+      "path": "deepinfer/model_executor/layers/tilelang_ops/cuda/dflash_copy.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "ccf509864b62d17c3ed447d406a88822b77fc47d",
+      "size": 5026,
+      "url": "https://api.github.com/repos/deepseek-ai/DeepInfer/git/blobs/ccf509864b62d17c3ed447d406a88822b77fc47d"
+    },
+    {
+      "path": "deepinfer/model_executor/layers/tilelang_ops/cuda/flash_mla_utils.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "1ad2f20c59adce08ef1a95bd3e8803515c29a0d1",
+      "size": 1256,
+      "url": "https://api.github.com/repos/deepseek-ai/DeepInfer/git/blobs/1ad2f20c59adce08ef1a95bd3e8803515c29a0d1"
+    },
+    {
+      "path": "deepinfer/model_executor/layers/tilelang_ops/cuda/fused_sample.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "099cf451d3d513a4ed87129d340d6562e13c47b1",
+      "size": 29025,
+      "url": "https://api.github.com/repos/deepseek-ai/DeepInfer/git/blobs/099cf451d3d513a4ed87129d340d6562e13c47b1"
+    },
+    {
+      "path": "deepinfer/model_executor/layers/tilelang_ops/cuda/fused_transform.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "6c70fcd776dcacd172930f61d324934c697eb23b",
+      "size": 35256,
+      "url": "https://api.github.com/repos/deepseek-ai/DeepInfer/git/blobs/6c70fcd776dcacd172930f61d324934c697eb23b"
+    },
+    {
+      "path": "deepinfer/model_executor/layers/tilelang_ops/cuda/gather.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "fc7f4ed0251c05158b578107aeb69a61c78153aa",
+      "size": 2229,
+      "url": "https://api.github.com/repos/deepseek-ai/DeepInfer/git/blobs/fc7f4ed0251c05158b578107aeb69a61c78153aa"
+    },
+    {
+      "path": "deepinfer/model_executor/layers/tilelang_ops/cuda/gather_engram_tokens_zos.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "e3d89cbc9021877d013dbd5dc569e4948d79ebc5",
+      "size": 3200,
+      "url": "https://api.github.com/repos/deepseek-ai/DeepInfer/git/blobs/e3d89cbc9021877d013dbd5dc569e4948d79ebc5"
+    },
+    {
+      "path": "deepinfer/model_executor/layers/tilelang_ops/cuda/gather_input_ids_zos.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "c27ab2fff5cc24725f3129720fe6854ea67f4112",
+      "size": 1831,
+      "url": "https://api.github.com/repos/deepseek-ai/DeepInfer/git/blobs/c27ab2fff5cc24725f3129720fe6854ea67f4112"
+    },
+    {
+      "path": "deepinfer/model_executor/layers/tilelang_ops/cuda/get_kv_index.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "2fb87b3cb46eaeb2627f2c0b77a9c4853709cec3",
+      "size": 5928,
+      "url": "https://api.github.com/repos/deepseek-ai/DeepInfer/git/blobs/2fb87b3cb46eaeb2627f2c0b77a9c4853709cec3"
+    },
+    {
+      "path": "deepinfer/model_executor/layers/tilelang_ops/cuda/image_embed_ops.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "d186ec71e91951f744020995e1d7182d82be801e",
+      "size": 12351,
+      "url": "https://api.github.com/repos/deepseek-ai/DeepInfer/git/blobs/d186ec71e91951f744020995e1d7182d82be801e"
+    },
+    {
+      "path": "deepinfer/model_executor/layers/tilelang_ops/cuda/kv_index_cat.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "005b233b254193f74b2a2ff85c2b218ac97fac39",
+      "size": 3487,
+      "url": "https://api.github.com/repos/deepseek-ai/DeepInfer/git/blobs/005b233b254193f74b2a2ff85c2b218ac97fac39"
+    },
+    {
+      "path": "deepinfer/model_executor/layers/tilelang_ops/cuda/load_paged_kv_cache.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "e4e4f56bc24388fa6ed3298ef29ac322eb6835cb",
+      "size": 9233,
+      "url": "https://api.github.com/repos/deepseek-ai/DeepInfer/git/blobs/e4e4f56bc24388fa6ed3298ef29ac322eb6835cb"
+    },
+    {
+      "path": "deepinfer/model_executor/layers/tilelang_ops/cuda/norm.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "61d74c73f46a67ab813be98d0fdf27a63ca953b4",
+      "size": 15245,
+      "url": "https://api.github.com/repos/deepseek-ai/DeepInfer/git/blobs/61d74c73f46a67ab813be98d0fdf27a63ca953b4"
+    },
+    {
+      "path": "deepinfer/model_executor/layers/tilelang_ops/cuda/outlier_detection.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "a53fc077a4a75eb019e3455849f670a79e53432a",
+      "size": 1494,
+      "url": "https://api.github.com/repos/deepseek-ai/DeepInfer/git/blobs/a53fc077a4a75eb019e3455849f670a79e53432a"
+    },
+    {
+      "path": "deepinfer/model_executor/layers/tilelang_ops/cuda/prepare_cp_mirror.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "44951c1ec559a1aa443ba1349ae5791aedb58871",
+      "size": 13176,
+      "url": "https://api.github.com/repos/deepseek-ai/DeepInfer/git/blobs/44951c1ec559a1aa443ba1349ae5791aedb58871"
+    },
+    {
+      "path": "deepinfer/model_executor/layers/tilelang_ops/cuda/prepare_decode_metadata.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "b047abf5e7d3f718777755dec7ec2aa7f943778a",
+      "size": 9071,
+      "url": "https://api.github.com/repos/deepseek-ai/DeepInfer/git/blobs/b047abf5e7d3f718777755dec7ec2aa7f943778a"
+    },
+    {
+      "path": "deepinfer/model_executor/layers/tilelang_ops/cuda/quant.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "ecca9fa94624bf7411b242f332eb9db066e3bc10",
+      "size": 391,
+      "url": "https://api.github.com/repos/deepseek-ai/DeepInfer/git/blobs/ecca9fa94624bf7411b242f332eb9db066e3bc10"
+    },
+    {
+      "path": "deepinfer/model_executor/layers/tilelang_ops/cuda/random_sampling.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "8e8048638354310658c4367914eeadafb5efbac6",
+      "size": 9862,
+      "url": "https://api.github.com/repos/deepseek-ai/DeepInfer/git/blobs/8e8048638354310658c4367914eeadafb5efbac6"
+    },
+    {
+      "path": "deepinfer/model_executor/layers/tilelang_ops/cuda/sampler.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "62d985ef8d9fe3b9f84cc93595db964a18393137",
+      "size": 18964,
+      "url": "https://api.github.com/repos/deepseek-ai/DeepInfer/git/blobs/62d985ef8d9fe3b9f84cc93595db964a18393137"
+    },
+    {
+      "path": "deepinfer/model_executor/layers/tilelang_ops/cuda/schedule_mtp_varlen.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "34f0d7f852dfe552965c40e817a3841be515a219",
+      "size": 3216,
+      "url": "https://api.github.com/repos/deepseek-ai/DeepInfer/git/blobs/34f0d7f852dfe552965c40e817a3841be515a219"
+    },
+    {
+      "path": "deepinfer/model_executor/layers/tilelang_ops/cuda/state_cache.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "e7493dddcf9e9a392891e837e793708acf7f78c2",
+      "size": 5461,
+      "url": "https://api.github.com/repos/deepseek-ai/DeepInfer/git/blobs/e7493dddcf9e9a392891e837e793708acf7f78c2"
+    },
+    {
+      "path": "deepinfer/model_executor/layers/tilelang_ops/cuda/store_kv_cache.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "fc91f5f0d19c3d35cafe23e89bcb04969303806e",
+      "size": 10337,
+      "url": "https://api.github.com/repos/deepseek-ai/DeepInfer/git/blobs/fc91f5f0d19c3d35cafe23e89bcb04969303806e"
+    },
+    {
+      "path": "deepinfer/model_executor/layers/tilelang_ops/cuda/store_mtp_info.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "5491acc512a944485482a00cb8d71290e3b27d45",
+      "size": 2620,
+      "url": "https://api.github.com/repos/deepseek-ai/DeepInfer/git/blobs/5491acc512a944485482a00cb8d71290e3b27d45"
+    },
+    {
+      "path": "deepinfer/model_executor/layers/tilelang_ops/cuda/structure_output.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "2efaccb698dfb28a480277efe5ff738180ccb0fc",
+      "size": 2386,
+      "url": "https://api.github.com/repos/deepseek-ai/DeepInfer/git/blobs/2efaccb698dfb28a480277efe5ff738180ccb0fc"
+    },
+    {
+      "path": "deepinfer/model_executor/layers/tilelang_ops/cuda/sum_smaller_probs.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "90a8be41f1d0d6b4bcee5932150a09c8994aed0c",
+      "size": 2245,
+      "url": "https://api.github.com/repos/deepseek-ai/DeepInfer/git/blobs/90a8be41f1d0d6b4bcee5932150a09c8994aed0c"
+    },
+    {
+      "path": "deepinfer/model_executor/layers/tilelang_ops/cuda/swa_index.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "72dcbe3b20de91948c74af78f505b77bf9896d4f",
+      "size": 1190,
+      "url": "https://api.github.com/repos/deepseek-ai/DeepInfer/git/blobs/72dcbe3b20de91948c74af78f505b77bf9896d4f"
+    },
+    {
+      "path": "deepinfer/model_executor/layers/tilelang_ops/dflash.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "ddb344b7a669315ea2b52962e5eb3a77c36a2214",
+      "size": 8339,
+      "url": "https://api.github.com/repos/deepseek-ai/DeepInfer/git/blobs/ddb344b7a669315ea2b52962e5eb3a77c36a2214"
+    },
+    {
+      "path": "deepinfer/model_executor/layers/tilelang_ops/dflash_copy.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "5e261258dceb821a6f0e68f8436976f1746c13bb",
+      "size": 6205,
+      "url": "https://api.github.com/repos/deepseek-ai/DeepInfer/git/blobs/5e261258dceb821a6f0e68f8436976f1746c13bb"
+    },
+    {
+      "path": "deepinfer/model_executor/layers/tilelang_ops/flash_mla_utils.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "8277b86e7c2633c265ef5c9aad3ff28ee6f4c489",
+      "size": 3862,
+      "url": "https://api.github.com/repos/deepseek-ai/DeepInfer/git/blobs/8277b86e7c2633c265ef5c9aad3ff28ee6f4c489"
+    },
+    {
+      "path": "deepinfer/model_executor/layers/tilelang_ops/fused_sample.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "338eee9909f3195abbec4ce3ccf3602e5d4f2f6b",
+      "size": 38007,
+      "url": "https://api.github.com/repos/deepseek-ai/DeepInfer/git/blobs/338eee9909f3195abbec4ce3ccf3602e5d4f2f6b"
+    },
+    {
+      "path": "deepinfer/model_executor/layers/tilelang_ops/fused_transform.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "736dc6a698a150acda3f58ac5c2eacb65120c9b8",
+      "size": 47640,
+      "url": "https://api.github.com/repos/deepseek-ai/DeepInfer/git/blobs/736dc6a698a150acda3f58ac5c2eacb65120c9b8"
+    },
+    {
+      "path": "deepinfer/model_executor/layers/tilelang_ops/gather.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "6a748411c201d4db6ef2f60f7d91335023eea456",
+      "size": 4324,
+      "url": "https://api.github.com/repos/deepseek-ai/DeepInfer/git/blobs/6a748411c201d4db6ef2f60f7d91335023eea456"
+    },
+    {
+      "path": "deepinfer/model_executor/layers/tilelang_ops/gather_engram_tokens_zos.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "7058c7063accb6c3dac49e38b69f510944602c70",
+      "size": 9730,
+      "url": "https://api.github.com/repos/deepseek-ai/DeepInfer/git/blobs/7058c7063accb6c3dac49e38b69f510944602c70"
+    },
+    {
+      "path": "deepinfer/model_executor/layers/tilelang_ops/gather_input_ids_zos.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "b6b05adb83df0d401e7b18c09a9a0ac960ee19be",
+      "size": 7522,
+      "url": "https://api.github.com/repos/deepseek-ai/DeepInfer/git/blobs/b6b05adb83df0d401e7b18c09a9a0ac960ee19be"
+    },
+    {
+      "path": "deepinfer/model_executor/layers/tilelang_ops/get_kv_index.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "bbba22a5f64ef7bbff7429b96f563b60458f6480",
+      "size": 21991,
+      "url": "https://api.github.com/repos/deepseek-ai/DeepInfer/git/blobs/bbba22a5f64ef7bbff7429b96f563b60458f6480"
+    },
+    {
+      "path": "deepinfer/model_executor/layers/tilelang_ops/image_embed_ops.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "5b49fe09bbf886db2aaf0fa3d848140f5b90287e",
+      "size": 26337,
+      "url": "https://api.github.com/repos/deepseek-ai/DeepInfer/git/blobs/5b49fe09bbf886db2aaf0fa3d848140f5b90287e"
+    },
+    {
+      "path": "deepinfer/model_executor/layers/tilelang_ops/kv_index_cat.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "7a9dff899665d4a2b1be2d66aac15bb05c064f61",
+      "size": 3550,
+      "url": "https://api.github.com/repos/deepseek-ai/DeepInfer/git/blobs/7a9dff899665d4a2b1be2d66aac15bb05c064f61"
+    },
+    {
+      "path": "deepinfer/model_executor/layers/tilelang_ops/load_paged_kv_cache.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "1b7fd034175d07e92a6ce1b5674e02977deae886",
+      "size": 16499,
+      "url": "https://api.github.com/repos/deepseek-ai/DeepInfer/git/blobs/1b7fd034175d07e92a6ce1b5674e02977deae886"
+    },
+    {
+      "path": "deepinfer/model_executor/layers/tilelang_ops/norm.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "74af893af030c2b220bddb203a0093723e451542",
+      "size": 26521,
+      "url": "https://api.github.com/repos/deepseek-ai/DeepInfer/git/blobs/74af893af030c2b220bddb203a0093723e451542"
+    },
+    {
+      "path": "deepinfer/model_executor/layers/tilelang_ops/ops.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "88546e6f75dd4390eecd0aaba11a9af8ce6edda7",
+      "size": 1278,
+      "url": "https://api.github.com/repos/deepseek-ai/DeepInfer/git/blobs/88546e6f75dd4390eecd0aaba11a9af8ce6edda7"
+    },
+    {
+      "path": "deepinfer/model_executor/layers/tilelang_ops/outlier_detection.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "22f89b67f508a0481cd23ac3ddb309b54b88c69e",
+      "size": 953,
+      "url": "https://api.github.com/repos/deepseek-ai/DeepInfer/git/blobs/22f89b67f508a0481cd23ac3ddb309b54b88c69e"
+    },
+    {
+      "path": "deepinfer/model_executor/layers/tilelang_ops/prepare_cp_mirror.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "ac127ee826703d80a67d051b011d786a124cdbdd",
+      "size": 15669,
+      "url": "https://api.github.com/repos/deepseek-ai/DeepInfer/git/blobs/ac127ee826703d80a67d051b011d786a124cdbdd"
+    },
+    {
+      "path": "deepinfer/model_executor/layers/tilelang_ops/prepare_v4_decode_metadata.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "6f0b00e1ad16548f786ebca0faa7d35246ee1e92",
+      "size": 25411,
+      "url": "https://api.github.com/repos/deepseek-ai/DeepInfer/git/blobs/6f0b00e1ad16548f786ebca0faa7d35246ee1e92"
+    },
+    {
+      "path": "deepinfer/model_executor/layers/tilelang_ops/random_sampling.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "fdb65f652829e8e9b059d348bdcbd2b8b405e277",
+      "size": 13300,
+      "url": "https://api.github.com/repos/deepseek-ai/DeepInfer/git/blobs/fdb65f652829e8e9b059d348bdcbd2b8b405e277"
+    },
+    {
+      "path": "deepinfer/model_executor/layers/tilelang_ops/sampler.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "8aadd37e4e1a595616e4516abcefed8ba3ca5352",
+      "size": 48850,
+      "url": "https://api.github.com/repos/deepseek-ai/DeepInfer/git/blobs/8aadd37e4e1a595616e4516abcefed8ba3ca5352"
+    },
+    {
+      "path": "deepinfer/model_executor/layers/tilelang_ops/schedule_mtp_varlen.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "2dc0bdb9001ca05ff7050b8de848075095c7fa7c",
+      "size": 7003,
+      "url": "https://api.github.com/repos/deepseek-ai/DeepInfer/git/blobs/2dc0bdb9001ca05ff7050b8de848075095c7fa7c"
+    },
+    {
+      "path": "deepinfer/model_executor/layers/tilelang_ops/state_cache.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "df102e986578309a96be84d58d3f99af373434ac",
+      "size": 7969,
+      "url": "https://api.github.com/repos/deepseek-ai/DeepInfer/git/blobs/df102e986578309a96be84d58d3f99af373434ac"
+    },
+    {
+      "path": "deepinfer/model_executor/layers/tilelang_ops/store_kv_cache.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "3430a92d3b75418f024b77e3e4cd53076442425f",
+      "size": 16716,
+      "url": "https://api.github.com/repos/deepseek-ai/DeepInfer/git/blobs/3430a92d3b75418f024b77e3e4cd53076442425f"
+    },
+    {
+      "path": "deepinfer/model_executor/layers/tilelang_ops/store_mtp_info.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "031c104feaad427c37ab42d4464bccc2e5dd7566",
+      "size": 9782,
+      "url": "https://api.github.com/repos/deepseek-ai/DeepInfer/git/blobs/031c104feaad427c37ab42d4464bccc2e5dd7566"
+    },
+    {
+      "path": "deepinfer/model_executor/layers/tilelang_ops/structure_output.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "279e174d77144f7d3ee2bcdbd604d54c8ccce235",
+      "size": 6614,
+      "url": "https://api.github.com/repos/deepseek-ai/DeepInfer/git/blobs/279e174d77144f7d3ee2bcdbd604d54c8ccce235"
+    },
+    {
+      "path": "deepinfer/model_executor/layers/tilelang_ops/sum_smaller_probs.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "09f1df3d838c5a969c4feceeb6d9c8e7d11d6bbf",
+      "size": 3234,
+      "url": "https://api.github.com/repos/deepseek-ai/DeepInfer/git/blobs/09f1df3d838c5a969c4feceeb6d9c8e7d11d6bbf"
+    },
+    {
+      "path": "deepinfer/model_executor/layers/tilelang_ops/swa_index.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "e46be355b4cc3d578be63856937be86340572841",
+      "size": 4999,
+      "url": "https://api.github.com/repos/deepseek-ai/DeepInfer/git/blobs/e46be355b4cc3d578be63856937be86340572841"
+    },
+    {
+      "path": "deepinfer/model_executor/layers/vocab_parallel_embedding.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "6b6169a1b4d8b80c24aef8c5a285d09c9eb8b597",
+      "size": 883,
+      "url": "https://api.github.com/repos/deepseek-ai/DeepInfer/git/blobs/6b6169a1b4d8b80c24aef8c5a285d09c9eb8b597"
+    },
+    {
+      "path": "deepinfer/model_executor/model_loader.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "21253e687ea51fe74876285d1a56690a540be60a",
+      "size": 5780,
+      "url": "https://api.github.com/repos/deepseek-ai/DeepInfer/git/blobs/21253e687ea51fe74876285d1a56690a540be60a"
+    },
+    {
+      "path": "deepinfer/model_executor/model_metadata_utils.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "25c83672c92f48d89a99de7ff28d467a1abaca63",
+      "size": 9821,
+      "url": "https://api.github.com/repos/deepseek-ai/DeepInfer/git/blobs/25c83672c92f48d89a99de7ff28d467a1abaca63"
+    },
+    {
+      "path": "deepinfer/model_executor/model_output.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "f881e4198a044b7367f35fb485e50845f68e4bff",
+      "size": 619,
+      "url": "https://api.github.com/repos/deepseek-ai/DeepInfer/git/blobs/f881e4198a044b7367f35fb485e50845f68e4bff"
+    },
+    {
+      "path": "deepinfer/model_executor/models",
+      "mode": "040000",
+      "type": "tree",
+      "sha": "d0975ab8b480d7da3f14e9c449831f3e840ed1bf",
+      "url": "https://api.github.com/repos/deepseek-ai/DeepInfer/git/trees/d0975ab8b480d7da3f14e9c449831f3e840ed1bf"
+    },
+    {
+      "path": "deepinfer/model_executor/models/__init__.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "23ce7f3c9e633d472d34097ce5197d6f67a1c206",
+      "size": 863,
+      "url": "https://api.github.com/repos/deepseek-ai/DeepInfer/git/blobs/23ce7f3c9e633d472d34097ce5197d6f67a1c206"
+    },
+    {
+      "path": "deepinfer/model_executor/models/decoder_layer.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "2cd691dba0f877a247023c60e11d1d59bf9ee371",
+      "size": 11446,
+      "url": "https://api.github.com/repos/deepseek-ai/DeepInfer/git/blobs/2cd691dba0f877a247023c60e11d1d59bf9ee371"
+    },
+    {
+      "path": "deepinfer/model_executor/models/deepseek.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "ca31b1c71cc4629d6f776653cb8af2efdf131694",
+      "size": 24852,
+      "url": "https://api.github.com/repos/deepseek-ai/DeepInfer/git/blobs/ca31b1c71cc4629d6f776653cb8af2efdf131694"
+    },
+    {
+      "path": "deepinfer/model_executor/models/deepseek_vl.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "ef98df83225b849c139f6b52fd9bb7014fa391ef",
+      "size": 14790,
+      "url": "https://api.github.com/repos/deepseek-ai/DeepInfer/git/blobs/ef98df83225b849c139f6b52fd9bb7014fa391ef"
+    },
+    {
+      "path": "deepinfer/model_executor/models/mtp",
+      "mode": "040000",
+      "type": "tree",
+      "sha": "82c841243de36349d01005d2407743012f84aeaa",
+      "url": "https://api.github.com/repos/deepseek-ai/DeepInfer/git/trees/82c841243de36349d01005d2407743012f84aeaa"
+    },
+    {
+      "path": "deepinfer/model_executor/models/mtp/__init__.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391",
+      "size": 0,
+      "url": "https://api.github.com/repos/deepseek-ai/DeepInfer/git/blobs/e69de29bb2d1d6434b8b29ae775ad8c2e48c5391"
+    },
+    {
+      "path": "deepinfer/model_executor/models/mtp/dflash.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "c8f59022682c1a34956e022b26fa61edae50d934",
+      "size": 17894,
+      "url": "https://api.github.com/repos/deepseek-ai/DeepInfer/git/blobs/c8f59022682c1a34956e022b26fa61edae50d934"
+    },
+    {
+      "path": "deepinfer/model_executor/models/v4_modules",
+      "mode": "040000",
+      "type": "tree",
+      "sha": "5262acb5c9beadb9d1e49bb011f6671de4f8a63c",
+      "url": "https://api.github.com/repos/deepseek-ai/DeepInfer/git/trees/5262acb5c9beadb9d1e49bb011f6671de4f8a63c"
+    },
+    {
+      "path": "deepinfer/model_executor/models/v4_modules/__init__.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "3eb39925de5376a5170ae0fc5bd77cf093b06f35",
+      "size": 2472,
+      "url": "https://api.github.com/repos/deepseek-ai/DeepInfer/git/blobs/3eb39925de5376a5170ae0fc5bd77cf093b06f35"
+    },
+    {
+      "path": "deepinfer/model_executor/models/v4_modules/attn.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "cbf375da5ce3ed88ba229ac4232fe989e48edba2",
+      "size": 46250,
+      "url": "https://api.github.com/repos/deepseek-ai/DeepInfer/git/blobs/cbf375da5ce3ed88ba229ac4232fe989e48edba2"
+    },
+    {
+      "path": "deepinfer/model_executor/models/v4_modules/builder.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "6c1990bffc33aaf019229ebd9f4c02370689fbc4",
+      "size": 6576,
+      "url": "https://api.github.com/repos/deepseek-ai/DeepInfer/git/blobs/6c1990bffc33aaf019229ebd9f4c02370689fbc4"
+    },
+    {
+      "path": "deepinfer/model_executor/models/v4_modules/compress.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "64b23d22069691e9825ceaca286a1dd40704f955",
+      "size": 6741,
+      "url": "https://api.github.com/repos/deepseek-ai/DeepInfer/git/blobs/64b23d22069691e9825ceaca286a1dd40704f955"
+    },
+    {
+      "path": "deepinfer/model_executor/models/v4_modules/containers.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "acd478133de838875d831876e59f7fb160b05dda",
+      "size": 6122,
+      "url": "https://api.github.com/repos/deepseek-ai/DeepInfer/git/blobs/acd478133de838875d831876e59f7fb160b05dda"
+    },
+    {
+      "path": "deepinfer/model_executor/models/v4_modules/cross_layer.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "e8c03643fea6ab253e606e3c817d12abc9f458e2",
+      "size": 22604,
+      "url": "https://api.github.com/repos/deepseek-ai/DeepInfer/git/blobs/e8c03643fea6ab253e606e3c817d12abc9f458e2"
+    },
+    {
+      "path": "deepinfer/model_executor/models/v4_modules/engram.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "123f2acf41f89c7a525e258b7c284172f553f19e",
+      "size": 9812,
+      "url": "https://api.github.com/repos/deepseek-ai/DeepInfer/git/blobs/123f2acf41f89c7a525e258b7c284172f553f19e"
+    },
+    {
+      "path": "deepinfer/model_executor/models/v4_modules/engram_metadata.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "10c247e3730f8d49cfdad6947c154c622a827473",
+      "size": 5033,
+      "url": "https://api.github.com/repos/deepseek-ai/DeepInfer/git/blobs/10c247e3730f8d49cfdad6947c154c622a827473"
+    },
+    {
+      "path": "deepinfer/model_executor/models/v4_modules/engram_parameters.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "8c373d726077978d2d29c414e27fdad5dabd20b1",
+      "size": 2993,
+      "url": "https://api.github.com/repos/deepseek-ai/DeepInfer/git/blobs/8c373d726077978d2d29c414e27fdad5dabd20b1"
+    },
+    {
+      "path": "deepinfer/model_executor/models/v4_modules/hc.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "b23816df29946a604b03288d9b9604a3e4df9095",
+      "size": 18309,
+      "url": "https://api.github.com/repos/deepseek-ai/DeepInfer/git/blobs/b23816df29946a604b03288d9b9604a3e4df9095"
+    },
+    {
+      "path": "deepinfer/model_executor/models/v4_modules/hc_blocks.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "90568f70079ab1572fdef14ba2567a3a4dfd2dca",
+      "size": 4718,
+      "url": "https://api.github.com/repos/deepseek-ai/DeepInfer/git/blobs/90568f70079ab1572fdef14ba2567a3a4dfd2dca"
+    },
+    {
+      "path": "deepinfer/model_executor/models/v4_modules/hc_lazy.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "ade81dac81a6d41cea339eb6b45bdc993a4a61f6",
+      "size": 1212,
+      "url": "https://api.github.com/repos/deepseek-ai/DeepInfer/git/blobs/ade81dac81a6d41cea339eb6b45bdc993a4a61f6"
+    },
+    {
+      "path": "deepinfer/model_executor/models/v4_modules/heads.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "b4dd5a5c5a0dbb7aaa5784c64179929b54e0480e",
+      "size": 4365,
+      "url": "https://api.github.com/repos/deepseek-ai/DeepInfer/git/blobs/b4dd5a5c5a0dbb7aaa5784c64179929b54e0480e"
+    },
+    {
+      "path": "deepinfer/model_executor/models/v4_modules/index_attn.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "46cf9872dcaaeb02100796dacd9af5825f98591f",
+      "size": 26204,
+      "url": "https://api.github.com/repos/deepseek-ai/DeepInfer/git/blobs/46cf9872dcaaeb02100796dacd9af5825f98591f"
+    },
+    {
+      "path": "deepinfer/model_executor/models/v4_modules/linear.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "1042b6a27397fff9c65f82f8671d49a04961726e",
+      "size": 1096,
+      "url": "https://api.github.com/repos/deepseek-ai/DeepInfer/git/blobs/1042b6a27397fff9c65f82f8671d49a04961726e"
+    },
+    {
+      "path": "deepinfer/model_executor/models/v4_modules/mhc_modeling.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "1995fd38b88bd9389381773640391927e0e10103",
+      "size": 4924,
+      "url": "https://api.github.com/repos/deepseek-ai/DeepInfer/git/blobs/1995fd38b88bd9389381773640391927e0e10103"
+    },
+    {
+      "path": "deepinfer/model_executor/models/v4_modules/mhc_ops.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "3c98eaebdecc9d965c2976f988672329558e221c",
+      "size": 5366,
+      "url": "https://api.github.com/repos/deepseek-ai/DeepInfer/git/blobs/3c98eaebdecc9d965c2976f988672329558e221c"
+    },
+    {
+      "path": "deepinfer/model_executor/models/v4_modules/mla_attn.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "90b66bb14d8aa8952300e5bbd1c8d3305675c55d",
+      "size": 11335,
+      "url": "https://api.github.com/repos/deepseek-ai/DeepInfer/git/blobs/90b66bb14d8aa8952300e5bbd1c8d3305675c55d"
+    },
+    {
+      "path": "deepinfer/model_executor/models/v4_modules/mlp.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "e056539491d2d7768ee9c3d28d6774d101c9442b",
+      "size": 25524,
+      "url": "https://api.github.com/repos/deepseek-ai/DeepInfer/git/blobs/e056539491d2d7768ee9c3d28d6774d101c9442b"
+    },
+    {
+      "path": "deepinfer/model_executor/models/v4_modules/moe.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "bcc5e4a61f93f507be88ff69e2562d9ce87cdae8",
+      "size": 4709,
+      "url": "https://api.github.com/repos/deepseek-ai/DeepInfer/git/blobs/bcc5e4a61f93f507be88ff69e2562d9ce87cdae8"
+    },
+    {
+      "path": "deepinfer/model_executor/models/v4_modules/norm.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "3ff697cc7bc23be2df076e3ea6788d93c48b70df",
+      "size": 1178,
+      "url": "https://api.github.com/repos/deepseek-ai/DeepInfer/git/blobs/3ff697cc7bc23be2df076e3ea6788d93c48b70df"
+    },
+    {
+      "path": "deepinfer/model_executor/models/v4_modules/rope.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "8f49bc78d11dfc3b02ba82dd145518ed67f63aed",
+      "size": 1750,
+      "url": "https://api.github.com/repos/deepseek-ai/DeepInfer/git/blobs/8f49bc78d11dfc3b02ba82dd145518ed67f63aed"
+    },
+    {
+      "path": "deepinfer/model_executor/models/v4_modules/utils.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "d8c9e951ab10c7652a9a3447baaf23176001e1b4",
+      "size": 5730,
+      "url": "https://api.github.com/repos/deepseek-ai/DeepInfer/git/blobs/d8c9e951ab10c7652a9a3447baaf23176001e1b4"
+    },
+    {
+      "path": "deepinfer/model_executor/models/v4_modules/yoco.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "806ed4e83003e5cc04851fffd09cee319f7cc0ff",
+      "size": 6540,
+      "url": "https://api.github.com/repos/deepseek-ai/DeepInfer/git/blobs/806ed4e83003e5cc04851fffd09cee319f7cc0ff"
+    },
+    {
+      "path": "deepinfer/model_executor/models/vision_encoder",
+      "mode": "040000",
+      "type": "tree",
+      "sha": "60fee1368c102d7caa8e2fe5a374f35488ab1a73",
+      "url": "https://api.github.com/repos/deepseek-ai/DeepInfer/git/trees/60fee1368c102d7caa8e2fe5a374f35488ab1a73"
+    },
+    {
+      "path": "deepinfer/model_executor/models/vision_encoder/__init__.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391",
+      "size": 0,
+      "url": "https://api.github.com/repos/deepseek-ai/DeepInfer/git/blobs/e69de29bb2d1d6434b8b29ae775ad8c2e48c5391"
+    },
+    {
+      "path": "deepinfer/model_executor/models/vision_encoder/mlp_projector.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "896552f4586c235356eb242b986a83364112657b",
+      "size": 950,
+      "url": "https://api.github.com/repos/deepseek-ai/DeepInfer/git/blobs/896552f4586c235356eb242b986a83364112657b"
+    },
+    {
+      "path": "deepinfer/model_executor/models/vision_encoder/vit.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "ed56d46f477814063dded61f67fe451a0d714376",
+      "size": 9692,
+      "url": "https://api.github.com/repos/deepseek-ai/DeepInfer/git/blobs/ed56d46f477814063dded61f67fe451a0d714376"
+    },
+    {
+      "path": "deepinfer/model_executor/models/vision_encoder/vl_aligner.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "580df136e4e41629d6ae9d1e58b0b54b39a0fab7",
+      "size": 6054,
+      "url": "https://api.github.com/repos/deepseek-ai/DeepInfer/git/blobs/580df136e4e41629d6ae9d1e58b0b54b39a0fab7"
+    },
+    {
+      "path": "deepinfer/model_executor/parallel_utils",
+      "mode": "040000",
+      "type": "tree",
+      "sha": "74882f98e32c883fa233d6f8a92bf815858ebbf0",
+      "url": "https://api.github.com/repos/deepseek-ai/DeepInfer/git/trees/74882f98e32c883fa233d6f8a92bf815858ebbf0"
+    },
+    {
+      "path": "deepinfer/model_executor/parallel_utils/__init__.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391",
+      "size": 0,
+      "url": "https://api.github.com/repos/deepseek-ai/DeepInfer/git/blobs/e69de29bb2d1d6434b8b29ae775ad8c2e48c5391"
+    },
+    {
+      "path": "deepinfer/model_executor/parallel_utils/communication_op.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "af4ca5611a9955bf4e3c40ca8e698948b3a6675f",
+      "size": 3149,
+      "url": "https://api.github.com/repos/deepseek-ai/DeepInfer/git/blobs/af4ca5611a9955bf4e3c40ca8e698948b3a6675f"
+    },
+    {
+      "path": "deepinfer/model_executor/parallel_utils/cp.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "0e13d9ebe53730fa0cbc246afaf8d4ee57f85b4c",
+      "size": 2097,
+      "url": "https://api.github.com/repos/deepseek-ai/DeepInfer/git/blobs/0e13d9ebe53730fa0cbc246afaf8d4ee57f85b4c"
+    },
+    {
+      "path": "deepinfer/model_executor/parallel_utils/nccl_memory.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "8d7a9b2e5c60b69a33ce8c67cfde296e53de2523",
+      "size": 3950,
+      "url": "https://api.github.com/repos/deepseek-ai/DeepInfer/git/blobs/8d7a9b2e5c60b69a33ce8c67cfde296e53de2523"
+    },
+    {
+      "path": "deepinfer/model_executor/parallel_utils/parallel_state.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "ec015d06985df79262642765d551264c27e0c936",
+      "size": 7537,
+      "url": "https://api.github.com/repos/deepseek-ai/DeepInfer/git/blobs/ec015d06985df79262642765d551264c27e0c936"
+    },
+    {
+      "path": "deepinfer/model_executor/parallel_utils/userbuffer.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "3dcffd8cc96b8f3c4c318660510565019ffb4408",
+      "size": 8707,
+      "url": "https://api.github.com/repos/deepseek-ai/DeepInfer/git/blobs/3dcffd8cc96b8f3c4c318660510565019ffb4408"
+    },
+    {
+      "path": "deepinfer/model_executor/sampling_inputs.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "5542a7c79bdf5925e0c236150810e131f70496ac",
+      "size": 4915,
+      "url": "https://api.github.com/repos/deepseek-ai/DeepInfer/git/blobs/5542a7c79bdf5925e0c236150810e131f70496ac"
+    },
+    {
+      "path": "deepinfer/model_executor/utils.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "552fd806427a3c28673d817c64d5fc6b42779052",
+      "size": 3246,
+      "url": "https://api.github.com/repos/deepseek-ai/DeepInfer/git/blobs/552fd806427a3c28673d817c64d5fc6b42779052"
+    },
+    {
+      "path": "deepinfer/multimodal_tokens.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "755b42fd7a03c0a1324b9810bf122ad3274df65d",
+      "size": 1421,
+      "url": "https://api.github.com/repos/deepseek-ai/DeepInfer/git/blobs/755b42fd7a03c0a1324b9810bf122ad3274df65d"
+    },
+    {
+      "path": "deepinfer/npu_ops",
+      "mode": "040000",
+      "type": "tree",
+      "sha": "12d606bff46421ec134c3533157a121e6ef2beb5",
+      "url": "https://api.github.com/repos/deepseek-ai/DeepInfer/git/trees/12d606bff46421ec134c3533157a121e6ef2beb5"
+    },
+    {
+      "path": "deepinfer/npu_ops/__init__.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "c1042fb27bb703b275a85bb02e85c9be3f5e0a1a",
+      "size": 298,
+      "url": "https://api.github.com/repos/deepseek-ai/DeepInfer/git/blobs/c1042fb27bb703b275a85bb02e85c9be3f5e0a1a"
+    },
+    {
+      "path": "deepinfer/npu_ops/deep_select.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "9a8294f24ac9a197eeb1467db51bb7fc97f413bc",
+      "size": 798,
+      "url": "https://api.github.com/repos/deepseek-ai/DeepInfer/git/blobs/9a8294f24ac9a197eeb1467db51bb7fc97f413bc"
+    },
+    {
+      "path": "deepinfer/npu_ops/patch_imports.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "06803f4d0c7e69fdd23414f1267e0fa2ee55ba3f",
+      "size": 5209,
+      "url": "https://api.github.com/repos/deepseek-ai/DeepInfer/git/blobs/06803f4d0c7e69fdd23414f1267e0fa2ee55ba3f"
+    },
+    {
+      "path": "deepinfer/npu_ops/vit_attn.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "9955cd32c41a51150c90f1c3f5341a8a9e300bed",
+      "size": 789,
+      "url": "https://api.github.com/repos/deepseek-ai/DeepInfer/git/blobs/9955cd32c41a51150c90f1c3f5341a8a9e300bed"
+    },
+    {
+      "path": "deepinfer/platform.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "020390c1b1ba55e3737dd8a08506bf8104091ab8",
+      "size": 8809,
+      "url": "https://api.github.com/repos/deepseek-ai/DeepInfer/git/blobs/020390c1b1ba55e3737dd8a08506bf8104091ab8"
+    },
+    {
+      "path": "deepinfer/py.typed",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "70f9bb00920b1126769258963ac37bf7123a9fa8",
+      "size": 70,
+      "url": "https://api.github.com/repos/deepseek-ai/DeepInfer/git/blobs/70f9bb00920b1126769258963ac37bf7123a9fa8"
+    },
+    {
+      "path": "deepinfer/sampling_params.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "0d03690041e655259f4477be88daca59b1a97ac9",
+      "size": 5142,
+      "url": "https://api.github.com/repos/deepseek-ai/DeepInfer/git/blobs/0d03690041e655259f4477be88daca59b1a97ac9"
+    },
+    {
+      "path": "deepinfer/sequence.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "48f1d5a368350c5d047a1fa94773866b4ea3c467",
+      "size": 11248,
+      "url": "https://api.github.com/repos/deepseek-ai/DeepInfer/git/blobs/48f1d5a368350c5d047a1fa94773866b4ea3c467"
+    },
+    {
+      "path": "deepinfer/shared_memory.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "4d256e92819d08be74a8c1b3312c354d745503e7",
+      "size": 12381,
+      "url": "https://api.github.com/repos/deepseek-ai/DeepInfer/git/blobs/4d256e92819d08be74a8c1b3312c354d745503e7"
+    },
+    {
+      "path": "deepinfer/structure_output",
+      "mode": "040000",
+      "type": "tree",
+      "sha": "9a1dbe895e6fbbcb9b9dd193605c750009ce15fe",
+      "url": "https://api.github.com/repos/deepseek-ai/DeepInfer/git/trees/9a1dbe895e6fbbcb9b9dd193605c750009ce15fe"
+    },
+    {
+      "path": "deepinfer/structure_output/__init__.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391",
+      "size": 0,
+      "url": "https://api.github.com/repos/deepseek-ai/DeepInfer/git/blobs/e69de29bb2d1d6434b8b29ae775ad8c2e48c5391"
+    },
+    {
+      "path": "deepinfer/structure_output/compiler.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "4bbcddf3fefe0a23ea06fdab34796f89b37df48f",
+      "size": 2820,
+      "url": "https://api.github.com/repos/deepseek-ai/DeepInfer/git/blobs/4bbcddf3fefe0a23ea06fdab34796f89b37df48f"
+    },
+    {
+      "path": "deepinfer/structure_output/mask.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "49ec49e18a0c0d0cae689a7c20a569836feb9bb6",
+      "size": 1184,
+      "url": "https://api.github.com/repos/deepseek-ai/DeepInfer/git/blobs/49ec49e18a0c0d0cae689a7c20a569836feb9bb6"
+    },
+    {
+      "path": "deepinfer/structure_output/matcher.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "862cd86625b58725e4071f814865bfbb31217a90",
+      "size": 12520,
+      "url": "https://api.github.com/repos/deepseek-ai/DeepInfer/git/blobs/862cd86625b58725e4071f814865bfbb31217a90"
+    },
+    {
+      "path": "deepinfer/structure_output/so_matcher_builder.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "030d2dcfa7fada57a542e20b0fcfd0e6f0cffce7",
+      "size": 5274,
+      "url": "https://api.github.com/repos/deepseek-ai/DeepInfer/git/blobs/030d2dcfa7fada57a542e20b0fcfd0e6f0cffce7"
+    },
+    {
+      "path": "deepinfer/testing.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "b40fdf92251a892bb8ed37c358ecc5b924801469",
+      "size": 1002,
+      "url": "https://api.github.com/repos/deepseek-ai/DeepInfer/git/blobs/b40fdf92251a892bb8ed37c358ecc5b924801469"
+    },
+    {
+      "path": "deepinfer/timer.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "d9f49093df2879d9e8866d392c11f2cca0824eee",
+      "size": 10382,
+      "url": "https://api.github.com/repos/deepseek-ai/DeepInfer/git/blobs/d9f49093df2879d9e8866d392c11f2cca0824eee"
+    },
+    {
+      "path": "deepinfer/utils.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "10810c7710edfe3a1935bd358262d0ff1b5357db",
+      "size": 9803,
+      "url": "https://api.github.com/repos/deepseek-ai/DeepInfer/git/blobs/10810c7710edfe3a1935bd358262d0ff1b5357db"
+    },
+    {
+      "path": "deepinfer/ve",
+      "mode": "040000",
+      "type": "tree",
+      "sha": "49766c62be43e5cbda83b71c211d3478b3eec02a",
+      "url": "https://api.github.com/repos/deepseek-ai/DeepInfer/git/trees/49766c62be43e5cbda83b71c211d3478b3eec02a"
+    },
+    {
+      "path": "deepinfer/ve/__init__.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391",
+      "size": 0,
+      "url": "https://api.github.com/repos/deepseek-ai/DeepInfer/git/blobs/e69de29bb2d1d6434b8b29ae775ad8c2e48c5391"
+    },
+    {
+      "path": "deepinfer/ve/multimodal_processor.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "05e007727082fe43c66252d7371d620301c9f7cf",
+      "size": 16046,
+      "url": "https://api.github.com/repos/deepseek-ai/DeepInfer/git/blobs/05e007727082fe43c66252d7371d620301c9f7cf"
+    },
+    {
+      "path": "deepinfer/ve/prepare_tensor_input_vl.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "24a0b3f0b8393bdd2622c6905c18b9fafe9a63ab",
+      "size": 8740,
+      "url": "https://api.github.com/repos/deepseek-ai/DeepInfer/git/blobs/24a0b3f0b8393bdd2622c6905c18b9fafe9a63ab"
+    },
+    {
+      "path": "deepinfer/ve/processor",
+      "mode": "040000",
+      "type": "tree",
+      "sha": "6b5e6d9159f3ed2e3a4e38de40f54d030a57a662",
+      "url": "https://api.github.com/repos/deepseek-ai/DeepInfer/git/trees/6b5e6d9159f3ed2e3a4e38de40f54d030a57a662"
+    },
+    {
+      "path": "deepinfer/ve/processor/__init__.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391",
+      "size": 0,
+      "url": "https://api.github.com/repos/deepseek-ai/DeepInfer/git/blobs/e69de29bb2d1d6434b8b29ae775ad8c2e48c5391"
+    },
+    {
+      "path": "deepinfer/ve/processor/common.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "330b238dbb61918751a60f79f9ff8eb4f7b4bee8",
+      "size": 1335,
+      "url": "https://api.github.com/repos/deepseek-ai/DeepInfer/git/blobs/330b238dbb61918751a60f79f9ff8eb4f7b4bee8"
+    },
+    {
+      "path": "deepinfer/ve/processor/image_processor.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "8ef6cea81debd547fc0bbaf88639df4b2efd0d80",
+      "size": 12525,
+      "url": "https://api.github.com/repos/deepseek-ai/DeepInfer/git/blobs/8ef6cea81debd547fc0bbaf88639df4b2efd0d80"
+    },
+    {
+      "path": "deepinfer/ve/processor/mm_processor.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "48ee4b3faac465ed96dbb2382f25f97884dcbfe4",
+      "size": 1262,
+      "url": "https://api.github.com/repos/deepseek-ai/DeepInfer/git/blobs/48ee4b3faac465ed96dbb2382f25f97884dcbfe4"
+    },
+    {
+      "path": "deepinfer/ve/processor/text_processor.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "c1a01b19cc026bec7dcdca4ada59b119e5b34711",
+      "size": 524,
+      "url": "https://api.github.com/repos/deepseek-ai/DeepInfer/git/blobs/c1a01b19cc026bec7dcdca4ada59b119e5b34711"
+    },
+    {
+      "path": "deepinfer/ve/schema.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "581b992d34b463d6b2ffaf91b34301949c8d4dad",
+      "size": 3221,
+      "url": "https://api.github.com/repos/deepseek-ai/DeepInfer/git/blobs/581b992d34b463d6b2ffaf91b34301949c8d4dad"
+    },
+    {
+      "path": "deepinfer/worker",
+      "mode": "040000",
+      "type": "tree",
+      "sha": "267301abf4b76c3e5c8e656798fb65c0c7dcc12f",
+      "url": "https://api.github.com/repos/deepseek-ai/DeepInfer/git/trees/267301abf4b76c3e5c8e656798fb65c0c7dcc12f"
+    },
+    {
+      "path": "deepinfer/worker/__init__.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391",
+      "size": 0,
+      "url": "https://api.github.com/repos/deepseek-ai/DeepInfer/git/blobs/e69de29bb2d1d6434b8b29ae775ad8c2e48c5391"
+    },
+    {
+      "path": "deepinfer/worker/base.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "158e26a345228c6751cf70b916600662b872be92",
+      "size": 15141,
+      "url": "https://api.github.com/repos/deepseek-ai/DeepInfer/git/blobs/158e26a345228c6751cf70b916600662b872be92"
+    },
+    {
+      "path": "deepinfer/worker/cache_engine.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "c21a5351fd462da8eb73c8e87f9f77899f2a3385",
+      "size": 49243,
+      "url": "https://api.github.com/repos/deepseek-ai/DeepInfer/git/blobs/c21a5351fd462da8eb73c8e87f9f77899f2a3385"
+    },
+    {
+      "path": "deepinfer/worker/cuda_graph_runner.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "bf3a67ca90b509d35147924ddb31f7de3188e51e",
+      "size": 7207,
+      "url": "https://api.github.com/repos/deepseek-ai/DeepInfer/git/blobs/bf3a67ca90b509d35147924ddb31f7de3188e51e"
+    },
+    {
+      "path": "deepinfer/worker/decode_perf_cache.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "843470b7f1d8d4ab5dee3193115505a903270029",
+      "size": 6709,
+      "url": "https://api.github.com/repos/deepseek-ai/DeepInfer/git/blobs/843470b7f1d8d4ab5dee3193115505a903270029"
+    },
+    {
+      "path": "deepinfer/worker/dflash_cuda_graph_runner.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "7ebec9697393a5bc7b7ddb1d95936504b9c0d304",
+      "size": 4029,
+      "url": "https://api.github.com/repos/deepseek-ai/DeepInfer/git/blobs/7ebec9697393a5bc7b7ddb1d95936504b9c0d304"
+    },
+    {
+      "path": "deepinfer/worker/model_runner.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "9a030652703283bc749d34701c7bd0ff8cd1ac51",
+      "size": 29533,
+      "url": "https://api.github.com/repos/deepseek-ai/DeepInfer/git/blobs/9a030652703283bc749d34701c7bd0ff8cd1ac51"
+    },
+    {
+      "path": "deepinfer/worker/runtime_config.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "3d17b6bdde3bea0be57b5aa2bc270e5c6c35f79a",
+      "size": 3048,
+      "url": "https://api.github.com/repos/deepseek-ai/DeepInfer/git/blobs/3d17b6bdde3bea0be57b5aa2bc270e5c6c35f79a"
+    },
+    {
+      "path": "deepinfer/worker/worker.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "fdf47ad841a719a5a6aff407479fc6ea932bc0ff",
+      "size": 11604,
+      "url": "https://api.github.com/repos/deepseek-ai/DeepInfer/git/blobs/fdf47ad841a719a5a6aff407479fc6ea932bc0ff"
+    },
+    {
+      "path": "deepinfer/worker/zos_status.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "4210f329d40f79062f4dc07f7bd8e0e602b2fef2",
+      "size": 1705,
+      "url": "https://api.github.com/repos/deepseek-ai/DeepInfer/git/blobs/4210f329d40f79062f4dc07f7bd8e0e602b2fef2"
+    },
+    {
+      "path": "doc",
+      "mode": "040000",
+      "type": "tree",
+      "sha": "c11c926538151fdd3929c4c213e38c28b8a53f09",
+      "url": "https://api.github.com/repos/deepseek-ai/DeepInfer/git/trees/c11c926538151fdd3929c4c213e38c28b8a53f09"
+    },
+    {
+      "path": "doc/images",
+      "mode": "040000",
+      "type": "tree",
+      "sha": "42f67138670019228a13620a0634d41b27149a1d",
+      "url": "https://api.github.com/repos/deepseek-ai/DeepInfer/git/trees/42f67138670019228a13620a0634d41b27149a1d"
+    },
+    {
+      "path": "doc/images/architecture_overview.png",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "cf6c671072c96ef1740a8491521813e9985b10ed",
+      "size": 1199189,
+      "url": "https://api.github.com/repos/deepseek-ai/DeepInfer/git/blobs/cf6c671072c96ef1740a8491521813e9985b10ed"
+    },
+    {
+      "path": "doc/images/decode_pareto.png",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "dd0af643a6afe11314d3a519d00a09631b0f3a54",
+      "size": 108005,
+      "url": "https://api.github.com/repos/deepseek-ai/DeepInfer/git/blobs/dd0af643a6afe11314d3a519d00a09631b0f3a54"
+    },
+    {
+      "path": "doc/images/prefill_pareto.png",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "e9a64898c583cbbceaf808232d7f8860011f4c32",
+      "size": 100168,
+      "url": "https://api.github.com/repos/deepseek-ai/DeepInfer/git/blobs/e9a64898c583cbbceaf808232d7f8860011f4c32"
+    },
+    {
+      "path": "doc/images/wide_ep_decode_pareto.png",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "41b3c3fe42dcc1d3bb4a72f5c6287af6d16b0a36",
+      "size": 143373,
+      "url": "https://api.github.com/repos/deepseek-ai/DeepInfer/git/blobs/41b3c3fe42dcc1d3bb4a72f5c6287af6d16b0a36"
+    },
+    {
+      "path": "doc/inference_deployment_qa.md",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "0995f2919160d16eae8649a81c578f41105fe4f7",
+      "size": 28865,
+      "url": "https://api.github.com/repos/deepseek-ai/DeepInfer/git/blobs/0995f2919160d16eae8649a81c578f41105fe4f7"
+    },
+    {
+      "path": "eval",
+      "mode": "040000",
+      "type": "tree",
+      "sha": "d7c71e25d7b6657ad4744d200ab6b1e9dcb5a11a",
+      "url": "https://api.github.com/repos/deepseek-ai/DeepInfer/git/trees/d7c71e25d7b6657ad4744d200ab6b1e9dcb5a11a"
+    },
+    {
+      "path": "eval/.gitignore",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "5e442d148ee6dccb2701d9d0db4008edba44f627",
+      "size": 15,
+      "url": "https://api.github.com/repos/deepseek-ai/DeepInfer/git/blobs/5e442d148ee6dccb2701d9d0db4008edba44f627"
+    },
+    {
+      "path": "eval/README.md",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "2475dd5a63c950319b29ba1522a8a6d880f7bfd4",
+      "size": 8497,
+      "url": "https://api.github.com/repos/deepseek-ai/DeepInfer/git/blobs/2475dd5a63c950319b29ba1522a8a6d880f7bfd4"
+    },
+    {
+      "path": "eval/aime",
+      "mode": "040000",
+      "type": "tree",
+      "sha": "14061d75856dd6af18dbf3366a1e597abbadba23",
+      "url": "https://api.github.com/repos/deepseek-ai/DeepInfer/git/trees/14061d75856dd6af18dbf3366a1e597abbadba23"
+    },
+    {
+      "path": "eval/aime/bench.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "b0aec2d0c0f412fc257d84e3f8f13262b4df408b",
+      "size": 6366,
+      "url": "https://api.github.com/repos/deepseek-ai/DeepInfer/git/blobs/b0aec2d0c0f412fc257d84e3f8f13262b4df408b"
+    },
+    {
+      "path": "eval/aime/run.sh",
+      "mode": "100755",
+      "type": "blob",
+      "sha": "fd1ea99450dbb8430addb459b6eb9eaa8f6bd1fd",
+      "size": 1073,
+      "url": "https://api.github.com/repos/deepseek-ai/DeepInfer/git/blobs/fd1ea99450dbb8430addb459b6eb9eaa8f6bd1fd"
+    },
+    {
+      "path": "eval/common",
+      "mode": "040000",
+      "type": "tree",
+      "sha": "e870be5af0aa5403da1b5befd769f23ae4ffb639",
+      "url": "https://api.github.com/repos/deepseek-ai/DeepInfer/git/trees/e870be5af0aa5403da1b5befd769f23ae4ffb639"
+    },
+    {
+      "path": "eval/common/__init__.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "9d48db4f9f85e1752cf424c49ee18a6907c3f160",
+      "size": 35,
+      "url": "https://api.github.com/repos/deepseek-ai/DeepInfer/git/blobs/9d48db4f9f85e1752cf424c49ee18a6907c3f160"
+    },
+    {
+      "path": "eval/common/encoder.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "8cf887aa3881cc96977d6f92f9169d3a5f1612ee",
+      "size": 791,
+      "url": "https://api.github.com/repos/deepseek-ai/DeepInfer/git/blobs/8cf887aa3881cc96977d6f92f9169d3a5f1612ee"
+    },
+    {
+      "path": "eval/common/io.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "7318029bf62292330adc066d808304bfdf4d626d",
+      "size": 1178,
+      "url": "https://api.github.com/repos/deepseek-ai/DeepInfer/git/blobs/7318029bf62292330adc066d808304bfdf4d626d"
+    },
+    {
+      "path": "eval/common/judge.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "0cd8e6de3a0702ce7fdff2fa78c6e1245edf1c5e",
+      "size": 16146,
+      "url": "https://api.github.com/repos/deepseek-ai/DeepInfer/git/blobs/0cd8e6de3a0702ce7fdff2fa78c6e1245edf1c5e"
+    },
+    {
+      "path": "eval/common/loader.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "300c20dcfa641fe12d73e9d86116d0985f236dd1",
+      "size": 790,
+      "url": "https://api.github.com/repos/deepseek-ai/DeepInfer/git/blobs/300c20dcfa641fe12d73e9d86116d0985f236dd1"
+    },
+    {
+      "path": "eval/common/passk.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "55d830a9ed77fd8fb7a04076c7a4c6e58cbd0595",
+      "size": 4032,
+      "url": "https://api.github.com/repos/deepseek-ai/DeepInfer/git/blobs/55d830a9ed77fd8fb7a04076c7a4c6e58cbd0595"
+    },
+    {
+      "path": "eval/common/paths.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "cf6d2a11b25382718513abc3fdc3785d707271ad",
+      "size": 1581,
+      "url": "https://api.github.com/repos/deepseek-ai/DeepInfer/git/blobs/cf6d2a11b25382718513abc3fdc3785d707271ad"
+    },
+    {
+      "path": "eval/gpqa",
+      "mode": "040000",
+      "type": "tree",
+      "sha": "49dd94bc8ac11b5d42f1dce0749d1dfd88fd8fea",
+      "url": "https://api.github.com/repos/deepseek-ai/DeepInfer/git/trees/49dd94bc8ac11b5d42f1dce0749d1dfd88fd8fea"
+    },
+    {
+      "path": "eval/gpqa/bench.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "0ba4ae87b3351c934c82f59b9b6d8ac9dfee071f",
+      "size": 5894,
+      "url": "https://api.github.com/repos/deepseek-ai/DeepInfer/git/blobs/0ba4ae87b3351c934c82f59b9b6d8ac9dfee071f"
+    },
+    {
+      "path": "eval/gpqa/run.sh",
+      "mode": "100755",
+      "type": "blob",
+      "sha": "da02b25f8f3a2b2bfb3490889e9adbced4d84ad9",
+      "size": 1075,
+      "url": "https://api.github.com/repos/deepseek-ai/DeepInfer/git/blobs/da02b25f8f3a2b2bfb3490889e9adbced4d84ad9"
+    },
+    {
+      "path": "eval/hle",
+      "mode": "040000",
+      "type": "tree",
+      "sha": "6cc6294b7fc0ade92bc8ed655e83b37a016bcba3",
+      "url": "https://api.github.com/repos/deepseek-ai/DeepInfer/git/trees/6cc6294b7fc0ade92bc8ed655e83b37a016bcba3"
+    },
+    {
+      "path": "eval/hle/bench.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "8d364f1d348fc14446184f9a5cc3a2f836e65f0b",
+      "size": 7922,
+      "url": "https://api.github.com/repos/deepseek-ai/DeepInfer/git/blobs/8d364f1d348fc14446184f9a5cc3a2f836e65f0b"
+    },
+    {
+      "path": "eval/hle/run.sh",
+      "mode": "100755",
+      "type": "blob",
+      "sha": "5d878eadad0bda13d3780acad92ff504c2b5d47f",
+      "size": 941,
+      "url": "https://api.github.com/repos/deepseek-ai/DeepInfer/git/blobs/5d878eadad0bda13d3780acad92ff504c2b5d47f"
+    },
+    {
+      "path": "eval/run_eval.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "4c7bbbe2abc267c7d63f6c8ae87de88f15556ed2",
+      "size": 12588,
+      "url": "https://api.github.com/repos/deepseek-ai/DeepInfer/git/blobs/4c7bbbe2abc267c7d63f6c8ae87de88f15556ed2"
+    },
+    {
+      "path": "eval/score.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "a948b904287230a137f02c0855ad619146c181b5",
+      "size": 10988,
+      "url": "https://api.github.com/repos/deepseek-ai/DeepInfer/git/blobs/a948b904287230a137f02c0855ad619146c181b5"
+    },
+    {
+      "path": "examples",
+      "mode": "040000",
+      "type": "tree",
+      "sha": "ecb65daa439dc286455a99d374d43b835fa0b0ee",
+      "url": "https://api.github.com/repos/deepseek-ai/DeepInfer/git/trees/ecb65daa439dc286455a99d374d43b835fa0b0ee"
+    },
+    {
+      "path": "examples/README.md",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "a9bd750659682d33ef4769240c2e1b4efbf54fde",
+      "size": 13550,
+      "url": "https://api.github.com/repos/deepseek-ai/DeepInfer/git/blobs/a9bd750659682d33ef4769240c2e1b4efbf54fde"
+    },
+    {
+      "path": "examples/_config.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "a9d432fa7409919ef6f1258e9c7832b5d72a9e2d",
+      "size": 5272,
+      "url": "https://api.github.com/repos/deepseek-ai/DeepInfer/git/blobs/a9d432fa7409919ef6f1258e9c7832b5d72a9e2d"
+    },
+    {
+      "path": "examples/_launch.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "154cfa95572369e9a55e80329173199f01059db8",
+      "size": 1793,
+      "url": "https://api.github.com/repos/deepseek-ai/DeepInfer/git/blobs/154cfa95572369e9a55e80329173199f01059db8"
+    },
+    {
+      "path": "examples/_prompts.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "432230014b57fe352e7f7badac035c97a8a2c467",
+      "size": 13838,
+      "url": "https://api.github.com/repos/deepseek-ai/DeepInfer/git/blobs/432230014b57fe352e7f7badac035c97a8a2c467"
+    },
+    {
+      "path": "examples/_structured_output.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "9a0756fc183014050dafc6c79d58b2c4206e0f19",
+      "size": 2834,
+      "url": "https://api.github.com/repos/deepseek-ai/DeepInfer/git/blobs/9a0756fc183014050dafc6c79d58b2c4206e0f19"
+    },
+    {
+      "path": "examples/_trace.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "0f7ef5e3946efe858165432299dd54fff1d0cc11",
+      "size": 8564,
+      "url": "https://api.github.com/repos/deepseek-ai/DeepInfer/git/blobs/0f7ef5e3946efe858165432299dd54fff1d0cc11"
+    },
+    {
+      "path": "examples/_ve_helper.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "3c3e7e40e92f6b7721db6522791c10abcb2b3445",
+      "size": 6839,
+      "url": "https://api.github.com/repos/deepseek-ai/DeepInfer/git/blobs/3c3e7e40e92f6b7721db6522791c10abcb2b3445"
+    },
+    {
+      "path": "examples/benchmark.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "331b1b06dea2b0db4211835c4b1889b49edf94ce",
+      "size": 28274,
+      "url": "https://api.github.com/repos/deepseek-ai/DeepInfer/git/blobs/331b1b06dea2b0db4211835c4b1889b49edf94ce"
+    },
+    {
+      "path": "examples/images",
+      "mode": "040000",
+      "type": "tree",
+      "sha": "37c0ae9fc06b852f44e8857138ca7ba4cdf934ae",
+      "url": "https://api.github.com/repos/deepseek-ai/DeepInfer/git/trees/37c0ae9fc06b852f44e8857138ca7ba4cdf934ae"
+    },
+    {
+      "path": "examples/images/carrots.jpeg",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "e8e3f5acaed0cf956f6bcbcc42e796af6ce6b4b4",
+      "size": 212495,
+      "url": "https://api.github.com/repos/deepseek-ai/DeepInfer/git/blobs/e8e3f5acaed0cf956f6bcbcc42e796af6ce6b4b4"
+    },
+    {
+      "path": "examples/images/ribs.jpeg",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "24eb26b09c60305232eda1f0cab2d4106d0e552e",
+      "size": 143341,
+      "url": "https://api.github.com/repos/deepseek-ai/DeepInfer/git/blobs/24eb26b09c60305232eda1f0cab2d4106d0e552e"
+    },
+    {
+      "path": "examples/offline_inference.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "698ccea1dad274c890a5c6b63adcc5e80ba67e98",
+      "size": 4909,
+      "url": "https://api.github.com/repos/deepseek-ai/DeepInfer/git/blobs/698ccea1dad274c890a5c6b63adcc5e80ba67e98"
+    },
+    {
+      "path": "examples/refresh_offline_decode_ppl.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "1968f21a839a00463a615c4a148ef281d4c898fc",
+      "size": 3878,
+      "url": "https://api.github.com/repos/deepseek-ai/DeepInfer/git/blobs/1968f21a839a00463a615c4a148ef281d4c898fc"
+    },
+    {
+      "path": "examples/sweep",
+      "mode": "040000",
+      "type": "tree",
+      "sha": "3b7f860bfa9c658864168c701ab28dbb52c5011f",
+      "url": "https://api.github.com/repos/deepseek-ai/DeepInfer/git/trees/3b7f860bfa9c658864168c701ab28dbb52c5011f"
+    },
+    {
+      "path": "examples/sweep/plot_pareto.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "633e75d5273871ef6192300d749440a6e3e08184",
+      "size": 8872,
+      "url": "https://api.github.com/repos/deepseek-ai/DeepInfer/git/blobs/633e75d5273871ef6192300d749440a6e3e08184"
+    },
+    {
+      "path": "examples/sweep/run_sweep.sh",
+      "mode": "100755",
+      "type": "blob",
+      "sha": "d93b82c7ed21936f1827de22c3433d3aed223311",
+      "size": 3798,
+      "url": "https://api.github.com/repos/deepseek-ai/DeepInfer/git/blobs/d93b82c7ed21936f1827de22c3433d3aed223311"
+    },
+    {
+      "path": "examples/sweep/ve_sweep.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "e9a773c08a71bcca2332c099e26c354b0d581b65",
+      "size": 6395,
+      "url": "https://api.github.com/repos/deepseek-ai/DeepInfer/git/blobs/e9a773c08a71bcca2332c099e26c354b0d581b65"
+    },
+    {
+      "path": "examples/yoco",
+      "mode": "040000",
+      "type": "tree",
+      "sha": "faac2ff3a5da4cf2e3adfc3b41a46800abb80155",
+      "url": "https://api.github.com/repos/deepseek-ai/DeepInfer/git/trees/faac2ff3a5da4cf2e3adfc3b41a46800abb80155"
+    },
+    {
+      "path": "examples/yoco/README.md",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "9964a4f6662bf32712b846118901fa85a3653838",
+      "size": 2267,
+      "url": "https://api.github.com/repos/deepseek-ai/DeepInfer/git/blobs/9964a4f6662bf32712b846118901fa85a3653838"
+    },
+    {
+      "path": "examples/yoco/run_yoco_equiv_l2.sh",
+      "mode": "100755",
+      "type": "blob",
+      "sha": "0761b6727c0cf71ef304e8e6a53a3978f874d7ed",
+      "size": 421,
+      "url": "https://api.github.com/repos/deepseek-ai/DeepInfer/git/blobs/0761b6727c0cf71ef304e8e6a53a3978f874d7ed"
+    },
+    {
+      "path": "examples/yoco/yoco_equiv.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "bc371019b41218535ddfd87cb1417890bf49c441",
+      "size": 51830,
+      "url": "https://api.github.com/repos/deepseek-ai/DeepInfer/git/blobs/bc371019b41218535ddfd87cb1417890bf49c441"
+    },
+    {
+      "path": "pyproject.toml",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "f448e48b9af083f51c3a645afadd86628de94698",
+      "size": 2242,
+      "url": "https://api.github.com/repos/deepseek-ai/DeepInfer/git/blobs/f448e48b9af083f51c3a645afadd86628de94698"
+    },
+    {
+      "path": "requirements-ascend.txt",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "d621c15f2608c6a5f7d3827afe739765a78bc580",
+      "size": 120,
+      "url": "https://api.github.com/repos/deepseek-ai/DeepInfer/git/blobs/d621c15f2608c6a5f7d3827afe739765a78bc580"
+    },
+    {
+      "path": "requirements-dev.txt",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "494109332151493f4a5c8660672e1dcfa6d5705f",
+      "size": 483,
+      "url": "https://api.github.com/repos/deepseek-ai/DeepInfer/git/blobs/494109332151493f4a5c8660672e1dcfa6d5705f"
+    },
+    {
+      "path": "requirements-nvidia.txt",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "e7769aa330dded358772dd5d28a1988cb2d7865b",
+      "size": 127,
+      "url": "https://api.github.com/repos/deepseek-ai/DeepInfer/git/blobs/e7769aa330dded358772dd5d28a1988cb2d7865b"
+    },
+    {
+      "path": "requirements.txt",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "6a01f00efc9268d3a08208cfbc98ead74aa75ca1",
+      "size": 342,
+      "url": "https://api.github.com/repos/deepseek-ai/DeepInfer/git/blobs/6a01f00efc9268d3a08208cfbc98ead74aa75ca1"
+    },
+    {
+      "path": "scripts",
+      "mode": "040000",
+      "type": "tree",
+      "sha": "9d4fd5ba610a1eb10447e68b692d75e659d253b9",
+      "url": "https://api.github.com/repos/deepseek-ai/DeepInfer/git/trees/9d4fd5ba610a1eb10447e68b692d75e659d253b9"
+    },
+    {
+      "path": "scripts/build.sh",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "ab31f295229172bfcbc706c1c8b076e87d8fd8b7",
+      "size": 1094,
+      "url": "https://api.github.com/repos/deepseek-ai/DeepInfer/git/blobs/ab31f295229172bfcbc706c1c8b076e87d8fd8b7"
+    },
+    {
+      "path": "scripts/build_vendor.sh",
+      "mode": "100755",
+      "type": "blob",
+      "sha": "0c616a465f21da658b5ac784e7031a8b1b0fcb4c",
+      "size": 1696,
+      "url": "https://api.github.com/repos/deepseek-ai/DeepInfer/git/blobs/0c616a465f21da658b5ac784e7031a8b1b0fcb4c"
+    },
+    {
+      "path": "scripts/format_csrc.sh",
+      "mode": "100755",
+      "type": "blob",
+      "sha": "f695afc3e04bc3b8096fee1045a9aec92ab2dc81",
+      "size": 2095,
+      "url": "https://api.github.com/repos/deepseek-ai/DeepInfer/git/blobs/f695afc3e04bc3b8096fee1045a9aec92ab2dc81"
+    },
+    {
+      "path": "scripts/gen_stub.sh",
+      "mode": "100755",
+      "type": "blob",
+      "sha": "14b4a270adb721c550f3d28562944fbc5a0b50db",
+      "size": 493,
+      "url": "https://api.github.com/repos/deepseek-ai/DeepInfer/git/blobs/14b4a270adb721c550f3d28562944fbc5a0b50db"
+    },
+    {
+      "path": "setup.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "b8223de168470dbb3e555657f76bafa580bf9ccd",
+      "size": 3077,
+      "url": "https://api.github.com/repos/deepseek-ai/DeepInfer/git/blobs/b8223de168470dbb3e555657f76bafa580bf9ccd"
+    },
+    {
+      "path": "tests",
+      "mode": "040000",
+      "type": "tree",
+      "sha": "33c57d40740e547ca01dd1764fb118631690bf0c",
+      "url": "https://api.github.com/repos/deepseek-ai/DeepInfer/git/trees/33c57d40740e547ca01dd1764fb118631690bf0c"
+    },
+    {
+      "path": "tests/__init__.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391",
+      "size": 0,
+      "url": "https://api.github.com/repos/deepseek-ai/DeepInfer/git/blobs/e69de29bb2d1d6434b8b29ae775ad8c2e48c5391"
+    },
+    {
+      "path": "tests/conftest.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "71f1c38e46c11741e03a70224965e1d9975ed02d",
+      "size": 700,
+      "url": "https://api.github.com/repos/deepseek-ai/DeepInfer/git/blobs/71f1c38e46c11741e03a70224965e1d9975ed02d"
+    },
+    {
+      "path": "tests/distributed",
+      "mode": "040000",
+      "type": "tree",
+      "sha": "d8a5f579785438feb11ddc12da1ace285c098870",
+      "url": "https://api.github.com/repos/deepseek-ai/DeepInfer/git/trees/d8a5f579785438feb11ddc12da1ace285c098870"
+    },
+    {
+      "path": "tests/distributed/test_expert_shuffle.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "919bfe65c7290e9d6f7b30034ca965721ec358da",
+      "size": 6389,
+      "url": "https://api.github.com/repos/deepseek-ai/DeepInfer/git/blobs/919bfe65c7290e9d6f7b30034ca965721ec358da"
+    },
+    {
+      "path": "tests/distributed/test_shm_broadcast.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "89d30b0c8d5137d0f9b66381e56a7c53a3410a3c",
+      "size": 4655,
+      "url": "https://api.github.com/repos/deepseek-ai/DeepInfer/git/blobs/89d30b0c8d5137d0f9b66381e56a7c53a3410a3c"
+    },
+    {
+      "path": "tests/engine",
+      "mode": "040000",
+      "type": "tree",
+      "sha": "15769b9481f57864a01a0c9f9ac5e5dd3da004f8",
+      "url": "https://api.github.com/repos/deepseek-ai/DeepInfer/git/trees/15769b9481f57864a01a0c9f9ac5e5dd3da004f8"
+    },
+    {
+      "path": "tests/engine/test_flops_estimator.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "13f8b0ae4f9d99fdeb38e9aa50126cc8675abc06",
+      "size": 8561,
+      "url": "https://api.github.com/repos/deepseek-ai/DeepInfer/git/blobs/13f8b0ae4f9d99fdeb38e9aa50126cc8675abc06"
+    },
+    {
+      "path": "tests/engine/test_mm_overwrite_prompt.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "a4704bd97c8adfbb683faf38121a4fb0ade5041f",
+      "size": 7324,
+      "url": "https://api.github.com/repos/deepseek-ai/DeepInfer/git/blobs/a4704bd97c8adfbb683faf38121a4fb0ade5041f"
+    },
+    {
+      "path": "tests/engine/test_sequence.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "7a5576d8197ccbc29a32cb7d31355850d2bffb9b",
+      "size": 5573,
+      "url": "https://api.github.com/repos/deepseek-ai/DeepInfer/git/blobs/7a5576d8197ccbc29a32cb7d31355850d2bffb9b"
+    },
+    {
+      "path": "tests/models",
+      "mode": "040000",
+      "type": "tree",
+      "sha": "db9b19a907f82acef153ddf4d707867e4fd89fdf",
+      "url": "https://api.github.com/repos/deepseek-ai/DeepInfer/git/trees/db9b19a907f82acef153ddf4d707867e4fd89fdf"
+    },
+    {
+      "path": "tests/models/_runner.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "5dc4e87e0ff0f97bd0048f229635636f81dbc79f",
+      "size": 1097,
+      "url": "https://api.github.com/repos/deepseek-ai/DeepInfer/git/blobs/5dc4e87e0ff0f97bd0048f229635636f81dbc79f"
+    },
+    {
+      "path": "tests/models/offline_decode_ppl.json",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "ce735c2d19ed3e2828c5f0177aaf8c4299fb467f",
+      "size": 1955,
+      "url": "https://api.github.com/repos/deepseek-ai/DeepInfer/git/blobs/ce735c2d19ed3e2828c5f0177aaf8c4299fb467f"
+    },
+    {
+      "path": "tests/models/test_batch_invariant.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "693a075cbdac908ab0641473d53139ff5fe8d316",
+      "size": 3993,
+      "url": "https://api.github.com/repos/deepseek-ai/DeepInfer/git/blobs/693a075cbdac908ab0641473d53139ff5fe8d316"
+    },
+    {
+      "path": "tests/models/test_eplb_policy.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "b7eb1a593b782d8468cf4dbbadd9b73266b1b4fb",
+      "size": 6015,
+      "url": "https://api.github.com/repos/deepseek-ai/DeepInfer/git/blobs/b7eb1a593b782d8468cf4dbbadd9b73266b1b4fb"
+    },
+    {
+      "path": "tests/models/test_kl.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "172ce9a9b35e957a3a08f611215f712dc480b210",
+      "size": 8413,
+      "url": "https://api.github.com/repos/deepseek-ai/DeepInfer/git/blobs/172ce9a9b35e957a3a08f611215f712dc480b210"
+    },
+    {
+      "path": "tests/models/test_offline_inference.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "692866683240f08e28d09be5f6f2200cf3a5cdb1",
+      "size": 7051,
+      "url": "https://api.github.com/repos/deepseek-ai/DeepInfer/git/blobs/692866683240f08e28d09be5f6f2200cf3a5cdb1"
+    },
+    {
+      "path": "tests/models/test_offline_inference_long.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "0a823714d2f7d2550774a1ff1e9a78dbcfeba019",
+      "size": 430,
+      "url": "https://api.github.com/repos/deepseek-ai/DeepInfer/git/blobs/0a823714d2f7d2550774a1ff1e9a78dbcfeba019"
+    },
+    {
+      "path": "tests/models/test_sampler.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "117c1a3646785ae144a97f589d8e509bb1c17697",
+      "size": 9256,
+      "url": "https://api.github.com/repos/deepseek-ai/DeepInfer/git/blobs/117c1a3646785ae144a97f589d8e509bb1c17697"
+    },
+    {
+      "path": "tests/models/test_ve_batch_invariant.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "1ecb10d60425b6e694cc29d7d2284e03f0307311",
+      "size": 8044,
+      "url": "https://api.github.com/repos/deepseek-ai/DeepInfer/git/blobs/1ecb10d60425b6e694cc29d7d2284e03f0307311"
+    },
+    {
+      "path": "tests/test_cuda_sync_guards.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "8b6f5faed3ef1f8c7d113aabdd79a112d4f86a5d",
+      "size": 8246,
+      "url": "https://api.github.com/repos/deepseek-ai/DeepInfer/git/blobs/8b6f5faed3ef1f8c7d113aabdd79a112d4f86a5d"
+    },
+    {
+      "path": "tests/ve",
+      "mode": "040000",
+      "type": "tree",
+      "sha": "ab2620f07fbb1e8221c6ed6171e184582954630f",
+      "url": "https://api.github.com/repos/deepseek-ai/DeepInfer/git/trees/ab2620f07fbb1e8221c6ed6171e184582954630f"
+    },
+    {
+      "path": "tests/ve/test_chunk_mm_metadata.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "6943fb3e28c1fc909de15b0b27cdfc798962c275",
+      "size": 9150,
+      "url": "https://api.github.com/repos/deepseek-ai/DeepInfer/git/blobs/6943fb3e28c1fc909de15b0b27cdfc798962c275"
+    },
+    {
+      "path": "tests/worker",
+      "mode": "040000",
+      "type": "tree",
+      "sha": "5ff14e813cc2ceb16320706e54d79e73dee005a5",
+      "url": "https://api.github.com/repos/deepseek-ai/DeepInfer/git/trees/5ff14e813cc2ceb16320706e54d79e73dee005a5"
+    },
+    {
+      "path": "tests/worker/test_state_cache_ops.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "0d4693369abc52754491c5e67240f4c2c1cbd8e6",
+      "size": 36075,
+      "url": "https://api.github.com/repos/deepseek-ai/DeepInfer/git/blobs/0d4693369abc52754491c5e67240f4c2c1cbd8e6"
+    },
+    {
+      "path": "tests/worker/test_userbuffer.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "0490bed615d42c00d5ecd9603133a62e23f4bb69",
+      "size": 3034,
+      "url": "https://api.github.com/repos/deepseek-ai/DeepInfer/git/blobs/0490bed615d42c00d5ecd9603133a62e23f4bb69"
+    },
+    {
+      "path": "vendor",
+      "mode": "040000",
+      "type": "tree",
+      "sha": "691c324113cdf928eff50d552ef86672babe525f",
+      "url": "https://api.github.com/repos/deepseek-ai/DeepInfer/git/trees/691c324113cdf928eff50d552ef86672babe525f"
+    },
+    {
+      "path": "vendor/DeepEP",
+      "mode": "160000",
+      "type": "commit",
+      "sha": "93eb6eb238127e96c6d7a4a625a6dad158348509"
+    },
+    {
+      "path": "vendor/DeepEP-Ascend",
+      "mode": "160000",
+      "type": "commit",
+      "sha": "3b25377d04b24fc6154698ded78a2bcb2c59afff"
+    },
+    {
+      "path": "vendor/DeepGEMM",
+      "mode": "160000",
+      "type": "commit",
+      "sha": "1fc9c66975ee322d628b3288534ca0e9ce12a64d"
+    },
+    {
+      "path": "vendor/DeepGEMM-Ascend",
+      "mode": "160000",
+      "type": "commit",
+      "sha": "3a35326271b069b8b5bf1a754435acd6cc91575b"
+    },
+    {
+      "path": "vendor/DeepSelect",
+      "mode": "160000",
+      "type": "commit",
+      "sha": "bfa4507d935f17ebfc3d0f00ff7d3c9a4d0e5c18"
+    },
+    {
+      "path": "vendor/FlashMLA",
+      "mode": "160000",
+      "type": "commit",
+      "sha": "2e5429fc5653bab6e081f09477126f731882a6a9"
+    }
+  ],
+  "truncated": false
+}

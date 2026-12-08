@@ -1,0 +1,122 @@
+{
+ "tag": "prefill-c1-4k",
+ "note": "单请求串行基线：4 条 4k prompt",
+ "n": 4,
+ "concurrency": 1,
+ "prompt_tokens_target": 4000,
+ "prompt_n_actual": 3775,
+ "cache_n_median": 3768,
+ "prompt_total_median": 7543,
+ "tokens": 4,
+ "steps_offset": [
+  1210222,
+  1210646
+ ],
+ "ttft_ms_all": [
+  424.9,
+  370.1,
+  383.2,
+  374.2
+ ],
+ "ttft_ms_median": 374.2,
+ "ttft_ms_p90": 383.2,
+ "ttft_ms_max": 424.9,
+ "per_req_tok_s_median": 76.5,
+ "per_req_tok_s_min": 74.4,
+ "itl_median_ms": 0.1,
+ "itl_p90_ms": 20.2,
+ "itl_p99_ms": 20.5,
+ "itl_max_ms": 20.8,
+ "per_req_itl_median_ms": [
+  0.1,
+  0.1,
+  18.4,
+  19.8
+ ],
+ "wall_s": 1.68,
+ "tok": 16,
+ "agg_tok_s": 9.52,
+ "windows": {
+  "prefill": 4
+ },
+ "steps": 4,
+ "drafts": 0,
+ "accepted": 0,
+ "accept_rate": null,
+ "ngaps": 12,
+ "errors": [],
+ "rows": [
+  {
+   "cached_path": false,
+   "wall_s": 0.446,
+   "prompt_n": 3775,
+   "cache_n": 3768,
+   "prompt_ms": 424.9,
+   "predicted_n": 4,
+   "predicted_ms": 20.2,
+   "tok_s_engine": 148.56,
+   "gaps_ms": [
+    20.1,
+    0.1,
+    0.0
+   ],
+   "draft_n": null,
+   "accepted": null,
+   "content": "这段材料讨论的第一个"
+  },
+  {
+   "cached_path": false,
+   "wall_s": 0.391,
+   "prompt_n": 3775,
+   "cache_n": 3768,
+   "prompt_ms": 370.1,
+   "predicted_n": 4,
+   "predicted_ms": 20.3,
+   "tok_s_engine": 147.69,
+   "gaps_ms": [
+    20.2,
+    0.0,
+    0.1
+   ],
+   "draft_n": null,
+   "accepted": null,
+   "content": "这段材料讨论的第一个"
+  },
+  {
+   "cached_path": false,
+   "wall_s": 0.423,
+   "prompt_n": 3775,
+   "cache_n": 3768,
+   "prompt_ms": 383.2,
+   "predicted_n": 4,
+   "predicted_ms": 39.2,
+   "tok_s_engine": 76.45,
+   "gaps_ms": [
+    18.4,
+    20.8,
+    0.1
+   ],
+   "draft_n": null,
+   "accepted": null,
+   "content": "这段材料讨论的第一个"
+  },
+  {
+   "cached_path": false,
+   "wall_s": 0.416,
+   "prompt_n": 3775,
+   "cache_n": 3768,
+   "prompt_ms": 374.2,
+   "predicted_n": 4,
+   "predicted_ms": 40.3,
+   "tok_s_engine": 74.37,
+   "gaps_ms": [
+    19.8,
+    20.5,
+    0.0
+   ],
+   "draft_n": null,
+   "accepted": null,
+   "content": "这段材料讨论的第一个"
+  }
+ ]
+}

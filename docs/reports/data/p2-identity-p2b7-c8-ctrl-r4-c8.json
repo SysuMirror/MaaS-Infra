@@ -1,0 +1,246 @@
+{
+ "tag": "p2b7-c8-ctrl-r4",
+ "concurrency": 8,
+ "tokens": 96,
+ "at": "2026-10-21 19:21:06",
+ "serial": [],
+ "parallel": [
+  {
+   "prompt": "用三句话解释为什么天空是蓝色的。",
+   "content": "阳光进入地球大气层时，会与空气中的微小分子发生散射。由于蓝光波长较短，比红光更容易被散射到各个方向，因此弥漫在天空中。当我们抬头仰望时，看到的正是这些被散射的蓝光，所以天空呈现出蓝色。",
+   "reasoning": "",
+   "draft_n": 0,
+   "accepted": 0,
+   "tok_s": 83.3,
+   "ttft_ms": 276.5,
+   "predicted_n": 52,
+   "wall_s": 5.095
+  },
+  {
+   "prompt": "写一个 Python 函数判断回文数，并给出两个例子。",
+   "content": "```python\ndef is_palindrome_number(n: int) -> bool:\n    \"\"\"\n    判断一个整数是否为回文数。\n    \n    回文数是指正读和反读都相同的整数，例如 121、1331。\n    负数不是回文数。\n    \n    Args:\n        n: 待判断的整数\n        \n    Returns:\n        bool: 如果 n 是回文",
+   "reasoning": "",
+   "draft_n": 0,
+   "accepted": 0,
+   "tok_s": 0.2,
+   "ttft_ms": 278.0,
+   "predicted_n": 96,
+   "wall_s": 7.173
+  },
+  {
+   "prompt": "解释什么是稀疏注意力，和稠密注意力相比省在哪里。",
+   "content": "**稀疏注意力（Sparse Attention）** 是一种优化 Transformer 模型中注意力机制的技术，旨在解决标准注意力机制计算复杂度随序列长度平方增长的问题。\n\n### 1. 核心概念对比\n\n#### 稠密注意力（Dense Attention）\n- **定义**：标准的自注意力机制（Self-Attention）。每个 token 都会与序列中**所有其他 token** 进行交互计算。\n- **计算复杂度**：$O(N^2",
+   "reasoning": "",
+   "draft_n": 0,
+   "accepted": 0,
+   "tok_s": 0.2,
+   "ttft_ms": 275.0,
+   "predicted_n": 96,
+   "wall_s": 12.632
+  },
+  {
+   "prompt": "用一句话总结 TCP 三次握手。",
+   "content": "TCP 三次握手是客户端与服务器通过交换 SYN、SYN-ACK 和 ACK 报文，以确认双方收发能力正常并建立可靠连接的过程。",
+   "reasoning": "",
+   "draft_n": 0,
+   "accepted": 0,
+   "tok_s": 84.0,
+   "ttft_ms": 330.5,
+   "predicted_n": 35,
+   "wall_s": 3.903
+  },
+  {
+   "prompt": "列出五种常见的排序算法，并各用一句话说明适用场景。",
+   "content": "以下是五种常见的排序算法及其适用场景：\n\n1. **冒泡排序（Bubble Sort）**：适用于数据量极小或数据几乎已有序的场景，因其实现简单但效率较低。\n2. **插入排序（Insertion Sort）**：适用于小规模数据或数据基本有序的场景，因其对近乎有序的数据表现优异且稳定。\n3. **快速排序（Quick Sort）**：适用于大规模随机数据的通用场景，因其平均时间复杂度低且缓存",
+   "reasoning": "",
+   "draft_n": 0,
+   "accepted": 0,
+   "tok_s": 0.2,
+   "ttft_ms": 251.8,
+   "predicted_n": 96,
+   "wall_s": 10.95
+  },
+  {
+   "prompt": "解释 RAID 5 的容错原理。",
+   "content": "RAID 5 是一种基于**分布式奇偶校验（Distributed Parity）**的磁盘阵列技术，其核心容错原理可以概括为：**通过数据条带化（Striping）和奇偶校验信息分布存储，实现单盘故障下的数据重建能力。**\n\n以下是详细解释：\n\n---\n\n### 1. 基本结构：数据 + 奇偶校验分布存储\n\n- **最少磁盘数**：3 块硬盘。\n",
+   "reasoning": "",
+   "draft_n": 0,
+   "accepted": 0,
+   "tok_s": 0.2,
+   "ttft_ms": 278.2,
+   "predicted_n": 96,
+   "wall_s": 8.14
+  },
+  {
+   "prompt": "写一段 SQL 查询每个用户最近一次登录时间。",
+   "content": "# 查询每个用户最近一次登录时间\n\n## 假设表结构\n\n假设有一张登录记录表 `login_logs`，结构如下：\n\n| 字段 | 类型 | 说明 |\n|------|------|------|\n| `id` | INT | 主键 |\n| `user_id` | INT | 用户ID |\n| `login_time` | DATETIME | 登录时间 |\n\n## SQL 查询\n\n```sql",
+   "reasoning": "",
+   "draft_n": 0,
+   "accepted": 0,
+   "tok_s": 0.2,
+   "ttft_ms": 302.6,
+   "predicted_n": 96,
+   "wall_s": 9.823
+  },
+  {
+   "prompt": "解释 CPU 缓存一致性协议 MESI 的四个状态。",
+   "content": "**MESI** 是一种用于多核处理器中维护缓存一致性的协议。它的名字来源于四个状态的首字母：**M**odified、**E**xclusive、**S**hared、**I**nvalid。\n\n在 MESI 协议中，每个缓存行（Cache Line）都处于这四个状态之一，以确保所有 CPU 核心看到的内存数据是一致的。\n\n---\n\n### 1. **M（Modified，已修改）**\n- **",
+   "reasoning": "",
+   "draft_n": 0,
+   "accepted": 0,
+   "tok_s": 0.2,
+   "ttft_ms": 268.7,
+   "predicted_n": 96,
+   "wall_s": 14.093
+  },
+  {
+   "prompt": "用两句话说明什么是 MoE 模型。",
+   "content": "MoE（混合专家）模型是一种通过动态路由机制，将输入数据分配给多个专门化的“专家”子网络进行处理的架构。这种设计允许模型在保持巨大参数容量的同时，仅激活部分专家参与计算，从而显著提升效率并降低推理成本。",
+   "reasoning": "",
+   "draft_n": 0,
+   "accepted": 0,
+   "tok_s": 77.5,
+   "ttft_ms": 250.6,
+   "predicted_n": 57,
+   "wall_s": 9.489
+  },
+  {
+   "prompt": "解释为什么 PCIe 带宽会影响推理速度。",
+   "content": "PCIe（Peripheral Component Interconnect Express）带宽对推理速度有显著影响，主要因为它决定了**数据在 CPU、内存和 GPU（或其他加速器）之间传输的速度**。\n\n以下是详细解释：\n\n### 1. 数据瓶颈：模型权重与激活值的传输\n在深度学习推理过程中，数据需要在以下组件之间频繁流动：\n- **CPU ↔ GPU**：输入数据、预处理后的数据、模型权重（如果部分卸载到 CPU）、输出结果",
+   "reasoning": "",
+   "draft_n": 0,
+   "accepted": 0,
+   "tok_s": 0.2,
+   "ttft_ms": 273.8,
+   "predicted_n": 96,
+   "wall_s": 11.596
+  },
+  {
+   "prompt": "写一个 shell 命令统计当前目录下的文件数量。",
+   "content": "# 统计当前目录下的文件数量\n\n## 常用命令\n\n```bash\nls -1 | wc -l\n```\n\n### 说明\n- `ls -1`：每行输出一个文件/目录名\n- `wc -l`：统计行数\n\n---\n\n## 其他变体\n\n### 仅统计普通文件（不含目录）\n```bash\nfind . -maxdepth 1 -type f | wc -l\n```\n\n",
+   "reasoning": "",
+   "draft_n": 0,
+   "accepted": 0,
+   "tok_s": 0.2,
+   "ttft_ms": 277.2,
+   "predicted_n": 96,
+   "wall_s": 10.698
+  },
+  {
+   "prompt": "解释 KV cache 在推理中的作用。",
+   "content": "**KV Cache（Key-Value Cache）** 是大语言模型（LLM）推理过程中的一项关键优化技术，主要用于**加速生成速度**和**降低计算成本**。\n\n简单来说，它的核心作用是：**避免重复计算已经处理过的 Token 的注意力机制中间结果。**\n\n---\n\n### 1. 背景：Transformer 中的注意力机制\n\n在 Transformer 架构中，每个 Token 在生成下一个 Token 时，都需要通过 **Self-Attention（",
+   "reasoning": "",
+   "draft_n": 0,
+   "accepted": 0,
+   "tok_s": 0.2,
+   "ttft_ms": 286.0,
+   "predicted_n": 96,
+   "wall_s": 10.603
+  },
+  {
+   "prompt": "用一句话说明什么是量化，以及它为什么能省显存。",
+   "content": "量化是将模型参数从高精度（如 FP16）转换为低精度（如 INT8）的过程，通过减少每个参数占用的比特数，从而直接降低显存占用。",
+   "reasoning": "",
+   "draft_n": 0,
+   "accepted": 0,
+   "tok_s": 82.6,
+   "ttft_ms": 267.0,
+   "predicted_n": 39,
+   "wall_s": 6.119
+  },
+  {
+   "prompt": "解释什么是投机解码，它为什么能加速。",
+   "content": "**投机解码（Speculative Decoding）**是一种用于加速大语言模型（LLM）推理过程的技术。它的核心思想是：**用一个小模型快速生成多个候选 token，再用大模型并行验证这些候选 token，从而减少大模型的串行计算次数。**\n\n---\n\n### 一、背景：为什么 LLM 推理慢？\n\n传统 LLM 推理是**自回归（autoregressive）**的：\n\n1. 模型每次只生成 **1",
+   "reasoning": "",
+   "draft_n": null,
+   "accepted": null,
+   "tok_s": null,
+   "ttft_ms": null,
+   "predicted_n": null,
+   "wall_s": 10.482
+  },
+  {
+   "prompt": "列出四种常见的缓存淘汰策略并比较。",
+   "content": "缓存淘汰策略（Cache Eviction Policy）是缓存系统在容量达到上限时，决定哪些数据被移除以腾出空间的关键机制。以下是四种最常见的缓存淘汰策略及其详细比较：\n\n---\n\n### 1. LRU（Least Recently Used，最近最少使用）\n\n**原理**：  \n假设最近被访问过的数据更有可能在短期内再次被访问。当缓存满时，淘汰**最久未被访问**的数据。\n\n**实现方式**",
+   "reasoning": "",
+   "draft_n": null,
+   "accepted": null,
+   "tok_s": null,
+   "ttft_ms": null,
+   "predicted_n": null,
+   "wall_s": 9.741
+  },
+  {
+   "prompt": "解释 load average 的含义，以及三个数字分别代表什么。",
+   "content": "**Load Average（平均负载）** 是 Linux/Unix 系统中用于衡量系统繁忙程度的核心指标。它反映了系统在特定时间段内，**平均有多少进程正在使用 CPU 或等待使用 CPU**。\n\n简单来说，它不是 CPU 使用率百分比，而是一个**“排队长度”**的概念。\n\n---\n\n### 1. Load Average 的本质含义\n\nLoad Average 衡量的是：\n> **在单位时间内，处于“可运行状态”（Running）",
+   "reasoning": "",
+   "draft_n": null,
+   "accepted": null,
+   "tok_s": null,
+   "ttft_ms": null,
+   "predicted_n": null,
+   "wall_s": 10.81
+  },
+  {
+   "prompt": "写一个 bash 函数检查端口是否在监听。",
+   "content": "```bash\nis_port_listening() {\n    local port=\"$1\"\n    local host=\"${2:-127.0.0.1}\"\n\n    # 使用 ss 命令检查端口是否在监听\n    if ss -tuln | grep -q \":${port}\\b\"; then\n        return 0\n    else\n        return 1\n    fi\n}\n```",
+   "reasoning": "",
+   "draft_n": null,
+   "accepted": null,
+   "tok_s": null,
+   "ttft_ms": null,
+   "predicted_n": null,
+   "wall_s": 9.302
+  },
+  {
+   "prompt": "解释什么是 NUMA，它对多线程程序有什么影响。",
+   "content": "# NUMA 详解及其对多线程程序的影响\n\n## 一、什么是 NUMA？\n\n**NUMA**（Non-Uniform Memory Access，非统一内存访问）是一种计算机内存架构设计，与传统的 **UMA**（Uniform Memory Access，统一内存访问）相对。\n\n### UMA vs NUMA 对比\n\n```\nUMA（传统对称多处理 SMP）:\n┌─────────────────────────────────┐\n│         共享内存总线            ",
+   "reasoning": "",
+   "draft_n": null,
+   "accepted": null,
+   "tok_s": null,
+   "ttft_ms": null,
+   "predicted_n": null,
+   "wall_s": 10.758
+  },
+  {
+   "prompt": "用三句话说明什么是容器，它和虚拟机的区别。",
+   "content": "容器是一种轻量级的虚拟化技术，它通过共享宿主机的操作系统内核来隔离应用程序及其依赖环境。与虚拟机不同，容器不需要模拟完整的硬件或运行独立的操作系统，因此启动速度更快且资源占用更低。虚拟机提供的是硬件级别的隔离，而容器提供的是进程级别的隔离，更适合微服务架构和快速部署场景。",
+   "reasoning": "",
+   "draft_n": null,
+   "accepted": null,
+   "tok_s": null,
+   "ttft_ms": null,
+   "predicted_n": null,
+   "wall_s": 9.435
+  },
+  {
+   "prompt": "Explain what a memory page fault is and when it happens.",
+   "content": "A **memory page fault** (also known as a **page fault** or **page exception**) is an interrupt or exception generated by the CPU when a program attempts to access a memory page that is not currently mapped into its virtual address space or is not present in physical RAM.\n\n### How It Works\n\nModern operating systems use **virtual memory**, which allows each process to have its own private address space. The OS maps these virtual addresses to physical RAM addresses using a structure called",
+   "reasoning": "",
+   "draft_n": null,
+   "accepted": null,
+   "tok_s": null,
+   "ttft_ms": null,
+   "predicted_n": null,
+   "wall_s": 9.65
+  }
+ ],
+ "parallel_wall_s": 27.52,
+ "stats_serial": {
+  "n": 0,
+  "tok_s_median": null,
+  "ttft_ms_median": null,
+  "ttft_ms_p90": null,
+  "draft_n_median": null,
+  "with_drafts": 0
+ },
+ "stats_parallel": {
+  "n": 20,
+  "tok_s_median": 0.2,
+  "ttft_ms_median": 276.5,
+  "ttft_ms_p90": 286.0,
+  "draft_n_median": 0,
+  "with_drafts": 0
+ }
+}

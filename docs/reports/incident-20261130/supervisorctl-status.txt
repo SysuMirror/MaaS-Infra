@@ -1,0 +1,8 @@
+face-service                     RUNNING   pid 85, uptime 3 days, 9:27:52
+layout-restore                   EXITED    Nov 26 10:46 PM
+rag-proxy                        RUNNING   pid 105, uptime 3 days, 9:27:46
+strata                           STOPPED   Nov 26 10:40 PM
+strata-a                         RUNNING   pid 108, uptime 3 days, 9:27:40
+strata-b                         RUNNING   pid 176, uptime 3 days, 9:27:24
+strata-ds41                      STOPPED   Not started
+tts-tunnel                       RUNNING   pid 2512292, uptime 16:05:29

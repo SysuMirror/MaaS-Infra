@@ -1,0 +1,621 @@
+diff -ruN '--exclude=__pycache__' '--exclude=tests' engines/source/strata-control-0.1.66/serve/hy4_dialect.py engines/source/strata-control-0.1.66-sse/serve/hy4_dialect.py
+--- engines/source/strata-control-0.1.66/serve/hy4_dialect.py	1970-01-01 00:00:00.000000000 +0000
++++ engines/source/strata-control-0.1.66-sse/serve/hy4_dialect.py	2026-11-23 14:46:45.875395136 +0000
+@@ -167,6 +167,27 @@
+ }
+ 
+ 
++#: [SSE merge 2026-11-23] Whether THIS pack's chat_template.jinja takes reasoning_effort=max.  The dialect above maps
++#: a client's xhigh/max to "max" (0.1.66's template takes no_think | high | max), but the template shipped with the
++#: weights can be older and take only no_think | high: it then raises "reasoning_effort error : max, should be
++#: no_think/high" and the request is a 400 - a client asking for MORE thinking gets an error instead of an answer.
++#: calibrate() probes the model's own template once at start; until it has, max is assumed supported (upstream's rule).
++_MAX_OK = True
++
++
++def calibrate(template) -> bool:
++    """[SSE merge 2026-11-23] Ask the model's own chat template whether it accepts the `max` effort, by rendering one
++    short message with it.  Returns True when it does.  A template that refuses it (the Hy4-Flash weight pack's takes
++    no_think | high only) makes normalize_effort clamp max/xhigh to high, so every client effort is answered."""
++    global _MAX_OK
++    try:
++        template.render([{"role": "user", "content": "hi"}], reasoning_effort="max")
++        _MAX_OK = True
++    except Exception:                                  # noqa: BLE001 - a refusal of any kind means: do not send max
++        _MAX_OK = False
++    return _MAX_OK
++
++
+ def normalize_effort(value) -> str:
+     """Clamp any client reasoning_effort / thinking_mode into Hy4-Flash's three valid template modes: no_think | high | max."""
+     if value is False:
+@@ -176,7 +197,9 @@
+     key = str(value).strip().lower()
+     if key in EFFORT:
+         mapped = EFFORT[key]
+-        return "no_think" if mapped is None else mapped
++        if mapped is None:
++            return "no_think"
++        return mapped if _MAX_OK or mapped != "max" else "high"   # [SSE merge] this pack's template has no max
+     return "high"
+ 
+ 
+diff -ruN '--exclude=__pycache__' '--exclude=tests' engines/source/strata-control-0.1.66/serve/server.py engines/source/strata-control-0.1.66-sse/serve/server.py
+--- engines/source/strata-control-0.1.66/serve/server.py	1970-01-01 00:00:00.000000000 +0000
++++ engines/source/strata-control-0.1.66-sse/serve/server.py	2026-11-23 14:53:53.654681444 +0000
+@@ -4422,6 +4422,49 @@
+         prompt from it would send nothing, #351).  Reporting only: requests are checked in prepare()."""
+         return int(getattr(self.engine, "max_context", 0) or getattr(self.engine, "known_ctx", 0) or 0)
+ 
++    def engine_identity(self) -> dict:
++        """[SSE merge 2026-11-23] The exact engine build behind this server: name, semantic version, build number,
++        build time and binary hash - what tells a developer whether a rebuild/switch actually took effect (the
++        semantic version alone is the same for two different builds of it).  Our Flash-Next fork reports these in
++        its INFO line (engine_name / build / build_at / build_sha); a ready-made package (strata-hy4, strata,
++        strata-dsv41) reports only `version`, so the rest is read from the BUILD.json and engine-component.json
++        that sit next to the binary.  Same field names as the fork's /health and /v1/status, so a client that
++        already reads them keeps working across engines."""
++        info = getattr(self.engine, "info", {}) or {}
++        ident = {"name": info.get("engine_name"), "version": info.get("version"),
++                 "build": info.get("build"), "built_at": info.get("build_at"),
++                 "sha256": info.get("build_sha")}
++        spawn = getattr(self.engine, "spawn", None) or ()
++        exe = spawn[0] if spawn else None
++        if exe and (ident["name"] is None or ident["sha256"] is None):
++            here = Path(str(exe)).parent
++            built, comp = {}, {}
++            for name, into in (("BUILD.json", built), ("engine-component.json", comp)):
++                try:
++                    into.update(json.loads((here / name).read_text(encoding="utf-8-sig")))
++                except (OSError, ValueError):
++                    pass
++            ident["name"] = ident["name"] or comp.get("name") or comp.get("id") or Path(str(exe)).name
++            ident["version"] = ident["version"] or built.get("version") or comp.get("version")
++            ident["build_id"] = comp.get("build_id") or built.get("commit")
++            if ident["sha256"] is None:
++                want = Path(str(exe)).name
++                ident["sha256"] = next((f.get("sha256") for f in (comp.get("files") or [])
++                                        if isinstance(f, dict) and f.get("path") == want), None)
++        return ident
++
++    def engine_version(self) -> str:
++        """[SSE merge 2026-11-23] One human-readable string, e.g. `ssebed-0.1.38-b17` for a locally built fork,
++        `strata-hy4-0.1.66-sha.cf7634be` for a ready-made package (no build number: the binary's hash instead)."""
++        ident = self.engine_identity()
++        name = str(ident.get("name") or "engine")
++        version = str(ident.get("version") or "unknown")
++        build = ident.get("build")
++        if build is not None:
++            return f"{name}-{version}-b{build}"
++        sha = ident.get("sha256")
++        return f"{name}-{version}-sha.{str(sha)[:8]}" if sha else f"{name}-{version}"
++
+     def has_vision(self) -> bool:
+         """Whether this server can read images: either a separate vision encoder (Flash-Next)
+         or an in-process Hy4-Flash / Inkling-2-Mini engine that reported `images=1`."""
+@@ -5001,15 +5044,16 @@
+                     | {"wallclock_s": r.get("wallclock_s", round(time.perf_counter() - r["_clock"], 3))}
+                     for r in reversed(records)]
+ 
+-    def metrics(self, all_requests=False) -> dict:
+-        """GET /metrics: what the Monitor tab shows - the engine's facts, what it is doing, the last requests, and
+-        the hardware (with a minute of history per series)."""
++    def live_view(self) -> dict:
++        """[SSE merge 2026-11-23] What the engine is doing right now, in /metrics' `live` spelling.  Extracted from
++        metrics() so /v1/status can carry the same view: the gateway's least-load lane routing reads `status.live`
++        (rag-proxy/rag_proxy.py `_lane_load`), and without the key every lane looks idle, so two lanes are chosen by
++        hash alone instead of by who is free.  Hy4-Flash runs one request at a time, which makes that choice the
++        whole of its concurrency: the free lane must be the one a new conversation lands on."""
+         with self.status_lock:
+             s = dict(self.status)
+             if self.live_reqs:                          # parallel requests: the newest one's status
+                 s = {**s, **dict(list(self.live_reqs.values())[-1][0]), "queued": s.get("queued", 0)}
+-            hist = list(self.history)
+-            totals = dict(self.totals)
+         now = time.time()
+         progress = getattr(self.engine, "progress", None)
+         if s.get("busy") and s.get("first_token") is None:
+@@ -5051,6 +5095,16 @@
+             live["replicas"] = self.engine.replica_view()
+         if hasattr(self.engine, "split_view"):          # opt-in split serving: the hand-overs so far (serve/split.py)
+             live["split_serve"] = self.engine.split_view()
++        return live
++
++    def metrics(self, all_requests=False) -> dict:
++        """GET /metrics: what the Monitor tab shows - the engine's facts, what it is doing, the last requests, and
++        the hardware (with a minute of history per series)."""
++        with self.status_lock:
++            hist = list(self.history)
++            totals = dict(self.totals)
++        now = time.time()
++        live = self.live_view()
+         engine = {"model": self.model, "max_context": self.reported_ctx(), "images": self.has_vision(),
+                   # #4636: the engine process generation; a history record from an earlier one is from before a restart, so its
+                   # KV cache is gone and the Context gauge must not show it as cached
+@@ -5132,11 +5186,26 @@
+         def scaled(v, unit, digits=0):
+             return round(v / unit, digits) if isinstance(v, (int, float)) else None
+ 
++        def card(x):
++            """[SSE merge 2026-11-23] One telemetry card reading in the status spelling (MiB / % / degC / W), its
++            number and model kept - the same shape the Flash-Next fork sends, so the gateway's /concurrency
++            lanes[].gpus and the Monitor's per-card groups work unchanged on a Hy4-Flash lane."""
++            return {"index": x.get("index"), "name": x.get("name"),
++                    "used_mib": scaled(x.get("mem_used"), 2 ** 20), "total_mib": scaled(x.get("mem_total"), 2 ** 20),
++                    "util_pct": x.get("util"), "temp_c": x.get("temp"), "power_w": x.get("power"),
++                    "power_limit_w": x.get("power_limit"), "pcie_gen": x.get("pcie_gen"),
++                    "pcie_gen_max": x.get("pcie_gen_max"), "pcie_width": x.get("pcie_width"),
++                    "pcie_rx_mb": x.get("pcie_rx_mb"), "pcie_tx_mb": x.get("pcie_tx_mb")}
++
+         busy, ctx = bool(s.get("busy")), self.reported_ctx()
+         images = self.has_vision()
+         return {
+             "service": "strata", "model": self.model,
+             "loaded": self.loaded(), "auto_load": hasattr(self.engine, "restart"),
++            # [SSE merge 2026-11-23] which build is actually behind this port (a switch/rebuild that did not take
++            # effect is invisible otherwise), and what it is doing right now in /metrics' spelling
++            "engine_version": self.engine_version(), "engine_build": self.engine_identity(),
++            "live": self.live_view(),
+             "structured_output": {"formats": ["json_object", "json_schema"], "method": "prompt_and_validate",
+                                   "constrained_decoding": False, "stream_buffered": True},
+             "engine": (getattr(self.engine, "info", {}) or {}).get("version"),
+@@ -5159,7 +5228,12 @@
+                 "at": int(time.time()),
+                 "gpu": {"name": static.get("gpu_name"), "used_mib": scaled(hw.get("gpu_mem_used"), 2 ** 20),
+                         "total_mib": scaled(hw.get("gpu_mem_total"), 2 ** 20), "util_pct": hw.get("gpu_util"),
+-                        "temp_c": hw.get("gpu_temp"), "power_w": hw.get("gpu_power")} if static.get("gpu_name") else None,
++                        "temp_c": hw.get("gpu_temp"), "power_w": hw.get("gpu_power"),
++                        "power_limit_w": hw.get("gpu_power_limit")} if static.get("gpu_name") else None,
++                # [SSE merge 2026-11-23] every card this process sits on, each with its own number: "gpu" above is
++                # their total/mean (a layer split) or just that one card.  A Monitor with two lanes on two identical
++                # cards cannot tell them apart from the numbers alone - serve/telemetry.py's sample() says why.
++                "gpus": [card(x) for x in hw.get("gpus") or []],
+                 "ram": {"used_gib": scaled(hw.get("ram_used"), 2 ** 30, 1),
+                         "total_gib": scaled(hw.get("ram_total"), 2 ** 30, 1)} if hw.get("ram_total") else None}}
+ 
+@@ -7232,7 +7306,9 @@
+                 self._json(200, {"status": "ok", "max_context": svc.reported_ctx(), "model": svc.model,
+                                  "images": svc.has_vision(), "api_key": bool(svc.api_key),
+                                  "image_generation": svc.images is not None,
+-                                 "loaded": svc.loaded(), "service": "strata"})
++                                 "loaded": svc.loaded(), "service": "strata",
++                                 # [SSE merge 2026-11-23] the build behind the port, as the Flash-Next fork reports it
++                                 "engine_version": svc.engine_version(), "engine_build": svc.engine_identity()})
+             elif path.startswith("/v1/images/files/"):
+                 # response_format url: the name (32 random hex digits) is the access, as an OpenAI image URL is
+                 f = svc.images.file(path[len("/v1/images/files/"):]) if svc.images is not None else None
+@@ -7460,8 +7536,10 @@
+                     self._openai(req)
+                 elif path == "/v1/messages":
+                     self._anthropic(req)
+-                elif path == "/v1/messages/count_tokens":
+-                    self._count_tokens(req)
++                elif path in ("/v1/messages/count_tokens", "/v1/chat/completions/count_tokens"):
++                    # [SSE merge 2026-11-23] the OpenAI spelling too: our gateway's window precheck counts the
++                    # dialect it is about to forward, and the relay sends OpenAI bodies
++                    self._count_tokens(req, "openai" if path.startswith("/v1/chat") else "anthropic")
+                 elif path == "/v1/images/generations":
+                     self._images(req)
+                 else:
+@@ -8101,11 +8179,20 @@
+             # the request is also the sampling dict, as on the chat path (temperature, top_p, top_k, seed, ...)
+             return ids, thinking, tools, max_new, asm, validator, req, force
+ 
+-        def _count_tokens(self, req):
++        def _count_tokens(self, req, dialect="anthropic"):
+             """Anthropic's token count, which Claude Code asks for its context figures: the prompt this server would
+-            read for the same request, rendered and tokenized - the model does not run."""
+-            req = svc.with_shared(req, "anthropic")
+-            messages, tools, kw = anthropic_to_messages(req, svc.anthropic_think_unasked)
++            read for the same request, rendered and tokenized - the model does not run.
++
++            [SSE merge 2026-11-23] `dialect="openai"` counts a /v1/chat/completions body the way _openai renders it.
++            The relay converts Claude Code's Anthropic traffic to OpenAI before it reaches our gateway, and the
++            gateway's window precheck asks /v1/chat/completions/count_tokens for that dialect (rag_proxy.count_tokens).
++            Upstream only had the Anthropic route, so that precheck got a 404 and fell back to the upper-bound
++            estimate - counting the wrong dialect is counting nothing (2026-10-19 count investigation)."""
++            req = svc.with_shared(req, dialect)
++            if dialect == "openai":
++                messages, tools, kw = openai_to_messages(req)
++            else:
++                messages, tools, kw = anthropic_to_messages(req, svc.anthropic_think_unasked)
+             stop_strings(req)                                 # the same 400 as the request itself would get
+             check_request_sampling(req)                       # ... likewise a sampling field of the wrong type
+             self._json(200, {"input_tokens": len(svc.encode_prompt(messages, tools, kw, store=False))})
+@@ -8961,6 +9048,12 @@
+         svc.set_family("hy4" if svc.hy4 else "inkling2" if svc.inkling else None)
+         if svc.hy4:
+             svc._force_text = hy4_dialect.force_text
++            # [SSE merge 2026-11-23] the pack's own chat template decides whether the `max` effort exists: probe it
++            # once at start, so a client asking for xhigh/max is answered (served as high) instead of a 400 raised
++            # by the template ("reasoning_effort error : max, should be no_think/high")
++            if not hy4_dialect.calibrate(svc.template):
++                print("[strata] Hy4-Flash: this pack's chat template takes no_think/high only; "
++                      "reasoning_effort max/xhigh is served as high", flush=True)
+         elif svc.inkling:
+             svc._force_text = inkling_dialect.force_text
+         requested = cfg.get("parallel")
+diff -ruN '--exclude=__pycache__' '--exclude=tests' engines/source/strata-control-0.1.66/serve/telemetry.py engines/source/strata-control-0.1.66-sse/serve/telemetry.py
+--- engines/source/strata-control-0.1.66/serve/telemetry.py	1970-01-01 00:00:00.000000000 +0000
++++ engines/source/strata-control-0.1.66-sse/serve/telemetry.py	2026-11-23 14:27:46.716197055 +0000
+@@ -1778,6 +1778,21 @@
+         s = {}
+         if self.gpu.ok():
+             reads = [(i, g.read()) for i, g in self.gpus]
++            # [SSE merge 2026-11-23] One entry per card, WITH its number and model - also when this engine only has
++            # one card (a Hy4-Flash lane is one card).  The card identity is knowable nowhere else on the wire: two
++            # lanes on two identical cards report the same name and their VRAM differs by tens of MiB, so a Monitor
++            # that wants to say "GPU 0 is the fast lane's card" has to be told by the process sitting on it (its
++            # config's "gpu" / CUDA_VISIBLE_DEVICES).  Upstream only sent "gpus" for a layer split (>1 card), so a
++            # single-card lane's card number never reached the gateway's /concurrency lanes[].gpus.  The gpu_*
++            # scalars below keep meaning what they meant (that one card, or the split's total/mean/hottest).
++            s["gpus"] = [{"index": i, "name": reader.name(), "util": r.get("util"), "mem_used": r.get("mem_used"),
++                          "mem_total": r.get("mem_total"), "temp": r.get("temp"), "power": r.get("power"),
++                          "power_limit": r.get("power_limit"),
++                          "pcie_gen": r.get("pcie_gen"), "pcie_gen_max": r.get("pcie_gen_max"),
++                          "pcie_width": r.get("pcie_width"), "pcie_width_max": r.get("pcie_width_max"),
++                          "pcie_rx_mb": r.get("pcie_rx_mb"), "pcie_tx_mb": r.get("pcie_tx_mb"),
++                          "pcie_own_gen": r.get("pcie_own_gen"), "pcie_path": r.get("pcie_path")}
++                         for (i, r), (_, reader) in zip(reads, self.gpus)]
+             g = dict(reads[0][1])
+             if len(reads) > 1:
+                 def vals(k):
+@@ -1791,14 +1806,6 @@
+                 g["temp"] = max(t) if t else None
+                 # A link is not additive.  The top-level gpu_pcie_* fields stay card 0's reading (their meaning since #112); the card whose
+                 # link is the slowest is named apart in gpu_pcie_bottleneck below, and each card's own link is in "gpus".
+-                s["gpus"] = [{"index": i, "name": reader.name(), "util": r.get("util"), "mem_used": r.get("mem_used"),
+-                              "mem_total": r.get("mem_total"), "temp": r.get("temp"), "power": r.get("power"),
+-                              "power_limit": r.get("power_limit"),
+-                              "pcie_gen": r.get("pcie_gen"), "pcie_gen_max": r.get("pcie_gen_max"),
+-                              "pcie_width": r.get("pcie_width"), "pcie_width_max": r.get("pcie_width_max"),
+-                              "pcie_rx_mb": r.get("pcie_rx_mb"), "pcie_tx_mb": r.get("pcie_tx_mb"),
+-                              "pcie_own_gen": r.get("pcie_own_gen"), "pcie_path": r.get("pcie_path")}
+-                             for (i, r), (_, reader) in zip(reads, self.gpus)]
+             s.update({f"gpu_{k}": v for k, v in g.items()})
+             s["gpu_pcie_bottleneck"] = pcie_bottleneck(reads)
+         if self.ps:
+diff -ruN '--exclude=__pycache__' '--exclude=tests' engines/source/strata-control-0.1.66/serve/test_sse_merge.py engines/source/strata-control-0.1.66-sse/serve/test_sse_merge.py
+--- engines/source/strata-control-0.1.66/serve/test_sse_merge.py	1970-01-01 00:00:00.000000000 +0000
++++ engines/source/strata-control-0.1.66-sse/serve/test_sse_merge.py	2026-11-23 14:54:01.277413138 +0000
+@@ -0,0 +1,340 @@
++"""[SSE merge 2026-11-23] The contract our gateway and Monitor already read, checked on the 0.1.66 serve that runs
++Hy4-Flash.  No GPU, no weights: the scripted MockEngine stands in for `strata-hy4 --serve`, so these run anywhere.
++
++What is pinned here (each one was a gap between the Flash-Next fork we run in production and upstream 0.1.66):
++  * /health and /v1/status say WHICH BUILD is behind the port (`engine_version`, `engine_build`).  A ready-made
++    package reports only a version in its INFO line, so the identity is read from BUILD.json / engine-component.json
++    next to the binary - otherwise a switch that did not take effect is invisible.
++  * /v1/status carries `live` (the /metrics spelling).  rag-proxy's `_lane_load` reads `status.live`; without the key
++    every lane looks idle and least-load routing degenerates to a hash.  Hy4-Flash runs ONE request at a time, so
++    picking the free lane is the whole of its concurrency.
++  * `machine.gpus[]` - one entry per card WITH its number, also for a single-card lane (a Hy4 lane is one card).
++    Upstream only sent it for a layer split, so the Monitor could not tell two identical cards apart.
++  * a 1M-token window (`--max-context 1048576`) is reported and enforced with the same arithmetic as 128K:
++    fit_max_tokens clamps the output to the room left, a prompt that alone does not fit is a 400, never a truncation.
++
++    python -m unittest serve.test_sse_merge -v
++"""
++from __future__ import annotations
++
++import json
++import tempfile
++import unittest
++import urllib.error
++import urllib.request
++from pathlib import Path
++
++from serve.frontend import ChatTemplate
++from serve.server import ByteTokenizer, MockEngine, Service, serve
++from serve.telemetry import Telemetry, _CpuRamFallback
++from serve import hy4_dialect
++
++HERE = Path(__file__).resolve().parent
++TEMPLATE = HERE / "chat_template.jinja"
++ONE_M = 1048576
++#: the package this merge is for (its BUILD.json / engine-component.json are the identity source); skipped elsewhere
++HY4_DIR = Path("/home/cloud/engines/source/strata-hy4-0.1.66")
++
++CARD = {"index": 0, "name": "NVIDIA GeForce RTX 4090 D", "util": 37, "temp": 51, "power": 229.4,
++        "power_limit": 350.0, "mem_used": 24080 * 2 ** 20, "mem_total": 24564 * 2 ** 20,
++        "pcie_gen": 4, "pcie_gen_max": 4, "pcie_width": 16, "pcie_rx_mb": 1.5, "pcie_tx_mb": 0.2}
++
++
++class FakeTelemetry:
++    """One card's readings, in the shape serve/telemetry.py's snapshot() returns."""
++
++    def snapshot(self):
++        now = {"gpus": [dict(CARD)], "gpu_util": CARD["util"], "gpu_temp": CARD["temp"],
++               "gpu_power": CARD["power"], "gpu_power_limit": CARD["power_limit"],
++               "gpu_mem_used": CARD["mem_used"], "gpu_mem_total": CARD["mem_total"],
++               "ram_used": 160 * 2 ** 30, "ram_total": 216 * 2 ** 30}
++        return {"now": now, "history": {}, "static": {"gpu_name": CARD["name"], "gpu_count": 1}}
++
++    def close(self):
++        pass
++
++
++def make_svc(max_context=ONE_M, script="Hello.", info=None, exe=None):
++    tok = ByteTokenizer()
++    engine = MockEngine(tok, script, max_context=max_context)
++    engine.info = dict(info or {})
++    if exe is not None:
++        engine.spawn = (str(exe), [], None, None, None, False, None)
++    svc = Service(engine, tok, ChatTemplate(TEMPLATE))
++    svc.telemetry = FakeTelemetry()
++    return svc
++
++
++def get(base, path):
++    try:
++        with urllib.request.urlopen(base + path, timeout=10) as r:
++            return r.status, json.loads(r.read().decode())
++    except urllib.error.HTTPError as e:
++        with e:
++            return e.code, json.loads(e.read().decode())
++
++
++def write_package(p: Path) -> Path:
++    """A ready-made engine package's two manifests, with the real strata-hy4 0.1.66 values."""
++    (p / "BUILD.json").write_text(json.dumps({"version": "0.1.66", "shape": "hy4", "commit": "2e87c08db18a"}))
++    (p / "engine-component.json").write_text(json.dumps(
++        {"id": "strata-hy4", "name": "strata-hy4", "version": "0.1.66", "build_id": "2e87c08db18a+cuda12.9",
++         "files": [{"path": "strata-hy4", "sha256": "cf7634be5906f222eed8969637aa5e420c9021284c03a923ee0d32b865f4fd19"}]}))
++    return p / "strata-hy4"
++
++
++class EngineIdentity(unittest.TestCase):
++    """Which build is behind the port: the fork's INFO line, or a ready-made package's manifests."""
++
++    def test_ready_made_package(self):
++        with tempfile.TemporaryDirectory() as d:
++            exe = write_package(Path(d))
++            svc = make_svc(info={"version": "0.1.66"}, exe=exe)
++            ident = svc.engine_identity()
++            self.assertEqual(ident["name"], "strata-hy4")
++            self.assertEqual(ident["version"], "0.1.66")
++            self.assertEqual(ident["build_id"], "2e87c08db18a+cuda12.9")
++            self.assertEqual(ident["sha256"], "cf7634be5906f222eed8969637aa5e420c9021284c03a923ee0d32b865f4fd19")
++            self.assertIsNone(ident["build"])                     # a package has no auto build number
++            self.assertEqual(svc.engine_version(), "strata-hy4-0.1.66-sha.cf7634be")
++
++    def test_locally_built_fork_wins(self):
++        svc = make_svc(info={"engine_name": "ssebed", "version": "0.1.38", "build": 17,
++                             "build_at": "2026-10-26T03:14:00Z", "build_sha": "deadbeef"})
++        self.assertEqual(svc.engine_version(), "ssebed-0.1.38-b17")
++        self.assertEqual(svc.engine_identity()["built_at"], "2026-10-26T03:14:00Z")
++
++    def test_no_manifests_is_not_an_error(self):
++        with tempfile.TemporaryDirectory() as d:
++            svc = make_svc(info={}, exe=Path(d) / "strata-hy4")
++            self.assertEqual(svc.engine_identity()["name"], "strata-hy4")   # the program's own file name
++            self.assertEqual(svc.engine_version(), "strata-hy4-unknown")
++
++    @unittest.skipUnless((HY4_DIR / "BUILD.json").is_file(), "the strata-hy4 package is not on this machine")
++    def test_the_real_hy4_package(self):
++        svc = make_svc(info={"version": "0.1.66"}, exe=HY4_DIR / "strata-hy4")
++        ident = svc.engine_identity()
++        self.assertEqual(ident["name"], "strata-hy4")
++        self.assertEqual(ident["version"], "0.1.66")
++        self.assertTrue(str(ident["sha256"]).startswith("cf7634be"))
++        self.assertEqual(svc.engine_version(), "strata-hy4-0.1.66-sha.cf7634be")
++
++
++class StatusContract(unittest.TestCase):
++    """What the gateway polls every 2 s and the Monitor draws."""
++
++    def setUp(self):
++        self._tmp = tempfile.TemporaryDirectory()
++        self.svc = make_svc(info={"version": "0.1.66"}, exe=write_package(Path(self._tmp.name)))
++        self.httpd = serve(self.svc, port=0)
++        self.base = f"http://127.0.0.1:{self.httpd.server_address[1]}"
++
++    def tearDown(self):
++        self.httpd.shutdown()
++        self.httpd.server_close()
++        self._tmp.cleanup()
++
++    def test_health_names_the_build_and_the_window(self):
++        code, body = get(self.base, "/health")
++        self.assertEqual(code, 200)
++        self.assertEqual(body["status"], "ok")
++        self.assertEqual(body["max_context"], ONE_M)
++        self.assertEqual(body["engine_version"], "strata-hy4-0.1.66-sha.cf7634be")
++        self.assertEqual(body["engine_build"]["name"], "strata-hy4")
++
++    def test_status_carries_live_for_lane_routing(self):
++        code, st = get(self.base, "/v1/status")
++        self.assertEqual(code, 200)
++        self.assertIn("live", st)                                        # rag_proxy._lane_load reads this
++        self.assertEqual(st["live"]["state"], "idle")
++        self.assertEqual(st["live"]["queued"], 0)
++        self.assertEqual(st["context"]["max_positions"], ONE_M)
++        self.assertEqual(st["concurrency"]["serving"], 1)                # Hy4: one request at a time, honestly
++        self.assertIn("engine_version", st)
++        self.assertIn("engine_build", st)
++        _, mt = get(self.base, "/metrics")
++        self.assertEqual(set(st["live"]), set(mt["live"]))               # same spelling on both endpoints
++
++    def test_status_names_each_card(self):
++        _, st = get(self.base, "/v1/status")
++        gpus = st["machine"]["gpus"]
++        self.assertEqual(len(gpus), 1)                                   # one card, still numbered
++        self.assertEqual(gpus[0]["index"], 0)
++        self.assertEqual(gpus[0]["name"], CARD["name"])
++        self.assertEqual(gpus[0]["used_mib"], 24080)
++        self.assertEqual(gpus[0]["total_mib"], 24564)
++        self.assertEqual(gpus[0]["power_limit_w"], 350.0)
++        self.assertEqual(gpus[0]["pcie_gen"], 4)
++        self.assertEqual(st["machine"]["gpu"]["power_limit_w"], 350.0)
++
++    def test_models_advertises_the_1m_window(self):
++        _, body = get(self.base, "/v1/models")
++        self.assertEqual(body["data"][0]["max_model_len"], ONE_M)
++        self.assertEqual(body["data"][0]["context_length"], ONE_M)
++
++
++class OneMWindow(unittest.TestCase):
++    """1M is just a bigger number in the same arithmetic: clamp the output, never truncate the prompt."""
++
++    def setUp(self):
++        self.svc = make_svc()
++        self.httpd = serve(self.svc, port=0)
++        self.base = f"http://127.0.0.1:{self.httpd.server_address[1]}"
++
++    def tearDown(self):
++        self.httpd.shutdown()
++        self.httpd.server_close()
++
++    def chat(self, content, **kw):
++        body = {"messages": [{"role": "user", "content": content}], **kw}
++        req = urllib.request.Request(self.base + "/v1/chat/completions",
++                                     data=json.dumps(body).encode(), headers={"Content-Type": "application/json"})
++        try:
++            with urllib.request.urlopen(req, timeout=120) as r:
++                return r.status, json.loads(r.read().decode())
++        except urllib.error.HTTPError as e:
++            with e:
++                return e.code, json.loads(e.read().decode())
++
++    def test_output_is_clamped_to_the_room_left_of_1m(self):
++        # a client asking for more than the whole window is answered (fit_max_tokens), not refused: at 128K this
++        # is upstream's #1615 case, here it is the same arithmetic against 1048576
++        for asked in (ONE_M, 2 * ONE_M):
++            code, body = self.chat("hi", max_tokens=asked)
++            self.assertEqual(code, 200, f"max_tokens={asked}: {body}")
++            self.assertGreater(body["usage"]["prompt_tokens"], 0)
++
++    def test_a_prompt_over_1m_is_400_not_a_truncation(self):
++        code, body = self.chat("a" * (ONE_M + 50_000), max_tokens=16)
++        self.assertEqual(code, 400)
++        self.assertIn("exceeds the context window", body["error"]["message"])
++        self.assertIn(str(ONE_M), body["error"]["message"])
++
++    def test_a_long_prompt_inside_1m_is_answered(self):
++        code, body = self.chat("a" * 900_000, max_tokens=8)
++        self.assertEqual(code, 200)
++        self.assertGreater(body["usage"]["prompt_tokens"], 900_000)      # ~900K tokens really went through
++
++
++class TelemetrySingleCard(unittest.TestCase):
++    """sample() numbers the card even when the engine sits on only one (upstream did it for a split only)."""
++
++    class Reader:
++        def ok(self):
++            return True
++
++        def name(self):
++            return CARD["name"]
++
++        def read(self):
++            return {k: CARD[k] for k in ("util", "temp", "power", "power_limit", "mem_used", "mem_total",
++                                         "pcie_gen", "pcie_gen_max", "pcie_width", "pcie_rx_mb", "pcie_tx_mb")}
++
++    def sample(self, n):
++        t = object.__new__(Telemetry)                       # no sampler thread, no NVML: just the reading path
++        t.gpus = [(i, self.Reader()) for i in range(n)]
++        t.gpu = t.gpus[0][1]
++        t.ps, t.fallback, t.extra, t._disk_prev = None, _CpuRamFallback(), None, None
++        return t.sample()
++
++    def test_one_card_is_numbered(self):
++        s = self.sample(1)
++        self.assertIn("gpus", s)
++        self.assertEqual(len(s["gpus"]), 1)
++        self.assertEqual(s["gpus"][0]["index"], 0)
++        self.assertEqual(s["gpus"][0]["name"], CARD["name"])
++        self.assertEqual(s["gpus"][0]["power_limit"], 350.0)
++        self.assertEqual(s["gpu_mem_used"], CARD["mem_used"])            # the scalars keep their meaning
++
++    def test_two_cards_keep_their_own_numbers_and_the_total(self):
++        s = self.sample(2)
++        self.assertEqual([g["index"] for g in s["gpus"]], [0, 1])
++        self.assertEqual(s["gpu_mem_used"], 2 * CARD["mem_used"])        # total, as before
++        self.assertEqual(s["gpu_util"], CARD["util"])                    # mean, as before
++
++
++class CountTokensDialect(unittest.TestCase):
++    """The gateway's window precheck counts the dialect it is about to forward.  The relay turns Claude Code's
++    Anthropic bodies into OpenAI ones, so /v1/chat/completions/count_tokens must exist too (upstream had only
++    the Anthropic route: the precheck got a 404 and fell back to the upper-bound estimate)."""
++
++    def setUp(self):
++        self.svc = make_svc()
++        self.httpd = serve(self.svc, port=0)
++        self.base = f"http://127.0.0.1:{self.httpd.server_address[1]}"
++
++    def tearDown(self):
++        self.httpd.shutdown()
++        self.httpd.server_close()
++
++    def post(self, path, body):
++        req = urllib.request.Request(self.base + path, data=json.dumps(body).encode(),
++                                     headers={"Content-Type": "application/json"})
++        try:
++            with urllib.request.urlopen(req, timeout=30) as r:
++                return r.status, json.loads(r.read().decode())
++        except urllib.error.HTTPError as e:
++            with e:
++                return e.code, json.loads(e.read().decode())
++
++    def test_openai_spelling_counts(self):
++        msgs = [{"role": "user", "content": "数一下这句话有多少 token"}]
++        code, body = self.post("/v1/chat/completions/count_tokens", {"model": "m", "messages": msgs})
++        self.assertEqual(code, 200, body)
++        self.assertGreater(body["input_tokens"], 0)
++
++    def test_both_dialects_count_their_own_rendering(self):
++        text = "同一个问题，两种方言"
++        _, o = self.post("/v1/chat/completions/count_tokens",
++                         {"model": "m", "messages": [{"role": "user", "content": text}]})
++        _, a = self.post("/v1/messages/count_tokens",
++                         {"model": "m", "max_tokens": 16, "messages": [{"role": "user", "content": text}]})
++        self.assertGreater(o["input_tokens"], 0)
++        self.assertGreater(a["input_tokens"], 0)
++
++    def test_a_1m_prompt_is_counted_not_refused(self):
++        code, body = self.post("/v1/chat/completions/count_tokens",
++                               {"model": "m", "messages": [{"role": "user", "content": "a" * 1_000_000}]})
++        self.assertEqual(code, 200)                            # counting never runs the model nor checks the window
++        self.assertGreater(body["input_tokens"], 1_000_000)
++
++
++PACK_TEMPLATE = HERE.parent / "tests" / "data" / "hy4" / "chat_template.jinja"
++
++
++class EffortCalibration(unittest.TestCase):
++    """The Hy4-Flash weight pack's chat template takes no_think/high only, while 0.1.66's dialect maps a client's
++    xhigh/max to `max` - which that template refuses with a 400.  Probed once at start, then clamped."""
++
++    def setUp(self):
++        self._saved = hy4_dialect._MAX_OK
++
++    def tearDown(self):
++        hy4_dialect._MAX_OK = self._saved
++
++    @unittest.skipUnless(PACK_TEMPLATE.is_file(), "the pack's chat template is not on this machine")
++    def test_the_packs_template_has_no_max(self):
++        self.assertFalse(hy4_dialect.calibrate(ChatTemplate(PACK_TEMPLATE)))
++
++    @unittest.skipUnless(PACK_TEMPLATE.is_file(), "the pack's chat template is not on this machine")
++    def test_a_client_asking_for_more_thinking_is_answered(self):
++        tpl = ChatTemplate(PACK_TEMPLATE)
++        hy4_dialect.calibrate(tpl)
++        for asked in ("max", "xhigh", "maximum"):
++            self.assertEqual(hy4_dialect.normalize_effort(asked), "high")
++            kw = hy4_dialect.template_kwargs({"reasoning_effort": asked})
++            out = tpl.render([{"role": "user", "content": "hi"}], **kw)      # must not raise
++            self.assertIn("reasoning_effort:high", out)
++        self.assertEqual(hy4_dialect.normalize_effort("off"), "no_think")    # the other modes are untouched
++        self.assertEqual(hy4_dialect.normalize_effort("medium"), "high")
++
++    def test_a_template_with_max_keeps_it(self):
++        with tempfile.TemporaryDirectory() as d:
++            p = Path(d) / "chat_template.jinja"
++            p.write_text("{{ reasoning_effort }}", encoding="utf-8")
++            self.assertTrue(hy4_dialect.calibrate(ChatTemplate(p)))
++            self.assertEqual(hy4_dialect.normalize_effort("xhigh"), "max")
++
++
++if __name__ == "__main__":
++    unittest.main()

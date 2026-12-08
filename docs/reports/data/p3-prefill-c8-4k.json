@@ -1,0 +1,203 @@
+{
+ "tag": "prefill-c8-4k",
+ "note": "prefill 串行基线：8 条 4k prompt 同时到达（尾部也唯一）",
+ "n": 8,
+ "concurrency": 8,
+ "prompt_tokens_target": 4000,
+ "prompt_total_median": 3780,
+ "cache_n_median": 0,
+ "read_n_median": 3780,
+ "tokens": 4,
+ "steps_offset": [
+  1210646,
+  1212661
+ ],
+ "ttft_ms_all": [
+  4714.1,
+  9171.4,
+  15727.0,
+  11342.7,
+  17926.1,
+  2391.5,
+  13540.2,
+  6965.9
+ ],
+ "ttft_ms_median": 9171.4,
+ "ttft_ms_p90": 15727.0,
+ "ttft_ms_max": 17926.1,
+ "per_req_tok_s_median": 1.3,
+ "per_req_tok_s_min": 1.3,
+ "itl_median_ms": 24.7,
+ "itl_p90_ms": 2187.0,
+ "itl_p99_ms": 2196.7,
+ "itl_max_ms": 2197.9,
+ "per_req_itl_median_ms": [
+  0.1,
+  0.2,
+  165.2,
+  161.1,
+  24.7,
+  18.8,
+  155.8,
+  151.5
+ ],
+ "wall_s": 18.11,
+ "tok": 32,
+ "agg_tok_s": 1.77,
+ "windows": {
+  "prefill": 8,
+  "chain": 9
+ },
+ "steps": 17,
+ "drafts": 36,
+ "accepted": 16,
+ "accept_rate": 0.444,
+ "ngaps": 24,
+ "errors": [],
+ "rows": [
+  {
+   "cached_path": false,
+   "wall_s": 4.893,
+   "prompt_n": 3780,
+   "cache_n": 0,
+   "prompt_ms": 4714.1,
+   "predicted_n": 4,
+   "predicted_ms": 178.1,
+   "tok_s_engine": 16.84,
+   "gaps_ms": [
+    178.0,
+    0.1,
+    0.1
+   ],
+   "draft_n": null,
+   "accepted": null,
+   "content": "这段材料讨论的第一个"
+  },
+  {
+   "cached_path": false,
+   "wall_s": 9.325,
+   "prompt_n": 3780,
+   "cache_n": 0,
+   "prompt_ms": 9171.4,
+   "predicted_n": 4,
+   "predicted_ms": 153.3,
+   "tok_s_engine": 19.57,
+   "gaps_ms": [
+    152.9,
+    0.2,
+    0.2
+   ],
+   "draft_n": null,
+   "accepted": null,
+   "content": "这段材料讨论的第一个"
+  },
+  {
+   "cached_path": false,
+   "wall_s": 18.08,
+   "prompt_n": 3780,
+   "cache_n": 0,
+   "prompt_ms": 15727.0,
+   "predicted_n": 4,
+   "predicted_ms": 2352.4,
+   "tok_s_engine": 1.28,
+   "gaps_ms": [
+    165.2,
+    2187.0,
+    0.2
+   ],
+   "draft_n": null,
+   "accepted": null,
+   "content": "这段材料讨论的第一个"
+  },
+  {
+   "cached_path": false,
+   "wall_s": 13.701,
+   "prompt_n": 3780,
+   "cache_n": 0,
+   "prompt_ms": 11342.7,
+   "predicted_n": 4,
+   "predicted_ms": 2358.0,
+   "tok_s_engine": 1.27,
+   "gaps_ms": [
+    161.1,
+    2196.7,
+    0.2
+   ],
+   "draft_n": null,
+   "accepted": null,
+   "content": "这段材料讨论的第一个"
+  },
+  {
+   "cached_path": false,
+   "wall_s": 18.101,
+   "prompt_n": 3780,
+   "cache_n": 0,
+   "prompt_ms": 17926.1,
+   "predicted_n": 4,
+   "predicted_ms": 174.7,
+   "tok_s_engine": 17.17,
+   "gaps_ms": [
+    149.7,
+    0.3,
+    24.7
+   ],
+   "draft_n": null,
+   "accepted": null,
+   "content": "这段材料讨论的第一个"
+  },
+  {
+   "cached_path": false,
+   "wall_s": 2.583,
+   "prompt_n": 3780,
+   "cache_n": 3780,
+   "prompt_ms": 2391.5,
+   "predicted_n": 4,
+   "predicted_ms": 190.4,
+   "tok_s_engine": 15.76,
+   "gaps_ms": [
+    18.8,
+    171.6,
+    0.1
+   ],
+   "draft_n": null,
+   "accepted": null,
+   "content": "这段材料讨论的第一个"
+  },
+  {
+   "cached_path": false,
+   "wall_s": 15.886,
+   "prompt_n": 3780,
+   "cache_n": 0,
+   "prompt_ms": 13540.2,
+   "predicted_n": 4,
+   "predicted_ms": 2345.5,
+   "tok_s_engine": 1.28,
+   "gaps_ms": [
+    155.8,
+    0.3,
+    2189.3
+   ],
+   "draft_n": null,
+   "accepted": null,
+   "content": "这段材料讨论的第一个"
+  },
+  {
+   "cached_path": false,
+   "wall_s": 9.316,
+   "prompt_n": 3780,
+   "cache_n": 0,
+   "prompt_ms": 6965.9,
+   "predicted_n": 4,
+   "predicted_ms": 2349.5,
+   "tok_s_engine": 1.28,
+   "gaps_ms": [
+    151.5,
+    2197.9,
+    0.1
+   ],
+   "draft_n": null,
+   "accepted": null,
+   "content": "这段材料讨论的第一个"
+  }
+ ]
+}

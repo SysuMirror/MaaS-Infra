@@ -1,0 +1,201 @@
+{
+ "tag": "t06s8",
+ "temperature": 0.6,
+ "concurrency": 8,
+ "n": 20,
+ "tokens": 96,
+ "steps_offset": [
+  1092026,
+  1144976
+ ],
+ "ttft_median_ms": 275.3,
+ "itl_median_ms": 118.01,
+ "itl_p90_ms": 158.13,
+ "drafts_total": 0,
+ "accepted_total": 0,
+ "parallel_wall_s": 27.26,
+ "tok": 982,
+ "agg_tok_s": 36.02,
+ "rows": [
+  {
+   "wall_s": 5.582,
+   "ttft_ms": 289.2,
+   "predicted_n": 65,
+   "tok_s_engine": 90.1,
+   "draft_n": 0,
+   "accepted": 0,
+   "content": "阳光包含所有颜色的光，当它穿过大气层时会与微小的空气分子发生碰撞。\n\n由于蓝光的波长较短，它比红光更容易被大气散射到各个方向，这一现象被称为瑞利散射。\n\n因此，当我们抬头仰望时，看到的是这些被散射的蓝光，使天空呈现出蓝色。"
+  },
+  {
+   "wall_s": 7.844,
+   "ttft_ms": 298.6,
+   "predicted_n": 96,
+   "tok_s_engine": 0.2,
+   "draft_n": 0,
+   "accepted": 0,
+   "content": "```python\ndef is_palindrome_number(n: int) -> bool:\n    \"\"\"\n    判断一个整数是否为回文数。\n    回文数是指正读和反读都相同的整数。\n    负数不是回文数。\n    \"\"\"\n    # 负数不是回文数\n    if n < 0:\n        return False\n    \n    # 将整数转为字符串，检查是否与其反转相同\n   "
+  },
+  {
+   "wall_s": 13.936,
+   "ttft_ms": 295.3,
+   "predicted_n": 96,
+   "tok_s_engine": 0.2,
+   "draft_n": 0,
+   "accepted": 0,
+   "content": "**稀疏注意力（Sparse Attention）** 是一种旨在优化 Transformer 模型计算效率的技术。它通过改变注意力机制中“谁关注谁”的模式，将原本全连接的密集计算转化为更高效的局部或特定模式计算。\n\n为了让你彻底理解，我们分三步来解释：**什么是稠密注意力**、**什么是稀疏注意力**、以及**具体省在哪里**。\n\n---\n\n### 1. 基准：稠密注意力（Dense Attention）\n\n在"
+  },
+  {
+   "wall_s": 3.643,
+   "ttft_ms": 249.6,
+   "predicted_n": 35,
+   "tok_s_engine": 93.5,
+   "draft_n": 0,
+   "accepted": 0,
+   "content": "TCP 三次握手是客户端与服务器通过交换 SYN、SYN-ACK 和 ACK 报文，以确认双方收发能力正常并建立可靠连接的过程。"
+  },
+  {
+   "wall_s": 11.486,
+   "ttft_ms": 275.3,
+   "predicted_n": 96,
+   "tok_s_engine": 0.2,
+   "draft_n": 0,
+   "accepted": 0,
+   "content": "以下是五种常见的排序算法及其适用场景：\n\n1. **快速排序（Quick Sort）**：适用于大规模随机数据，因其平均时间复杂度为 O(n log n) 且原地排序、缓存友好，是通用场景下的首选。\n2. **归并排序（Merge Sort）**：适用于需要稳定排序或处理外部存储（如磁盘文件）的场景，因其时间复杂度稳定为 O(n log n) 且支持分治合并。\n3."
+  },
+  {
+   "wall_s": 9.896,
+   "ttft_ms": 296.3,
+   "predicted_n": 96,
+   "tok_s_engine": 0.2,
+   "draft_n": 0,
+   "accepted": 0,
+   "content": "RAID 5（独立磁盘冗余阵列级别 5）是一种基于**条带化（Striping）**和**分布式奇偶校验（Distributed Parity）**的存储技术。它的核心容错原理可以概括为：\n\n> **通过分布式奇偶校验信息，在任意一块硬盘故障时，利用剩余硬盘的数据和奇偶校验信息重建丢失数据。**\n\n---\n\n## 一、基本原理\n\n### 1. 条带化（"
+  },
+  {
+   "wall_s": 8.284,
+   "ttft_ms": 283.6,
+   "predicted_n": 96,
+   "tok_s_engine": 0.2,
+   "draft_n": 0,
+   "accepted": 0,
+   "content": "# SQL 查询每个用户最近一次登录时间\n\n## 基础查询\n\n假设有一张登录记录表 `login_logs`，常见字段如下：\n\n```sql\n-- 表结构示例\n-- login_logs: id, user_id, login_time, ...\n```\n\n### 方法一：使用 `MAX()` 聚合（最常用）\n\n```sql\nSELECT \n    user_id,\n    MAX(login_time) AS last_login_time\nFROM \n   "
+  },
+  {
+   "wall_s": 13.481,
+   "ttft_ms": 236.3,
+   "predicted_n": 96,
+   "tok_s_engine": 0.2,
+   "draft_n": 0,
+   "accepted": 0,
+   "content": "**MESI 协议**是一种用于维护多核 CPU 之间缓存一致性的经典协议。它的名字来源于其四种状态的英文首字母：**M**odified, **E**xclusive, **S**hared, **I**nvalid。\n\n核心思想是：当多个 CPU 核心缓存了同一块内存数据时，通过这四种状态来跟踪数据的变化，确保所有核心最终看到的数据是一致的。\n\n---\n\n### MESI 的"
+  },
+  {
+   "wall_s": 9.286,
+   "ttft_ms": 272.8,
+   "predicted_n": 58,
+   "tok_s_engine": 92.6,
+   "draft_n": 0,
+   "accepted": 0,
+   "content": "MoE（混合专家）模型是一种通过动态路由机制，仅激活与当前输入最相关的少数“专家”子网络来计算输出的大语言模型架构。这种设计在保持模型总参数量巨大的同时显著降低了推理时的计算成本，从而实现了高效且强大的性能。"
+  },
+  {
+   "wall_s": 11.669,
+   "ttft_ms": 258.5,
+   "predicted_n": 96,
+   "tok_s_engine": 0.2,
+   "draft_n": 0,
+   "accepted": 0,
+   "content": "PCIe（Peripheral Component Interconnect Express）带宽对推理速度产生显著影响，主要源于现代深度学习推理过程中**数据在 CPU 主机内存与 GPU（或其他加速器）显存之间频繁传输的需求**。\n\n以下是详细的技术解释：\n\n---\n\n### 1. PCIe 是 CPU 与 GPU 之间的“瓶颈通道”\n\n- **PCIe 的作用**：PCIe 是主板连接 CPU、GPU、NVMe SSD 等外设的高速总线"
+  },
+  {
+   "wall_s": 7.002,
+   "ttft_ms": 268.0,
+   "predicted_n": 20,
+   "tok_s_engine": 87.7,
+   "draft_n": 0,
+   "accepted": 0,
+   "content": "```bash\nfind . -maxdepth 1 -type f | wc -l\n```"
+  },
+  {
+   "wall_s": 10.532,
+   "ttft_ms": 279.1,
+   "predicted_n": 96,
+   "tok_s_engine": 0.2,
+   "draft_n": 0,
+   "accepted": 0,
+   "content": "**KV Cache（Key-Value Cache）** 是大语言模型（LLM）推理过程中至关重要的优化技术。它的核心作用是**避免重复计算，显著加速推理过程**。\n\n下面我将通过“为什么需要它”、“它如何工作”以及“实际效果”三个层面来详细解释。\n\n---\n\n### 1. 为什么需要 KV Cache？（背景问题）\n\n在 Transformer 架构中，生成下一个 token 时，模型需要计算当前 token"
+  },
+  {
+   "wall_s": 6.054,
+   "ttft_ms": 263.1,
+   "predicted_n": 36,
+   "tok_s_engine": 94.3,
+   "draft_n": 0,
+   "accepted": 0,
+   "content": "量化通过降低数据精度（如将32位浮点数压缩为8位整数）来减少模型权重和激活值的存储需求，从而显著节省显存。"
+  },
+  {
+   "wall_s": 8.363,
+   "ttft_ms": null,
+   "predicted_n": null,
+   "tok_s_engine": null,
+   "draft_n": null,
+   "accepted": null,
+   "content": "**投机解码（Speculative Decoding）**是一种用于加速大语言模型（LLM）推理过程的技术。它的核心思想是：**用一个小模型快速生成候选词，再用大模型并行验证这些候选词是否正确**。如果验证通过，就可以一次性生成多个 token，从而显著减少大模型的推理次数。\n\n---\n\n### 一、为什么需要投机解码？\n\n传统的大语言模型解码是**自回归（autoregressive）**的：\n\n1. "
+  },
+  {
+   "wall_s": 8.313,
+   "ttft_ms": null,
+   "predicted_n": null,
+   "tok_s_engine": null,
+   "draft_n": null,
+   "accepted": null,
+   "content": "以下是四种常见的缓存淘汰策略（Cache Eviction Policies）及其详细比较：\n\n---\n\n### 1. LRU（Least Recently Used，最近最少使用）\n\n**原理**：  \n淘汰**最近最少被访问**的数据。假设缓存容量有限，当缓存满时，移除最久未被访问的条目。\n\n**实现方式**：  \n通常使用**哈希表 + 双向链表**实现。哈希表提供 O(1) 查找，"
+  },
+  {
+   "wall_s": 9.268,
+   "ttft_ms": null,
+   "predicted_n": null,
+   "tok_s_engine": null,
+   "draft_n": null,
+   "accepted": null,
+   "content": "**Load Average**（平均负载）是 Linux/Unix 系统中衡量系统繁忙程度的一个关键指标。它反映了系统在特定时间段内**正在运行或等待运行的进程数量**。\n\n简单来说，它不是 CPU 使用率的百分比，而是**“有多少个进程正在竞争 CPU 资源”**。\n\n---\n\n### 📊 三个数字分别代表什么？\n\n在终端中运行 `uptime` 或 `top` 命令时，你通常会看到三个"
+  },
+  {
+   "wall_s": 11.083,
+   "ttft_ms": null,
+   "predicted_n": null,
+   "tok_s_engine": null,
+   "draft_n": null,
+   "accepted": null,
+   "content": "```bash\nis_port_listening() {\n    local port=\"$1\"\n    if [ -z \"$port\" ]; then\n        echo \"Usage: is_port_listening <port>\"\n        return 1\n    fi\n\n    # 使用 ss 命令检查端口是否在监听\n    if ss -tlnp | grep -q \":${port}\\b\"; then\n        echo \"Port ${port} is listening.\"\n        return 0\n"
+  },
+  {
+   "wall_s": 10.994,
+   "ttft_ms": null,
+   "predicted_n": null,
+   "tok_s_engine": null,
+   "draft_n": null,
+   "accepted": null,
+   "content": "# NUMA 详解及其对多线程程序的影响\n\n## 什么是 NUMA？\n\n**NUMA**（Non-Uniform Memory Access，非统一内存访问）是一种多处理器计算机的内存架构设计。\n\n### 核心概念\n\n```\n┌─────────────────────────────────────────────────┐\n│              NUMA 架构示意                        │\n│                                                 │\n│   Node 0          Node 1          Node 2        │\n│  "
+  },
+  {
+   "wall_s": 10.765,
+   "ttft_ms": null,
+   "predicted_n": null,
+   "tok_s_engine": null,
+   "draft_n": null,
+   "accepted": null,
+   "content": "容器是一种轻量级的技术，它将应用程序及其依赖打包在一起，利用宿主机的操作系统内核来运行，从而实现环境的一致性。\n\n与虚拟机不同，容器不模拟完整的硬件或包含独立的操作系统内核，而是共享宿主机的内核，因此启动速度更快、资源占用更低。\n\n虚拟机提供的是硬件级别的隔离，适合运行需要不同操作系统的场景，而容器提供的是进程级别的隔离，更适合微服务架构和快速部署。"
+  },
+  {
+   "wall_s": 10.007,
+   "ttft_ms": null,
+   "predicted_n": null,
+   "tok_s_engine": null,
+   "draft_n": null,
+   "accepted": null,
+   "content": "A **memory page fault** (often simply called a **page fault**) is a trap or interrupt generated by the hardware when a program attempts to access a memory page that is not currently present in physical RAM (Random Access Memory).\n\nThis mechanism is fundamental to **virtual memory systems**, allowing operating systems to provide the illusion of a large, contiguous address space even when physical RAM is limited.\n\n---\n\n### 1. Core Concept: Virtual vs. Physical Memory\n\nTo understand"
+  }
+ ]
+}

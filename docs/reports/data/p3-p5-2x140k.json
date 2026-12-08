@@ -1,0 +1,91 @@
+{
+ "tag": "p5-2x140k",
+ "note": "两条并发 140k，测试 KV 池是否共享",
+ "n": 2,
+ "concurrency": 2,
+ "prompt_tokens_target": 140000,
+ "prompt_total_median": 129186,
+ "cache_n_median": 0,
+ "read_n_median": 0,
+ "tokens": 8,
+ "steps_offset": [
+  2490227,
+  2491081
+ ],
+ "ttft_ms_all": [
+  37344.1,
+  76809.4
+ ],
+ "ttft_ms_median": 37344.1,
+ "ttft_ms_p90": 37344.1,
+ "ttft_ms_max": 76809.4,
+ "per_req_tok_s_median": 0.9,
+ "per_req_tok_s_min": 0.9,
+ "itl_median_ms": 0.1,
+ "itl_p90_ms": 1667.3,
+ "itl_p99_ms": 1724.9,
+ "itl_max_ms": 6260.7,
+ "per_req_itl_median_ms": [
+  0.1,
+  0.1
+ ],
+ "wall_s": 78.75,
+ "tok": 16,
+ "agg_tok_s": 0.2,
+ "windows": {
+  "prefill": 2,
+  "chain": 5
+ },
+ "steps": 7,
+ "drafts": 24,
+ "accepted": 12,
+ "accept_rate": 0.5,
+ "ngaps": 14,
+ "errors": [],
+ "rows": [
+  {
+   "cached_path": false,
+   "wall_s": 45.38,
+   "prompt_n": 129186,
+   "cache_n": 129186,
+   "prompt_ms": 37344.1,
+   "predicted_n": 8,
+   "predicted_ms": 8034.9,
+   "tok_s_engine": 0.87,
+   "gaps_ms": [
+    106.5,
+    1667.3,
+    0.1,
+    0.1,
+    0.1,
+    6260.7,
+    0.1
+   ],
+   "draft_n": null,
+   "accepted": null,
+   "content": "这段材料讨论的第一个瓶颈是权重与"
+  },
+  {
+   "cached_path": false,
+   "wall_s": 78.724,
+   "prompt_n": 129186,
+   "cache_n": 0,
+   "prompt_ms": 76809.4,
+   "predicted_n": 8,
+   "predicted_ms": 1913.3,
+   "tok_s_engine": 3.66,
+   "gaps_ms": [
+    1724.9,
+    0.1,
+    0.1,
+    0.1,
+    89.7,
+    0.1,
+    98.4
+   ],
+   "draft_n": null,
+   "accepted": null,
+   "content": "这段材料讨论的第一个瓶颈是权重与"
+  }
+ ]
+}

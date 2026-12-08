@@ -1,0 +1,112 @@
+{
+ "tag": "t0",
+ "temperature": 0.0,
+ "n": 12,
+ "tokens": 96,
+ "steps_offset": [
+  1052480,
+  1053704
+ ],
+ "ttft_median_ms": 283.9,
+ "itl_median_ms": 11.87,
+ "itl_p90_ms": 12.48,
+ "tok_s_wall": 65.38,
+ "rows": [
+  {
+   "wall_s": 1.324,
+   "ttft_ms": 388.6,
+   "predicted_n": 52,
+   "tok_s_engine": 57.8,
+   "content": "阳光进入地球大气层时，会与空气中的微小分子发生散射。由于蓝光波长较短，比红光更容易被散射到各个方向，因此弥漫在天空中。当我们抬头仰望时，看到的正是这些被散射的蓝光，所以天空呈现出蓝色。",
+   "reasoning": null
+  },
+  {
+   "wall_s": 1.521,
+   "ttft_ms": 335.6,
+   "predicted_n": 96,
+   "tok_s_engine": 81.7,
+   "content": "```python\ndef is_palindrome_number(n: int) -> bool:\n    \"\"\"\n    判断一个整数是否为回文数。\n    \n    回文数是指正读和反读都相同的整数，例如 121、1331。\n    负数不是回文数。\n    \n    Args:\n        n: 待判断的整数\n        \n    Returns:\n        如果 n 是回文数返回",
+   "reasoning": null
+  },
+  {
+   "wall_s": 1.564,
+   "ttft_ms": 379.7,
+   "predicted_n": 96,
+   "tok_s_engine": 82.1,
+   "content": "**稀疏注意力（Sparse Attention）** 是一种优化 Transformer 模型中注意力机制的技术，旨在解决标准注意力机制（即**稠密注意力，Dense Attention**）计算复杂度随序列长度平方增长的问题。\n\n下面从**定义、核心思想、与稠密注意力的对比、节省在哪里**四个方面详细解释。\n\n---\n\n### 1. 什么是稠密注意力（Dense Attention）？\n\n在标准 Transformer 中，每个 token（词",
+   "reasoning": null
+  },
+  {
+   "wall_s": 0.857,
+   "ttft_ms": 383.7,
+   "predicted_n": 35,
+   "tok_s_engine": 75.2,
+   "content": "TCP 三次握手是客户端与服务器通过交换 SYN、SYN-ACK 和 ACK 报文，以确认双方收发能力正常并建立可靠连接的过程。",
+   "reasoning": null
+  },
+  {
+   "wall_s": 1.346,
+   "ttft_ms": 363.0,
+   "predicted_n": 96,
+   "tok_s_engine": 98.6,
+   "content": "以下是五种常见的排序算法及其适用场景：\n\n1. **冒泡排序（Bubble Sort）**：适用于数据量极小或数据基本有序的场景，因其实现简单但效率较低。\n2. **插入排序（Insertion Sort）**：适用于小规模数据或近乎有序的数据，因其对部分有序数据具有较好的适应性。\n3. **快速排序（Quick Sort）**：适用于大规模随机数据，因其平均时间复杂度低且缓存友好，是大多数通用",
+   "reasoning": null
+  },
+  {
+   "wall_s": 1.271,
+   "ttft_ms": 288.9,
+   "predicted_n": 96,
+   "tok_s_engine": 98.6,
+   "content": "RAID 5 是一种基于**分布式奇偶校验（Distributed Parity）**的磁盘阵列技术，其核心容错原理可以概括为：**通过数据条带化（Striping）和奇偶校验信息分布存储，实现单盘故障下的数据重建能力。**\n\n以下是详细解释：\n\n---\n\n### 1. 基本结构：数据 + 奇偶校验分布存储\n\n- **最少磁盘数**：3 块硬盘。\n",
+   "reasoning": null
+  },
+  {
+   "wall_s": 1.398,
+   "ttft_ms": 276.5,
+   "predicted_n": 96,
+   "tok_s_engine": 86.3,
+   "content": "# 查询每个用户最近一次登录时间\n\n## 假设表结构\n\n假设有一张登录记录表 `login_logs`，结构如下：\n\n| 字段 | 类型 | 说明 |\n|------|------|------|\n| `id` | INT | 主键 |\n| `user_id` | INT | 用户ID |\n| `login_time` | DATETIME | 登录时间 |\n\n## SQL 查询\n\n```sql",
+   "reasoning": null
+  },
+  {
+   "wall_s": 1.383,
+   "ttft_ms": 240.1,
+   "predicted_n": 96,
+   "tok_s_engine": 84.6,
+   "content": "**MESI** 是一种用于多核处理器中维护缓存一致性的协议。它的名字来源于四个状态的首字母：**M**odified（已修改）、**E**xclusive（独占）、**S**hared（共享）和 **I**nvalid（无效）。\n\n当多个 CPU 核心拥有各自独立的缓存时，如果它们都缓存了同一块内存数据，就需要确保所有核心看到的数据是一致的。MESI 协议通过跟踪每个缓存",
+   "reasoning": null
+  },
+  {
+   "wall_s": 0.927,
+   "ttft_ms": 270.5,
+   "predicted_n": 56,
+   "tok_s_engine": 86.3,
+   "content": "MoE（混合专家）模型是一种通过动态路由机制，将输入数据分配给多个专门的“专家”子网络进行处理的架构。这种设计允许模型在保持巨大参数总量的同时，仅激活部分专家参与计算，从而显著提升效率并降低推理成本。",
+   "reasoning": null
+  },
+  {
+   "wall_s": 1.307,
+   "ttft_ms": 236.2,
+   "predicted_n": 96,
+   "tok_s_engine": 90.4,
+   "content": "PCIe（Peripheral Component Interconnect Express）带宽影响推理速度，核心原因在于 **数据搬运瓶颈**。\n\n在深度学习推理过程中，计算本身（由 GPU/NPU 完成）往往非常快，但数据从 CPU/内存传输到加速卡（GPU）的过程可能成为瓶颈。以下是详细解释：\n\n---\n\n### 1. 推理流程中的数据传输需求\n\n一次典型的推理过程包括以下步骤：\n\n1. **输入数据加载**：将输入数据（",
+   "reasoning": null
+  },
+  {
+   "wall_s": 1.294,
+   "ttft_ms": 279.0,
+   "predicted_n": 96,
+   "tok_s_engine": 95.6,
+   "content": "# 统计当前目录下的文件数量\n\n## 常用命令\n\n```bash\nls -1 | wc -l\n```\n\n### 说明\n- `ls -1`：每行输出一个文件/目录名\n- `wc -l`：统计行数\n\n---\n\n## 其他变体\n\n| 需求 | 命令 |\n|------|------|\n| **仅统计文件**（不含目录） | `find . -maxdepth",
+   "reasoning": null
+  },
+  {
+   "wall_s": 1.21,
+   "ttft_ms": 237.5,
+   "predicted_n": 96,
+   "tok_s_engine": 99.5,
+   "content": "**KV Cache（Key-Value Cache）** 是大语言模型（LLM）推理过程中的一项关键优化技术，主要用于**加速生成速度**和**降低计算成本**。\n\n简单来说，它的核心作用是：**避免重复计算已经处理过的输入部分，从而让模型在生成新 token 时只需关注“新”的部分。**\n\n---\n\n### 1. 背景：Transformer 中的注意力机制\n\n在 Transformer 架构中，每个 token 的生成都",
+   "reasoning": null
+  }
+ ]
+}

@@ -1,0 +1,112 @@
+{
+ "tag": "t06",
+ "temperature": 0.6,
+ "n": 12,
+ "tokens": 96,
+ "steps_offset": [
+  1053704,
+  1054928
+ ],
+ "ttft_median_ms": 288.8,
+ "itl_median_ms": 12.01,
+ "itl_p90_ms": 15.91,
+ "tok_s_wall": 62.96,
+ "rows": [
+  {
+   "wall_s": 1.164,
+   "ttft_ms": 295.7,
+   "predicted_n": 58,
+   "tok_s_engine": 69.5,
+   "content": "阳光进入地球大气层时，波长较短的蓝光比波长较长的红光更容易被空气中的分子散射。这种被称为瑞利散射的现象使得蓝光在各个方向上扩散开来，充满了天空。因此，当我们抬头仰望时，看到的便是这种被散射后弥漫在空中的蓝色光芒。",
+   "reasoning": null
+  },
+  {
+   "wall_s": 1.501,
+   "ttft_ms": 290.3,
+   "predicted_n": 96,
+   "tok_s_engine": 79.8,
+   "content": "```python\ndef is_palindrome_number(n: int) -> bool:\n    \"\"\"\n    判断一个整数是否为回文数。\n    回文数是指正读和反读都相同的整数。\n    负数不是回文数。\n    \"\"\"\n    if n < 0:\n        return False\n    s = str(n)\n    return s == s[::-1]\n\n\n# 示例1：121 ",
+   "reasoning": null
+  },
+  {
+   "wall_s": 1.337,
+   "ttft_ms": 310.2,
+   "predicted_n": 96,
+   "tok_s_engine": 94.3,
+   "content": "**稀疏注意力（Sparse Attention）** 是一种在 Transformer 架构中优化计算效率的技术，其核心思想是：**在计算注意力机制时，不计算所有输入 token 之间的关联，而是只计算部分关键的、有意义的关联。**\n\n与之相对的是**稠密注意力（Dense Attention）**，即标准的自注意力机制，它要求每个 token 都与其他所有 token 进行交互计算。\n\n---\n\n## 一、稠密注意力（Dense Attention",
+   "reasoning": null
+  },
+  {
+   "wall_s": 0.89,
+   "ttft_ms": 317.2,
+   "predicted_n": 37,
+   "tok_s_engine": 66.5,
+   "content": "TCP 三次握手通过客户端发送 SYN、服务器回复 SYN+ACK、客户端再发送 ACK 的过程，确保双方确认彼此的发送与接收能力，从而建立可靠的连接。",
+   "reasoning": null
+  },
+  {
+   "wall_s": 1.457,
+   "ttft_ms": 330.2,
+   "predicted_n": 96,
+   "tok_s_engine": 85.9,
+   "content": "以下是五种常见的排序算法及其适用场景：\n\n1. **冒泡排序（Bubble Sort）**：仅适用于数据量极小且对代码简单性有极高要求的场景，因其时间复杂度为 O(n²)，效率较低。\n2. **插入排序（Insertion Sort）**：适用于小规模数据或部分有序的数据集，因为在数据接近有序时其效率接近 O(n)。\n3. **快速排序（Quick Sort）**：适用于大多数通用场景下的中等",
+   "reasoning": null
+  },
+  {
+   "wall_s": 1.26,
+   "ttft_ms": 315.6,
+   "predicted_n": 96,
+   "tok_s_engine": 102.6,
+   "content": "RAID 5（Redundant Array of Independent Disks Level 5）是一种基于**分布式奇偶校验**的磁盘阵列技术。它的核心容错原理可以概括为：**通过数据条带化（Striping）和分布式奇偶校验（Distributed Parity），实现单磁盘故障下的数据恢复能力，同时兼顾性能与存储效率。**\n\n以下是其容错原理的详细解释：\n\n---\n\n### 1. 基本原理：数据与",
+   "reasoning": null
+  },
+  {
+   "wall_s": 0.745,
+   "ttft_ms": 279.2,
+   "predicted_n": 28,
+   "tok_s_engine": 61.2,
+   "content": "```sql\nSELECT user_id, MAX(login_time) AS last_login_time\nFROM login_logs\nGROUP BY user_id;\n```",
+   "reasoning": null
+  },
+  {
+   "wall_s": 1.263,
+   "ttft_ms": 259.0,
+   "predicted_n": 96,
+   "tok_s_engine": 96.4,
+   "content": "**MESI 协议**（Modified, Exclusive, Shared, Invalid）是计算机体系结构中用于维护多核 CPU 之间**缓存一致性**（Cache Coherence）的经典协议。\n\n在多核处理器中每个核心都有独立的 L1/L2 缓存，当多个核心访问同一内存地址时，必须确保所有核心看到的“最新版本”一致。MESI 通过给每个缓存行（Cache Line）分配以下四种状态之一来实现这一目标：\n\n---",
+   "reasoning": null
+  },
+  {
+   "wall_s": 0.875,
+   "ttft_ms": 243.5,
+   "predicted_n": 54,
+   "tok_s_engine": 86.7,
+   "content": "混合专家模型（MoE）是一种将模型参数拆分为多个独立的“专家”子网络，并仅针对特定输入激活部分专家进行计算的架构。这种设计在保持巨大模型容量的同时，通过稀疏激活机制显著降低了单次推理的计算成本。",
+   "reasoning": null
+  },
+  {
+   "wall_s": 1.421,
+   "ttft_ms": 270.1,
+   "predicted_n": 96,
+   "tok_s_engine": 84.0,
+   "content": "PCIe（Peripheral Component Interconnect Express）带宽对推理速度产生显著影响，主要因为现代深度学习推理（尤其是大模型或高吞吐量场景）高度依赖于 **CPU与GPU之间的高速数据交换**。\n\n以下是详细的技术解释：\n\n### 1. PCIe 是 CPU 与 GPU 之间的“数据通道”\n在典型的推理架构中：\n- **CPU** 负责预处理（如图像解码、文本分词、数据加载）。\n- **",
+   "reasoning": null
+  },
+  {
+   "wall_s": 0.511,
+   "ttft_ms": 287.2,
+   "predicted_n": 13,
+   "tok_s_engine": 61.3,
+   "content": "```bash\nls -1 | wc -l\n```",
+   "reasoning": null
+  },
+  {
+   "wall_s": 1.268,
+   "ttft_ms": 266.5,
+   "predicted_n": 96,
+   "tok_s_engine": 96.6,
+   "content": "# KV Cache 在推理中的作用详解\n\n## 核心问题：为什么需要 KV Cache？\n\nTransformer 模型在推理时，生成每个新 token 都需要**重新计算之前所有 token 的 Key 和 Value**。这导致：\n\n- **重复计算浪费**：已计算过的 K/V 被反复重算\n- **时间复杂度爆炸**：生成第 N 个 token 时，复杂度为 O(N²)\n\n```\n生成第1",
+   "reasoning": null
+  }
+ ]
+}

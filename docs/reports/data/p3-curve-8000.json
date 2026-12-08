@@ -1,0 +1,96 @@
+{
+ "tag": "curve-8000",
+ "note": "prefill 成本曲线 8000",
+ "n": 3,
+ "concurrency": 1,
+ "prompt_tokens_target": 8000,
+ "prompt_total_median": 7380,
+ "cache_n_median": 0,
+ "read_n_median": 7380,
+ "tokens": 2,
+ "steps_offset": [
+  1213310,
+  1213637
+ ],
+ "ttft_ms_all": [
+  2517.4,
+  2508.7,
+  2510.1
+ ],
+ "ttft_ms_median": 2510.1,
+ "ttft_ms_p90": 2510.1,
+ "ttft_ms_max": 2517.4,
+ "per_req_tok_s_median": 54.3,
+ "per_req_tok_s_min": 52.0,
+ "itl_median_ms": 18.4,
+ "itl_p90_ms": 18.4,
+ "itl_p99_ms": 18.4,
+ "itl_max_ms": 19.2,
+ "per_req_itl_median_ms": [
+  19.2,
+  18.4,
+  18.2
+ ],
+ "wall_s": 7.6,
+ "tok": 6,
+ "agg_tok_s": 0.79,
+ "windows": {
+  "prefill": 3
+ },
+ "steps": 3,
+ "drafts": 0,
+ "accepted": 0,
+ "accept_rate": null,
+ "ngaps": 3,
+ "errors": [],
+ "rows": [
+  {
+   "cached_path": false,
+   "wall_s": 2.537,
+   "prompt_n": 7380,
+   "cache_n": 0,
+   "prompt_ms": 2517.4,
+   "predicted_n": 2,
+   "predicted_ms": 19.2,
+   "tok_s_engine": 52.03,
+   "gaps_ms": [
+    19.2
+   ],
+   "draft_n": null,
+   "accepted": null,
+   "content": "这段材料"
+  },
+  {
+   "cached_path": false,
+   "wall_s": 2.528,
+   "prompt_n": 7380,
+   "cache_n": 0,
+   "prompt_ms": 2508.7,
+   "predicted_n": 2,
+   "predicted_ms": 18.4,
+   "tok_s_engine": 54.31,
+   "gaps_ms": [
+    18.4
+   ],
+   "draft_n": null,
+   "accepted": null,
+   "content": "这段材料"
+  },
+  {
+   "cached_path": false,
+   "wall_s": 2.529,
+   "prompt_n": 7380,
+   "cache_n": 0,
+   "prompt_ms": 2510.1,
+   "predicted_n": 2,
+   "predicted_ms": 18.2,
+   "tok_s_engine": 54.93,
+   "gaps_ms": [
+    18.2
+   ],
+   "draft_n": null,
+   "accepted": null,
+   "content": "这段材料"
+  }
+ ]
+}
