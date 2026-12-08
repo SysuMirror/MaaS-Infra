@@ -20,6 +20,7 @@
 #include "strata/kernels/s_gemv.hpp"
 #include "strata/kernels/shared_expert.hpp"
 #include "strata/kernels/native_mmvq.hpp"
+#include "strata/core/prefix_share.hpp"   // [SSE prefix-share] content-addressed prefix-block index
 #include "strata/kernels/native_moe.hpp"
 #include "strata/kernels/native_gdn.hpp"
 #include "strata/kernels/native_gdn_preprocess.hpp"
@@ -801,17 +802,74 @@ bool kv_paged_enabled() {
     return on;
 }
 struct HostBlockPool {
-    // per-run device-mapped pinned bases + per-block bytes (int8 layout: k_q,v_q codes; k_scale,v_scale)
-    uint8_t* base[4] = {nullptr, nullptr, nullptr, nullptr};
+    // per-run device-mapped bases + per-block bytes (int8 layout: k_q,v_q codes; k_scale,v_scale)
+    uint8_t* base[4] = {nullptr, nullptr, nullptr, nullptr};   // device alias (== host under UVA)
+    uint8_t* host[4] = {nullptr, nullptr, nullptr, nullptr};   // host mmap base (lazy mode)
     int64_t bb[4] = {0, 0, 0, 0};
     int64_t nblocks = 0;
+    // [SSE lazy pool 2026-12-08] physical pages track usage: a reserved contiguous virtual range per run, committed
+    // in chunks on allocation and released (unregister + MADV_DONTNEED + PROT_NONE) when a chunk empties.  The base
+    // address never moves, so captured graphs stay valid; idle RAM drops to ~0 instead of a fixed preallocated pool.
+    bool lazy = false;
+    bool release_on = false;   // physical release (unregister+MADV_DONTNEED) — opt-in; sub-range unregister can poison the CUDA context
+    int64_t chunk_blocks = 1024;
+    int64_t nchunks = 0;
+    std::vector<int32_t> chunk_used;     // allocated blocks per chunk
+    std::vector<char> chunk_on;          // chunk committed (registered + resident)
+    int64_t committed_chunks = 0;        // chunks currently resident (physical pool usage)
     std::vector<int32_t> free_list;
-    std::vector<int32_t> ref;          // per pool block refcount (1 = owned by one session; sharing later)
+    std::vector<int32_t> ref;            // per pool block refcount (1 = owned by one session; sharing later)
     std::mutex mu;
     bool ready = false;
 };
 HostBlockPool g_host_pool;             // single device pair shares one pool (portable pinned); per-dev lazy init
 int64_t g_pool_block_bytes = 0;
+
+namespace {
+// commit one chunk: make its pages resident + zero + GPU-mapped (registered).  Caller holds g_host_pool.mu.
+void pool_chunk_commit(int64_t c) {
+    HostBlockPool& P = g_host_pool;
+    if (P.chunk_on[(size_t) c]) return;
+    const int64_t b0 = c * P.chunk_blocks;
+    const int64_t nblk = std::min<int64_t>(P.chunk_blocks, P.nblocks - b0);
+    for (int a = 0; a < 4; ++a) {
+        uint8_t* p = P.host[a] + b0 * P.bb[a];
+        const size_t len = (size_t)(nblk * P.bb[a]);
+        std::memset(p, 0, len);   // fault in + zero (range is RW from init; no mprotect — that poisons the GPU context)
+        if (cudaHostRegister(p, len, cudaHostRegisterMapped | cudaHostRegisterPortable) != cudaSuccess)
+            std::fprintf(stderr, "strata PagedAttention: chunk register failed (run %d)\n", a);
+    }
+    P.chunk_on[(size_t) c] = 1;
+    ++P.committed_chunks;
+    if (std::getenv("STRATA_PAGED_DEBUG"))
+        std::fprintf(stderr, "[pool_phys] commit chunk %lld -> %lld chunks resident (~%.2f GiB)\n",
+                     (long long)c, (long long)P.committed_chunks, (double)(P.committed_chunks * P.chunk_blocks * g_pool_block_bytes) / 1073741824.0);
+}
+// release one empty chunk: unmap from GPU, drop physical pages, guard the virtual range.  Caller holds mu.
+void pool_chunk_release(int64_t c) {
+    HostBlockPool& P = g_host_pool;
+    if (!P.chunk_on[(size_t) c]) return;
+    const int64_t b0 = c * P.chunk_blocks;
+    const int64_t nblk = std::min<int64_t>(P.chunk_blocks, P.nblocks - b0);
+    for (int a = 0; a < 4; ++a) {
+        uint8_t* p = P.host[a] + b0 * P.bb[a];
+        const size_t len = (size_t)(nblk * P.bb[a]);
+        const cudaError_t ue = cudaHostUnregister(p);
+        if (ue != cudaSuccess) {
+            std::fprintf(stderr, "[pool_phys] unregister run %d chunk %lld FAILED: %s (len=%zu ptr=%p)\n",
+                         a, (long long)c, cudaGetErrorString(ue), len, (void*)p);
+            (void) cudaGetLastError();   // clear so it does not poison the next launch
+            continue;                    // keep this run registered; do not drop pages we still map
+        }
+        madvise(p, len, MADV_DONTNEED);   // hand physical pages back to the OS (range stays RW; no mprotect)
+    }
+    P.chunk_on[(size_t) c] = 0;
+    --P.committed_chunks;
+    if (std::getenv("STRATA_PAGED_DEBUG"))
+        std::fprintf(stderr, "[pool_phys] release chunk %lld -> %lld chunks resident (~%.2f GiB)\n",
+                     (long long)c, (long long)P.committed_chunks, (double)(P.committed_chunks * P.chunk_blocks * g_pool_block_bytes) / 1073741824.0);
+}
+} // namespace
 
 void host_pool_init(const QsaShapes& s) {
     std::lock_guard<std::mutex> lk(g_host_pool.mu);
@@ -821,27 +879,50 @@ void host_pool_init(const QsaShapes& s) {
     g_host_pool.bb[1] = rows * s.head_dim;                       // v_q codes
     g_host_pool.bb[2] = rows * (s.head_dim / strata::kernels::KV_Q8_GROUP) * 2;  // k_scale
     g_host_pool.bb[3] = g_host_pool.bb[2];                       // v_scale
-    int64_t nb = 2000000;                                        // [SSE fix] default 8M cells (~8GiB host): cached prefixes retain blocks, small pool exhausted under long-context concurrency
+    int64_t nb = 2000000;
     if (const char* e = std::getenv("STRATA_KV_POOL_BLOCKS")) nb = std::max<int64_t>(1024, std::atoll(e));
     g_host_pool.nblocks = nb;
-    for (int a = 0; a < 4; ++a) {
-        void* h = nullptr; void* d = nullptr;
-        const uint64_t bytes = (uint64_t) nb * g_host_pool.bb[a];
-        if (strata::core::host_alloc_guarded(&h, bytes, cudaHostAllocMapped | cudaHostAllocPortable) != cudaSuccess ||
-            cudaHostGetDevicePointer(&d, h, 0) != cudaSuccess) {
-            std::fprintf(stderr, "strata PagedAttention: host pool run %d alloc failed (%.2f GiB)\n", a, (double) bytes / 1073741824.0);
-            g_host_pool.base[a] = nullptr; continue;
+    const char* lz = std::getenv("STRATA_KV_POOL_LAZY");
+    // [SSE 2026-12-08] EXPERIMENTAL, default OFF: dynamic cudaHostRegister/Unregister of pool sub-ranges while the
+    // engine runs poisons the CUDA context ("kv_stream: reset: invalid argument" -> crash).  The safe default is the
+    // fixed cudaHostAlloc pool.  True lazy physical memory needs a redesign (cudaFreeHost chunks + kernel addressing,
+    // or a quiesce-safe release); do not enable on production until that is solved.
+    g_host_pool.lazy = lz && lz[0] == '1';
+    const char* rel = std::getenv("STRATA_KV_POOL_RELEASE");
+    g_host_pool.release_on = rel && rel[0] == '1';
+    if (const char* e = std::getenv("STRATA_KV_POOL_CHUNK")) g_host_pool.chunk_blocks = std::max<int64_t>(64, std::atoll(e));
+    g_host_pool.nchunks = (nb + g_host_pool.chunk_blocks - 1) / g_host_pool.chunk_blocks;
+    if (g_host_pool.lazy) {
+        for (int a = 0; a < 4; ++a) {
+            const uint64_t bytes = (uint64_t) nb * g_host_pool.bb[a];
+            void* h = mmap(nullptr, (size_t) bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+            if (h == MAP_FAILED) { std::fprintf(stderr, "strata PagedAttention: lazy pool reserve run %d failed (%.2f GiB)\n", a, (double) bytes / 1073741824.0); g_host_pool.host[a] = nullptr; continue; }
+            g_host_pool.host[a] = (uint8_t*) h;
+            g_host_pool.base[a] = (uint8_t*) h;   // UVA: registered host ptr is its own device alias
         }
-        g_host_pool.base[a] = (uint8_t*) d;
-        std::memset(h, 0, (size_t) bytes);   // [SSE paged-debug] zero pool: rule out stale/uninitialized block reads
+        g_host_pool.chunk_used.assign((size_t) g_host_pool.nchunks, 0);
+        g_host_pool.chunk_on.assign((size_t) g_host_pool.nchunks, 0);
+    } else {
+        for (int a = 0; a < 4; ++a) {
+            void* h = nullptr; void* d = nullptr;
+            const uint64_t bytes = (uint64_t) nb * g_host_pool.bb[a];
+            if (strata::core::host_alloc_guarded(&h, bytes, cudaHostAllocMapped | cudaHostAllocPortable) != cudaSuccess ||
+                cudaHostGetDevicePointer(&d, h, 0) != cudaSuccess) {
+                std::fprintf(stderr, "strata PagedAttention: host pool run %d alloc failed (%.2f GiB)\n", a, (double) bytes / 1073741824.0);
+                g_host_pool.base[a] = nullptr; continue;
+            }
+            g_host_pool.base[a] = (uint8_t*) d;
+            std::memset(h, 0, (size_t) bytes);
+        }
     }
     g_host_pool.ref.assign((size_t) nb, 0);
     g_host_pool.free_list.reserve((size_t) nb);
     for (int64_t i = nb - 1; i >= 0; --i) g_host_pool.free_list.push_back((int32_t) i);
     g_pool_block_bytes = g_host_pool.bb[0] + g_host_pool.bb[1] + g_host_pool.bb[2] + g_host_pool.bb[3];
     g_host_pool.ready = g_host_pool.base[0] && g_host_pool.base[1] && g_host_pool.base[2] && g_host_pool.base[3];
-    std::fprintf(stderr, "strata PagedAttention: host block pool %lld blocks x %lld B = %.2f GiB (on-demand, shared)\n",
-                 (long long) nb, (long long) g_pool_block_bytes, (double) (nb * g_pool_block_bytes) / 1073741824.0);
+    std::fprintf(stderr, "strata PagedAttention: host block pool %lld blocks x %lld B = %.2f GiB virtual (%s, chunk=%lld blocks)\n",
+                 (long long) nb, (long long) g_pool_block_bytes, (double) (nb * g_pool_block_bytes) / 1073741824.0,
+                 g_host_pool.lazy ? "LAZY: physical on demand, released when idle" : "fixed pinned", (long long) g_host_pool.chunk_blocks);
 }
 } // namespace
 
@@ -1154,13 +1235,17 @@ static bool qsa_kv_paged_move(const QsaState& st, const ModelGeometry& g, int64_
             const int64_t nblk = b2 - b;
             const uint8_t* pool = runs[a].p + (int64_t) hb[(size_t) b] * bb;
             const size_t bytes = (size_t)(nblk * bb);
+            const size_t run0 = (size_t)(b * bb);   // this run's start offset in the logical image
             bool ok;
+            // [SSE fix 2026-12-08] visit() calls fn once per 16 MiB segment span with `at` = the ABSOLUTE buffer
+            // offset; advance the pool pointer by (at - run0) so a run spanning several segments copies each span
+            // from its own pool offset (was: every span re-copied from the run start -> large-context corruption).
             if (to_image) {
-                ok = buf[a]->visit((size_t)(b * bb), bytes, [&](uint8_t* p, size_t n, size_t) {
-                    cudaMemcpy(p, pool, n, cudaMemcpyDeviceToHost); return true; });
+                ok = buf[a]->visit(run0, bytes, [&](uint8_t* p, size_t n, size_t at) {
+                    cudaMemcpy(p, pool + (at - run0), n, cudaMemcpyDeviceToHost); return true; });
             } else {
-                ok = buf[a]->visit((size_t)(b * bb), bytes, [&](const uint8_t* p, size_t n, size_t) {
-                    cudaMemcpy((void*)pool, p, n, cudaMemcpyHostToDevice); return true; });
+                ok = buf[a]->visit(run0, bytes, [&](const uint8_t* p, size_t n, size_t at) {
+                    cudaMemcpy((void*)(pool + (at - run0)), p, n, cudaMemcpyHostToDevice); return true; });
             }
             if (!ok) { e = "paged move: image visit failed"; return false; }
             b = b2;
@@ -1179,6 +1264,35 @@ bool qsa_kv_paged_scatter(const QsaState& st, const ModelGeometry& g, int64_t up
     if (!kv_paged_enabled() || st.kv_mode != 1 || st.map.host_block == nullptr || !st.kv_int8) return false;
     if (!qsa_kv_paged_ensure(st, g, 0, upto - 1, nullptr)) { e = "paged scatter: pool exhausted"; return false; }
     return qsa_kv_paged_move(st, g, upto, const_cast<ConversationBuffer* const*>(buf), false, e);
+}
+
+// [SSE paged-debug 2026-12-07] print this state's mapping head and block-0 bytes on both sides of the copy
+// (host pool vs VRAM slot) so a launch-time dump can tell WHERE the prompt KV went and whether the two diverge.
+void qsa_kv_paged_dump(const QsaState& st, const ModelGeometry& g, const char* tag, int aux) {
+    if (std::getenv("STRATA_PAGED_DEBUG") == nullptr) return;
+    if (!kv_paged_enabled() || st.kv_mode != 1 || st.map.host_block == nullptr || !st.kv_int8) return;
+    const QsaShapes s = qsa_shapes(g);
+    const std::vector<HostRun> runs = kv_host_runs(st, s);
+    int32_t hb[8], pt[8];
+    for (int i = 0; i < 8; ++i) { hb[i] = -9; pt[i] = -9; }
+    cudaMemcpy(hb, st.map.host_block, sizeof hb, cudaMemcpyDeviceToHost);
+    cudaMemcpy(pt, st.page_table, sizeof pt, cudaMemcpyDeviceToHost);
+    std::fprintf(stderr, "[dump %s aux=%d] st=%p frontier=%lld hb:", tag, aux, (const void*) &st,
+                 (long long) st.paged_frontier);
+    for (int i = 0; i < 8; ++i) std::fprintf(stderr, " %d", hb[i]);
+    std::fprintf(stderr, " pt:");
+    for (int i = 0; i < 8; ++i) std::fprintf(stderr, " %d", pt[i]);
+    if (!runs.empty() && hb[0] >= 0) {
+        const int64_t bb = runs[0].bb;
+        int8_t hk[8] = {0}, vk[8] = {0};
+        cudaMemcpy(hk, const_cast<uint8_t*>(runs[0].p) + (int64_t) hb[0] * bb, 8, cudaMemcpyDeviceToHost);
+        if (pt[0] >= 0 && st.k_q != nullptr)
+            cudaMemcpy(vk, st.k_q + (int64_t) pt[0] * bb, 8, cudaMemcpyDeviceToHost);
+        std::fprintf(stderr, " hostk=%d,%d,%d,%d vramk=%d,%d,%d,%d\n",
+                     hk[0], hk[1], hk[2], hk[3], vk[0], vk[1], vk[2], vk[3]);
+    } else {
+        std::fprintf(stderr, " (no block 0)\n");
+    }
 }
 
 void qsa_kv_paged_free(const QsaState& st);   // fwd (defined below)
@@ -1200,19 +1314,27 @@ bool qsa_kv_paged_ensure(const QsaState& st, const ModelGeometry& g, int64_t pos
             if (g_host_pool.free_list.empty()) { std::fprintf(stderr, "strata PagedAttention: host pool exhausted\n"); return false; }
             int32_t pb = g_host_pool.free_list.back(); g_host_pool.free_list.pop_back();
             g_host_pool.ref[(size_t) pb] = 1; vals.push_back(pb);
+            if (g_host_pool.lazy) {   // commit this block's chunk (resident + GPU-mapped) before the table points at it
+                const int64_t c = pb / g_host_pool.chunk_blocks;
+                if (!g_host_pool.chunk_on[(size_t) c]) pool_chunk_commit(c);
+                ++g_host_pool.chunk_used[(size_t) c];
+            }
         }
     }
     if (!vals.empty()) {
-        // [SSE fix] order the H2D table update on the SAME stream that will read it. The engine's streams are
-        // cudaStreamNonBlocking, so a null-stream cudaMemcpy is NOT ordered against the graph/append kernels:
-        // they raced ahead and read stale host_block=-1, writing KV to pool[-1] (deterministic prompt corruption,
-        // e.g. "10+5" attended as "2+2"). cudaMemcpyAsync on `stream` enqueues the update before subsequent stream
-        // work; pageable H2D stages synchronously so `vals` is safe to free on return. No full stream sync (keeps
-        // pipelined concurrency). When stream==null, fall back to a blocking copy (caller must order).
-        if (stream)
-            cudaMemcpyAsync(st.map.host_block + blo, vals.data(), vals.size() * 4, cudaMemcpyHostToDevice, (cudaStream_t) stream);
-        else
-            cudaMemcpy(st.map.host_block + blo, vals.data(), vals.size() * 4, cudaMemcpyHostToDevice);
+        // [SSE fix 2026-12-08] the host_block table lives on the STATE'S OWNING device.  A layer-split's main session
+        // spans both cards, and the prefill entry ensure iterates every stage's states on one device: issuing the
+        // stage-1 table H2D while device 0 is current fails/lags on cards without P2P peer access (RTX 4090D), so the
+        // table is still -1 when the prefill append reads it -> the host-mirror write is skipped (hb<0 guard) -> the
+        // stage-1 host pool stays zero -> admission copies zeros -> decode attends to empty KV (dual-card corruption).
+        // Make the owning device current and write BLOCKING so the table is landed before any reader (append/resolve)
+        // runs, on every device.  The update is a few ints; the pump/prefill order their kernels after ensure returns.
+        int prevdev = -1; cudaGetDevice(&prevdev);
+        cudaPointerAttributes attr{}; cudaPointerGetAttributes(&attr, st.map.host_block);
+        const int pdev = attr.device;
+        if (pdev != prevdev) cudaSetDevice(pdev);
+        cudaMemcpy(st.map.host_block + blo, vals.data(), vals.size() * 4, cudaMemcpyHostToDevice);
+        if (pdev != prevdev) cudaSetDevice(prevdev);
     }
     st.paged_frontier = blo + (int64_t) vals.size() - 1;
     if (std::getenv("STRATA_PAGED_DEBUG")) {
@@ -1232,18 +1354,128 @@ void qsa_kv_paged_free(const QsaState& st) {
     if (std::getenv("STRATA_PAGED_DEBUG"))
         std::fprintf(stderr, "[free_dbg] st=%p frontier=%lld\n", (const void*) &st, (long long) st.paged_frontier);
     std::vector<int32_t> cur((size_t) st.map.n_blocks);
+    // [SSE fix 2026-12-08] read/clear the table on its OWNING device (a layer-split's stage-1 table is device-1
+    // memory; a cross-device D2H/H2D on a no-P2P card reads/writes the wrong place).  Same reason as the ensure fix.
+    int prevdev = -1; cudaGetDevice(&prevdev);
+    cudaPointerAttributes attr{}; cudaPointerGetAttributes(&attr, st.map.host_block);
+    const int pdev = attr.device;
+    if (pdev != prevdev) cudaSetDevice(pdev);
     cudaMemcpy(cur.data(), st.map.host_block, (size_t) st.map.n_blocks * 4, cudaMemcpyDeviceToHost);
+    std::vector<int64_t> empty_chunks;
     {
         std::lock_guard<std::mutex> lk(g_host_pool.mu);
         for (int64_t b = 0; b < st.map.n_blocks; ++b) {
             int32_t pb = cur[(size_t) b];
             if (pb < 0) continue;
-            if (--g_host_pool.ref[(size_t) pb] <= 0) { g_host_pool.ref[(size_t) pb] = 0; g_host_pool.free_list.push_back(pb); }
+            if (--g_host_pool.ref[(size_t) pb] <= 0) {
+                g_host_pool.ref[(size_t) pb] = 0; g_host_pool.free_list.push_back(pb);
+                if (g_host_pool.lazy) {
+                    const int64_t c = pb / g_host_pool.chunk_blocks;
+                    if (--g_host_pool.chunk_used[(size_t) c] == 0) empty_chunks.push_back(c);
+                }
+            }
             cur[(size_t) b] = -1;
         }
     }
     cudaMemcpy(st.map.host_block, cur.data(), (size_t) st.map.n_blocks * 4, cudaMemcpyHostToDevice);
+    // [SSE lazy pool] release emptied chunks back to the OS.  Sync the owning device first so no in-flight kernel
+    // still reads a block we are about to unmap (free runs at session reset, after the request's work).
+    if (g_host_pool.lazy && g_host_pool.release_on && !empty_chunks.empty()) {
+        cudaDeviceSynchronize();
+        std::lock_guard<std::mutex> lk(g_host_pool.mu);
+        for (int64_t c : empty_chunks) pool_chunk_release(c);
+    }
+    if (pdev != prevdev) cudaSetDevice(prevdev);
     st.paged_frontier = -1;
+}
+
+// [SSE prefix-share 2026-12-08] content-addressed prefix-block sharing (S2 core, opt-in STRATA_PREFIX_SHARE).
+// vLLM-APC shape over the paged host pool: g_prefix_index maps a chained block key -> pool block.  The prefill
+// entry, at pos0==0, calls qsa_kv_prefix_borrow to map the longest cached token-prefix onto the donors' pool
+// blocks (host_block[] = donor, ref++, frontier) so only the suffix is read; qsa_kv_prefix_register records the
+// blocks written.  qsa_kv_paged_free already --ref per mapped block, so a shared block returns to the pool only
+// after the last borrower releases; qsa_kv_prefix_release drops the index entry for a block whose ref hit 0.
+// NOT wired to the prefill path yet (S3) — compiling and unit-triggerable, no behaviour change while off.
+namespace {
+strata::core::prefix_share::PrefixShare g_prefix_index(262144);
+inline uint64_t prefix_block_key(uint64_t prev, const int64_t* tokens, int64_t base, int64_t ps) {
+    int32_t toks[64];
+    for (int64_t i = 0; i < ps && i < 64; ++i) toks[(size_t) i] = (int32_t) tokens[base + i];
+    return strata::core::prefix_share::chain_key(prev, toks, (size_t) std::min<int64_t>(ps, 64));
+}
+}  // namespace
+
+bool qsa_kv_prefix_share_on() {
+    static const bool on = [] { const char* e = std::getenv("STRATA_PREFIX_SHARE"); return e && e[0] == '1'; }();
+    return on && kv_paged_enabled();
+}
+
+int64_t qsa_kv_prefix_borrow(const QsaState& st, const ModelGeometry& g, const int64_t* tokens, int64_t n_tokens) {
+    if (!qsa_kv_prefix_share_on() || st.map.host_block == nullptr || tokens == nullptr) return 0;
+    const QsaShapes s = qsa_shapes(g);
+    const int64_t ps = s.page_size;
+    const int64_t nblk = std::min<int64_t>(n_tokens / ps, st.map.n_blocks);
+    if (ps <= 0 || ps > 64 || nblk <= 0) return 0;
+    std::vector<int32_t> vals;
+    uint64_t key = 0;
+    {
+        std::lock_guard<std::mutex> lk(g_host_pool.mu);
+        for (int64_t b = 0; b < nblk; ++b) {
+            key = prefix_block_key(key, tokens, b * ps, ps);
+            const int32_t pb = g_prefix_index.lookup(key);
+            if (pb < 0 || (size_t) pb >= g_host_pool.ref.size() || g_host_pool.ref[(size_t) pb] <= 0) break;
+            g_prefix_index.acquire(key);
+            ++g_host_pool.ref[(size_t) pb];
+            vals.push_back(pb);
+        }
+    }
+    if (vals.empty()) return 0;
+    cudaMemcpy(st.map.host_block, vals.data(), vals.size() * sizeof(int32_t), cudaMemcpyHostToDevice);
+    st.paged_frontier = (int64_t) vals.size() - 1;
+    return (int64_t) vals.size() * ps;
+}
+
+void qsa_kv_prefix_register(const QsaState& st, const ModelGeometry& g, const int64_t* tokens, int64_t n_tokens) {
+    if (!qsa_kv_prefix_share_on() || st.map.host_block == nullptr || tokens == nullptr) return;
+    const QsaShapes s = qsa_shapes(g);
+    const int64_t ps = s.page_size;
+    const int64_t nblk = std::min<int64_t>(n_tokens / ps, st.map.n_blocks);
+    if (ps <= 0 || ps > 64 || nblk <= 0) return;
+    std::vector<int32_t> hb((size_t) nblk);
+    cudaMemcpy(hb.data(), st.map.host_block, (size_t) nblk * sizeof(int32_t), cudaMemcpyDeviceToHost);
+    std::vector<int32_t> to_free;
+    uint64_t key = 0;
+    {
+        std::lock_guard<std::mutex> lk(g_host_pool.mu);
+        for (int64_t b = 0; b < nblk; ++b) {
+            key = prefix_block_key(key, tokens, b * ps, ps);
+            const int32_t pb = hb[(size_t) b];
+            if (pb < 0) continue;
+            const int32_t ev = g_prefix_index.insert(key, pb);
+            if (ev >= 0 && ev != pb) to_free.push_back(ev);   // duplicate key: free the redundant block
+        }
+    }
+    (void) to_free;   // S3: return these to the pool's free_list
+}
+
+void qsa_kv_prefix_release(const QsaState& st, const ModelGeometry& g, const int64_t* tokens, int64_t n_tokens) {
+    if (!qsa_kv_prefix_share_on() || st.map.host_block == nullptr || tokens == nullptr) return;
+    const QsaShapes s = qsa_shapes(g);
+    const int64_t ps = s.page_size;
+    const int64_t nblk = std::min<int64_t>(n_tokens / ps, st.map.n_blocks);
+    if (ps <= 0 || ps > 64 || nblk <= 0) return;
+    std::vector<int32_t> hb((size_t) nblk);
+    cudaMemcpy(hb.data(), st.map.host_block, (size_t) nblk * sizeof(int32_t), cudaMemcpyDeviceToHost);
+    uint64_t key = 0;
+    {
+        std::lock_guard<std::mutex> lk(g_host_pool.mu);
+        for (int64_t b = 0; b < nblk; ++b) {
+            key = prefix_block_key(key, tokens, b * ps, ps);
+            const int32_t pb = hb[(size_t) b];
+            if (pb < 0) continue;
+            if ((size_t) pb < g_host_pool.ref.size() && g_host_pool.ref[(size_t) pb] <= 1) g_prefix_index.release(key);
+        }
+    }
 }
 
 void qsa_kv_materialize_self(const QsaState& st, const ModelGeometry& g, void* stream) {

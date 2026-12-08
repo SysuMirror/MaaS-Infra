@@ -16193,6 +16193,24 @@ int main(int argc, char** argv) {
                 std::fprintf(stderr, "strata serve: conversation cache: allocation failed; skip parking slot %d\n", b);
             }
         };
+        // [SSE idle-release 2026-12-08] opt-in STRATA_KV_FREE_IDLE=1: when a slot goes idle, park its conversation to
+        // the cache (continuation restores from there) and return its paged pool blocks to the free list for reuse,
+        // so idle slots do not pin pool capacity (the 1M-exhaustion cause).  sl.cached=false makes slot_source skip the
+        // freed slot, routing the next turn to the parked cache image.  Default off: keeps the legacy retained-slot path.
+        static const bool free_idle_env = [] { const char* v = std::getenv("STRATA_KV_FREE_IDLE"); return v && v[0] == '1'; }();
+        auto free_idle_slot = [&](int b) {
+            if (!free_idle_env || !kv_paged_host_env()) return;
+            BSlot& sl = bs[(size_t) b];
+            if (sl.active || sl.ids.empty()) return;
+            park_slot(b);   // preserve the conversation in the cache before dropping its blocks
+            for (size_t k = 0; k < bslot_ss.size(); ++k) {
+                strata::core::SessionState& s0 = *bslot_ss[k][(size_t) b];
+                const strata::core::OnDevice on_k(k == 0 ? 0 : stages[k - 1]->dev);
+                for (int64_t j = 0; j < s0.qsa_alloc; ++j)
+                    strata::core::qsa_kv_paged_free(s0.qsa_states[s0.qsa_ord0 + j]);
+            }
+            sl.cached = false;   // no longer a live KV source; the next turn restores from the parked cache image
+        };
         // one batch window over the active slots only (row t is the t-th active slot): an idle slot is not touched,
         // so it keeps the conversation it holds
         auto batch_step = [&]() -> bool {
@@ -16379,6 +16397,23 @@ int main(int argc, char** argv) {
                 pool_run = external_pool_adapter;
                 pool_user_run = &g_external_rows;
             }
+            // [SSE PagedAttention fix 2026-12-08] batch_step (the non-pipelined batch path) must ensure the host
+            // pool blocks cover this window's decode positions BEFORE the graph appends, exactly as the pipelined
+            // pump does.  Without it the decode cells' host mirror is skipped (host_block=-1) and a later resolve
+            // reads stale host bytes -> long generations drift (concurrent arithmetic slipped while short code
+            // copies stayed correct).  nullptr stream = blocking table update, landed before the launch below.
+            if (kv_paged_host_env()) {
+                for (int t = 0; t < S; ++t) {
+                    for (size_t kk = 0; kk < bslot_ss.size(); ++kk) {
+                        const strata::core::OnDevice on_k(kk == 0 ? 0 : stages[kk - 1]->dev);   // stage's own device (blocking H2D below)
+                        strata::core::SessionState& s2 = *bslot_ss[kk][(size_t) rows[t]];
+                        for (int64_t j = 0; j < s2.qsa_alloc; ++j)
+                            if (!strata::core::qsa_kv_paged_ensure(s2.qsa_states[s2.qsa_ord0 + j], g, 0, pos[t] + o.spec + 2, nullptr)) {
+                                std::printf("ERR paged host pool exhausted\n"); return false;
+                            }
+                    }
+                }
+            }
             const bool ran = single_window
                 ? ver.run_slot(active[0], S, tok, pos[0], pool_run, pool_user_run, outb, err)
                 : ver.run_slot_rows(rows, S, tok, pos, pool_run, pool_user_run, outb, err);
@@ -16467,6 +16502,7 @@ int main(int argc, char** argv) {
                         std::printf("BDONE %d %lld %s %.1f\n", b, (long long) sl.produced, fin, ms);
                         sl.active = false;
                         sl.cached = o.prompt_cache > 0 && (!sl.img || unified_slots) && !sl.tainted;
+                        free_idle_slot(b);   // [SSE idle-release] opt-in: park + return pool blocks so idle slots don't pin capacity
                         break;
                     }
                     sl.x = y;
@@ -16879,6 +16915,7 @@ int main(int argc, char** argv) {
                         // a cache again (#857), as on the pipelined path without drafts: final once its commits have run
                         // (pmtp_settle, before anything reads the slot's sessions)
                         sl.cached = o.prompt_cache > 0 && !sl.img && !sl.tainted;
+                        free_idle_slot(blk.b);   // [SSE idle-release] opt-in: park + return pool blocks
                         break;
                     }
                     sl.x = y;
@@ -17026,6 +17063,7 @@ int main(int argc, char** argv) {
                         // drafts): its state is final once its last window has left the last stage.  A later group window whose pad
                         // row writes this slot clears the flag (below, where the group starts), so a stale state is never reused
                         sl.cached = o.prompt_cache > 0 && !sl.img && !sl.tainted;
+                        free_idle_slot(gi * GS + t);   // [SSE idle-release] opt-in: park + return pool blocks
                     } else {
                         sl.x = y;
                         sl.p += 1;
@@ -17137,21 +17175,30 @@ int main(int argc, char** argv) {
                 }
                 // [SSE PagedAttention] ensure host pool blocks for this group's slots before the graph appends
                 if (k == 0 && kv_paged_host_env()) {
+                    // [SSE fix 2026-12-08] each stage's states live on THAT stage's device.  The ensure's host_block
+                    // H2D must run on the owning device's stream with the device current (OnDevice): a layer-split's
+                    // stage-1 table is device-1 memory, and issuing its H2D on stage-0's stream/device fails silently
+                    // on cards without P2P peer access (RTX 4090D) -> stage-1 table stays -1 -> cross-request KV
+                    // corruption in the dual-card piped path.  Use stage kk's own device + stream, and sync each.
                     for (int t = 0; t < G.S; ++t) {
                         const int slot = pmtp ? G.rows[t] : pick * GS + t;
                         const BSlot& sl = bs[(size_t) slot];
                         if (!sl.active) continue;
                         for (size_t kk = 0; kk < bslot_ss.size(); ++kk) {
+                            const strata::core::OnDevice on_k(kk == 0 ? 0 : stages[kk - 1]->dev);
                             strata::core::SessionState& s2 = *bslot_ss[kk][(size_t) slot];
                             for (int64_t j = 0; j < s2.qsa_alloc; ++j)
-                                if (!strata::core::qsa_kv_paged_ensure(s2.qsa_states[s2.qsa_ord0 + j], g, 0, sl.p + o.spec + 2, stage_verifier(k).stream())) {
+                                if (!strata::core::qsa_kv_paged_ensure(s2.qsa_states[s2.qsa_ord0 + j], g, 0, sl.p + o.spec + 2, stage_verifier((int) kk).stream())) {
                                     std::printf("ERR paged host pool exhausted\n"); return false;
                                 }
                         }
                     }
                     // [SSE fix 2026-12-07] the ensure's host_block H2D is async on the stage stream; order it before
                     // the batch graph's append reads the table (mirrors the solo path's sync), else hb=-1 -> OOB.
-                    cudaStreamSynchronize(stage_verifier(k).stream());
+                    for (size_t kk = 0; kk < bslot_ss.size(); ++kk) {
+                        const strata::core::OnDevice on_k(kk == 0 ? 0 : stages[kk - 1]->dev);
+                        cudaStreamSynchronize(stage_verifier((int) kk).stream());
+                    }
                     // [SSE paged-debug 2026-12-07] what the decode side holds for each active slot right before the
                     // window launches: correlate with the "prefill" dumps (same st? same pool blocks? block-0 bytes?)
                     if (std::getenv("STRATA_PAGED_DEBUG") != nullptr) {
@@ -17159,6 +17206,7 @@ int main(int argc, char** argv) {
                             const int slot = pmtp ? G.rows[t] : pick * GS + t;
                             if (!bs[(size_t) slot].active) continue;
                             for (size_t kk = 0; kk < bslot_ss.size(); ++kk) {
+                                const strata::core::OnDevice on_k(kk == 0 ? 0 : stages[kk - 1]->dev);
                                 strata::core::SessionState& s2 = *bslot_ss[kk][(size_t) slot];
                                 for (int64_t j = 0; j < s2.qsa_alloc; ++j)
                                     strata::core::qsa_kv_paged_dump(s2.qsa_states[s2.qsa_ord0 + j], g, "batch", slot);

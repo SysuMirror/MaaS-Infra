@@ -353,6 +353,9 @@ bool qsa_kv_paged_scatter(const QsaState& st, const ModelGeometry& g, int64_t up
 bool qsa_kv_paged_ensure(const QsaState& st, const ModelGeometry& g, int64_t pos_lo, int64_t pos_hi, void* stream);
 /// [SSE PagedAttention] return this state's host pool blocks (on reset).
 void qsa_kv_paged_free(const QsaState& st);
+/// [SSE paged-debug 2026-12-07] under STRATA_PAGED_DEBUG: print one state's host_block/page_table head and the
+/// first bytes of logical block 0 from the host pool vs the VRAM slot (a mismatch means the two copies diverge).
+void qsa_kv_paged_dump(const QsaState& st, const ModelGeometry& g, const char* tag, int aux = -1);
 
 // ================================ PER-STAGE TIMING, DEBUG ONLY ================================
 //

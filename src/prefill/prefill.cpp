@@ -9199,6 +9199,10 @@ bool Prefill::run(const int64_t* tokens, int64_t n, int64_t pos0, std::string& e
         std::fprintf(stderr, "[prefill_dbg] pos0=%lld n=%lld qsa_alloc=%lld paged=%d kv_mode=%d hb=%p front=%lld nblk=%lld\n",
                      (long long) pos0, (long long) n, (long long) impl_->ss->qsa_alloc, (int) core::qsa_kv_paged_on(),
                      (int) st0.kv_mode, (const void*) st0.map.host_block, (long long) st0.paged_frontier, (long long) st0.map.n_blocks);
+        // [SSE paged-debug 2026-12-07] which pool blocks the prefill side will write the prompt KV into
+        if (impl_->g != nullptr)
+            for (int64_t j = 0; j < impl_->ss->qsa_alloc; ++j)
+                core::qsa_kv_paged_dump(impl_->ss->qsa_states[impl_->ss->qsa_ord0 + j], *impl_->g, "prefill", (int) pos0);
     }
     strata::core::progress_prompt_begin();   // [SSE 2026-12-02] the watchdog watches the prompt read on its own
 #if defined(STRATA_USE_HIP) || defined(STRATA_HIP_GFX906)

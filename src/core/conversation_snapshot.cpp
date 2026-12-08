@@ -448,6 +448,39 @@ bool conversation_kv_copy(const QsaState& from, const QsaState& to, const ModelG
         error = "conversation snapshot: direct K/V copy between different layouts";
         return false;
     }
+    // [SSE PagedAttention fix 2026-12-08] paged states all point at ONE shared host pool base, and a logical
+    // block lives at host_block[b] (per state), NOT at the identity offset b.  The identity pool->pool copy below
+    // is therefore a self-copy (src==dst) that moves nothing and leaves the target's host_block table empty (-1):
+    // the slot's decode resolve then reads hb=-1, skips the host->VRAM copy, and attends to the wrong prompt KV
+    // (the batch >=2-concurrency corruption: A*B read as A*A).  Contiguous states own private host buffers, so the
+    // identity copy is correct for them.  For paged, transfer through the tables exactly as save/restore do:
+    // gather the source's mapped blocks into a logical image, then scatter it into the target's own blocks.
+    if (qsa_kv_paged_on() && from.kv_mode == 1 && from.kv_int8 && to.kv_mode == 1 && to.kv_int8) {
+        ConversationKv img;
+        if (!conversation_kv_save(img, from, g, upto, index, error)) return false;
+        if (cudaDeviceSynchronize() != cudaSuccess) { error = "conversation snapshot: paged slot copy sync failed"; return false; }
+        if (!conversation_kv_restore(img, to, g, upto, index, error)) return false;
+        if (std::getenv("STRATA_PAGED_DEBUG")) {   // [diag] did the cross-device copy preserve every prompt block's bytes?
+            const auto s = strata::core::qsa_shapes(g);
+            const int64_t bb = (int64_t) s.n_head_kv * s.page_size * s.head_dim;
+            const int64_t nb = std::min<int64_t>((upto + s.page_size - 1) / s.page_size, from.map.n_blocks);
+            std::vector<int32_t> fh((size_t) from.map.n_blocks), th((size_t) to.map.n_blocks);
+            cudaMemcpy(fh.data(), from.map.host_block, fh.size() * 4, cudaMemcpyDeviceToHost);
+            cudaMemcpy(th.data(), to.map.host_block, th.size() * 4, cudaMemcpyDeviceToHost);
+            int mismatch = 0; int64_t firstbad = -1;
+            for (int64_t b = 0; b < nb; ++b) {
+                if (fh[(size_t) b] < 0 || th[(size_t) b] < 0) { ++mismatch; if (firstbad < 0) firstbad = b; continue; }
+                std::vector<int8_t> a((size_t) bb), c((size_t) bb);
+                cudaMemcpy(a.data(), from.host.k_q + (int64_t) fh[(size_t) b] * bb, (size_t) bb, cudaMemcpyDeviceToHost);
+                cudaMemcpy(c.data(), to.host.k_q + (int64_t) th[(size_t) b] * bb, (size_t) bb, cudaMemcpyDeviceToHost);
+                if (std::memcmp(a.data(), c.data(), (size_t) bb) != 0) { ++mismatch; if (firstbad < 0) firstbad = b; }
+            }
+            std::fprintf(stderr, "[kvcmp] from=%p to=%p upto=%lld nb=%lld mismatch=%d firstbad=%lld fh0=%d th0=%d\n",
+                         (const void*)&from, (const void*)&to, (long long)upto, (long long)nb, mismatch,
+                         (long long)firstbad, fh[0], th[0]);
+        }
+        return true;
+    }
     // The same bytes conversation_kv_save + conversation_kv_restore move, without the host image: each part
     // straight from the source's authoritative pool into the target's (device or mapped host memory), through the
     // private non-blocking stream the other snapshot copies use (complete on return, before the residency refresh).
