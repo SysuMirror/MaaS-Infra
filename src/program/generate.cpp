@@ -17152,6 +17152,19 @@ int main(int argc, char** argv) {
                     // [SSE fix 2026-12-07] the ensure's host_block H2D is async on the stage stream; order it before
                     // the batch graph's append reads the table (mirrors the solo path's sync), else hb=-1 -> OOB.
                     cudaStreamSynchronize(stage_verifier(k).stream());
+                    // [SSE paged-debug 2026-12-07] what the decode side holds for each active slot right before the
+                    // window launches: correlate with the "prefill" dumps (same st? same pool blocks? block-0 bytes?)
+                    if (std::getenv("STRATA_PAGED_DEBUG") != nullptr) {
+                        for (int t = 0; t < G.S; ++t) {
+                            const int slot = pmtp ? G.rows[t] : pick * GS + t;
+                            if (!bs[(size_t) slot].active) continue;
+                            for (size_t kk = 0; kk < bslot_ss.size(); ++kk) {
+                                strata::core::SessionState& s2 = *bslot_ss[kk][(size_t) slot];
+                                for (int64_t j = 0; j < s2.qsa_alloc; ++j)
+                                    strata::core::qsa_kv_paged_dump(s2.qsa_states[s2.qsa_ord0 + j], g, "batch", slot);
+                            }
+                        }
+                    }
                 }
                 const auto p4_l0 = p4.now();
                 if (!(pmtp ? stage_verifier(k).batch_launch_rows(G.rows, G.S, G.hbase, G.tok, G.pos, err)
@@ -19360,7 +19373,16 @@ int main(int argc, char** argv) {
                     // batch to admit: under load, skip the co-read and let each prompt go through the piecewise
                     // path (chunked prefill with a decode budget between pieces); the BCO followers read their own
                     // prompts the same way at their own admission.  Coalesce only when no slot is decoding.
-                    if (!co_set.empty() && !co_tried && admit_slot >= 0 && req_imgs.empty() && !mixed_mode && !batch_on()) {
+                    // [SSE 2026-12-08] STRATA_COALESCE_UNDER_LOAD=1: run the coalesced multi-prompt read even while
+                    // other slots are decoding (default off: the pass freezes them). Trades a bounded decode stall
+                    // for a much lower burst TTFT on a layer split, where the single-GPU concurrent-read thread
+                    // (STRATA_BATCH_CONCURRENT_READ) is unavailable.  Opt-in, A/B-measurable.
+                    static const bool co_under_load = [] {
+                        const char* v = std::getenv("STRATA_COALESCE_UNDER_LOAD");
+                        return v != nullptr && std::atoi(v) != 0;
+                    }();
+                    if (!co_set.empty() && !co_tried && admit_slot >= 0 && req_imgs.empty() && !mixed_mode &&
+                        (!batch_on() || co_under_load)) {
                         co_tried = true;
                         run_ok = co_run(q, r, e);
                     } else {
