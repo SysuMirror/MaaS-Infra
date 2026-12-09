@@ -71,3 +71,15 @@
    - **禁止覆盖共享机全局 `~/.gitconfig`**；提交个人改动时显式传 `git -c user.name=... -c user.email=... commit`；
    - 引擎仓 `upstream/main` 是无父提交的上游全量快照，**严禁 `git merge` 或 `cherry-pick` 进 fork**；
    - 每次有意义的里程碑，执行 `~/bin/note --agent "一句话总结"`（北京时间）并按需更新 `~/docs/notes/agent-qa.md`。
+
+---
+
+## 5. 子域规范与专项手册索引
+- 基础设施与监控：`infra/AGENTS.md`（注：用 `infra/` 避免与 Python 标准库 `platform` 冲突）
+- 入口网关：`rag-proxy/AGENTS.md`
+- MaaS-LLM 层：`maas/llm/AGENTS.md`（多后端注册表：`maas/llm/backends/registry.py`）
+- MaaS-TTS 层：`maas/tts/AGENTS.md`
+- MaaS-Vision 层：`maas/vision/AGENTS.md`
+- Apps 应用层：`apps/AGENTS.md`
+- C++ 引擎解耦开发：`engine-decouple-dev/AGENTS.md`
+- **新模型接入与算子加速标准手册**：`docs/MODEL-ONBOARDING-SOP.md`

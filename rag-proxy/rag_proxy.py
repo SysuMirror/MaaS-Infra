@@ -60,6 +60,8 @@ from pathlib import Path
 if "/home/cloud" not in sys.path:
     sys.path.insert(0, "/home/cloud")
 from maas.tts import client as _maas_tts
+from infra.monitor.services import ServiceMonitor as _ServiceMonitor, parse_prom as _parse_prom, svc_root as _svc_root
+from apps.tools.web_tools import bing_rss_search as _bing_rss_search
 
 import ssecho_auth                      # 集市 OAuth 登录 + 会话 Cookie（同目录，见 ssecho_auth.py）
 import infer_store                      # 推理记录：元信息 + 全部内容留档（对象存储为主，本机做缓存）
@@ -4807,261 +4809,46 @@ def tool_mcp_call(uid: str, server: str, name: str, args: dict) -> dict:
 # ======================== 工作空间结束 ========================
 
 # ============================ 外部服务监控（SSE 2026-11-02） ============================
-#
-# 监控页要「一页看全部 AI 服务」：本机两条 LLM 通道之外，邻居 pod 上还有
-# bge-m3 / bge-reranker / Voice Studio，本机有 face，Spark 上有四条模型路由。
-# 上报口径各不相同（JSON 计数 / Prometheus 文本 / 只有健康检查），这里统一归一成
-# {up, calls, errors, in_flight, avg_ms, last_ts, ...}。
-#
-# 只读 poller：健康探测算「探针」，不计入调用数；每 2s 一轮，结果只放内存。
-SVC_LOCK = threading.Lock()
-SVC_CACHE: dict = {}
-_GPU_LOCK = threading.Lock()
-_GPU_CACHE = {"ts": 0.0, "cards": []}
-_SPARK_GPU = {"ts": 0.0, "cards": [], "error": None}
-_SPARK_KEY = {"ts": 0.0, "key": ""}
+# 已剥离至 /home/cloud/infra/monitor/services.py 与 /home/cloud/apps/tools/web_tools.py；
+# 此处保留原符号薄委托，保证全量接口与既有测试 100% 兼容。
+_SVC_MONITOR = _ServiceMonitor(lambda: CFG, DEFAULTS, lambda: COUNTERS)
+SVC_LOCK = _SVC_MONITOR.svc_lock
+SVC_CACHE = _SVC_MONITOR.svc_cache
+_GPU_LOCK = _SVC_MONITOR.gpu_lock
+_GPU_CACHE = _SVC_MONITOR.gpu_cache
+_SPARK_GPU = _SVC_MONITOR.spark_gpu
 
 
 def spark_key() -> str:
-    """Spark 模型网关的 key（600 文件，不进代码/仓库）。读不到就空串，监控页显 401。"""
-    now = time.time()
-    if _SPARK_KEY["key"] and now - _SPARK_KEY["ts"] < 60:
-        return _SPARK_KEY["key"]
-    f = (CFG.get("spark") or {}).get("key_file") or ""
-    try:
-        k = Path(f).read_text().strip()
-    except Exception:
-        k = ""
-    _SPARK_KEY.update({"ts": now, "key": k})
-    return k
-
-
-def _svc_root(url: str) -> str:
-    """从配置里的接口 URL 取服务根地址：去掉 /v1/embeddings 这类接口路径。
-
-    邻居服务一律用集群 DNS（group-*.clouds.svc.cluster.local），**不要写 Pod IP**——
-    Pod 重建后 10.42.x.x 会漂移，监控就会一直超时（2026-11-04 的 embed/rerank/tts 假挂机就是这么来的）。
-    """
-    u = str(url or "").strip().rstrip("/")
-    for suf in ("/v1/embeddings", "/v1/rerank", "/v1/chat/completions"):
-        if u.endswith(suf):
-            return u[: -len(suf)]
-    return u
+    return _SVC_MONITOR.spark_key()
 
 
 def service_defs() -> list:
-    """监控要看的全部 AI 服务。config.json 的 `services` 可覆盖；默认就是本机 + 邻居 + Spark。"""
-    if CFG.get("services"):
-        return CFG["services"]
-    spark = str((CFG.get("spark") or {}).get("base_url") or "https://spark.ssemarket.cn").rstrip("/")
-    auth = {"Authorization": "Bearer " + spark_key()} if spark_key() else {}
-    embed = _svc_root(CFG.get("embed_url") or DEFAULTS["embed_url"])
-    rerank = _svc_root(CFG.get("rerank_url") or DEFAULTS["rerank_url"])
-    tts = str((CFG.get("tts") or {}).get("base_url") or DEFAULTS["tts"]["base_url"]).rstrip("/")
-    return [
-        {"id": "face", "label": "人脸识别", "kind": "face", "group": "本机",
-         "url": str(CFG.get("face_upstream") or "http://127.0.0.1:8095").rstrip("/"),
-         "health": "/face/health", "metrics": "/face/metrics"},
-        {"id": "embed", "label": "bge-m3 向量", "kind": "embedding", "group": "邻居 pod",
-         "url": embed, "health": "/health", "metrics": "/metrics"},
-        {"id": "rerank", "label": "bge-reranker", "kind": "rerank", "group": "邻居 pod",
-         "url": rerank, "health": "/health", "metrics": "/metrics"},
-        {"id": "tts", "label": "Voice Studio", "kind": "tts", "group": "邻居 pod",
-         "url": tts, "health": "/healthz", "metrics": "/metrics"},
-        {"id": "spark-image", "label": "Qwen-Image-2.1", "kind": "image", "group": "Spark",
-         "url": spark, "health": "/image/health", "metrics": "", "headers": auth},
-        {"id": "spark-embed", "label": "wemm-embedding-9b", "kind": "embedding", "group": "Spark",
-         "url": spark, "health": "/embed/health", "metrics": "", "headers": auth},
-        {"id": "spark-rerank", "label": "qwen3-vl-reranker-8b", "kind": "rerank", "group": "Spark",
-         "url": spark, "health": "/rerank/health", "metrics": "", "headers": auth},
-    ]
-
-
-def _svc_json(url: str, headers: dict | None, timeout: float = 3.0):
-    req = urllib.request.Request(url, headers=headers or {})
-    with urllib.request.urlopen(req, timeout=timeout) as r:
-        return json.loads(r.read().decode("utf-8", "replace"))
-
-
-def _parse_prom(text: str) -> dict:
-    """极简 Prometheus 文本解析：只要 指标名 -> 数值，够读 face 的那些 gauge。"""
-    out = {}
-    for line in text.splitlines():
-        line = line.strip()
-        if not line or line.startswith("#"):
-            continue
-        parts = line.split()
-        if len(parts) >= 2:
-            try:
-                out[parts[0]] = float(parts[1])
-            except ValueError:
-                pass
-    return out
+    return _SVC_MONITOR.service_defs()
 
 
 def svc_poller():
-    """后台轮询：每 2s 一轮，失败不清旧指标（只标 up=false + error），页面据此画断线。"""
-    while True:
-        for s in service_defs():
-            rec = {"ts": time.time()}
-            t0 = time.perf_counter()
-            try:
-                rec["health"] = _svc_json(s["url"] + s["health"], s.get("headers"))
-                rec["up"] = True
-            except urllib.error.HTTPError as e:
-                rec["up"] = False
-                rec["error"] = f"HTTP {e.code}"
-            except Exception as e:  # noqa: BLE001 - 监控线程绝不能死
-                rec["up"] = False
-                rec["error"] = repr(e)[:160]
-            rec["latency_ms"] = round((time.perf_counter() - t0) * 1000, 1)
-            if s.get("metrics"):
-                try:
-                    if s.get("kind") == "face":
-                        req = urllib.request.Request(s["url"] + s["metrics"], headers=s.get("headers") or {})
-                        with urllib.request.urlopen(req, timeout=3) as r:
-                            rec["prom"] = _parse_prom(r.read().decode("utf-8", "replace"))
-                    else:
-                        rec["metrics"] = _svc_json(s["url"] + s["metrics"], s.get("headers"))
-                except Exception:  # noqa: BLE001
-                    rec["metrics"] = rec.get("metrics")
-            with SVC_LOCK:
-                SVC_CACHE[s["id"]] = rec
-        _sample_spark_gpu()
-        time.sleep(2)
+    return _SVC_MONITOR.poller_loop()
 
 
 def services_snapshot() -> list:
-    """给 /concurrency 用的归一视图。calls/errors 口径：计数端点有就用它的，没有就 null（别编）。"""
-    with SVC_LOCK:
-        cache = {k: dict(v) for k, v in SVC_CACHE.items()}
-    out = []
-    for s in service_defs():
-        c = cache.get(s["id"]) or {}
-        m = c.get("metrics") or {}
-        prom = c.get("prom") or {}
-        rec = {"id": s["id"], "label": s["label"], "kind": s["kind"], "group": s.get("group") or "",
-               "url": s["url"], "up": bool(c.get("up")), "latency_ms": c.get("latency_ms"),
-               "health": c.get("health"), "error": c.get("error"), "last_ts": c.get("ts")}
-        if s.get("kind") == "face":
-            # face 只有 gauge；调用数由代理自己数（所有 /face/* 都经过这里）
-            rec.update({"calls": int(COUNTERS.get("face_requests") or 0), "errors": None, "in_flight": None,
-                        "avg_ms": None, "paths": {},
-                        "gauges": {k: v for k, v in prom.items() if k.startswith("face_")}})
-        elif m:
-            rec.update({"calls": m.get("calls"), "errors": m.get("errors"),
-                        "in_flight": max(0, (m.get("in_flight") or 0) - 1),
-                        "gpu_alloc_mib": m.get("gpu_alloc_mib"), "uptime_s": m.get("uptime_s"),
-                        "last_call_ts": m.get("last_ts"),
-                        "paths": {p: {"n": v.get("n"), "err": v.get("err"), "avg_ms": v.get("avg_ms"),
-                                      "last_ms": v.get("last_ms"), "last_ts": v.get("last_ts")}
-                                  for p, v in (m.get("paths") or {}).items()}})
-        else:
-            rec.update({"calls": None, "errors": None, "in_flight": None, "avg_ms": None, "paths": {}})
-        out.append(rec)
-    return out
+    return _SVC_MONITOR.services_snapshot()
 
 
 def gpu_snapshot() -> list:
-    """整机三张卡的读数（本机 nvidia-smi 一次全给，含邻居在用的 GPU2）。2s 缓存。"""
-    now = time.time()
-    with _GPU_LOCK:
-        if now - _GPU_CACHE["ts"] < 2 and _GPU_CACHE["cards"]:
-            return _GPU_CACHE["cards"]
-    cards = []
-    try:
-        q = ("index,name,memory.used,memory.total,utilization.gpu,temperature.gpu,power.draw")
-        out = subprocess.run(["nvidia-smi", f"--query-gpu={q}", "--format=csv,noheader,nounits"],
-                             capture_output=True, text=True, timeout=3).stdout
-        for line in out.strip().splitlines():
-            f = [x.strip() for x in line.split(",")]
-            if len(f) < 7:
-                continue
-            def num(v):
-                try:
-                    return float(v)
-                except ValueError:
-                    return None
-            cards.append({"index": int(num(f[0]) or 0), "name": f[1],
-                          "used_mib": num(f[2]), "total_mib": num(f[3]), "util": num(f[4]),
-                          "temp": num(f[5]), "power": num(f[6])})
-    except Exception:  # noqa: BLE001
-        cards = []
-    with _GPU_LOCK:
-        _GPU_CACHE.update({"ts": now, "cards": cards})
-    return cards
+    return _SVC_MONITOR.gpu_snapshot()
 
 
 def _sample_spark_gpu():
-    """Spark 的 GB10：统一内存，nvidia-smi 的 total/used 报 N/A，只能给逐进程占用之和。
-    10s 一采、SSH 走免密（~/.ssh/config 的 sse-dgx-spark），失败就保留上一份并记 error。"""
-    now = time.time()
-    if now - _SPARK_GPU["ts"] < 10:
-        return
-    try:
-        cmd = ("nvidia-smi --query-compute-apps=pid,used_memory --format=csv,noheader,nounits;"
-               " echo ---; nvidia-smi --query-gpu=utilization.gpu,temperature.gpu,power.draw "
-               "--format=csv,noheader,nounits")
-        out = subprocess.run(["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=6", "sse-dgx-spark", cmd],
-                             capture_output=True, text=True, timeout=15).stdout
-        procs, gpu = [], {}
-        section = 0
-        for line in out.splitlines():
-            line = line.strip()
-            if line == "---":
-                section = 1
-                continue
-            if not line:
-                continue
-            if section == 0:
-                pid, used = [x.strip() for x in line.split(",")][:2]
-                try:
-                    procs.append({"pid": int(pid), "mib": float(used)})
-                except ValueError:
-                    pass
-            else:
-                f = [x.strip() for x in line.split(",")]
-                gpu = {"util": float(f[0]) if f[0] not in ("", "[N/A]") else None,
-                       "temp": float(f[1]) if len(f) > 1 and f[1] not in ("", "[N/A]") else None,
-                       "power": float(f[2]) if len(f) > 2 and f[2] not in ("", "[N/A]") else None}
-        _SPARK_GPU.update({"ts": now, "cards": [{
-            "index": 0, "name": "NVIDIA GB10 (统一内存)",
-            "used_mib": round(sum(p["mib"] for p in procs), 0),
-            "total_mib": int((CFG.get("spark") or {}).get("mem_total_mib") or 122880),
-            "util": gpu.get("util"), "temp": gpu.get("temp"), "power": gpu.get("power"),
-            "procs": procs}], "error": None})
-    except Exception as e:  # noqa: BLE001
-        _SPARK_GPU.update({"ts": now, "error": repr(e)[:160]})
+    return _SVC_MONITOR.sample_spark_gpu()
 
 
 def spark_snapshot() -> dict:
-    with _GPU_LOCK:
-        return {"cards": list(_SPARK_GPU["cards"]), "error": _SPARK_GPU["error"],
-                "ts": _SPARK_GPU["ts"], "up": bool(_SPARK_GPU["cards"])}
+    return _SVC_MONITOR.spark_snapshot()
 
 
 def tool_search(q: str, n: int = 5) -> dict:
-    """联网搜索：Bing 的 RSS 出口（cn.bing.com 可达；duckduckgo 在本容器不通）。"""
-    q = (q or "").strip()
-    if not q:
-        return {"query": "", "results": [], "error": "empty query"}
-    url = "https://cn.bing.com/search?" + urllib.parse.urlencode({"q": q, "format": "rss"})
-    req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0 (compatible; strata-hub)"})
-    with urllib.request.urlopen(req, timeout=12) as r:
-        xml = r.read().decode("utf-8", "replace")
-
-    def clean(s: str) -> str:
-        s = re.sub(r"<!\[CDATA\[(.*?)\]\]>", r"\1", s, flags=re.S)
-        s = re.sub(r"<[^>]+>", "", s)
-        return html.unescape(s).strip()
-
-    out = []
-    for it in re.findall(r"<item>(.*?)</item>", xml, re.S)[:n]:
-        def g(tag):
-            m = re.search(rf"<{tag}>(.*?)</{tag}>", it, re.S)
-            return clean(m.group(1)) if m else ""
-        out.append({"title": g("title"), "url": g("link"), "snippet": g("description")[:400]})
-    return {"query": q, "results": [x for x in out if x["title"] or x["url"]]}
+    return _bing_rss_search(q, n)
 
 
 # ======================= 外部服务监控结束 =======================
