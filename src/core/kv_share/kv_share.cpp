@@ -91,12 +91,35 @@ void kv_share_before_zero(const QsaState& st, const ModelGeometry& g, void* stre
 // buf[4] = the int8 host runs (k_q,v_q,k_scale,v_scale) as contiguous-logical segmented ConversationBuffers.
 // [SSE PagedAttention] gather/scatter batched by CONTIGUOUS pool-block runs: consecutive logical blocks whose
 // physical indices are consecutive copy as one bulk run (image visit spans segments), not per-block cudaMemcpy.
+// [SSE park-async 2026-12-10] STRATA_PAGED_MOVE_ASYNC=1 (opt-in, default OFF): enqueue every run-span on
+// a per-device private non-blocking stream and sync ONCE at the end. Multi-GPU safe (one stream per device).
+static bool paged_move_async_on() {
+    static const bool on = [] {
+        const char* v = std::getenv("STRATA_PAGED_MOVE_ASYNC");
+        return v != nullptr && v[0] == '1';
+    }();
+    return on;
+}
+static cudaStream_t paged_move_stream_for_cur_device() {
+    static cudaStream_t streams[16] = {};
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 16) return nullptr;
+    if (streams[dev] == nullptr) {
+        cudaStream_t t = nullptr;
+        if (cudaStreamCreateWithFlags(&t, cudaStreamNonBlocking) == cudaSuccess) streams[dev] = t;
+    }
+    return streams[dev];
+}
 static bool qsa_kv_paged_move(const QsaState& st, const ModelGeometry& g, int64_t upto,
                               ConversationBuffer* const* buf, bool to_image, std::string& e) {
     const QsaShapes s = qsa_shapes(g); auto runs = kv_host_runs(st, s);
     const int64_t nb = std::min<int64_t>((upto + s.page_size - 1) / s.page_size, st.map.n_blocks);
     std::vector<int32_t> hb((size_t) st.map.n_blocks);
     cudaMemcpy(hb.data(), st.map.host_block, hb.size()*4, cudaMemcpyDeviceToHost);
+    cudaStream_t ms = paged_move_async_on() ? paged_move_stream_for_cur_device() : nullptr;
+    const bool async = ms != nullptr;
+    int64_t nruns = 0, nspans = 0;
+    bool copy_ok = true;
     for (size_t a = 0; a < runs.size() && a < 4; ++a) {
         if (buf[a] == nullptr) continue;
         const int64_t bb = runs[a].bb;
@@ -110,20 +133,34 @@ static bool qsa_kv_paged_move(const QsaState& st, const ModelGeometry& g, int64_
             const size_t bytes = (size_t)(nblk * bb);
             const size_t run0 = (size_t)(b * bb);   // this run's start offset in the logical image
             bool ok;
+            ++nruns;
             // [SSE fix 2026-12-08] visit() calls fn once per 16 MiB segment span with `at` = the ABSOLUTE buffer
             // offset; advance the pool pointer by (at - run0) so a run spanning several segments copies each span
             // from its own pool offset (was: every span re-copied from the run start -> large-context corruption).
             if (to_image) {
                 ok = buf[a]->visit(run0, bytes, [&](uint8_t* p, size_t n, size_t at) {
-                    cudaMemcpy(p, pool + (at - run0), n, cudaMemcpyDeviceToHost); return true; });
+                    ++nspans;
+                    const cudaError_t ce = async ? cudaMemcpyAsync(p, pool + (at - run0), n, cudaMemcpyDeviceToHost, ms)
+                                                 : cudaMemcpy(p, pool + (at - run0), n, cudaMemcpyDeviceToHost);
+                    if (ce != cudaSuccess) { copy_ok = false; return false; }
+                    return true; });
             } else {
                 ok = buf[a]->visit(run0, bytes, [&](const uint8_t* p, size_t n, size_t at) {
-                    cudaMemcpy((void*)(pool + (at - run0)), p, n, cudaMemcpyHostToDevice); return true; });
+                    ++nspans;
+                    const cudaError_t ce = async ? cudaMemcpyAsync((void*)(pool + (at - run0)), p, n, cudaMemcpyHostToDevice, ms)
+                                                 : cudaMemcpy((void*)(pool + (at - run0)), p, n, cudaMemcpyHostToDevice);
+                    if (ce != cudaSuccess) { copy_ok = false; return false; }
+                    return true; });
             }
-            if (!ok) { e = "paged move: image visit failed"; return false; }
+            if (!ok || !copy_ok) { e = "paged move: image visit failed"; return false; }
             b = b2;
         }
     }
+    if (async && cudaStreamSynchronize(ms) != cudaSuccess) { e = "paged move: stream sync failed"; return false; }
+    if (std::getenv("STRATA_PAGED_DEBUG"))
+        std::fprintf(stderr, "[paged-move %s async=%d] upto=%lld blocks=%lld runs=%lld spans=%lld\n",
+                     to_image ? "save" : "restore", (int)async, (long long)upto, (long long)nb,
+                     (long long)nruns, (long long)nspans);
     return true;
 }
 bool qsa_kv_paged_gather(const QsaState& st, const ModelGeometry& g, int64_t upto, ConversationBuffer* const* buf, std::string& e) {
