@@ -42,6 +42,8 @@
 #include "strata/core/conversation_snapshot.hpp"
 #include "strata/program/conv_checkpoint.hpp"   // [SSE decouple] serve checkpoint layer (extracted verbatim)
 #include "strata/program/options.hpp"   // [SSE decouple] CLI options struct + usage/parse helpers (extracted verbatim)
+#include "strata/program/serve_env.hpp"   // [SSE decouple] serve env switches + pin tools + resident copy-back template
+#include "strata/platform/kfdq_exit.hpp"   // [SSE decouple] KFD-quiet signal exit namespace
 #include "strata/core/lookup_default.hpp"
 #include "strata/core/serve_stop_bound.hpp"
 #include "strata/core/conversation_file.hpp"
@@ -389,362 +391,41 @@ const bool crash_bt_installed = [] {
 // device, drops the arena's registration only when the device finished, and then ends the process by the same signal (the same
 // wait status as before).  Installed only once the card is known to be of that class, only for a signal whose action is still the
 // default (nohup's ignored SIGHUP stays ignored); no signal mask is changed.  A second signal during the stop ends it at once.
-namespace kfdq_exit {
-std::atomic<std::atomic<bool>*> g_stop{nullptr};   // the serve loop's STOP flag while it exists
-int g_pipe[2] = {-1, -1};
-volatile sig_atomic_t g_count = 0;
-int g_dev = 0;
+// [SSE decouple 2026-12-09] the kfdq_exit signal namespace moved verbatim into the kfdq_exit module
+// (include/strata/platform/kfdq_exit.hpp + src/platform/kfdq_exit/), included at the top of this file.
 
-void handler(int sig) {
-    if (strata::core::kfd_quiet::on_signal((int) g_count) == strata::core::kfd_quiet::OnSignal::DefaultAction) {
-        signal(sig, SIG_DFL);
-        raise(sig);
-        return;
-    }
-    g_count = g_count + 1;
-    const unsigned char b = (unsigned char) sig;
-    (void) !write(g_pipe[1], &b, 1);
-}
-
-[[noreturn]] void stop_and_end(int sig) {
-    using clk = std::chrono::steady_clock;
-    const clk::time_point base = clk::now();
-    auto now = [&] { return std::chrono::duration<double>(clk::now() - base).count(); };
-    auto stop = [] { if (std::atomic<bool>* f = g_stop.load()) f->store(true); };
-    auto release = [](int ms) { return strata::core::release_gpu_waits_within(ms); };
-    auto drain = [](int ms) {
-        struct Shared { std::mutex mu; std::condition_variable cv; bool done = false, ok = false; };
-        auto sh = std::make_shared<Shared>();
-        std::thread([sh] {   // may never return on a GPU that hangs: the wait below is bounded, the process ends anyway
-            (void) cudaSetDevice(g_dev);
-            const bool ok = cudaDeviceSynchronize() == cudaSuccess;
-            std::lock_guard<std::mutex> lk(sh->mu);
-            sh->done = true;
-            sh->ok = ok;
-            sh->cv.notify_all();
-        }).detach();
-        std::unique_lock<std::mutex> lk(sh->mu);
-        sh->cv.wait_for(lk, std::chrono::milliseconds(ms), [&] { return sh->done; });
-        return sh->done && sh->ok;
-    };
-    int ranges = 0;
-    auto unreg = [&] { ranges = strata::core::unregister_arena_ranges(); };
-    const strata::core::kfd_quiet::TeardownResult r =
-        strata::core::kfd_quiet::teardown(stop, release, drain, unreg, now, strata::core::kfd_quiet::kExitBoundS);
-    if (std::getenv("STRATA_TRACE") != nullptr)
-        std::fprintf(stderr, "strata trace: kfd quiet: signal %d: waits released %s, device drained %s, %d arena ranges unregistered, %.0f ms\n",
-                     sig, r.released ? "yes" : "no", r.drained ? "yes" : "no", ranges, now() * 1000.0);
-    std::fflush(stdout);
-    std::fflush(stderr);
-    signal(sig, SIG_DFL);
-    raise(sig);
-    _exit(128 + sig);
-}
-
-void install(int dev) {
-    g_dev = dev;
-    if (pipe2(g_pipe, O_CLOEXEC) != 0) return;
-    std::thread([] {
-        strata::platform::name_this_thread("strata-stop");
-        unsigned char b = 0;
-        for (;;) {
-            const ssize_t n = read(g_pipe[0], &b, 1);
-            if (n == 1) stop_and_end((int) b);
-            if (n < 0 && errno == EINTR) continue;
-            if (n <= 0) return;
-        }
-    }).detach();
-    for (int sig : {SIGTERM, SIGINT, SIGHUP}) {
-        struct sigaction old{};
-        if (sigaction(sig, nullptr, &old) != 0 || (old.sa_flags & SA_SIGINFO) || old.sa_handler != SIG_DFL) continue;
-        struct sigaction sa{};
-        sa.sa_handler = handler;
-        sigemptyset(&sa.sa_mask);
-        sa.sa_flags = SA_RESTART;
-        (void) sigaction(sig, &sa, nullptr);
-    }
-}
-}  // namespace kfdq_exit
 #endif
 
 
 // STRATA_PIPE_BYIELD_NODRAIN=1 (read once; off by default): with the pipelined groups, a BYIELD that reaches the main
 // loop is dropped without draining the groups first.  A pipelined read never gives way (batch_read_piece), so the
 // BYIELD is for a read that has ended, and the drain (and the refill after it) did nothing for it
-bool pipe_byield_nodrain_env() {
-    static const bool on = [] {
-        const char* v = std::getenv("STRATA_PIPE_BYIELD_NODRAIN");
-        return v && v[0] != '0';
-    }();
-    return on;
-}
-// STRATA_ADMIT_MERGE_FIRST=1 (read once; off by default): a batch admission reads the last prompt tokens of its last
-// windowed part (up to a window's max_t, the last prompt token included) and its first token in ONE window instead of
-// the part's last windows and a window of the last token alone.  A row computes what it computes in any window while
-// every expert is in VRAM, and row T-1 is the first window's position with its history and its Philox draw, so the
-// token and the state are the same; the rows before it commit as the prompt windows commit them
-bool admit_merge_first_env() {
-    static const bool on = [] {
-        const char* v = std::getenv("STRATA_ADMIT_MERGE_FIRST");
-        return v && v[0] != '0';
-    }();
-    return on;
-}
-// STRATA_CKPT_POOL=1 (read once; off by default): the serve loop keeps the running-state vectors of the conversation
-// checkpoints it drops (evicted, pruned, a batch slot's old one) and saves the next checkpoint into them, so a save
-// resizes nothing (no zero-fill of ~118 MB of fresh vectors) and a slot's copy reuses their pages.  Every byte is
-// overwritten by the copy, so the checkpoints are the same
-bool park_async_env() {   // STRATA_PARK_ASYNC (strata/core/conversation_snapshot.hpp)
-    static const bool on = [] { const char* v = std::getenv("STRATA_PARK_ASYNC"); return v != nullptr && v[0] == '1'; }();
-    return on;
-}
-// STRATA_CKPT_POOL: unset = the engine's default (on in a single-stage serve with a conversation cache: park_pool_plan), 0 = off, any
-// other value = on.  -1 unset, 0 off, 1 on (read once)
-int ckpt_pool_env_state() {
-    static const int state = [] {
-        const char* v = std::getenv("STRATA_CKPT_POOL");
-        return v ? (v[0] != '0' ? 1 : 0) : -1;
-    }();
-    return state;
-}
-bool ckpt_pool_env() { return ckpt_pool_env_state() == 1; }
-// STRATA_CKPT_POOL_READY=N (opt-in, N = 1..16, read once; only with the pool on, STRATA_CKPT_POOL): the pool keeps N ready
-// checkpoints, each a running-state image with its pages in (~118 MB on Qwen3.8-Flash-Next), allocated on a background
-// thread after any take.  Unset: the pool holds the dropped checkpoints only, as with STRATA_CKPT_POOL=1 before - that
-// variable alone allocates nothing ahead of time and its value is not a count.
-// The engine's own count when STRATA_CKPT_POOL_READY is unset (park_pool_plan, set once at the start of a serve with a cache)
-std::atomic<size_t>& ckpt_pool_ready_default() { static std::atomic<size_t> n{0}; return n; }
-size_t ckpt_pool_ready_env() {
-    static const long env = [] {
-        const char* v = std::getenv("STRATA_CKPT_POOL_READY");
-        return v ? std::atol(v) : -1L;
-    }();
-    if (env < 0) return ckpt_pool_ready_default().load();
-    return env >= 1 ? (size_t) std::min(16L, env) : (size_t) 0;
-}
-// how many dropped checkpoints the pool keeps (a batch admission drops and takes about two): 2, or more when STRATA_CKPT_POOL_READY asks
-size_t ckpt_pool_cap_env() { return std::max<size_t>(2, ckpt_pool_ready_env()); }
-// STRATA_PARK_SEGPOOL_MIB=N (read once; Linux only, inert where the OS layer is not written - Windows, macOS): the host buffers of parked
-// conversations (K/V segments of 512 KiB and more) come from one arena of N MiB (at most a quarter of the conversation cache) that a
-// background thread makes resident, so a park's first touch of fresh pages is paid once at start instead of at every park (include/
-// strata/core/conversation_segment_pool.hpp).  Unset: the engine's default, min(2 GiB, a quarter of the cache) in 64 MiB steps
-// (park_pool_policy.hpp); 0: off (a diagnostic switch).  Its idle bytes count against --conversation-cache-mib and are given back
-// before any parked conversation is evicted and before the RAM floor is reached.  Every byte a park writes is the same; only where
-// the buffers live differs.  -1: unset.
-long long park_segpool_env_mib() {
-    static const long long mib = [] {
-        const char* v = std::getenv("STRATA_PARK_SEGPOOL_MIB");
-        if (v == nullptr) return -1LL;
-        const long long n = std::atoll(v);
-        return n > 0 ? n : 0LL;
-    }();
-    return mib;
-}
-// STRATA_CKPT_THREADS=1 (read once; off by default): a layer split's checkpoint saves every stage's part at once, the
-// first on the calling thread and each later stage's on a thread of its own device (kept for the process: the copies'
-// private streams are per thread), instead of one stage after the other.  Each part is the same copy of the same state
-bool ckpt_threads_env() {
-    static const bool on = [] {
-        const char* v = std::getenv("STRATA_CKPT_THREADS");
-        return v && v[0] != '0';
-    }();
-    return on;
-}
-// STRATA_SLOT_CKPT_MOVE=1 (read once; off by default): a batch admission MOVES its own turn checkpoint into the slot
-// instead of copying it (~112 MB of host vectors).  The main session's chain no longer holds it, so the request path
-// looks for it in the slots' checkpoints too: while the main session's cells still hold its tokens it is restored there
-// as before (no K/V copy), else an active slot holding it gives it back like an idle one (a second request with the
-// same history).  The same bytes are restored from another container, so the tokens are the same.  It keeps the
-// dropped checkpoints' storage as STRATA_CKPT_POOL does (the slot's old checkpoint is the next save's)
-bool slot_ckpt_move_env() {
-    static const bool on = [] {
-        const char* v = std::getenv("STRATA_SLOT_CKPT_MOVE");
-        return v && v[0] != '0';
-    }();
-    return on;
-}
-// STRATA_SLOT_COPY_BATCHSYNC=1 (read once; off by default): the direct slot copy (STRATA_SLOT_COPY_DIRECT) only queues
-// its copies on each device's private copy stream and synchronizes every device once at the end, instead of waiting
-// for each of its ~116 copies.  A streamed K/V state's residency refresh waits for its copies through an event.  The
-// same copies in the same order on one stream, so the slot holds the same bytes
-bool slot_copy_batchsync_env() {
-    static const bool on = [] {
-        const char* v = std::getenv("STRATA_SLOT_COPY_BATCHSYNC");
-        return v && v[0] != '0';
-    }();
-    return on;
-}
+// [SSE decouple 2026-12-09] serve env switches, page-locking tools, Clock and the resident-tier copy-back
+// template moved verbatim into the serve_env module (include/strata/program/serve_env.hpp +
+// src/program/serve_env/).  Names pulled in exactly where they used to be defined.
+using strata::program::Clock;
+using strata::program::pipe_byield_nodrain_env;
+using strata::program::admit_merge_first_env;
+using strata::program::park_async_env;
+using strata::program::ckpt_pool_env_state;
+using strata::program::ckpt_pool_env;
+using strata::program::ckpt_pool_ready_default;
+using strata::program::ckpt_pool_ready_env;
+using strata::program::ckpt_pool_cap_env;
+using strata::program::park_segpool_env_mib;
+using strata::program::ckpt_threads_env;
+using strata::program::slot_ckpt_move_env;
+using strata::program::slot_copy_batchsync_env;
+using strata::program::pin_blobs_on;
+using strata::program::adapt_copy_h2d;
+using strata::program::pin_blobs;
+using strata::program::unpin_blobs;
+using strata::program::rss_probe;
+using strata::program::refill_blocking;
+using strata::program::pipe_dbg_env;
+using strata::program::SwapHome;
+using strata::program::resident_stage_swaps;
 
-// perf-review D-4: the lent slots are refilled with queued copies and one wait; STRATA_REFILL_BLOCKING=1 waits on each
-// A file-backed arena on AMD (STRATA_ARENA_MMAP; the engine raises ROCclr's pin-in-place threshold, see main): an
-// adaptive swap copies one expert straight from the mapped file.  Through ROCclr's staging that copy blocks the host
-// (decode windows of 150+ ms); instead the batch's pages are locked here for the async copies and unlocked when they
-// have landed (unpin_blobs), so the release that follows can hand them back.  Neighbouring experts share a page and
-// a copy from a range only PART of which is registered fails ("invalid argument"), so the page ranges are merged
-// first and each merged span is registered once.  A span that does not register is copied through the staging
-// path.  Portable: a layer split copies to either card.
-// Whether pin_blobs locks anything (AMD on Linux with STRATA_ARENA_MMAP=1): the callers only gather the swaps' spans
-// then - `blob()` is not free (it counts reads, and the file tier may assemble the blob), so the default runs skip it.
-bool pin_blobs_on() {
-#if (defined(STRATA_USE_HIP) || defined(STRATA_HIP_GFX906)) && !defined(_WIN32)
-    static const bool on = std::getenv("STRATA_ARENA_MMAP") && std::getenv("STRATA_ARENA_MMAP")[0] == '1';
-    return on;
-#else
-    return false;
-#endif
-}
-// #884 (HIP, opt-in STRATA_HIP_ADAPT_KERNEL_COPY=1): an adaptive swap's host-to-device copy as a kernel on the refill stream
-// instead of a copy-engine (SDMA) memcpy.  2x RX 6900 XT hung after a long prompt only with the MMQ prompt path, adaptive swaps
-// AND SDMA together (any one off avoids it; the barrier packet that never passes is a ROCm-side problem, #884).  This keeps
-// the swaps off SDMA without turning SDMA off for the prompt read (HSA_ENABLE_SDMA=0 costs 10-24% of it).  Needs the source to
-// be mapped, 16-byte aligned memory (the registered arena); anything else takes the normal cudaMemcpyAsync.
-cudaError_t adapt_copy_h2d(void* dst, const void* src, size_t bytes, cudaStream_t st) {
-#if defined(STRATA_USE_HIP)
-    static const bool kernel = [] {
-        const char* e = std::getenv("STRATA_HIP_ADAPT_KERNEL_COPY");
-        const bool on = e != nullptr && e[0] == '1';
-        if (on) std::fprintf(stderr, "strata: STRATA_HIP_ADAPT_KERNEL_COPY=1: adaptive swaps copy with a kernel, not SDMA (#884)\n");
-        return on;
-    }();
-    if (kernel && bytes % 16 == 0 && ((uintptr_t) src & 15) == 0 && ((uintptr_t) dst & 15) == 0) {
-        void* dsrc = nullptr;
-        if (cudaHostGetDevicePointer(&dsrc, const_cast<void*>(src), 0) == cudaSuccess && dsrc != nullptr) {
-            strata::kernels::copy_from_mapped((float*) dst, (const float*) dsrc, (int64_t) (bytes / 4), (void*) st);
-            return cudaGetLastError();
-        }
-        (void) cudaGetLastError();   // not registered / not mapped: the ordinary copy
-    }
-#endif
-    return cudaMemcpyAsync(dst, src, bytes, cudaMemcpyHostToDevice, st);
-}
-int pin_blobs(std::vector<std::pair<uintptr_t, uintptr_t>> r, std::vector<void*>& live) {
-    int failed = 0;   // ranges left pageable (a copy from them still works, through the driver's staging)
-#if (defined(STRATA_USE_HIP) || defined(STRATA_HIP_GFX906)) && !defined(_WIN32)
-    if (!pin_blobs_on() || r.empty()) return 0;
-    for (auto& [a, e] : r) { a &= ~(uintptr_t) 4095; e = (e + 4095) & ~(uintptr_t) 4095; }
-    std::sort(r.begin(), r.end());
-    size_t k = 0;
-    for (size_t i = 1; i < r.size(); ++i) {
-        if (r[i].first <= r[k].second) r[k].second = std::max(r[k].second, r[i].second);
-        else r[++k] = r[i];
-    }
-    r.resize(k + 1);
-    for (const auto& [a, e] : r) {
-        if (cudaHostRegister((void*) a, (size_t) (e - a), cudaHostRegisterReadOnly | cudaHostRegisterPortable) ==
-            cudaSuccess)
-            live.push_back((void*) a);
-        else {
-            (void) cudaGetLastError();
-            ++failed;
-        }
-    }
-#else
-    (void) r; (void) live;
-#endif
-    return failed;
-}
-void unpin_blobs(std::vector<void*>& v) {
-    for (void* p : v) (void) cudaHostUnregister(p);
-    (void) cudaGetLastError();
-    v.clear();
-}
-
-// STRATA_RSS_TRACE=1: the process's mapped file pages (the arena) at a startup step - who reads the arena back
-void rss_probe(const char* where) {
-    static const bool on = std::getenv("STRATA_RSS_TRACE") != nullptr;
-    if (!on) return;
-    FILE* f = std::fopen("/proc/self/status", "r");
-    if (!f) return;
-    char line[256];
-    long long kb = -1;
-    while (std::fgets(line, sizeof line, f))
-        if (std::strncmp(line, "RssFile:", 8) == 0) { kb = std::atoll(line + 8); break; }
-    std::fclose(f);
-    std::fprintf(stderr, "strata rss: %s: RssFile %.2f GiB\n", where, (double) kb / (1024.0 * 1024.0));
-    std::fflush(stderr);
-}
-
-bool refill_blocking() {
-    static const bool v = std::getenv("STRATA_REFILL_BLOCKING") != nullptr;
-    return v;
-}
-
-using Clock = std::chrono::steady_clock;
-
-// --pipeline-windows: every STRATA_PIPELINE_* test and tuning variable (THETA, FORCE_MISS, SWITCH, LOG, TRACE, DOOM_SKIP,
-// LOOKUP_PON, PRESTAGE, AGREE, SNAP_OVERLAP, SPEC_DEPTH) is read only with STRATA_PIPELINE_DEBUG=1; without it the
-// defaults apply.
-static const char* pipe_dbg_env(const char* name) {
-    static const bool on = [] { const char* v = std::getenv("STRATA_PIPELINE_DEBUG"); return v != nullptr && v[0] != 0 && v[0] != '0'; }();
-    return on ? std::getenv(name) : nullptr;
-}
-
-// The resident RAM mode and the adaptive tier.  A swap copies `in` (held in RAM) into the slot of `out` (held only
-// by that slot).  Before the slot is overwritten, `out`'s bytes are copied back from it into an exchange buffer, so
-// the CPU computes `out` from RAM while the swap is in flight; when the swap has landed, `commit_exchanges` moves
-// them into `in`'s place in RAM.  The RAM copy then again holds exactly the experts no core slot does, and no swap
-// reads the file.  Swaps that need no exchange (`out` in the lend region is held in RAM already; or `in` is not) go
-// on as before; ones beyond the buffers' room wait for a later round.  Runs on the adaptive tier's thread while the
-// GPU commits and drafts: the copies back are on its stream, and waited for before the refills are queued.
-//
-// With a layer split, `host_res` holds slot numbers of WHICHEVER cache owns the layer, so the copy back must read the
-// owning card's cache on that card's stream: `locate(layer)` names them (cache, stream, device; -1 = CUDA0).  Reading
-// a later stage's slot number out of CUDA0's cache copied another expert's bytes into RAM - the resident mode with a
-// split then computed some experts from the wrong weights after the first adaptive swaps (garbage output).
-struct SwapHome {
-    strata::core::ExpertCache* cache;
-    cudaStream_t stream;
-    int dev;
-};
-template <class Swap, class Locate>
-bool resident_stage_swaps(strata::core::FileExpertSource& src, const std::vector<int32_t>& host_res,
-                          int64_t n_expert, std::vector<Swap>& swaps, Locate locate) {
-    if (!src.complement_ready() || swaps.empty()) return true;
-    struct Staged { int32_t layer, in, out; int64_t q; };
-    std::vector<Staged> staged;
-    std::vector<SwapHome> used;
-    std::vector<Swap> kept;
-    kept.reserve(swaps.size());
-    for (const Swap& s : swaps) {
-        if (!src.has_resident(s.layer, s.in) || src.has_resident(s.layer, s.out)) { kept.push_back(s); continue; }
-        const int64_t q = (int64_t) staged.size();
-        if (q >= src.exchange_capacity()) continue;
-        const int32_t slot = host_res[(size_t) s.layer * (size_t) n_expert + (size_t) s.out];
-        if (slot < 0) continue;
-        const SwapHome home = locate(s.layer);
-        const strata::core::OnDevice on(home.dev);
-        nib::guard_raw(s.layer, "the adaptive tier's copy back (resident_stage_swaps)");
-        if (const cudaError_t e = cudaMemcpyAsync(src.exchange_buffer(q, s.layer), home.cache->device_slot(slot),
-                            (size_t) strata::kernels::cpu::expert_layout().blob_bytes(s.layer), cudaMemcpyDeviceToHost,
-                            home.stream); e != cudaSuccess) {
-            std::fprintf(stderr, "strata: copy back of layer %d slot %d (device %d) failed: %s\n", (int) s.layer,
-                         (int) slot, home.dev, cudaGetErrorString(e));
-            return false;
-        }
-        bool seen = false;
-        for (const SwapHome& u : used) seen = seen || u.stream == home.stream;
-        if (!seen) used.push_back(home);
-        staged.push_back({s.layer, s.in, s.out, q});
-        kept.push_back(s);
-    }
-    if (!staged.empty()) {
-        for (const SwapHome& u : used) {
-            const strata::core::OnDevice on(u.dev);
-            if (const cudaError_t e = cudaStreamSynchronize(u.stream); e != cudaSuccess) {
-                std::fprintf(stderr, "strata: copy back sync (device %d) failed: %s\n", u.dev, cudaGetErrorString(e));
-                return false;
-            }
-        }
-        for (const Staged& x : staged)
-            if (!src.stage_exchange(x.layer, x.in, x.out, x.q)) {
-                std::fprintf(stderr, "strata: stage_exchange refused layer %d in %d out %d\n", (int) x.layer,
-                             (int) x.in, (int) x.out);
-                return false;
-            }
-    }
-    swaps.swap(kept);
-    return true;
-}
 
 // [SSE decouple 2026-12-09] the CLI options struct, usage(), lookup_size_mask and the parse helpers
 // moved verbatim into the options module (include/strata/program/options.hpp + src/program/options/).
