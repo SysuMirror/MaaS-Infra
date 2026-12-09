@@ -170,3 +170,16 @@ Strata/strata-ds41.json
 rag-proxy/rag_proxy.py.bak*
 rag-proxy/rag_proxy.py.pre-*
 rag-proxy/config-test-failover.json
+
+# --- 2026-12-10 补充：独立 worktree、运行态沙盒、不可变发布包与杂项 ---
+/engine-decouple-dev/
+/sandbox/
+/nltk_data/
+/CodeGeeXProjects/
+/Downloads/
+/.swp
+*.swp
+/切换引擎用户手册.md
+/maas/llm/releases/
+/maas/llm/profiles/*.json
+!/maas/llm/profiles/*.example.json
