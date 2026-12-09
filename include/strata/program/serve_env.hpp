@@ -39,6 +39,7 @@ int pin_blobs(std::vector<std::pair<uintptr_t, uintptr_t>> r, std::vector<void*>
 void unpin_blobs(std::vector<void*>& v);
 void rss_probe(const char* where);
 bool refill_blocking();
+bool spill_discrete_gpu();
 const char* pipe_dbg_env(const char* name);
 
 // The resident RAM mode and the adaptive tier.  A swap copies `in` (held in RAM) into the slot of `out` (held only

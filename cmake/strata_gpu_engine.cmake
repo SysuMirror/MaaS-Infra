@@ -509,7 +509,8 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
 
   add_executable(strata src/program/generate.cpp src/program/conv_checkpoint.cpp
     src/program/options/usage.cpp src/program/options/parse.cpp
-    src/program/serve_env/serve_env.cpp src/platform/kfdq_exit/kfdq_exit.cpp)
+    src/program/serve_env/serve_env.cpp src/platform/kfdq_exit/kfdq_exit.cpp
+    src/program/expert_drive/expert_drive.cpp)
   strata_utf8_manifest(strata)
   target_include_directories(strata PRIVATE ${_strata_gpu_include_directories})
   target_link_libraries(strata PRIVATE strata_engine strata_prefill strata_spec ${_strata_gpu_runtime_target})
