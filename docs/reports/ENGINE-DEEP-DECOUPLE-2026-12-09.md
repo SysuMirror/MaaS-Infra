@@ -66,6 +66,17 @@
   这是真正的重写，必须**分组 + 每组编译绿 + 隔离 lane 测试背书**，不能 372 lambda 一次性改。
 - 本轮 serve 整块抽取（113 成员 ctx + 泛型 lambda 障碍）编译不绿，已 `git checkout` 干净回退，无残留。
 
+## 3c. 本轮新增已验证组（编译绿、已提交）
+
+- **serve/runtime/pure_helpers**（首个 runtime 模块文件夹）：serve 路径的无捕获 [] 纯 lambda
+  （request_chunk/a_env/a_due/env_on/read_ids/msd/span）→ 自由函数，体逐字搬、原名+using 声明保调用点字节不动、
+  推导返回类型补显式。generate.cpp 20410→20389。提交见 git log。
+- **下一有界组已测绘就绪：AdaptiveTier**（自适应专家层）：状态连续声明于 generate.cpp:10985–11034
+  （局部 struct ASwap/AHome/AState + enum + 19 个 a_* 变量），14 个 a_* lambda 紧随（11035–11360）。
+  做法：ASwap/AHome/AState 导出头文件、19 状态按序收进 AdaptiveState、14 lambda→函数（引用 ctx+包装）、
+  共享依赖（ahomes/ajob/drive/srcp/arena_src/remote_opt/host_res/pending/o/g/xcache/res_upload…）入 ctx。
+  复杂度等同 parking（~40 共享依赖），需独立专注推进 + 编译绿 + 测试。
+
 ## 4. 续作路线（供后续会话 / 测试后执行）
 
 目标文件夹布局（多层、按功能、命名空间镜像）：
