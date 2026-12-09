@@ -52,6 +52,7 @@
 #include "strata/program/control_vectors.hpp"   // [SSE decouple] --control-vector-scaled loading
 #include "strata/program/pcie_auto.hpp"   // [SSE decouple] PCIe auto-split/probe/share rules + platform defaults
 #include "strata/program/nibble_cache.hpp"   // [SSE decouple] STRATA_EXPERT_NIBBLE converted-slot cache
+#include "strata/program/preflight.hpp"   // [SSE decouple] PLE probe / queue prime / gated guards / fatal exit
 #include "strata/core/lookup_default.hpp"
 #include "strata/core/serve_stop_bound.hpp"
 #include "strata/core/conversation_file.hpp"
@@ -591,220 +592,17 @@ using strata::program::nibble_refusal;
 
 }  // namespace
 
-// #1425 #1549 #1629: --ple-io direct (the default) does unbuffered random reads of the n-gram table; on some drives
-// (DRAM-less NVMe, Windows unbuffered I/O) they run at 34 MB/s or 4-8 tok/s and a prompt reads layer 1 for minutes.
-// Rows per second of a short cold probe: a few batches of random rows through the same batched reader a prompt chunk
-// uses, stopped after ~0.6 s. Returns <= 0 when nothing could be measured.
-static double ple_direct_rows_per_s(strata::kernels::PleTable& t) {
-    const uint64_t n = t.rows();
-    if (n < 4096) return -1.0;
-    constexpr size_t kTok = 4;   // 64 rows a batch
-    std::vector<uint32_t> rows(kTok * 16);
-    // one token's PLE rows are PLE_N_HEADS x PLE_HEAD_DIM floats = the compiled hidden size (2560 for Flash-Next, 4096 for q4_big): a
-    // buffer of 2560 floats a token was a heap overflow of 24 KB at hidden 4096 (found by an ASan run; on Metal it landed in Apple's
-    // shader-cache objects and the first pipeline of the first window died in MTLCompilerFSCache::getElementImpl)
-    std::vector<float> out(kTok * (size_t) strata::kernels::PLE_N_HEADS * (size_t) strata::kernels::PLE_HEAD_DIM);
-    uint64_t x = 0x9E3779B97F4A7C15ull ^ n;
-    const auto t0 = std::chrono::steady_clock::now();
-    uint64_t done = 0;
-    double el = 0;
-    for (int b = 0; b < 64; ++b) {
-        for (auto& r : rows) { x ^= x << 13; x ^= x >> 7; x ^= x << 17; r = (uint32_t) (x % n); }
-        std::string e;
-        if (!t.gather_batch(rows.data(), kTok, out.data(), e)) return -1.0;
-        done += rows.size();
-        el = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-        if (el > 0.6) break;
-    }
-    return el > 0 ? (double) done / el : -1.0;
-}
+// [SSE decouple 2026-12-09] pre-launch checks/priming (PLE probe, HIP queue prime, gated-proposal guards,
+// fatal-GPU exit) moved verbatim into the preflight module (include/strata/program/preflight.hpp +
+// src/program/preflight/{hw_prime,gated_draft,fatal_exit}.cpp).
+using strata::program::ple_direct_rows_per_s;
+using strata::program::prime_hw_queues;
+using strata::program::gated_proposal_usable;
+using strata::program::GatedDraftLimit;
+using strata::program::prepare_gated_window;
+using strata::program::exit_gpu_fatal;
+using strata::program::exit_if_gpu_fatal;
 
-#if defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
-// The R9700 / RX 9000 "bimodal prompt speed" (0.2.0 known limit).  The runtime opens the process's hardware queues
-// lazily, as the first stream of each kind is used, and the kernel's scheduler (MES) puts a queue on one of the
-// card's compute pipes when the queue first gets work.  The loader threads reach their streams in a different order
-// every start, so in about half of the starts the prompt path's two busy queues (the compute stream and the expert
-// staging stream) landed on the SAME pipe: every one of the ~30,000 hand-offs of a prompt then waits for the pipe to
-// switch queues, and a 4K prompt reads 13% slower (p620, 1,980 vs 2,290 tok/s).  Opening the queues here, one after
-// the other on the main thread and before any other thread exists, makes the placement the same in every start (and
-// it is the fast one).  Streams are destroyed again; the runtime keeps the queues.
-//   Two queues are enough (R9700, "nn": 0 slow of 32 fresh starts, unprimed 10 of 32); five (nnnnh) fixed the starts too but cost
-//   decode 2 to 3.6% and two expert slots, four normal ones did not even fix the starts.
-//   STRATA_HIP_QUEUE_PRIME unset: gfx1200 / gfx1201 on Linux only, "nn" (not when GPU_MAX_HW_QUEUES is 1 or 2, #3480); "0": off; any other string is a spec
-//   ('n' = a stream at the default priority, 'h' = at the highest) for experiments on other cards.
-static void prime_hw_queues() {
-    const char* env = std::getenv("STRATA_HIP_QUEUE_PRIME");
-    if (env != nullptr && std::strcmp(env, "0") == 0) return;
-    const char* pv = std::getenv("STRATA_PRIMARY_DEVICE");
-    const int dev = pv != nullptr && std::atoi(pv) > 0 ? std::atoi(pv) : 0;
-    int n_dev = 0;
-    if (cudaGetDeviceCount(&n_dev) != cudaSuccess || dev >= n_dev) { (void) cudaGetLastError(); return; }
-    const char* spec = env != nullptr && env[0] != 0 ? env : nullptr;
-    if (spec == nullptr) {
-#if defined(_WIN32)
-        return;
-#else
-        cudaDeviceProp prop{};
-        if (cudaGetDeviceProperties(&prop, dev) != cudaSuccess || !strata::kernels::gfx_arch_is_gfx12(prop.gcnArchName)) {
-            (void) cudaGetLastError();
-            return;
-        }
-        // #3480: with the runtime capped to two hardware queues (GPU_MAX_HW_QUEUES=1 or 2, the user's own setting) the two
-        // primed queues are all of them: the high-priority draft stream and the side stream share them and a 4K prompt
-        // reads 39% slower (RX 9060 XT, 681-753 against 1188-1238 tok/s).  Not primed then; a spec in
-        // STRATA_HIP_QUEUE_PRIME still is.
-        const char* cap = std::getenv("GPU_MAX_HW_QUEUES");
-        if (cap != nullptr && std::atoi(cap) >= 1 && std::atoi(cap) <= 2) {
-            std::fprintf(stderr, "strata generate: GPU queues not primed: GPU_MAX_HW_QUEUES=%s leaves none for the draft stream "
-                                 "(STRATA_HIP_QUEUE_PRIME=nn primes them anyway)\n", cap);
-            return;
-        }
-        spec = "nn";
-#endif
-    }
-    if (dev != 0 && cudaSetDevice(dev) != cudaSuccess) { (void) cudaGetLastError(); return; }
-    void* buf = nullptr;
-    if (cudaMalloc(&buf, 256) != cudaSuccess) { (void) cudaGetLastError(); return; }
-    int lo = 0, hi = 0;
-    const bool have_prio = hipDeviceGetStreamPriorityRange(&lo, &hi) == hipSuccess;
-    std::vector<cudaStream_t> ss;
-    for (const char* c = spec; *c != 0; ++c) {
-        cudaStream_t s = nullptr;
-        const bool ok = (*c == 'h' && have_prio) ? hipStreamCreateWithPriority(&s, hipStreamNonBlocking, hi) == hipSuccess
-                                                 : cudaStreamCreateWithFlags(&s, cudaStreamNonBlocking) == cudaSuccess;
-        if (!ok) continue;
-        cudaMemsetAsync(buf, 0, 256, s);
-        cudaStreamSynchronize(s);
-        ss.push_back(s);
-    }
-    for (cudaStream_t s : ss) cudaStreamDestroy(s);
-    cudaFree(buf);
-    (void) cudaGetLastError();
-    std::fprintf(stderr, "strata generate: opened %zu GPU queues in a fixed order (STRATA_HIP_QUEUE_PRIME=0 turns it off)\n", ss.size());
-}
-#endif
-
-// STRATA_SPEC_PROB=1 with the default (pick) gate: a draft that fails the confidence gate is still a proposal attempt, and the
-// verifier gets the gated measure (core/gated_proposal.hpp).  That is exact only where the window choice cannot see a draw or a
-// timing that the next rounds draw again.  Where it cannot be kept, say why and return false: the caller keeps the older rule
-// (a warning, not a refusal).
-static bool gated_proposal_usable(bool serial_single_device, int lookup_chain, int adapt_swaps, bool pcie_share, bool own_window_rule,
-                                  int window, double min_p) {
-    const char* why = nullptr;
-#if defined(STRATA_GPU_METAL)
-    why = "the Metal engine has no gated verifier";
-#endif
-    if (why == nullptr && !serial_single_device) why = "it needs serial decode on one device";
-    if (why == nullptr && (lookup_chain != 0 || adapt_swaps != 0 || pcie_share))
-        why = "it needs --lookup-chain 0, --adapt-swaps 0 and --pcie-frac 0";
-    if (why == nullptr && own_window_rule) why = "STRATA_SPEC_COST, STRATA_SPEC_T_CYCLE, DFlash2 and --spec-corrupt change the window by their own rule";
-    if (why == nullptr && window > strata::core::gated::kRows) why = "the window is wider than 8 rows";
-    if (why == nullptr && (!std::isfinite(min_p) || min_p < 0.0)) why = "--spec-min-p must be a finite number >= 0";
-    if (why == nullptr) return true;
-    static bool warned = false;
-    if (!warned) {
-        warned = true;
-        std::fprintf(stderr, "strata: STRATA_SPEC_PROB=1 keeps the older acceptance rule in this run (%s). That rule's output "
-                             "distribution is off when the confidence gate fails; STRATA_SPEC_PROB_GATE=top is exact here.\n", why);
-    }
-    return false;
-}
-
-// A draft at MTP cell c is sampled at counter c+1. The next target starts
-// there and needs one final cell for its bonus. Cap BEFORE any proposal draw;
-// a zero budget therefore means no attempt, never a discarded failed NULL.
-class GatedDraftLimit {
-public:
-    GatedDraftLimit(strata::core::MtpDrafter& mtp, bool active, int configured_mtp,
-                    int64_t next_target_pos, int64_t context_end)
-        : mtp_(mtp), active_(active), configured_(configured_mtp - 1) {
-        if (active_) {
-            const int64_t room = std::max<int64_t>(0, context_end - next_target_pos);
-            mtp_.set_max_drafts((int) std::min<int64_t>(configured_, std::max<int64_t>(0, room - 1)));
-        }
-    }
-    ~GatedDraftLimit() { if (active_) mtp_.set_max_drafts(configured_); }
-    GatedDraftLimit(const GatedDraftLimit&) = delete;
-    GatedDraftLimit& operator=(const GatedDraftLimit&) = delete;
-private:
-    strata::core::MtpDrafter& mtp_;
-    bool active_;
-    int configured_;
-};
-
-// Prepare one gated window from the last successful producer result. Context room
-// is fixed before consulting D; the producer was already capped before drawing.
-// No max_new/output-cap shortening: the ordinary emission loop owns that limit.
-static bool prepare_gated_window(strata::core::gated::Packet& packet,
-                                 const strata::core::MtpDrafter::DraftResult& generation,
-                                 strata::spec::SuffixDrafter& suffix, const strata::spec::DraftPolicy& policy,
-                                 bool suffix_enabled, bool initial, int room, int configured_mtp,
-                                 int vocab, float threshold, const int32_t* q, const int32_t* drafts,
-                                 const float* scores, int32_t* suffix_tokens, int& match, std::string& err) {
-    if (room < 1 || generation.budget < 0 || generation.generated < 0 ||
-        generation.generated > generation.budget || generation.budget >= room) {
-        err = "gated proposal: invalid context room or producer result";
-        return false;
-    }
-    strata::core::gated::RootChoice root;
-    match = 0;
-    if (suffix_enabled && !initial && room > 1) {
-        const int k = suffix.propose(room - 1, suffix_tokens);
-        match = suffix.last_match();
-        if (k > 0) {
-            // Prefix/configuration only: never inspect a draw or its gated width.
-            const auto pick = policy.choose(std::min(configured_mtp, room), k, match);
-            root.eligible = pick.lookup;
-            root.rescue_id = suffix_tokens[0];
-            root.window = pick.t;
-        }
-    }
-    if (!strata::core::gated::make_packet(packet, q, drafts, scores, generation.generated, generation.budget,
-                                         room, vocab, threshold, initial, root)) {
-        err = std::string("gated proposal: ") + packet.error;
-        return false;
-    }
-    return true;
-}
-
-// #4350: after a fatal GPU error (an illegal memory access, a launch failure) the device context cannot be used again, and unwinding the
-// destructors on it can hang until the stall watchdog (#224).  A failed decode window / commit therefore ends the engine at once when the
-// runtime holds a sticky error, with "ERR fatal GPU error: ..." as its last stdout line: the server fails the request in flight with a 503
-// and starts the engine again on the next request, like any engine death.
-// STRATA_INJECT_FATAL=N (a test hook, off when unset): the Nth decode window fails with the text of a real fatal error, the same way.
-[[noreturn]] static void exit_gpu_fatal(const std::string& what) {
-    std::fprintf(stderr, "strata serve: fatal GPU error (%s): the engine ends so that the server can start it again\n", what.c_str());
-    std::fflush(stderr);
-    std::printf("ERR fatal GPU error: %s\n", what.c_str());
-    std::fflush(stdout);
-    std::_Exit(3);
-}
-static void exit_if_gpu_fatal(const std::string& err) {
-    static const long inject = [] { const char* v = std::getenv("STRATA_INJECT_FATAL"); return v != nullptr ? std::atol(v) : 0L; }();
-    static long windows = 0;
-    if (inject > 0 && ++windows == inject) {
-        // STRATA_INJECT_FATAL_ONCE=<file>: fires once across restarts (the file is made when it fires; while it exists nothing is injected)
-        const char* once = std::getenv("STRATA_INJECT_FATAL_ONCE");
-        bool fire = true;
-        if (once != nullptr && *once) {
-            if (std::FILE* t = std::fopen(once, "rb")) { std::fclose(t); fire = false; }
-            else if (std::FILE* t2 = std::fopen(once, "wb")) std::fclose(t2);
-        }
-        if (fire) exit_gpu_fatal("injected (STRATA_INJECT_FATAL): an illegal memory access was encountered");
-    }
-    const cudaError_t sticky = cudaPeekAtLastError();
-    if (sticky != cudaSuccess) {
-        // (by the runtime's own text, so that CUDA, HIP and SYCL builds read it the same way)
-        const std::string text = cudaGetErrorString(sticky);
-        static const char* const gone[] = {"illegal memory access", "illegal address", "unspecified launch failure", "launch failure",
-                                           "hardware exception", "illegal instruction", "misaligned address", "uncorrectable", "launch timed out",
-                                           "device-side assert"};
-        bool context_gone = false;
-        for (const char* w : gone)
-            if (text.find(w) != std::string::npos) context_gone = true;
-        if (context_gone) exit_gpu_fatal(err.empty() ? std::string(cudaGetErrorString(sticky)) : err);
-    }
-}
 
 #if defined(STRATA_USE_HIP) && defined(_WIN32)
 static int engine_main(int argc, char** argv) {   // main() is at the end of this file (#3431)
