@@ -254,7 +254,7 @@ add_library(strata_kernels STATIC ${_kernels})
 target_include_directories(strata_kernels PRIVATE ${STRATA_ROOT}/third_party/ggml)
 target_link_libraries(strata_kernels PUBLIC strata_core)
 
-strata_resolve(_engine src/core/layer.cpp src/core/kv_host_pool/kv_host_pool.cpp src/core/kv_share/kv_share.cpp src/core/session.cpp src/core/expert_source.cpp src/core/remote_experts.cpp
+strata_resolve(_engine src/core/layer.cpp src/core/kv_host_pool/kv_host_pool.cpp src/core/kv_share/kv_share.cpp src/core/qsa_state/qsa_state.cpp src/core/session.cpp src/core/expert_source.cpp src/core/remote_experts.cpp
                        src/core/expert_cache.cpp src/core/native_head.cpp src/core/native_dense.cpp src/core/verify.cpp
                        src/core/mtp.cpp src/core/conversation_snapshot.cpp src/core/conversation_state.cpp
                        src/core/conversation_memory.cpp   # 0.1.31: the conversation snapshots (#216)

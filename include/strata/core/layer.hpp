@@ -313,6 +313,7 @@ uint64_t qsa_kv_host_bytes();
 void qsa_set_kv_int8(bool enabled);
 /// INT8 K/V through the Hadamard rotation (off by default: STRATA_KV_ROT=1)
 void qsa_set_kv_int8_rotate(bool enabled);
+bool qsa_kv_int8_rotate();   // [SSE decouple] getter for the qsa_state module (was a direct global read)
 bool qsa_kv_int8();
 /// PR #21: store K/V as Q4_0 after a Hadamard rotation (`--kv q4_0`): 576 B per cell, vs 1,056 in INT8.
 void qsa_set_kv_q4(bool enabled);
