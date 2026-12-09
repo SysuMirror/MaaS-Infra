@@ -56,6 +56,14 @@
 #include "strata/program/serve/startup/split_sizing.hpp"   // [SSE deep-decouple] layer-split sizing helpers
 #include "strata/program/serve/gpu_stage.hpp"   // [SSE deep-decouple] one later stage of a layer split
 #include "strata/program/serve/startup/split_search.hpp"   // [SSE deep-decouple] --layer-split auto placement search
+#include "strata/program/serve/runtime/pure_helpers.hpp"   // [SSE deep-decouple] pure serve helpers
+using strata::program::serve::runtime::request_chunk;
+using strata::program::serve::runtime::a_env;
+using strata::program::serve::runtime::a_due;
+using strata::program::serve::runtime::env_on;
+using strata::program::serve::runtime::read_ids;
+using strata::program::serve::runtime::msd;
+using strata::program::serve::runtime::span;
 #include "strata/core/lookup_default.hpp"
 #include "strata/core/serve_stop_bound.hpp"
 #include "strata/core/conversation_file.hpp"
@@ -6941,13 +6949,6 @@ int main(int argc, char** argv) {
     };
     // `lend_bytes` went with the single-cache serve loan: a participant's loan is priced by `part_bytes` from its
     // OWN cache, and the only other user of the old helper was the serve path's own relayout.
-    auto request_chunk = [](int64_t tokens, int64_t max_chunk) -> int64_t {
-        if (tokens <= 0 || max_chunk <= 0) return 0;
-        const int64_t rounded = tokens > std::numeric_limits<int64_t>::max() - 255
-                                    ? tokens
-                                    : ((tokens + 255) / 256) * 256;
-        return std::min(max_chunk, rounded);
-    };
     // The loan is sized from the walk the piece takes.  The chunk above is rounded UP to the 256 grid, but the walk is decided from
     // the real token count (a piece below stream_all_min() walks staged), so a 999-token piece under a 1,024 floor was lent the
     // streamed layout's 512-slot ring and fused buffers while it walked staged: 478 more experts streamed per prompt, 275 ms at 1,000
@@ -11001,10 +11002,6 @@ int main(int argc, char** argv) {
         const bool a_arena = srcp == &arena_src;
         // as the blocking tier's exchange buffers; the arena has none, so its rounds are as large as the blocking tier's
         const int64_t a_cap = a_arena ? o.adapt_swaps : std::min<int64_t>(o.adapt_swaps, 96);
-        const auto a_env = [](const char* name, int def) {
-            const char* v = std::getenv(name);
-            return v != nullptr && *v != 0 ? std::atoi(v) : def;
-        };
         // arena only (the other modes keep their steps as they were): the choice on this thread (STRATA_ADAPT_PICK_INLINE),
         // the wait for the copies (STRATA_ADAPT_ASYNC_WAIT), the copies in flight per tick (STRATA_ADAPT_ASYNC_BATCH, 0 = all)
         const bool a_inline = a_arena && a_env("STRATA_ADAPT_PICK_INLINE", 1) != 0;
@@ -11035,9 +11032,6 @@ int main(int argc, char** argv) {
         std::vector<uint8_t> a_back_due(ahomes.size(), 0), a_in_due(ahomes.size(), 0), a_ram_due(ahomes.size(), 0);
         std::vector<uint64_t> a_gap_seq(ahomes.size(), 0), a_ram_mark(ahomes.size(), 0);
         bool a_res_dirty = false;
-        auto a_due = [](const std::vector<uint8_t>& v) {
-            return std::any_of(v.begin(), v.end(), [](uint8_t b) { return b != 0; });
-        };
         auto a_mark = [&](AHome& h) {   // an event after the copies just queued on h's stream, submitted now (WDDM)
             const strata::core::OnDevice on(h.dev);
             if (cudaEventRecord(h.ev, h.stream) != cudaSuccess) a_err = true;
@@ -12742,7 +12736,6 @@ int main(int argc, char** argv) {
                 return false;
             }
             const Clock::time_point w2 = Clock::now();
-            auto msd = [](Clock::time_point a0, Clock::time_point b0) { return std::chrono::duration<double, std::milli>(b0 - a0).count(); };
             bt_run += msd(w0, w1);
             bt_commit += msd(w1, w2);
             ++bt_windows;
@@ -15974,10 +15967,6 @@ int main(int argc, char** argv) {
                 static const bool pr_conc = [&] {
                     const char* v = std::getenv("STRATA_PIPED_CONCURRENT");
                     if (v == nullptr || std::atoi(v) == 0) return false;
-                    auto env_on = [](const char* k) {
-                        const char* x = std::getenv(k);
-                        return x != nullptr && std::atoi(x) != 0;
-                    };
                     strata::program::ConcurrentReadSetup s;
                     s.prefill_help = env_on("STRATA_PREFILL_HELP");
                     s.split_mtp_batch = env_on("STRATA_SPLIT_MTP_BATCH");
@@ -17939,7 +17928,6 @@ int main(int argc, char** argv) {
                                                                                nullptr, gated_proposal ? &generation : nullptr));
                 {
                     const Clock::time_point tw3 = Clock::now();
-                    auto msd = [](Clock::time_point a0, Clock::time_point b0) { return std::chrono::duration<double, std::milli>(b0 - a0).count(); };
                     dt_run += msd(tw0, tw1); dt_commit += msd(tw1, tw2); dt_draft += msd(tw2, tw3);
                     ++dec_windows; dec_T += merged ? 1 : T;   // a merged window's prompt rows are not decode rows
                 }
@@ -18565,9 +18553,6 @@ int main(int argc, char** argv) {
                                  (long long) live.size(), std::chrono::duration<double, std::milli>(tc4 - tc0).count());
                     pc.admission((long long) live.size(), prompt_ms);
                     if (trace) {   // STRATA_TRACE: the admission's phases (ms), from the drain before BGEN to this copy
-                        auto span = [](Clock::time_point a, Clock::time_point b) {
-                            return std::chrono::duration<double, std::milli>(b - a).count();
-                        };
                         const double ck = req_times.sync_ms + req_times.save_ms + req_times.evict_ms;
                         std::fprintf(stderr, "strata trace: admission of slot %d: drain %.1f, prompt %.1f (read %.1f, "
                                              "windows %.1f, %d checkpoint(s) %.1f = sync %.1f + save %.1f + evict %.1f, "
@@ -19267,12 +19252,6 @@ int main(int argc, char** argv) {
     const bool ended = o.stop_eos && !produced.empty() &&
                        std::find(o.eos_ids.begin(), o.eos_ids.end(), (int64_t) produced.back()) != o.eos_ids.end();
     if (strata::spec::spec_loop_runs(spec_pos, (int64_t) produced.size(), o.max_new, ended)) {
-        auto read_ids = [](const std::string& path, std::vector<int64_t>& ids) {
-            std::ifstream in(path);
-            std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
-            std::string e;
-            return (bool) in && parse_i64_list(text.c_str(), ids, e);
-        };
         std::vector<int64_t> oracle, follow;
         if (!o.spec_oracle.empty() && !read_ids(o.spec_oracle, oracle)) {
             std::fprintf(stderr, "strata generate: cannot read --spec-oracle %s\n", o.spec_oracle.c_str());
