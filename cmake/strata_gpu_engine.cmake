@@ -514,7 +514,8 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
     src/program/adapt_policy/adapt_policy.cpp src/program/residency_check/residency_check.cpp
     src/program/job_thread/job_thread.cpp src/program/control_vectors/control_vectors.cpp
     src/program/pcie_auto/pcie_auto.cpp src/program/nibble_cache/nibble_cache.cpp
-    src/program/preflight/hw_prime.cpp src/program/preflight/gated_draft.cpp src/program/preflight/fatal_exit.cpp)
+    src/program/preflight/hw_prime.cpp src/program/preflight/gated_draft.cpp src/program/preflight/fatal_exit.cpp
+    src/program/serve/startup/split_sizing.cpp src/program/serve/startup/split_search.cpp)
   strata_utf8_manifest(strata)
   target_include_directories(strata PRIVATE ${_strata_gpu_include_directories})
   target_link_libraries(strata PRIVATE strata_engine strata_prefill strata_spec ${_strata_gpu_runtime_target})
