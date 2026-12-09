@@ -207,11 +207,14 @@ def lanes() -> list[dict]:
         # [SSE 2026-12-06] the engine's own log is the profile's "log" key (serve redirects engine stderr there).
         # cwd/logs/strata-<name>.log does not exist for the qwen4 lanes -> file_age=inf blinded the silence check.
         engine_log = (cwd / "logs" / f"strata-{name}.log") if cwd else None
+        engine_exe = None
         if env.get("CONFIG"):
             try:
                 cfg = json.loads(Path(env["CONFIG"]).read_text(encoding="utf-8"))
                 if cfg.get("log"):
                     engine_log = Path(cfg["log"])
+                if cfg.get("exe"):
+                    engine_exe = str(cfg["exe"])
             except (OSError, ValueError):
                 pass
         out.append({
@@ -219,6 +222,7 @@ def lanes() -> list[dict]:
             "program": f"strata-{name}",
             "server_log": HOME / "deploy" / "logs" / f"strata-{name}.out.log",
             "engine_log": engine_log,
+            "engine_exe": engine_exe,
             "cwd": cwd,
             "port": int(env.get("PORT") or (8091 if name == "a" else 8092)),
         })
@@ -269,7 +273,9 @@ def capture(tag: str, lane: dict | None, gw_pid: int | None, extra: str = "") ->
                 tail_text(lane["server_log"], 200_000), encoding="utf-8")
         engine_pid = None
         if lane["server_log"]:
-            engine_pid = find_pid(f"{lane['cwd']}/build/strata") if lane["cwd"] else None
+            engine_pid = (find_pid(lane["engine_exe"]) if lane.get("engine_exe") else None) or (
+                find_pid(f"{lane['cwd']}/build/strata") if lane["cwd"] else None
+            )
         if lane["engine_log"]:
             (d / "engine-log-tail.txt").write_text(
                 tail_text(lane["engine_log"], 200_000), encoding="utf-8")
