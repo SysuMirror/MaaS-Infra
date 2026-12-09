@@ -510,30 +510,13 @@ using strata::program::adapt_evict_sync;
 
 
 // [SSE decouple 2026-12-09] residency read-back + startup GPU report moved verbatim into residency_check.
+using strata::program::res_pairs_alloc;
 using strata::program::res_check;
 using strata::program::print_startup_gpu_report;
 using strata::program::res_patch_pairs;
 
 
-/// Mapped host memory for res_patch_pairs (portable: every card of a layer split reads it), or null.  The kernels read
-/// it at the host's address: each of `devs` (-1: the current device) must map it there, else the whole table goes up.
-int32_t* res_pairs_alloc(size_t cap, const std::vector<int>& devs) {
-    void* p = nullptr;
-    if (cudaHostAlloc(&p, cap * 2 * sizeof(int32_t), cudaHostAllocMapped | cudaHostAllocPortable) != cudaSuccess) {
-        (void) cudaGetLastError();
-        return nullptr;
-    }
-    for (int dev : devs) {
-        const strata::core::OnDevice on(dev);
-        void* d = nullptr;
-        if (cudaHostGetDevicePointer(&d, p, 0) != cudaSuccess || d != p) {
-            (void) cudaGetLastError();
-            cudaFreeHost(p);
-            return nullptr;
-        }
-    }
-    return (int32_t*) p;
-}
+// [SSE decouple 2026-12-09] res_pairs_alloc moved verbatim into the residency_check module.
 
 // [SSE decouple 2026-12-09] JobThread moved verbatim into the job_thread module (inline in its header).
 using strata::program::JobThread;

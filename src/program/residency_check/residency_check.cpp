@@ -2,6 +2,7 @@
 // [SSE decouple 2026-12-09] extracted VERBATIM from src/program/generate.cpp; behaviour unchanged.
 #include "strata/program/residency_check.hpp"
 #include "strata/program/gpu_report.hpp"
+#include "strata/core/on_device.hpp"
 #include <cuda_runtime.h>
 #ifndef _WIN32
 #include <unistd.h>
@@ -91,5 +92,25 @@ int64_t res_patch_pairs(const std::vector<int32_t>& idx, const std::vector<int32
     return (int64_t) idx.size();
 }
 
+
+/// Mapped host memory for res_patch_pairs (portable: every card of a layer split reads it), or null.  The kernels read
+/// it at the host's address: each of `devs` (-1: the current device) must map it there, else the whole table goes up.
+int32_t* res_pairs_alloc(size_t cap, const std::vector<int>& devs) {
+    void* p = nullptr;
+    if (cudaHostAlloc(&p, cap * 2 * sizeof(int32_t), cudaHostAllocMapped | cudaHostAllocPortable) != cudaSuccess) {
+        (void) cudaGetLastError();
+        return nullptr;
+    }
+    for (int dev : devs) {
+        const strata::core::OnDevice on(dev);
+        void* d = nullptr;
+        if (cudaHostGetDevicePointer(&d, p, 0) != cudaSuccess || d != p) {
+            (void) cudaGetLastError();
+            cudaFreeHost(p);
+            return nullptr;
+        }
+    }
+    return (int32_t*) p;
+}
 
 }  // namespace strata::program
