@@ -1,3 +1,34 @@
+# Strata C++/CUDA 引擎解耦与通用化开发规范（engine-decouple-dev/AGENTS.md）
+
+> 继承 `/home/cloud/PROJECT-AGENTS.md` 与 `/home/cloud/maas/llm/AGENTS.md`。本目录是引擎独立 `git worktree`（分支 `feat/layer-split-concurrent-admit`），与生产冻结目录 `/home/cloud/engines/work/qwen4-bf16-20261204`（tag `prod-20261209-e393e3b`）严格隔离。
+
+## 1. 架构目标：三层分离（一般性 vs 特殊性）
+1. **Model-Agnostic Core（一般性，换模型不动）**：
+   - `serve/`（协议分发、`ServeEngine` 状态收编、调度与并发入槽、停车检查点）
+   - `core/kv_*`（Paged Host/Device KV Pool、COW、内容寻址前缀缓存 APC、跨卡 `cudaSetDevice` ensure/free）
+   - MoE 通用卸载与放置（`serve/startup/split_{sizing,search}`、三级专家缓存、`expert_drive`/`pcie_auto`）
+   - 投机解码与采样框架（`verify`、`spec`、`sampler`）
+2. **Quant & Kernel Registry（半通用 + 专用加速）**：
+   - 每个算子必须保留**通用兜底实现**；
+   - 针对特定模型/显卡架构的融合 CUDA 算子以 Fast-Path 注册进 Registry，且**必须配 Reference Parity 数值校验单测**。
+3. **Model Plugin（特殊性，`models/<family>/`，最后一步）**：
+   - 逐步解除编译期 `-DSTRATA_GEOMETRY` 写死，转向运行时 `ModelSpec + WeightLoader + ForwardGraph + ModelOps`。
+
+## 2. 必须保住的接口契约（前缀共享 S3–S5 锚点）
+- `include/strata/core/kv_host_pool.hpp`（`qsa_kv_prefix_borrow` / `register` / `release`、池 block refcount 语义）
+- `include/strata/program/conv_checkpoint.hpp`（会话末 tokens 获取）
+- `admit` 取每 slot 每 stage `QsaState`；`sp.run(ids+q, r-q, q)` 显式读起点；append 拿 `host_block[b]`（COW）。
+
+## 3. 工程质量与发布硬门禁
+- **编译门禁**：`strata_warnings` 已启用 `-Werror=return-type`；任何抽取脚本改完必须跑全量编译（`/home/cloud/Strata/.venv/bin/ninja -C build/cuda-compile-q4lite strata`）+ 行保全检查，绝不允许静默截断函数体。
+- **运行门禁（编译绿 ≠ 可上线）**：新二进制必须通过隔离启动加载 + 算术/多轮/并发 parity 验证，严禁未经运行时验证直接切线上。
+- **不可变发布**：验收通过后打包进 `/home/cloud/maas/llm/releases/<new-ver>/` 再切 `current` 软链；严禁向生产冻结目录写构建产物。
+- **Git 纪律**：`upstream/main` 严禁 `merge`/`cherry-pick`；提交时显式传 `-c user.name=... -c user.email=...`，勿改全局 `~/.gitconfig`。
+
+---
+
+## Upstream Strata Reference (preserved verbatim)
+
 # AGENTS.md
 
 Version 0.2.15, engine 0.1.60. The public model families are

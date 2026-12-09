@@ -70,6 +70,7 @@ uint64_t CarveBytes(CarveCtx& ctx, int64_t lb, int64_t le) {
             carve_dense_memo.emplace(key, dense);
         }
         carve_memo.emplace(key, total);
+        return total;
 }
 
 int64_t StageRoom(RoomCtx& ctx, int dev, bool later, bool drafter, bool search) {
@@ -100,12 +101,14 @@ int64_t StageRoom(RoomCtx& ctx, int dev, bool later, bool drafter, bool search) 
         rin.drafter = drafter;
         rin.pipe_window_mib = kPipeWindowMib;
         rin.pipe_snap_mib = kPipeSnapMib;
+        return strata::program::stage_reserve::room_bytes((int64_t) fb, rin);
 }
 
 int64_t TrimFrees(TrimCtx& ctx, int64_t lb, int64_t le) {
     auto& trim = ctx.trim;
     auto& trim_prefix = ctx.trim_prefix;
     auto& g = ctx.g;
+    return trim ? trim_prefix[(size_t) g.n_layers] - (trim_prefix[(size_t) le] - trim_prefix[(size_t) lb]) : 0;
 }
 
 }  // namespace strata::program::serve::startup

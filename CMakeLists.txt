@@ -266,6 +266,8 @@ endif()
 # with "A single input file is required for a non-link phase" - it parses them as inputs rather than host
 # flags.  Host flags for CUDA must go through -Xcompiler, which is what COMPILE_LANGUAGE:CUDA does below.
 add_library(strata_warnings INTERFACE)
+# [SSE 2026-12-10] Turn missing-return UB into a hard compile error (prevents truncated-extraction silent hangs).
+target_compile_options(strata_warnings INTERFACE $<$<AND:$<COMPILE_LANGUAGE:CXX>,$<CXX_COMPILER_ID:GNU,Clang>>:-Werror=return-type>)
 target_compile_options(strata_warnings INTERFACE
   $<$<AND:$<COMPILE_LANGUAGE:CXX>,$<CXX_COMPILER_ID:MSVC>>:/W4>
   $<$<AND:$<COMPILE_LANGUAGE:CXX>,$<CXX_COMPILER_ID:MSVC>>:/utf-8>
