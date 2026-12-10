@@ -456,10 +456,21 @@ bool conversation_kv_copy(const QsaState& from, const QsaState& to, const ModelG
     // identity copy is correct for them.  For paged, transfer through the tables exactly as save/restore do:
     // gather the source's mapped blocks into a logical image, then scatter it into the target's own blocks.
     if (qsa_kv_paged_on() && from.kv_mode == 1 && from.kv_int8 && to.kv_mode == 1 && to.kv_int8) {
-        ConversationKv img;
-        if (!conversation_kv_save(img, from, g, upto, index, error)) return false;
-        if (cudaDeviceSynchronize() != cudaSuccess) { error = "conversation snapshot: paged slot copy sync failed"; return false; }
-        if (!conversation_kv_restore(img, to, g, upto, index, error)) return false;
+        // [SSE opt 2026-12-10] Direct 1-pass host-pool -> host-pool std::memcpy + direct D2D pooled copy
+        // (eliminates temp ConversationKv img, double copy, and per-layer cudaDeviceSynchronize).
+        if (!qsa_kv_paged_direct_copy(from, to, g, upto, error)) return false;
+        if (index && lf.pooled > 0) {
+            const auto src_p = pools(from);
+            const auto dst_p = pools(to);
+            if (!src_p[4] || !dst_p[4]) { error = "conversation snapshot: missing pooled buffer"; return false; }
+            const cudaError_t ce = conversation_detail::copy_nonblocking(dst_p[4], src_p[4], lf.pooled, queued);
+            if (ce != cudaSuccess) { error = std::string("conversation snapshot pooled copy: ") + cudaGetErrorString(ce); return false; }
+            if (queued) {
+                const cudaError_t oe = conversation_detail::order_after_queued();
+                if (oe != cudaSuccess) { error = std::string("conversation snapshot pooled order: ") + cudaGetErrorString(oe); return false; }
+            }
+        }
+        if (!refresh_residency(to, g, upto, error)) return false;
         if (std::getenv("STRATA_PAGED_DEBUG")) {   // [diag] did the cross-device copy preserve every prompt block's bytes?
             const auto s = strata::core::qsa_shapes(g);
             const int64_t bb = (int64_t) s.n_head_kv * s.page_size * s.head_dim;

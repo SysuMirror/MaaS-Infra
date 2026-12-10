@@ -3388,16 +3388,18 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
         err = "verify: proposal row count/pointer is invalid"; return false;
     }
     // [SSE PagedAttention] ensure host pool blocks for this window before the graph appends (no-op unless paged)
-    if (ss_ != nullptr && g_ != nullptr) {
-        bool paged_ensured = false;
-        for (int64_t j = 0; j < ss_->qsa_alloc; ++j)
-            if (!strata::core::qsa_kv_paged_ensure(ss_->qsa_states[ss_->qsa_ord0 + j], *g_, pos0, pos0 + T - 1, cs_)) {
+    if (ss_ != nullptr && g_ != nullptr && strata::core::qsa_kv_paged_on()) {
+        bool any_allocated = false;
+        for (int64_t j = 0; j < ss_->qsa_alloc; ++j) {
+            bool alloc_j = false;
+            if (!strata::core::qsa_kv_paged_ensure(ss_->qsa_states[ss_->qsa_ord0 + j], *g_, pos0, pos0 + T - 1, cs_, &alloc_j)) {
                 err = "verify: paged host pool exhausted"; return false;
-            } else paged_ensured = true;
-        // [SSE FIX] the host_block table update is async on cs_, but the batched resolve/copy graph reads it on the
-        // stage stream (cs, non-blocking) — a cross-stream race left host_block=-1 at copy time (empty KV, prompt
-        // misread). Force the table write complete before the graph launches. Once per window, not per block.
-        if (paged_ensured && strata::core::qsa_kv_paged_on()) {
+            }
+            any_allocated = any_allocated || alloc_j;
+        }
+        // [SSE opt 2026-12-10] Only synchronize cs_ when >= 1 new block was actually mapped into host_block[]
+        // (once per page_size tokens instead of every decode window; common-case no-op has zero sync bubble).
+        if (any_allocated) {
             cudaStreamSynchronize(cs_);
             // [SSE diag 2026-12-07] launch-time (non-capture) host-pool vs VRAM-slot byte compare for logical block 0.
             if (std::getenv("STRATA_PAGED_DEBUG") && ss_->qsa_alloc > 0) {

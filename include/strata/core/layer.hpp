@@ -353,6 +353,7 @@ bool qsa_kv_is_donated(const QsaState& st);
 class ConversationBuffer;
 bool qsa_kv_paged_gather(const QsaState& st, const ModelGeometry& g, int64_t upto, ConversationBuffer* const* buf, std::string& e);
 bool qsa_kv_paged_scatter(const QsaState& st, const ModelGeometry& g, int64_t upto, const ConversationBuffer* const* buf, std::string& e);
+bool qsa_kv_paged_direct_copy(const QsaState& from, const QsaState& to, const ModelGeometry& g, int64_t upto, std::string& e);
 /// [SSE paged-debug 2026-12-07] under STRATA_PAGED_DEBUG: print one state's host_block/page_table head and the
 /// first bytes of logical block 0 from the host pool vs the VRAM slot (a mismatch means the two copies diverge).
 void qsa_kv_paged_dump(const QsaState& st, const ModelGeometry& g, const char* tag, int aux = -1);

@@ -114,32 +114,33 @@ static bool qsa_kv_paged_move(const QsaState& st, const ModelGeometry& g, int64_
                               ConversationBuffer* const* buf, bool to_image, std::string& e) {
     const QsaShapes s = qsa_shapes(g); auto runs = kv_host_runs(st, s);
     const int64_t nb = std::min<int64_t>((upto + s.page_size - 1) / s.page_size, st.map.n_blocks);
-    std::vector<int32_t> hb((size_t) st.map.n_blocks);
-    cudaMemcpy(hb.data(), st.map.host_block, hb.size()*4, cudaMemcpyDeviceToHost);
-    cudaStream_t ms = paged_move_async_on() ? paged_move_stream_for_cur_device() : nullptr;
+    std::vector<int32_t> hb;
+    if (!qsa_kv_paged_read_table(st, nb, hb)) { e = "paged move: read table failed"; return false; }
+    const auto& hp = kv_host_pool();
+    const bool cpu_direct = hp.ready && hp.host[0] && hp.host[1] && hp.host[2] && hp.host[3];
+    cudaStream_t ms = (!cpu_direct && paged_move_async_on()) ? paged_move_stream_for_cur_device() : nullptr;
     const bool async = ms != nullptr;
     int64_t nruns = 0, nspans = 0;
     bool copy_ok = true;
     for (size_t a = 0; a < runs.size() && a < 4; ++a) {
         if (buf[a] == nullptr) continue;
         const int64_t bb = runs[a].bb;
+        const uint8_t* base_ptr = cpu_direct ? hp.host[a] : runs[a].p;
         int64_t b = 0;
         while (b < nb) {
-            if (hb[(size_t) b] < 0) { ++b; continue; }   // [SSE fix 2026-12-07] unallocated/sparse block: nothing to move, skip (was a fatal abort)
-            int64_t b2 = b + 1;                       // extend while physical blocks stay consecutive
+            if (hb[(size_t) b] < 0) { ++b; continue; }
+            int64_t b2 = b + 1;
             while (b2 < nb && hb[(size_t) b2] == hb[(size_t) (b2-1)] + 1) ++b2;
             const int64_t nblk = b2 - b;
-            const uint8_t* pool = runs[a].p + (int64_t) hb[(size_t) b] * bb;
+            const uint8_t* pool = base_ptr + (int64_t) hb[(size_t) b] * bb;
             const size_t bytes = (size_t)(nblk * bb);
-            const size_t run0 = (size_t)(b * bb);   // this run's start offset in the logical image
+            const size_t run0 = (size_t)(b * bb);
             bool ok;
             ++nruns;
-            // [SSE fix 2026-12-08] visit() calls fn once per 16 MiB segment span with `at` = the ABSOLUTE buffer
-            // offset; advance the pool pointer by (at - run0) so a run spanning several segments copies each span
-            // from its own pool offset (was: every span re-copied from the run start -> large-context corruption).
             if (to_image) {
                 ok = buf[a]->visit(run0, bytes, [&](uint8_t* p, size_t n, size_t at) {
                     ++nspans;
+                    if (cpu_direct) { std::memcpy(p, pool + (at - run0), n); return true; }
                     const cudaError_t ce = async ? cudaMemcpyAsync(p, pool + (at - run0), n, cudaMemcpyDeviceToHost, ms)
                                                  : cudaMemcpy(p, pool + (at - run0), n, cudaMemcpyDeviceToHost);
                     if (ce != cudaSuccess) { copy_ok = false; return false; }
@@ -147,6 +148,7 @@ static bool qsa_kv_paged_move(const QsaState& st, const ModelGeometry& g, int64_
             } else {
                 ok = buf[a]->visit(run0, bytes, [&](const uint8_t* p, size_t n, size_t at) {
                     ++nspans;
+                    if (cpu_direct) { std::memcpy((void*)(pool + (at - run0)), p, n); return true; }
                     const cudaError_t ce = async ? cudaMemcpyAsync((void*)(pool + (at - run0)), p, n, cudaMemcpyHostToDevice, ms)
                                                  : cudaMemcpy((void*)(pool + (at - run0)), p, n, cudaMemcpyHostToDevice);
                     if (ce != cudaSuccess) { copy_ok = false; return false; }
@@ -174,6 +176,40 @@ bool qsa_kv_paged_scatter(const QsaState& st, const ModelGeometry& g, int64_t up
     if (!kv_paged_enabled() || st.kv_mode != 1 || st.map.host_block == nullptr || !st.kv_int8) return false;
     if (!qsa_kv_paged_ensure(st, g, 0, upto - 1, nullptr)) { e = "paged scatter: pool exhausted"; return false; }
     return qsa_kv_paged_move(st, g, upto, const_cast<ConversationBuffer* const*>(buf), false, e);
+}
+
+// [SSE opt 2026-12-10] 1-pass direct host-pool -> host-pool block copy between two paged states
+// (eliminates temp ConversationKv buffer, 2x cudaMemcpy, and per-layer cudaDeviceSynchronize).
+bool qsa_kv_paged_direct_copy(const QsaState& from, const QsaState& to, const ModelGeometry& g, int64_t upto, std::string& e) {
+    if (!kv_paged_enabled() || from.kv_mode != 1 || !from.kv_int8 || to.kv_mode != 1 || !to.kv_int8 ||
+        from.map.host_block == nullptr || to.map.host_block == nullptr) return false;
+    if (upto <= 0) return true;
+    const auto& hp = kv_host_pool();
+    if (!hp.ready || !hp.host[0] || !hp.host[1] || !hp.host[2] || !hp.host[3]) return false;
+    if (!qsa_kv_paged_ensure(from, g, 0, upto - 1, nullptr)) { e = "paged direct copy: source pool exhausted"; return false; }
+    if (!qsa_kv_paged_ensure(to, g, 0, upto - 1, nullptr)) { e = "paged direct copy: target pool exhausted"; return false; }
+    const QsaShapes s = qsa_shapes(g);
+    const int64_t nb = std::min<int64_t>((upto + s.page_size - 1) / s.page_size,
+                                         std::min(from.map.n_blocks, to.map.n_blocks));
+    std::vector<int32_t> fh, th;
+    if (!qsa_kv_paged_read_table(from, nb, fh) || !qsa_kv_paged_read_table(to, nb, th)) {
+        e = "paged direct copy: read table failed"; return false;
+    }
+    for (int a = 0; a < 4; ++a) {
+        const int64_t bb = hp.bb[a];
+        uint8_t* base = hp.host[a];
+        int64_t b = 0;
+        while (b < nb) {
+            if (fh[(size_t) b] < 0 || th[(size_t) b] < 0) { ++b; continue; }
+            int64_t b2 = b + 1;
+            while (b2 < nb && fh[(size_t) b2] == fh[(size_t) (b2 - 1)] + 1 &&
+                   th[(size_t) b2] == th[(size_t) (b2 - 1)] + 1) ++b2;
+            const size_t bytes = (size_t) ((b2 - b) * bb);
+            std::memcpy(base + (int64_t) th[(size_t) b] * bb, base + (int64_t) fh[(size_t) b] * bb, bytes);
+            b = b2;
+        }
+    }
+    return true;
 }
 
 // [SSE paged-debug 2026-12-07] print this state's mapping head and block-0 bytes on both sides of the copy

@@ -1373,6 +1373,10 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
   target_include_directories(plugin_kernel_registry_test PRIVATE include)
   add_test(NAME plugin_kernel_registry_test COMMAND plugin_kernel_registry_test)
 
+  add_executable(kv_host_pool_lru_test src/core/kv_host_pool_lru_test.cpp)
+  target_include_directories(kv_host_pool_lru_test PRIVATE include)
+  add_test(NAME kv_host_pool_lru_test COMMAND kv_host_pool_lru_test)
+
   add_executable(cli_parse_plugin_test
     src/program/serve/startup/cli_parse_plugin_test.cpp
     src/program/serve/startup/cli_parse.cpp
