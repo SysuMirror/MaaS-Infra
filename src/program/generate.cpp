@@ -43,6 +43,9 @@
 #include "strata/core/expert_nibble.hpp"
 #include "strata/core/conversation_snapshot.hpp"
 #include "strata/core/hybrid_prefix_tree.hpp"
+#include "strata/program/serve/engine/ipc_emit.hpp"
+#include "strata/program/serve/engine/scheduler.hpp"
+#include "strata/program/serve/engine/slot_manager.hpp"
 #include "strata/program/conv_checkpoint.hpp"   // [SSE decouple] serve checkpoint layer (extracted verbatim)
 #include "strata/program/options.hpp"   // [SSE decouple] CLI options struct + usage/parse helpers (extracted verbatim)
 #include "strata/program/serve_env.hpp"   // [SSE decouple] serve env switches + pin tools + resident copy-back template
@@ -599,6 +602,7 @@ int main(int argc, char** argv) {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
     strata::platform::restore_normal_io_priority();   // #4733: not the low disk priority of the program that started this one
     strata::core::register_builtin_plugins_and_kernels();
+    strata::core::register_qwen4_cuda_kernels();
 #if defined(STRATA_USE_HIP) && defined(_WIN32)
     {   // 0.2.1.2: hipblas / libhipblaslt / rocblas are delay-loaded (CMakeLists.txt) and live in <exe folder>\rocm\bin, which only the
         // launcher puts on PATH; make the folder part of this process's DLL search, so `strata.exe --version` run straight from the
@@ -3496,13 +3500,13 @@ int main(int argc, char** argv) {
     // per group = at most --spec rows).  A function, not a number: --batch (the slots that fit) and the groups are final
     // only after this point, at the verifiers' init, and the plain value must stay what it was there.
     auto batch_max_t = [&]() -> int {
-        // (--batch-mtp and STRATA_PIPED_MTP draft with the draft layer's kernels, built for the narrow window: their windows
-        // stay at most kVerifyNarrowT rows; only the plain batch windows are wide)
-        if (batch_mtp && !piped_mtp) return (int) strata::kernels::kVerifyNarrowT;
-        const int plain = std::max(o.spec, std::min(o.batch, (int) strata::kernels::kVerifyMaxT));
-        const int group_rows = (piped_mtp && o.batch_groups > 1 && o.batch > 0)
-            ? std::min<int>(strata::kernels::kVerifyNarrowT, (o.batch / o.batch_groups) * (1 + pm_drafts)) : 0;
-        return std::max(plain, group_rows);
+        strata::program::serve::engine::BatchWindowSpec bw;
+        bw.spec = o.spec; bw.batch = o.batch; bw.batch_groups = o.batch_groups;
+        bw.pm_drafts = pm_drafts;
+        bw.verify_max_t = (int) strata::kernels::kVerifyMaxT;
+        bw.verify_narrow_t = (int) strata::kernels::kVerifyNarrowT;
+        bw.batch_mtp = batch_mtp; bw.piped_mtp = piped_mtp;
+        return strata::program::serve::engine::compute_batch_max_t(bw);
     };
     // The most slots, up to n, whose windows hold at most kVerifyMaxT rows each: n itself up to that, more only as
     // pipelined groups on a layer split - the groups as resolved below (a number given, auto, or the default's one
@@ -10343,201 +10347,72 @@ int main(int argc, char** argv) {
             const char* v = std::getenv("STRATA_SLOT_COPY_DIRECT");
             return v != nullptr && v[0] != '\0' && v[0] != '0';
         }();
-        auto direct_slot_copy = [&](bool into_slot, int b, const std::vector<int32_t>& ids, std::string& e) -> bool {
-            const int64_t upto = (int64_t) ids.size();
-            auto sync_all = [&]() {
-                bool ok = true;
-                for (size_t k = 0; k < bslot_ss.size(); ++k) {
-                    const strata::core::OnDevice on_k(k == 0 ? 0 : stages[k - 1]->dev);
-                    ok = cudaDeviceSynchronize() == cudaSuccess && ok;
-                }
-                return ok;
-            };
-            // a copy that fails part-way leaves earlier residency refreshes queued on the legacy stream: drain them
-            // before the caller reuses the sessions (its zeroing runs on non-blocking streams, not ordered against these)
-            auto failed = [&]() { (void) sync_all(); return false; };
-            if (!sync_all()) { e = "batch slot copy: device sync failed"; return false; }
-            // STRATA_SLOT_COPY_BATCHSYNC: every copy is only queued, and the sync_all below is the one wait per device
-            const bool queued = slot_copy_batchsync_env();
+        static const bool kv_share_reuse = [] {
+            const char* v = std::getenv("STRATA_KV_SHARE_PREFIX");
+            return v != nullptr && v[0] == '1';
+        }();
+        static const bool kv_paged_host = [] {
+            const char* v = std::getenv("STRATA_KV_PAGED_HOST");
+            return v && v[0] == '1';
+        }();
+        auto kv_paged_host_env = [&] { return kv_paged_host; };
+        auto make_slot_ctx = [&](int b, bool with_mtp, strata::core::SessionState& main0,
+                                 strata::core::MtpDrafter& mtp0) {
+            strata::program::serve::engine::SlotTransferCtx ctx;
+            ctx.g = &g;
+            ctx.draft_g = &draft_geometry;
+            ctx.main_ss.reserve(bslot_ss.size());
+            ctx.slot_ss.reserve(bslot_ss.size());
+            ctx.stage_devs.reserve(bslot_ss.size());
             for (size_t k = 0; k < bslot_ss.size(); ++k) {
-                strata::core::SessionState& main_ss = k == 0 ? *request_state : stages[k - 1]->ss;
-                strata::core::SessionState& slot_ss = *bslot_ss[k][(size_t) b];
-                strata::core::SessionState& from = into_slot ? main_ss : slot_ss;
-                strata::core::SessionState& to = into_slot ? slot_ss : main_ss;
-                const strata::core::OnDevice on_k(k == 0 ? 0 : stages[k - 1]->dev);
-                if (!strata::core::conversation_checkpoint_copy(from, to, ids, g, e, queued)) return failed();
-                for (int64_t j = 0; j < from.qsa_alloc; ++j)
-                    if (!strata::core::conversation_kv_copy(from.qsa_states[from.qsa_ord0 + j],
-                                                            to.qsa_states[to.qsa_ord0 + j], g, upto, true, e, queued))
-                        return failed();
+                ctx.main_ss.push_back(k == 0 ? &main0 : &stages[k - 1]->ss);
+                ctx.slot_ss.push_back(bslot_ss[k][(size_t) b].get());
+                ctx.stage_devs.push_back(k == 0 ? 0 : stages[k - 1]->dev);
             }
-            if (!sync_all()) { e = "batch slot copy: device sync failed"; return false; }
-            return true;
+            ctx.slot_copy_direct = slot_copy_direct;
+            ctx.slot_copy_batchsync = slot_copy_batchsync_env();
+            ctx.kv_share_reuse = kv_share_reuse;
+            ctx.copy_mtp = with_mtp;
+            if (with_mtp) {
+                ctx.main_mtp = &mtp0;
+                ctx.slot_mtp = slot_mtp[(size_t) b].get();
+            }
+            return ctx;
         };
         auto copy_to_slot = [&](int b, const std::vector<int32_t>& ids, std::string& e) -> bool {
             const int64_t upto = (int64_t) ids.size();
 #if defined(STRATA_GPU_METAL)
-            // the running state and the K/V of the Metal window, not the session's device buffers
             return strata::metal_engine::window_slot_copy_main(true, b, upto, false, e);
 #endif
-            if (slot_copy_direct) {
-                if (!direct_slot_copy(true, b, ids, e)) return false;
-            } else
-            for (size_t k = 0; k < bslot_ss.size(); ++k) {
-                strata::core::SessionState& from = k == 0 ? ss : stages[k - 1]->ss;
-                strata::core::SessionState& to = *bslot_ss[k][(size_t) b];
-                const strata::core::OnDevice on_k(k == 0 ? 0 : stages[k - 1]->dev);
-                if (cudaDeviceSynchronize() != cudaSuccess) { e = "batch admission: device sync failed"; return false; }
-                strata::core::ConversationCheckpoint ck;
-                ck.ids = ids;
-                if (!strata::core::conversation_checkpoint_save(ck, from, g, e) ||
-                    !strata::core::conversation_checkpoint_restore(ck, to, g, e))
-                    return false;
-                for (int64_t j = 0; j < from.qsa_alloc; ++j) {
-                    if (strata::core::qsa_kv_paged_on()) {
-                        // [SSE opt 2026-12-10] Stage already synced at entry & exit: 1-pass direct paged copy (0 temp buf, 0 per-layer DeviceSync)
-                        if (!strata::core::conversation_kv_copy(from.qsa_states[from.qsa_ord0 + j],
-                                                                to.qsa_states[to.qsa_ord0 + j], g, upto, true, e, false))
-                            return false;
-                    } else {
-                        strata::core::ConversationKv img;
-                        if (!strata::core::conversation_kv_save(img, from.qsa_states[from.qsa_ord0 + j], g, upto, true, e))
-                            return false;
-                        if (cudaDeviceSynchronize() != cudaSuccess) { e = "batch admission: device sync failed"; return false; }
-                        if (!strata::core::conversation_kv_restore(img, to.qsa_states[to.qsa_ord0 + j], g, upto, true, e))
-                            return false;
-                    }
-                }
-                if (cudaDeviceSynchronize() != cudaSuccess) { e = "batch admission: device sync failed"; return false; }
-            }
+            const bool copy_mtp_here = !(batch_df2 || fixed_df2) && batch_mtp;
+            auto ctx = make_slot_ctx(b, copy_mtp_here, ss, mtp);
+            if (!strata::program::serve::engine::CopyMainToSlot(ctx, ids, e)) return false;
             if (batch_df2 || fixed_df2) {
-                // The solo drafter's ring holds the prompt (its taps came with the prompt read): the slot's drafter starts from an exact copy of it.
 #if defined(STRATA_HAVE_DFLASH2)
                 if (!slot_df2[(size_t) b]->copy_state_from(df2, e)) return false;
 #endif
-            } else
-            if (batch_mtp) {
-                // Admission first builds the solo draft KV; copy it directly into the slot on the drafter's device
-                // without a host ConversationKv round-trip (same device, same draft_geometry/layout).
-                const strata::core::OnDevice on_mtp(mtp.device());
-                if (!mtp.idle(e) || !slot_mtp[(size_t) b]->idle(e) ||
-                    !strata::core::conversation_kv_copy(mtp.kv_state(), slot_mtp[(size_t) b]->kv_state(),
-                                                        draft_geometry, upto, false, e, false) ||
-                    cudaDeviceSynchronize() != cudaSuccess)
-                    return false;
-                slot_mtp[(size_t) b]->set_prompt_len(upto);
             }
             return true;
         };
-        // slot b's sessions -> the main ones (the reverse of copy_to_slot): a request that continues the
-        // conversation an idle slot holds reads on from there.  Every stage, the same calls.
-        // `at`: one of the slot's checkpoints - only the K/V up to it is copied and its state restored instead
-            static const bool kv_paged_host = [] { const char* v = std::getenv("STRATA_KV_PAGED_HOST"); return v && v[0]=='1'; }();
-            auto kv_paged_host_env = [&]{ return kv_paged_host; };
         auto copy_from_slot = [&](int b, const ConvCheckpoint* at, std::string& e) -> bool {
-            auto& ss = *request_state;
-            auto& mtp = *request_draft;
-            // the main session's K/V is replaced by the slot's: K/V retained from a restore described the old one
+            auto& ss_cur = *request_state;
+            auto& mtp_cur = *request_draft;
             conversations.take_reuse();
             const int64_t upto = at != nullptr ? (int64_t) at->ids.size() : (int64_t) bs[(size_t) b].ids.size();
-            if (at != nullptr && at->stage_parts.size() != stages.size()) { e = "a checkpoint without its stage parts"; return false; }
 #if defined(STRATA_GPU_METAL)
             if (!strata::metal_engine::window_slot_copy_main(false, b, upto, at != nullptr, e)) return false;
-            return at == nullptr || strata::core::conversation_checkpoint_restore(*at, ss, g, e);   // (the checkpoint's running state)
+            return at == nullptr || strata::core::conversation_checkpoint_restore(*at, ss_cur, g, e);
 #endif
-            // [SSE SharedKV] zero-copy prefix reuse: aim the main session's host K/V reads at the slot's
-            // physical blocks (host_delta) instead of copying GBs; copy only the smaller device indexer.
-            // COW materializes the borrow before the slot's prefix is overwritten.  Opt-in, full reuse only.
-            static const bool kv_share_reuse = [] { const char* v = std::getenv("STRATA_KV_SHARE_PREFIX"); return v && v[0] == '1'; }();
-            if (kv_share_reuse) fprintf(stderr, "strata SharedKV: copy_from_slot b=%d at=%p upto=%lld\n", b, (const void*)at, (long long)upto);
-            if (kv_share_reuse && at == nullptr) {
-                const strata::kernels::QsaShapes sh = strata::core::qsa_shapes(g);
-                for (size_t k = 0; k < bslot_ss.size(); ++k) {
-                    strata::core::SessionState& from = *bslot_ss[k][(size_t) b];
-                    strata::core::SessionState& to = k == 0 ? ss : stages[k - 1]->ss;
-                    const strata::core::OnDevice on_k(k == 0 ? 0 : stages[k - 1]->dev);
-                    if (cudaDeviceSynchronize() != cudaSuccess) { e = "share restore: device sync failed"; return false; }
-                    strata::core::ConversationCheckpoint ck;
-                    ck.ids = bs[(size_t) b].ids;
-                    if (!strata::core::conversation_checkpoint_save(ck, from, g, e) ||
-                        !strata::core::conversation_checkpoint_restore(ck, to, g, e))
-                        return false;
-                    for (int64_t j = 0; j < from.qsa_alloc; ++j) {
-                        const strata::core::QsaState& fj = from.qsa_states[from.qsa_ord0 + j];
-                        strata::core::QsaState& tj = to.qsa_states[to.qsa_ord0 + j];
-                        std::string se;
-                        if (strata::core::qsa_kv_share_prefix(fj, tj, g, upto, se)) {
-                            if (j == 0) std::fprintf(stderr, "strata SharedKV: slot %d stage %zu prefix %lld tokens ZERO-COPY (host delta share, indexer copied)\n", b, k, (long long)upto);
-                            // host K/V shared; copy only the prefix's device indexer rows (not the whole 1M ring)
-                            const int64_t prows = std::min<int64_t>(fj.idx_pooled_rows, upto / sh.idx_block + 2);
-                            cudaMemcpy(tj.idx_pooled, fj.idx_pooled, (size_t)prows * sh.idx_dim * 4, cudaMemcpyDeviceToDevice);
-                            cudaMemcpy(tj.idx_dead, fj.idx_dead, (size_t)sh.idx_dim * 4, cudaMemcpyDeviceToDevice);
-                            cudaMemcpy(tj.idx_tail, fj.idx_tail, (size_t)(sh.idx_block - 1) * sh.idx_dim * 4, cudaMemcpyDeviceToDevice);
-                            cudaMemcpy(tj.idx_block_pos, fj.idx_block_pos, sizeof(int32_t), cudaMemcpyDeviceToDevice);
-                        } else {
-                            if (j == 0) fprintf(stderr, "strata SharedKV: share declined (%s), falling back to copy\n", se.c_str());
-                            strata::core::ConversationKv img;   // layout mismatch: fall back to the copy
-                            if (!strata::core::conversation_kv_save(img, fj, g, upto, true, e)) return false;
-                            if (cudaDeviceSynchronize() != cudaSuccess) { e = "share restore: device sync failed"; return false; }
-                            if (!strata::core::conversation_kv_restore(img, tj, g, upto, true, e)) return false;
-                        }
-                    }
-                    if (cudaDeviceSynchronize() != cudaSuccess) { e = "share restore: device sync failed"; return false; }
-                }
-            } else if (slot_copy_direct && at == nullptr) {
-                if (!direct_slot_copy(false, b, bs[(size_t) b].ids, e)) return false;
-            } else
-            for (size_t k = 0; k < bslot_ss.size(); ++k) {
-                strata::core::SessionState& from = *bslot_ss[k][(size_t) b];
-                strata::core::SessionState& to = k == 0 ? ss : stages[k - 1]->ss;
-                const strata::core::OnDevice on_k(k == 0 ? 0 : stages[k - 1]->dev);
-                if (cudaDeviceSynchronize() != cudaSuccess) { e = "batch slot restore: device sync failed"; return false; }
-                if (at != nullptr) {
-                    if (!strata::core::conversation_checkpoint_restore(k == 0 ? *at : at->stage_parts[k - 1], to, g, e))
-                        return false;
-                } else {
-                    strata::core::ConversationCheckpoint ck;
-                    ck.ids = bs[(size_t) b].ids;
-                    if (!strata::core::conversation_checkpoint_save(ck, from, g, e) ||
-                        !strata::core::conversation_checkpoint_restore(ck, to, g, e))
-                        return false;
-                }
-                for (int64_t j = 0; j < from.qsa_alloc; ++j) {
-                    if (strata::core::qsa_kv_paged_on()) {
-                        // [SSE opt 2026-12-10] 1-pass direct paged copy (0 temp buf, 0 per-layer DeviceSync)
-                        if (!strata::core::conversation_kv_copy(from.qsa_states[from.qsa_ord0 + j],
-                                                                to.qsa_states[to.qsa_ord0 + j], g, upto, true, e, false))
-                            return false;
-                    } else {
-                        strata::core::ConversationKv img;
-                        if (!strata::core::conversation_kv_save(img, from.qsa_states[from.qsa_ord0 + j], g, upto, true, e))
-                            return false;
-                        if (cudaDeviceSynchronize() != cudaSuccess) { e = "batch slot restore: device sync failed"; return false; }
-                        if (!strata::core::conversation_kv_restore(img, to.qsa_states[to.qsa_ord0 + j], g, upto, true, e))
-                            return false;
-                    }
-                }
-                if (cudaDeviceSynchronize() != cudaSuccess) { e = "batch slot restore: device sync failed"; return false; }
-            }
+            const bool copy_mtp_here = !(batch_df2 || fixed_df2) && slot_drafts;
+            auto ctx = make_slot_ctx(b, copy_mtp_here, ss_cur, mtp_cur);
+            if (!strata::program::serve::engine::CopySlotToMain(ctx, b, bs[(size_t) b].ids, at, e)) return false;
             if (batch_df2 || fixed_df2) {
 #if defined(STRATA_HAVE_DFLASH2)
                 auto& from = *slot_df2[(size_t) b];
-                // Materialize the prefix this request needs before cloning it. Then discard any
-                // pending rows beyond that prefix on the destination owner, not on the source.
                 if (unified_slots && !from.catch_up(upto, e)) return false;
                 if (request_df2 != &from && !request_df2->copy_state_from(from, e)) return false;
                 if (unified_slots) request_df2->clear_deferred();
 #endif
-            } else
-            if (slot_drafts) {
-                // A returning solo request resumes from its slot's draft KV directly on the drafter's device.
-                const strata::core::OnDevice on_mtp(mtp.device());
-                if (!slot_mtp[(size_t) b]->idle(e) || !mtp.idle(e) ||
-                    !strata::core::conversation_kv_copy(slot_mtp[(size_t) b]->kv_state(), mtp.kv_state(),
-                                                        draft_geometry, upto, false, e, false) ||
-                    cudaDeviceSynchronize() != cudaSuccess)
-                    return false;
-                mtp.set_prompt_len(upto);
             }
             return true;
         };
@@ -10906,10 +10781,13 @@ int main(int argc, char** argv) {
                     nan_flush = true;
                     continue;
                 }
+                int32_t tb_buf[16];
+                size_t tb_n = 0;
                 for (int j = 0; j < keep[b]; ++j) {
                     const int32_t y = outb[first[t] + j];
                     sl.ids.push_back(tok[first[t] + j]);
-                    std::printf("BT %d %d\n", b, (int) y);
+                    if (tb_n < 16) tb_buf[tb_n++] = y;
+                    else { strata::program::serve::engine::emit_batch_tokens(b, tb_buf, tb_n); tb_n = 0; tb_buf[tb_n++] = y; }
                     ++sl.produced;
                     strata::core::slot_hold_emitted(sl.hold, (int64_t) y);
                     const bool eos = std::find(o.eos_ids.begin(), o.eos_ids.end(), (int64_t) y) != o.eos_ids.end();
@@ -10917,6 +10795,7 @@ int main(int argc, char** argv) {
                                     : strata::core::slot_hold_reached(sl.hold, sl.produced, sl.max_new) ? "hold"
                                     : sl.p + 2 > o.max_context ? "length" : nullptr;
                     if (fin != nullptr) {
+                        if (tb_n > 0) { strata::program::serve::engine::emit_batch_tokens(b, tb_buf, tb_n); tb_n = 0; }
                         const double ms = std::chrono::duration<double, std::milli>(Clock::now() - sl.t0).count();
                         std::printf("BDONE %d %lld %s %.1f\n", b, (long long) sl.produced, fin, ms);
                         sl.active = false;
@@ -10927,6 +10806,7 @@ int main(int argc, char** argv) {
                     sl.x = y;
                     sl.p += 1;
                 }
+                if (tb_n > 0) strata::program::serve::engine::emit_batch_tokens(b, tb_buf, tb_n);
 #if defined(STRATA_HAVE_DFLASH2)
                 if ((batch_df2 && sl.active) || fixed_df2) {
                     // The slot's committed rows' taps (every stage's share, landed on the drafter's card) are its drafter's next context; its drafts follow
@@ -16153,8 +16033,12 @@ int main(int argc, char** argv) {
                 const bool initial_round = first_window;   // a single-row window: no proposal to learn from
                 first_window = false;
                 bool eos = false;
+                int32_t tt_buf[16];
+                size_t tt_n = 0;
+                const bool batch_solo_ipc = req_logprobs < 0 && strata::program::serve::engine::ipc_batch_tokens_enabled();
                 for (int i = merged ? a : 0; i <= a && produced_n < cap_now() && !eos; ++i) {   // (merged: row T-1 only)
-                    std::printf("T %d\n", (int) outv[(size_t) i]);
+                    if (batch_solo_ipc && tt_n < 16) tt_buf[tt_n++] = outv[(size_t) i];
+                    else std::printf("T %d\n", (int) outv[(size_t) i]);
                     if (hold_on && (int64_t) outv[(size_t) i] == req_hold_id) hold_on = false;
                     if (req_logprobs >= 0) emit_lp_line(ver, i, outv[(size_t) i], req_logprobs, req_allowed);
                     strata::core::progress_beat();
@@ -16163,6 +16047,7 @@ int main(int argc, char** argv) {
                     if (o.lookup_chain > 0) extra_sources_append(&outv[(size_t) i], 1);
                     eos = std::find(o.eos_ids.begin(), o.eos_ids.end(), (int64_t) outv[(size_t) i]) != o.eos_ids.end();
                 }
+                if (tt_n > 0) strata::program::serve::engine::emit_solo_tokens(tt_buf, tt_n, stdout, true);
                 std::fflush(stdout);
                 ++rounds;
                 if (drive.d.fs) drive.d.fs->completed.fetch_add(1, std::memory_order_release);

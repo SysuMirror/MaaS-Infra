@@ -53,6 +53,20 @@ public:
         entries_.push_back(std::move(desc));
     }
 
+    /// Bind a live function pointer to an existing registered kernel by name (returns true if found).
+    bool bind_fn(const std::string& name, void* fn) {
+        for (auto& e : entries_) {
+            if (e.name == name) { e.fn = fn; return true; }
+        }
+        return false;
+    }
+
+    size_t bound_count() const {
+        size_t n = 0;
+        for (const auto& e : entries_) if (e.fn != nullptr) ++n;
+        return n;
+    }
+
     const KernelDescriptor* resolve(OpKind op, const std::string& quant,
                                     ArchTag arch, const std::string& model_id = "") const {
         const KernelDescriptor* best = nullptr;

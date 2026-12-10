@@ -89,6 +89,7 @@ std::string format_plugin_kernel_report(const std::string& plugin_id, ArchTag ar
     std::ostringstream oss;
     oss << "plugin=" << (spec ? spec->id : plugin_id)
         << " registered=" << (spec ? "yes" : "no")
+        << " bound_fns=" << kr.bound_count()
         << " arch=" << arch_tag_name(arch)
         << " caps=0x" << std::hex << (spec ? spec->capabilities : 0u) << std::dec
         << " kernels[moe=" << (k_moe ? k_moe->name : "none")

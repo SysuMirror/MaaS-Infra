@@ -568,7 +568,10 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
     src/program/serve/runtime/adaptive_tier.cpp
     src/program/serve/runtime/elastic_kv.cpp
     src/program/serve/runtime/single_shot.cpp
-    src/program/serve/runtime/vram_elastic.cpp)
+    src/program/serve/runtime/vram_elastic.cpp
+    src/program/serve/engine/ipc_emit.cpp
+    src/program/serve/engine/slot_manager.cpp
+    src/program/serve/engine/scheduler.cpp)
   target_include_directories(strata_serve_runtime PUBLIC ${_strata_gpu_include_directories})
   target_link_libraries(strata_serve_runtime PUBLIC strata_engine strata_prefill strata_spec ${_strata_gpu_runtime_target})
 
@@ -1381,6 +1384,13 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
   add_executable(hybrid_prefix_tree_test src/core/hybrid_prefix_tree_test.cpp)
   target_include_directories(hybrid_prefix_tree_test PRIVATE include)
   add_test(NAME hybrid_prefix_tree_test COMMAND hybrid_prefix_tree_test)
+
+  add_executable(serve_engine_test
+    src/program/serve/engine/serve_engine_test.cpp
+    src/program/serve/engine/ipc_emit.cpp
+    src/program/serve/engine/scheduler.cpp)
+  target_include_directories(serve_engine_test PRIVATE include)
+  add_test(NAME serve_engine_test COMMAND serve_engine_test)
 
   add_executable(kv_paged_incremental_test src/core/kv_paged_incremental_test.cpp)
   target_link_libraries(kv_paged_incremental_test PRIVATE strata_engine)

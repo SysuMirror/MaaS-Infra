@@ -13,5 +13,7 @@ ArchTag arch_tag_from_cc(int major, int minor);
 const char* arch_tag_name(ArchTag arch);
 std::string resolve_plugin_id_for_geometry(const char* geom_name);
 std::string format_plugin_kernel_report(const std::string& plugin_id, ArchTag arch);
+/// Bind live compiled Qwen4 CUDA layer function pointers into KernelRegistry (idempotent).
+void register_qwen4_cuda_kernels();
 
 }  // namespace strata::core

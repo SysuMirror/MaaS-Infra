@@ -1,3 +1,5 @@
+#include "strata/core/builtin_plugins.hpp"
+#include "strata/core/kernel_registry.hpp"
 
 // src/core/layer.cpp - the GDN layer, composed.  See the header for the operation order and its traps.
 #include "strata/core/layer.hpp"
@@ -1277,3 +1279,14 @@ bool block_layer(const WeightTable& tables, const ModelGeometry& g, int64_t laye
 // has only just seen the router.  That is why the captured path calls the halves separately.
 if (!block_layer_pre(tables, g, layer, pos, pos_base, gb, qst, qb, mb, k, bb, stream, err, db, ple))        return false;    return block_layer_post(tables, g, layer, k, mb, bb, parts, stream, err);}}
 // namespace strata::core
+
+namespace strata::core {
+void register_qwen4_cuda_kernels() {
+    register_builtin_plugins_and_kernels();
+    auto& kr = KernelRegistry::instance();
+    kr.bind_fn("ref_attn_decode", reinterpret_cast<void*>(&qsa_layer));
+    kr.bind_fn("ref_gdn_recurrence", reinterpret_cast<void*>(&gdn_layer));
+    kr.bind_fn("qwen4_sm89_fused_gdn", reinterpret_cast<void*>(&gdn_layer));
+    kr.bind_fn("ref_moe_gemv", reinterpret_cast<void*>(&moe_layer));
+}
+}  // namespace strata::core
