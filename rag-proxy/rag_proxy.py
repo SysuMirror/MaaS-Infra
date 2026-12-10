@@ -60,6 +60,8 @@ from pathlib import Path
 if "/home/cloud" not in sys.path:
     sys.path.insert(0, "/home/cloud")
 from maas.llm.backends.registry import BackendRegistry as _BackendRegistry
+from maas.llm import router as _llm_router_mod
+from maas.llm.router import LLMRouter as _LLMRouter, split_reasoning_content
 from maas.tts import client as _maas_tts
 from maas.vision import client as _maas_vision
 from infra.monitor.services import ServiceMonitor as _ServiceMonitor, parse_prom as _parse_prom, svc_root as _svc_root
@@ -296,12 +298,6 @@ def est_tokens(text: str) -> int:
     return _rag_wg.est_tokens(text, CFG)
 
 
-def upstreams() -> list[str]:
-    """配置里的上游列表：`"upstreams": [...]` 用于"每卡一个引擎实例"的布局；没给就单个 `upstream`。"""
-    us = CFG.get("upstreams") or [CFG["upstream"]]
-    return [str(u).rstrip("/") for u in us]
-
-
 _BACKEND_REG_CACHE: tuple[str, _BackendRegistry] | None = None
 
 
@@ -325,394 +321,97 @@ def backend_registry() -> _BackendRegistry:
     return _BACKEND_REG_CACHE[1]
 
 
-_STICKY: dict[str, tuple[str, float]] = {}     # 会话键 → (定的道, 最后使用时间)；S1a 最少负载路由的粘性账本
-_STICKY_LOCK = threading.Lock()
-_STICKY_MAX = 4096
+# [SSE 2026-12-10] LLM 上游路由/粘性最少负载/双道调度/容灾/推理解析已剥离至 /home/cloud/maas/llm/router.py；
+# 此处保留原符号薄委托，保证全量接口与既有单测 100% 兼容。
+_LLM_ROUTER = _LLMRouter(
+    get_cfg=lambda: CFG,
+    get_api_key=lambda: API_KEY,
+    get_backend_registry=backend_registry,
+    lane_label_fn=lambda u: lane_label(u),
+    log_fn=log,
+    http_json_fn=http_json,
+    reap_stale_fn=lambda: _reap_stale_entries(),
+    upstreams_fn=lambda: upstreams(),
+    upstream_alive_fn=lambda u, **kw: upstream_alive(u, **kw),
+)
+_STICKY = _LLM_ROUTER.sticky
+_STICKY_LOCK = _LLM_ROUTER.sticky_lock
+_STICKY_MAX = _LLM_ROUTER.sticky_max
+LANE_CACHE = _LLM_ROUTER.lane_cache
+LANE_LOCK = _LLM_ROUTER.lane_lock
+_up_ok_cache = _LLM_ROUTER.up_ok_cache
+
+
+def upstreams() -> list[str]:
+    return _LLM_ROUTER.default_upstreams()
 
 
 def _lane_load(u: str) -> float:
-    """道上的负载估计（LANE_CACHE 的 live，2 秒一拉）：queued + 正在生成 1；数据过期/缺失 → 保守值 99。"""
-    with LANE_LOCK:
-        c = LANE_CACHE.get(u)
-    if not c or (time.time() - c.get("ts", 0)) > 15:
-        return 99.0
-    st = c.get("status") or {}
-    live = st.get("live") or {}
-    if live.get("state") in ("generating", "reading", "busy"):
-        return float(live.get("queued") or 0) + 1.0
-    return float(live.get("queued") or 0)
+    return _LLM_ROUTER.lane_load(u)
 
 
 def pick_upstream(key: str) -> str:
-    """会话键粘性选实例：同一会话永远落同一台（前缀缓存/停车快照在那台，换实例=整段重读）。
-
-    [SSE 2026-10-27 S1a] 首次见到的会话不再 sha1 撞硬币（50% 概率两会话挤同一条道互相拖慢），
-    而是在活着的路里挑 live 负载最小的道，结果记进粘性表；表过期/重启后按原哈希兜底（行为向后兼容）。
-    配置 `"least_load_routing": false` 一键回纯哈希粘性。"""
-    us = upstreams()
-    if len(us) == 1:
-        return us[0]
-    if not CFG.get("least_load_routing", True):
-        return us[int(sha1(key), 16) % len(us)]
-    now = time.time()
-    ttl = float(CFG.get("sticky_ttl_s") or 1800)
-    with _STICKY_LOCK:
-        hit = _STICKY.get(key)
-        if hit and (now - hit[1]) < ttl and hit[0] in us and upstream_ok(hit[0]):  # [SSE 10-31] 粘性道在重载则重选
-            _STICKY[key] = (hit[0], now)
-            return hit[0]
-        chosen = min([u for u in us if upstream_ok(u)] or us, key=lambda u: (_lane_load(u), int(sha1(u), 16)))
-        chosen = chosen if upstream_ok(chosen) else next((u for u in us if upstream_ok(u)), chosen)
-        if len(_STICKY) >= _STICKY_MAX:   # 简单防膨胀：过期件先清，再不行清最旧一半
-            for k in [k for k, (_, ts) in _STICKY.items() if now - ts > ttl]:
-                _STICKY.pop(k, None)
-            if len(_STICKY) >= _STICKY_MAX:
-                for k, _ in sorted(_STICKY.items(), key=lambda kv: kv[1][1])[_STICKY_MAX // 2:]:
-                    _STICKY.pop(k, None)
-        _STICKY[key] = (chosen, now)
-        return chosen
+    return _LLM_ROUTER.pick_upstream(key)
 
 
 def lane_slots(u: str):
-    """(serving, requested) —— 引擎自报的批槽占用；拿不到返回 None。
-
-    [SSE 2026-11-03] `concurrency` 在 serve 侧是**容量**（serving=requested=batch，见 server.py 的 v1_status：
-    "the real slot count, so clients can size their rate limits"），不是实时占用 —— 直接拿它比大小会让
-    `lane_has_room()` 永远为假（4<4），「优先慢道、慢了再溢出快道」这条策略从未真的生效过。
-    实时占用看 `activity.in_flight`（serve 2026-11-03 起还修好了并发时的计数）。"""
-    with LANE_LOCK:
-        c = LANE_CACHE.get(u)
-    st = (c or {}).get("status") or {}
-    cc = st.get("concurrency") or {}
-    act = st.get("activity") or {}
-    serving, requested = cc.get("serving"), cc.get("requested")
-    live = act.get("in_flight")
-    if isinstance(serving, int) and isinstance(requested, int) and requested > 0:
-        return (live if isinstance(live, int) else serving), requested
-    return None
+    return _LLM_ROUTER.lane_slots(u)
 
 
 def lane_has_room(u: str) -> bool:
-    """这条道还有没有空批槽。拿不到数就当有 —— 宁可发过去排队，也不要凭空拒掉。"""
-    s = lane_slots(u)
-    return True if not s else s[0] < s[1]
+    return _LLM_ROUTER.lane_has_room(u)
 
-
-# ----------------------------------------------------------------------------- 双道调度
-# [SSE 2026-11-14] 按用户要求做的调度层（config.json 的 `lane_scheduler`）：
-#   快道请求 → 实时人少的那条道（持平留在快道，保住它的产品语义）；
-#   普道请求 → 先普道（8092），普道批槽满了再看快道（8091）是否"够闲"；
-#   高峰期（从 infer.db 近 14 天统计：09–12 点、23–01 点、06–07 点快道并发最高）
-#   在快道上预留 N 个槽只给快道用，普道溢出最多用其余槽；
-#   两条道都空时用"慢道有人、快道空闲就分到快道"的规则把两张卡跑起来。
-# 拿不到实时负载（LANE_CACHE 过期）时一律按"有余量"处理，宁可排队也不凭空拒绝。
 
 def _sched_cfg() -> dict:
-    c = CFG.get("lane_scheduler")
-    return c if isinstance(c, dict) else {}
+    return _LLM_ROUTER.sched_cfg()
 
 
 def _sched_lanes() -> tuple[str, str]:
-    """(快道 URL, 普道 URL)；没配就按端口 8091/8092 认。"""
-    sc = _sched_cfg()
-    us = upstreams()
-    fast = str(sc.get("fast_lane") or "").rstrip("/") or next((u for u in us if u.endswith(":8091")), "")
-    slow = str(sc.get("slow_lane") or "").rstrip("/") or next((u for u in us if u.endswith(":8092")), "")
-    return fast, slow
+    return _LLM_ROUTER.sched_lanes()
 
 
 def _lane_state(u: str) -> tuple[int, int]:
-    """(实时在途请求数, 批槽容量)。取不到就 (0, 1) —— 视为完全空闲，不拦请求。"""
-    s = lane_slots(u)
-    if not s:
-        return 0, 1
-    load, cap = s
-    try:
-        load = max(0, int(load))
-    except (TypeError, ValueError):
-        load = 0
-    try:
-        cap = max(1, int(cap))
-    except (TypeError, ValueError):
-        cap = 1
-    return load, cap
+    return _LLM_ROUTER.lane_state(u)
 
 
 def _reserve_slots_now() -> int:
-    """当前时段快道预留的槽数（北京时间小时）。
-
-    两种写法：`reserve_by_hour`（{"9": 3, ...}，按小时给不同预留）优先；否则用 `reserve_slots`
-    + `reserve_hours`（列表里的小时统一预留 N）。预留只在普道溢出/空闲分摊时生效，快道自己的请求不受限。"""
-    sc = _sched_cfg()
-    hour = (time.gmtime().tm_hour + 8) % 24         # Pod 是 UTC，配置按北京时间写
-    by_hour = sc.get("reserve_by_hour")
-    if isinstance(by_hour, dict):
-        for k, v in by_hour.items():
-            try:
-                if int(k) % 24 == hour:
-                    return max(0, int(v))
-            except (TypeError, ValueError):
-                continue
-        return 0
-    try:
-        n = max(0, int(sc.get("reserve_slots") or 0))
-    except (TypeError, ValueError):
-        n = 0
-    if n <= 0:
-        return 0
-    hours = sc.get("reserve_hours")
-    if isinstance(hours, list) and hours:
-        if hour not in [int(h) for h in hours]:
-            return 0
-    return n
+    return _LLM_ROUTER.reserve_slots_now()
 
 
 def _is_fast_model(model: str | None) -> bool:
-    """这个模型 ID 是不是"快道请求"：`fast_models` 显式列出，缺省按 model_routes 里指向快道的推断。"""
-    m = (model or "").strip()
-    if not m:
-        return False
-    sc = _sched_cfg()
-    fm = sc.get("fast_models")
-    if isinstance(fm, list):
-        return m in {str(x) for x in fm}
-    routes = CFG.get("model_routes") or {}
-    fast, _ = _sched_lanes()
-    return bool(fast) and str(routes.get(m, "")).rstrip("/") == fast
+    return _LLM_ROUTER.is_fast_model(model)
 
 
 def schedule_lane(model: str | None, key: str) -> str | None:
-    """按调度策略选一条 strata 道；返回 None 表示"不接管"（单道、未启用、或两条道都不可用）。"""
-    sc = _sched_cfg()
-    if not sc.get("enabled"):
-        return None
-    fast, slow = _sched_lanes()
-    us = upstreams()
-    if not fast or not slow or fast == slow or fast not in us or slow not in us:
-        return None
-    alive = [u for u in (fast, slow) if upstream_alive(u)]
-    if len(alive) == 1:
-        return alive[0]
-    if not alive:
-        return None
-    la, ca = _lane_state(fast)
-    lb, cb = _lane_state(slow)
-    reserve = _reserve_slots_now()
-    if _is_fast_model(model):
-        # 快道请求：去人少的那条；持平留在快道（前缀缓存/产品语义都在那边更合适）
-        picked = fast if la <= lb else slow
-        log(f"schedule: fast model={model} fast_load={la}/{ca} slow_load={lb}/{cb} -> {lane_label(picked)}")
-        return picked
-    # 普道请求：两条都空时把两张卡跑起来 —— 普道有人、快道完全空闲就分到快道
-    if sc.get("spread_when_idle", True) and la == 0 and lb >= 1 and la < max(0, ca - reserve):
-        log(f"schedule: normal spread fast_load=0 slow_load={lb}/{cb} -> {lane_label(fast)}")
-        return fast
-    if lb < cb:
-        return slow
-    if la < max(0, ca - reserve):
-        log(f"schedule: normal spill fast_load={la}/{ca} slow {lb}>={cb} reserve={reserve} -> {lane_label(fast)}")
-        return fast
-    return slow
+    return _LLM_ROUTER.schedule_lane(model, key)
 
 
 def preferred_upstream(key: str) -> str:
-    """未指定模型时的默认落点：**先慢道（8092 普道），慢了才用快道（8091）**。
-    慢道是主力（长上下文、真实流量），快道是溢出与实验道 —— 反过来的话快道会被常规流量占满。
-    `lane_scheduler.enabled` 打开时交给 schedule_lane（含预留槽与空闲分摊）。"""
-    picked = schedule_lane(None, key)
-    if picked:
-        return picked
-    us = upstreams()
-    if len(us) <= 1:
-        return us[0]
-    slow = next((u for u in us if u.rstrip("/").endswith(":8092")), None)
-    fast = next((u for u in us if u.rstrip("/").endswith(":8091")), None)
-    for u in (slow, fast):
-        if u and upstream_alive(u) and lane_has_room(u):
-            return u
-    return pick_upstream(key)
-
-
+    return _LLM_ROUTER.preferred_upstream(key)
 
 
 def stream_xiaoqiu_reasoning(handler, r, rec=None):
-    """把 xiaoqiu 的 SSE 流按  拆成 reasoning_content / content 两种 delta。"""
-    END = "</" + "think>"
-    handler.send_response(r.status)
-    for k, v in r.headers.items():
-        if k.lower() in ("transfer-encoding", "connection", "content-length"):
-            continue
-        handler.send_header(k, v)
-    handler.send_header("Connection", "close")
-    handler.end_headers()
-
-    def emit(obj):
-        handler.wfile.write(b"data: " + json.dumps(obj, ensure_ascii=False).encode("utf-8") + b"\n\n")
-        handler.wfile.flush()
-
-    buf = b""
-    in_think = True
-    while True:
-        chunk = r.read1(4096)
-        if not chunk:
-            break
-        if rec:
-            try: infer_store.capture(rec, chunk)
-            except Exception: pass
-        buf += chunk
-        while b"\n\n" in buf:
-            block, buf = buf.split(b"\n\n", 1)
-            lines = block.split(b"\n")
-            data = b"\n".join(l[5:].strip() for l in lines if l.startswith(b"data:"))
-            if not data:
-                handler.wfile.write(block + b"\n\n"); handler.wfile.flush(); continue
-            if data.strip() == b"[DONE]":
-                handler.wfile.write(b"data: [DONE]\n\n"); handler.wfile.flush(); continue
-            try:
-                obj = json.loads(data)
-            except Exception:
-                handler.wfile.write(block + b"\n\n"); handler.wfile.flush(); continue
-            choices = obj.get("choices") or []
-            extra = None
-            for ch in choices:
-                d = ch.get("delta") or {}
-                c = d.get("content")
-                if not (isinstance(c, str) and c and in_think):
-                    continue
-                if END in c:
-                    before, after = c.split(END, 1)
-                    d.pop("content", None)
-                    if before:
-                        d["reasoning_content"] = before
-                    if after:
-                        import copy
-                        obj2 = copy.deepcopy(obj)
-                        d2 = obj2["choices"][0]["delta"]
-                        d2.pop("reasoning_content", None)
-                        d2["content"] = after
-                        extra = obj2
-                    in_think = False
-                else:
-                    d["reasoning_content"] = c
-                    d.pop("content", None)
-            emit(obj)
-            if extra is not None:
-                emit(extra)
-    if buf:
-        handler.wfile.write(buf); handler.wfile.flush()
-
-
-def split_reasoning_content(obj):
-    """把 xiaoqiu 输出里的 思考... 拆到 reasoning_content。"""
-    if not isinstance(obj, dict):
-        return obj
-    for ch in obj.get("choices") or []:
-        m = ch.get("message") if isinstance(ch, dict) else None
-        if not isinstance(m, dict):
-            continue
-        c = m.get("content")
-        END = "</" + "think>"
-        START = "<" + "think>"
-        if isinstance(c, str) and END in c:
-            reason, ans = c.split(END, 1)
-            reason = reason.replace(START, "").strip()
-            m["reasoning_content"] = reason
-            m["content"] = ans.strip()
-    return obj
+    return _llm_router_mod.stream_xiaoqiu_reasoning(handler, r, rec=rec, capture_fn=infer_store.capture)
 
 
 def route_upstream(model: str | None, key: str) -> str:
-    """多后端统一路由（基于 maas.llm.backends.BackendRegistry）：
-    - 声明为 vllm/sglang/openai_compat 的非 Strata 后端直发对应 base_url（不走 Strata 车道调度）；
-    - Strata 模型保持原有车道调度、pinned_models 钉道与兄弟道容灾行为。"""
-    reg = backend_registry()
-    m = (model or "").strip()
-    spec = reg.resolve_model(m) if m else None
-    if spec is not None:
-        u = spec.base_url
-        if not spec.supports_strata_status or u not in upstreams():
-            return u
-        # [SSE 2026-11-14] 产品的快/普道模型（qwen3.8-flash-fast / qwen3.8-flash 等）交给调度器：
-        # 按实时负载、预留槽与空闲分摊重选。`pinned_models`（strata-a/strata-b 这类显式指定车道的
-        # 客户端）保持死钉 —— 那是调用方明确要求，不是产品语义。单道或调度关闭时保持原行为。
-        pinned = {str(x) for x in (_sched_cfg().get("pinned_models") or [])}
-        if u in _sched_lanes() and m not in pinned:
-            picked = schedule_lane(m, key)
-            if picked:
-                return picked
-        # [SSE 2026-11-02] 显式选择**必须**被尊重：引擎空闲时会自动卸载（/v1/status 的
-        # loaded=false、auto_load=true），lane_ready 把这种正常空闲误判成「正在重载」，
-        # 于是把钉在快道的请求改投到当时正忙的普道 —— 实测快道空转、普道被压满。
-        # 只有这条道**真的连不上**才改投兄弟道。
-        if not upstream_alive(u):
-            alt = next((x for x in upstreams() if x != u and upstream_alive(x)), None)
-            if alt:
-                log(f"route: {m} 钉的道 {u} 不可达，改投 {alt}")
-                return alt
-        return u
-    # [SSE 2026-11-02] 未指定模型：**优先慢道，慢道批槽满了才去快道**（产品语义见 preferred_upstream）。
-    # 原来是「最少负载 + 会话粘性」，两条道会来回跳，慢道空闲时也把新会话甩到快道。
-    return preferred_upstream(key)
+    return _LLM_ROUTER.route_upstream(model, key)
 
 
 def lane_ready(u: str) -> bool:
-    """[SSE 2026-10-31] 引擎就绪门：读 LANE_CACHE 里 /v1/status.loaded。
-    数据缺失/过期/非 dict 一律视为就绪——本门只管一种事故：引擎在重载时 serve **照常监听并
-    hold 请求到 loaded**（换二进制/重启的 6-10 分钟），TCP 探活看不出来，粘在这条道上的请求
-    会整批挂住。没配 model_routes 的新会话走 pick_upstream，同样优先就绪道。
-    `"lane_ready_gate": false` 一键回到旧行为。"""
-    if not CFG.get("lane_ready_gate", True):
-        return True
-    with LANE_LOCK:
-        c = LANE_CACHE.get(u)
-    if not c or (time.time() - c.get("ts", 0)) > 15:
-        return True
-    st = c.get("status")
-    if not isinstance(st, dict):
-        return True
-    # auto_load=true 的引擎空闲时会主动卸载，loaded=false 是**正常状态**，不是「正在重载」。
-    # 把这种空闲当成不可用，会把所有钉道请求挤到当时正好在跑的那条道上。
-    if st.get("auto_load"):
-        return True
-    return bool(st.get("loaded", True))
+    return _LLM_ROUTER.lane_ready(u)
 
 
 def upstream_ok(u: str) -> bool:
-    return upstream_alive(u) and lane_ready(u)
-
-
-_up_ok_cache: dict[str, tuple[float, bool]] = {}
+    return _LLM_ROUTER.upstream_ok(u)
 
 
 def upstream_alive(u: str, ttl: float = 2.0, timeout: float = 0.4) -> bool:
-    """上游端口能不能连上（2 秒内复用结果，避免每个请求都探测一次）。"""
-    now = time.monotonic()
-    hit = _up_ok_cache.get(u)
-    if hit is not None and now - hit[0] < ttl:
-        return hit[1]
-    ok = False
-    try:
-        sp = urllib.parse.urlsplit(u)
-        with socket.create_connection((sp.hostname, sp.port or 80), timeout=timeout):
-            ok = True
-    except OSError:
-        ok = False
-    _up_ok_cache[u] = (now, ok)
-    return ok
+    return _LLM_ROUTER.default_upstream_alive(u, ttl=ttl, timeout=timeout)
 
 
 def failover_upstream(dead: str) -> str | None:
-    """给一个不可达的上游找一台活着的兄弟实例；没有就返回 None。
-
-    2026-10-21 加的：模型按 ID 路由（`qwen3.8-flash-fast` → 8091），而 8091 换引擎要冷启动
-    6~10 分钟（专家 arena 从盘重建）。以前这段时间该模型的请求全是
-    `502 rag proxy: upstream failed: ConnectionRefusedError`，对外就是"服务挂了"。
-    现在换到活着的 lane 继续服务——用户宁可慢一点，也不要一个红叉。
-    """
-    dead = dead.rstrip("/")
-    cands = [u for u in upstreams() if u != dead and upstream_alive(u)]
-    ready = [u for u in cands if lane_ready(u)]   # [SSE 10-31] 优先投就绪道，全在 hold 才退回活道
-    return (ready or cands or [None])[0]
+    return _LLM_ROUTER.failover_upstream(dead)
 
 
 # [SSE 2026-12-10] 窗口守卫 / 结构分块 / 长上下文 RAG 引擎已剥离至 /home/cloud/infra/rag/；
@@ -2469,36 +2168,8 @@ def _entry_view(e: dict, now: float) -> dict:
     return v
 
 
-LANE_CACHE: dict[str, dict] = {}           # 通道 url -> {ts, status, metrics, error, last_ok}
-LANE_LOCK = threading.Lock()
-
-
 def lane_poller():
-    """后台轮询每台引擎的 /v1/status + /metrics，缓存给 /concurrency（引擎鉴权用 x-api-key）。"""
-    while True:
-        for u in upstreams():
-            st = mt = None
-            err = None
-            hc = {}          # [SSE 2026-11-03] 先给默认值：/v1/status 一抛异常，下面引用 hc 会 UnboundLocalError，
-                             # 轮询线程当场死掉 —— 之后 LANE_CACHE 永不更新（换引擎/一条道抖动后就这样）
-            try:
-                st = http_json(f"{u}/v1/status", None, 3, {"x-api-key": API_KEY})
-                mt = http_json(f"{u}/metrics", None, 5, {"x-api-key": API_KEY})
-                # [SSE 2026-11-02] /health 是**静态配置**里唯一永远可靠的窗口来源：
-                # 引擎空闲/未加载时 /v1/status 的 context.max_positions 与 /metrics 的
-                # engine.max_context 都会报 0，监控页于是算不出占用率、只剩粘性那一条道的数。
-                try:
-                    hc = http_json(f"{u}/health", None, 3)
-                except Exception:
-                    hc = {}
-            except Exception as e:
-                err = repr(e)
-            with LANE_LOCK:
-                prev = LANE_CACHE.get(u) or {}
-                LANE_CACHE[u] = {"ts": time.time(), "status": st, "metrics": mt, "health": hc, "error": err,
-                                 "last_ok": time.time() if st else prev.get("last_ok")}
-        _reap_stale_entries()
-        time.sleep(max(0.5, float(CFG.get("lane_poll_s") or 2)))
+    return _LLM_ROUTER.lane_poller()
 
 
 def _reap_stale_entries():
