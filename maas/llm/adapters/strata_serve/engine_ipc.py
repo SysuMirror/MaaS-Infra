@@ -194,6 +194,7 @@ class StrataEngine:
         self.max_context = int(args[args.index("--max-context") + 1]) if "--max-context" in args else 4096
         self.can_stop = False            # the engine honours a STOP line mid-request (READY <ctx> stop)
         self.last = {}
+        self._tls = threading.local()
         self.eos_ids = set(EOS_IDS)      # [SSE merge 2026-10-26] per-engine stop ids (DeepSeek: {1}, set from the config's tokenizer.json)
         self.info = {}                   # INFO key=value facts (engine 0.1.8+): kv, expert slots, ... (Monitor tab)
         self.prefill_tok_s_mean = None
@@ -474,18 +475,32 @@ class StrataEngine:
         self.__init__(*self.spawn)
         self.info = {**info, **self.info}
 
+    def last_for_current_thread(self) -> dict | None:
+        """Return this request thread's own parsed DONE stats (isolated across concurrent --batch slots)."""
+        tls = getattr(self, "_tls", None)
+        return getattr(tls, "last", None) if tls is not None else None
+
+    def clear_thread_last(self) -> None:
+        tls = getattr(self, "_tls", None)
+        if tls is not None:
+            tls.last = None
+
     def _parse_done(self, line):
         f = line.split()
-        self.last = {"generated": int(f[1]), "prompt_tokens": int(f[2]), "prompt_ms": float(f[3]),
-                     "decode_ms": float(f[4]), "finish": f[5]}
+        parsed = {"generated": int(f[1]), "prompt_tokens": int(f[2]), "prompt_ms": float(f[3]),
+                  "decode_ms": float(f[4]), "finish": f[5]}
         if len(f) >= 9:                                   # the conversation cache's fields (engine 0.1.3+)
-            self.last.update(drafts_accepted=int(f[6]), drafts_offered=int(f[7]), reused=int(f[8]))
+            parsed.update(drafts_accepted=int(f[6]), drafts_offered=int(f[7]), reused=int(f[8]))
         if len(f) >= 11:                                  # decode hit rate fields
-            self.last.update(hits=int(f[9]), lookups=int(f[10]))
+            parsed.update(hits=int(f[9]), lookups=int(f[10]))
         if len(f) >= 14:                                  # the expert tiers (engine 0.1.31+): RAM / file blobs, file MB
-            self.last.update(ram_blobs=int(f[11]), file_blobs=int(f[12]), file_mb=float(f[13]))
+            parsed.update(ram_blobs=int(f[11]), file_blobs=int(f[12]), file_mb=float(f[13]))
         if len(f) >= 15:                                  # #471 (engine 0.1.36+): the prompt tokens actually read
-            self.last.update(prompt_read=int(f[14]))
+            parsed.update(prompt_read=int(f[14]))
+        self.last = parsed
+        tls = getattr(self, "_tls", None)
+        if tls is not None:
+            tls.last = parsed
 
     @staticmethod
     def sampling_keys(sampling: dict) -> str:

@@ -29,6 +29,10 @@ class _Nvml:
     class Mem(ctypes.Structure):
         _fields_ = [("total", ctypes.c_ulonglong), ("free", ctypes.c_ulonglong), ("used", ctypes.c_ulonglong)]
 
+    class MemV2(ctypes.Structure):
+        _fields_ = [("version", ctypes.c_uint), ("total", ctypes.c_ulonglong),
+                    ("reserved", ctypes.c_ulonglong), ("free", ctypes.c_ulonglong), ("used", ctypes.c_ulonglong)]
+
     def __init__(self, index=0):
         self.lib = self.dev = None
         names = ["nvml.dll", os.path.join(os.environ.get("ProgramFiles", r"C:\Program Files"),
@@ -83,12 +87,25 @@ class _Nvml:
                 out["util"] = u.gpu
         except (AttributeError, OSError):
             pass
-        m = self.Mem()
+        # [SSE 2026-12-10] Prefer nvmlDeviceGetMemoryInfo_v2 so VRAM matches `nvidia-smi` (excludes driver reserved)
+        got_mem = False
         try:
-            if self.lib.nvmlDeviceGetMemoryInfo(self.dev, ctypes.byref(m)) == 0:
-                out["mem_used"], out["mem_total"] = m.used, m.total
+            fn_v2 = getattr(self.lib, "nvmlDeviceGetMemoryInfo_v2", None)
+            if fn_v2 is not None:
+                m2 = self.MemV2()
+                m2.version = ctypes.sizeof(self.MemV2) | (2 << 24)
+                if fn_v2(self.dev, ctypes.byref(m2)) == 0:
+                    out["mem_used"], out["mem_total"] = m2.used, m2.total
+                    got_mem = True
         except (AttributeError, OSError):
             pass
+        if not got_mem:
+            m = self.Mem()
+            try:
+                if self.lib.nvmlDeviceGetMemoryInfo(self.dev, ctypes.byref(m)) == 0:
+                    out["mem_used"], out["mem_total"] = m.used, m.total
+            except (AttributeError, OSError):
+                pass
         out["temp"] = self._uint("nvmlDeviceGetTemperature", ctypes.c_uint(0))          # NVML_TEMPERATURE_GPU
         mw = self._uint("nvmlDeviceGetPowerUsage")
         out["power"] = mw / 1000.0 if mw is not None else None
@@ -262,6 +279,33 @@ class _CpuRamFallback:
             return None, None
 
 
+
+
+def _cgroup_ram(host_total: int | None = None) -> tuple[int | None, int | None]:
+    """Read container cgroup v2 (or v1) memory usage & limit when bounded below host RAM."""
+    if os.name == "nt":
+        return None, None
+    # cgroup v2
+    try:
+        raw_max = open("/sys/fs/cgroup/memory.max").read().strip()
+        if raw_max.isdigit():
+            lim = int(raw_max)
+            if lim > 0 and (host_total is None or lim < host_total):
+                cur = int(open("/sys/fs/cgroup/memory.current").read().strip())
+                return cur, lim
+    except (OSError, ValueError):
+        pass
+    # cgroup v1
+    try:
+        lim = int(open("/sys/fs/cgroup/memory/memory.limit_in_bytes").read().strip())
+        if 0 < lim < (1 << 60) and (host_total is None or lim < host_total):
+            cur = int(open("/sys/fs/cgroup/memory/memory.usage_in_bytes").read().strip())
+            return cur, lim
+    except (OSError, ValueError):
+        pass
+    return None, None
+
+
 # ------------------------------------------------------------------------------------------------ the sampler
 class Telemetry:
     def __init__(self, extra=None, gpu_index=0, gpu_indices=None, amd=False):
@@ -343,6 +387,11 @@ class Telemetry:
         else:
             s["cpu"] = self.fallback.cpu()
             s["ram_used"], s["ram_total"] = self.fallback.ram()
+        # [SSE 2026-12-10] Inside cgroup-limited containers (K8s/YatTerra Pods), report true Pod cgroup memory
+        # usage & limit (matches `free -h`), instead of leaking host /proc/meminfo.
+        cg_used, cg_total = _cgroup_ram(s.get("ram_total"))
+        if cg_used is not None and cg_total is not None:
+            s["ram_used"], s["ram_total"] = cg_used, cg_total
         s["disk_read_mb"], s["disk_write_mb"] = self._disk()
         if self.extra:
             try:

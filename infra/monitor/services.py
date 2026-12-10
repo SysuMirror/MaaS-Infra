@@ -192,10 +192,19 @@ class ServiceMonitor:
             c = cache.get(s["id"]) or {}
             m = c.get("metrics") or {}
             prom = c.get("prom") or {}
+            live_h = c.get("health")
+            label = s["label"]
+            if (
+                bool(c.get("up"))
+                and str(s.get("id") or "").startswith("spark-")
+                and isinstance(live_h, dict)
+                and live_h.get("model")
+            ):
+                label = str(live_h["model"])
             rec: dict[str, Any] = {
-                "id": s["id"], "label": s["label"], "kind": s["kind"], "group": s.get("group") or "",
+                "id": s["id"], "label": label, "kind": s["kind"], "group": s.get("group") or "",
                 "url": s["url"], "up": bool(c.get("up")), "latency_ms": c.get("latency_ms"),
-                "health": c.get("health"), "error": c.get("error"), "last_ts": c.get("ts"),
+                "health": live_h, "error": c.get("error"), "last_ts": c.get("ts"),
             }
             if s.get("kind") == "face":
                 rec.update({

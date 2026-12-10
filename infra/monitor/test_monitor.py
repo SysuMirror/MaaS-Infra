@@ -18,6 +18,18 @@ assert any(d["id"] == "face" for d in defs)
 snap = mon.services_snapshot()
 face_rec = next(x for x in snap if x["id"] == "face")
 assert face_rec["calls"] == 7
+
+# Verify Spark dynamic label picks up live health.model
+mon.svc_cache["spark-rerank"] = {
+    "up": True,
+    "latency_ms": 50.0,
+    "health": {"status": "ok", "model": "qwen3-vl-reranker-2b"},
+    "error": None,
+    "ts": 1000.0,
+}
+snap2 = {x["id"]: x for x in mon.services_snapshot()}
+assert snap2["spark-rerank"]["label"] == "qwen3-vl-reranker-2b", snap2["spark-rerank"]
+
 gpus = mon.gpu_snapshot()
 assert len(gpus) >= 1
-print(f"INFRA MONITOR TESTS PASSED (detected {len(gpus)} local GPUs)")
+print(f"INFRA MONITOR TESTS PASSED (detected {len(gpus)} local GPUs, dynamic spark label OK)")

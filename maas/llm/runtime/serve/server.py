@@ -892,8 +892,13 @@ class Service:
                         if self.status.get("busy") and mine:
                             # only this request's DONE counts: same object means no DONE arrived (death, error,
                             # disconnect)
-                            last = dict(getattr(self.engine, "last", {}) or {}) \
-                                if getattr(self.engine, "last", None) is not engine_last0 else {}
+                            _tls_fn = getattr(self.engine, "last_for_current_thread", None)
+                            _tls_last = _tls_fn() if callable(_tls_fn) else None
+                            if isinstance(_tls_last, dict):
+                                last = dict(_tls_last)
+                            else:
+                                last = dict(getattr(self.engine, "last", {}) or {}) \
+                                    if getattr(self.engine, "last", None) is not engine_last0 else {}
                             started = self.status.get("started", time.time())
                             cvec = (getattr(self.engine, "info", {}) or {}).get("cvec", 0)
                             loaded = str(cvec) not in ("0", "", "None")

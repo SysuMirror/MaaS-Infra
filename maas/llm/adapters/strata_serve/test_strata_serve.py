@@ -338,5 +338,28 @@ class TestStrataServeAdapter(unittest.TestCase):
         self.assertFalse(StrataEngine._kv_budget_allows_locked(fake, 980_000))
 
 
+
+    def test_thread_local_done_stats_isolation(self):
+        import threading
+        from maas.llm.adapters.strata_serve.engine_ipc import StrataEngine
+        eng = StrataEngine.__new__(StrataEngine)
+        eng.last = {}
+        eng._tls = threading.local()
+        results = {}
+        bar = threading.Barrier(2)
+        def worker(name, gen, ptok, reused):
+            eng.clear_thread_last()
+            eng._parse_done(f"DONE {gen} {ptok} 10.0 20.0 stop 1 2 {reused}")
+            bar.wait(timeout=2.0)
+            results[name] = dict(eng.last_for_current_thread() or {})
+        t1 = threading.Thread(target=worker, args=("A", 100, 3494, 3000))
+        t2 = threading.Thread(target=worker, args=("B", 815, 5179, 5161))
+        t1.start(); t2.start(); t1.join(); t2.join()
+        self.assertEqual(results["A"]["generated"], 100)
+        self.assertEqual(results["A"]["reused"], 3000)
+        self.assertEqual(results["B"]["generated"], 815)
+        self.assertEqual(results["B"]["reused"], 5161)
+
+
 if __name__ == "__main__":
     unittest.main()

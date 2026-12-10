@@ -1252,6 +1252,54 @@ class Handler(BaseHTTPRequestHandler):
                     pass
 
     # ---- routes
+    def do_HEAD(self):
+        self._rec = None
+        self._inflight_held = False
+        path0 = self.path.split("?")[0]
+        if path0 == "/face/health":
+            up = str(CFG.get("face_upstream") or "http://127.0.0.1:8095").rstrip("/")
+            code = 502
+            try:
+                with urllib.request.urlopen(f"{up}/face/health", timeout=3) as r:
+                    code = r.status
+            except urllib.error.HTTPError as e:
+                code = e.code
+            except Exception:
+                code = 502
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
+        if not self._gate(path0):
+            return
+        if CFG.get("gateway_static_cache", True) and _STATIC_CACHE.enabled and _STATIC_CACHE.handles(path0):
+            code, hdrs, body = _STATIC_CACHE.get(self.path, if_none_match=self.headers.get("If-None-Match"))
+            self.send_response(code)
+            for hk, hv in hdrs.items():
+                self.send_header(hk, hv)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            return
+        if path0 in ("/health", "/rag/health", "/rag/status"):
+            data = json.dumps(health(), ensure_ascii=False).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            return
+        if path0 == "/v1/models":
+            data = json.dumps({"object": "list", "data": backend_registry().list_models(int(time.time()))},
+                              ensure_ascii=False).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            return
+        self.send_response(200)
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+
     def do_GET(self):
         # HTTP/1.1 keep-alive 下同一个 Handler 实例会连着服务多个请求，而 self._rec 是实例属性 ——
         # 不在这里清掉，上一条对话的记录会被后面的（比如 /metrics）继续写进去。必须按请求复位。
