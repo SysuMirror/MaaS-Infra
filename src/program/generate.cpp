@@ -19,6 +19,8 @@
 #include "strata/platform/io_priority.hpp"
 #include "strata/core/adapt_async_default.hpp"
 #include "strata/core/arch_defaults.hpp"
+#include "strata/core/builtin_plugins.hpp"
+#include "strata/core/model_plugin.hpp"
 #include "strata/core/reader_room.hpp"
 #include "strata/core/residency_trim.hpp"
 #include "strata/core/kfd_settle.hpp"
@@ -587,6 +589,7 @@ int main(int argc, char** argv) {
     // turns "it crashed at step 7" into "it crashed somewhere", and the difference is a debugging session.
     std::setvbuf(stdout, nullptr, _IONBF, 0);
     strata::platform::restore_normal_io_priority();   // #4733: not the low disk priority of the program that started this one
+    strata::core::register_builtin_plugins_and_kernels();
 #if defined(STRATA_USE_HIP) && defined(_WIN32)
     {   // 0.2.1.2: hipblas / libhipblaslt / rocblas are delay-loaded (CMakeLists.txt) and live in <exe folder>\rocm\bin, which only the
         // launcher puts on PATH; make the folder part of this process's DLL search, so `strata.exe --version` run straight from the
@@ -623,6 +626,17 @@ int main(int argc, char** argv) {
         // Control checks it against the shape of the package's signed manifest (strata_control/shape_engine.py)
         if (std::strcmp(argv[i], "--geometry") == 0) {
             std::printf("%s\n", strata::core::kGeometryName);
+            return 0;
+        }
+        // [SSE generic-engine 2026-12-10] `strata --plugins`: list registered model plugins and resolved kernels (no GPU needed)
+        if (std::strcmp(argv[i], "--plugins") == 0) {
+            auto ids = strata::core::ModelPluginRegistry::instance().list_ids();
+            std::sort(ids.begin(), ids.end());
+            const std::string active_id = strata::core::resolve_plugin_id_for_geometry(strata::core::kGeometryName);
+            std::printf("geometry=%s active_plugin=%s\n", strata::core::kGeometryName, active_id.c_str());
+            for (const auto& id : ids) {
+                std::printf("  %s\n", strata::core::format_plugin_kernel_report(id, strata::core::ArchTag::kCudaSm89).c_str());
+            }
             return 0;
         }
     }
@@ -11792,6 +11806,15 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "strata serve: mixed-batch interleave: pause every %d layers, %d decode windows per pause%s\n",
                          o.mixed_seg, o.mixed_windows,
                          active ? "" : " (INACTIVE: needs --batch, one stage, one group)");
+        }
+        {
+            int cc_maj = 0, cc_min = 0;
+            (void) cudaDeviceGetAttribute(&cc_maj, cudaDevAttrComputeCapabilityMajor, 0);
+            (void) cudaDeviceGetAttribute(&cc_min, cudaDevAttrComputeCapabilityMinor, 0);
+            const auto arch = strata::core::arch_tag_from_cc(cc_maj, cc_min);
+            const auto pid = strata::core::resolve_plugin_id_for_geometry(strata::core::kGeometryName);
+            std::fprintf(stderr, "strata generate: %s\n",
+                         strata::core::format_plugin_kernel_report(pid, arch).c_str());
         }
         std::printf("READY %lld stop hold holdb\n", (long long) o.max_context);   // "stop": this engine honours STOP; "hold": GEN hold=N:ID; "holdb": the --batch slots end at the hold too (BDONE hold)
         std::fflush(stdout);

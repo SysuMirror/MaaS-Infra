@@ -1,10 +1,17 @@
 #pragma once
-// [SSE generic-engine 2026-12-10] Built-in model plugin & baseline kernel registry bootstrap.
+// [SSE generic-engine 2026-12-10] Registers Strata's built-in model plugins and
+// reference/arch-specific kernels once per process, and exposes runtime helpers
+// for startup capability resolution and CLI introspection (`strata --plugins`).
+
+#include <string>
+#include "strata/core/kernel_registry.hpp"
 
 namespace strata::core {
 
-/// Idempotent registration of built-in model families (qwen4-35b-a3b, deepseek-v4, hy4-flash)
-/// and baseline reference/fast-path kernel descriptors.
 void register_builtin_plugins_and_kernels();
+ArchTag arch_tag_from_cc(int major, int minor);
+const char* arch_tag_name(ArchTag arch);
+std::string resolve_plugin_id_for_geometry(const char* geom_name);
+std::string format_plugin_kernel_report(const std::string& plugin_id, ArchTag arch);
 
 }  // namespace strata::core
