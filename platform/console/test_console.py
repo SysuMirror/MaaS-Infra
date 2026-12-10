@@ -97,7 +97,7 @@ class TestConsoleRoutesAndSafety(unittest.TestCase):
             h_ui = _MockHandler("GET")
             self.assertTrue(handle_infra_request(h_ui, "GET", "/infra", auth=auth, ops=ops))
             self.assertEqual(h_ui.status, 200)
-            self.assertIn(b"SysuMirror AI Infra Console", h_ui.wfile.getvalue())
+            self.assertIn(b"SysuMirror", h_ui.wfile.getvalue())
 
             # Login bad token -> 401
             h_bad = _MockHandler("POST", body=json.dumps({"token": "nope"}).encode())

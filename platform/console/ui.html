@@ -1,372 +1,696 @@
 <!DOCTYPE html>
-<html lang="zh-CN">
+<html lang="zh-CN" data-font="system">
 <head>
 <meta charset="utf-8"/>
 <meta name="viewport" content="width=device-width,initial-scale=1"/>
-<title>SysuMirror AI Infra Console</title>
+<title>SysuMirror · AI Infra 控制台</title>
+<link rel="stylesheet" href="/web/tokens.css"/>
+<script>
+(function(){
+  var t = localStorage.getItem('sse_infra_theme');
+  if (t === 'dark') document.documentElement.setAttribute('data-theme', 'dark');
+})();
+</script>
 <style>
 :root {
-  --bg: #0b1020; --surface: #121a2f; --surface2: #18233f; --border: #253456;
-  --text: #e6edf7; --muted: #93a4c3; --accent: #4f8cff; --accent-soft: rgba(79,140,255,.15);
-  --green: #22c55e; --green-soft: rgba(34,197,94,.14);
-  --amber: #f59e0b; --amber-soft: rgba(245,158,11,.15);
-  --red: #ef4444; --red-soft: rgba(239,68,68,.15);
-  --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  --ok: #0e9f6e;
+  --ok-tint: #ecfdf5;
+  --ok-text: #047857;
+  --sidebar-w: 228px;
 }
-* { box-sizing: border-box; }
-body { margin: 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "PingFang SC", sans-serif; background: var(--bg); color: var(--text); font-size: 14px; line-height: 1.5; }
-a { color: var(--accent); text-decoration: none; }
-code, pre, .mono { font-family: var(--mono); }
-.hidden { display: none !important; }
+[data-theme="dark"] {
+  --ok: #10b981;
+  --ok-tint: rgba(16,185,129,.14);
+  --ok-text: #6ee7b7;
+}
 
-/* Login */
-.login-wrap { min-height: 100vh; display: flex; align-items: center; justify-content: center; padding: 24px; }
-.login-card { width: 100%; max-width: 420px; background: var(--surface); border: 1px solid var(--border); border-radius: 14px; padding: 30px; box-shadow: 0 20px 60px rgba(0,0,0,.45); }
-.login-card h1 { margin: 0 0 6px; font-size: 20px; }
-.login-card p { margin: 0 0 20px; color: var(--muted); font-size: 13px; }
-.field { margin-bottom: 14px; }
-.field label { display: block; font-size: 12px; color: var(--muted); margin-bottom: 6px; }
-input[type="password"], input[type="text"], select {
-  width: 100%; padding: 9px 12px; background: var(--bg); color: var(--text);
-  border: 1px solid var(--border); border-radius: 8px; outline: none; font-size: 13px;
+*, *::before, *::after { box-sizing: border-box; }
+html, body { height: 100%; margin: 0; }
+body {
+  background: var(--st-bg);
+  color: var(--st-ink);
+  font-family: "Outfit", -apple-system, BlinkMacSystemFont, "PingFang SC", "Segoe UI", Roboto, sans-serif;
+  font-size: 14px;
+  line-height: 1.5;
+  -webkit-font-smoothing: antialiased;
 }
-input:focus, select:focus { border-color: var(--accent); }
+code, pre, .mono { font-family: var(--st-font-mono); font-variant-numeric: tabular-nums; }
+.num { font-variant-numeric: tabular-nums; }
+.hidden { display: none !important; }
+a { color: var(--st-accent-text); text-decoration: none; }
+a:hover { text-decoration: underline; }
+
+/* Buttons */
 .btn {
   display: inline-flex; align-items: center; justify-content: center; gap: 6px;
-  padding: 8px 14px; border-radius: 8px; border: 1px solid var(--border);
-  background: var(--surface2); color: var(--text); font-size: 13px; font-weight: 500;
-  cursor: pointer; transition: .15s;
+  height: 34px; padding: 0 13px; border-radius: 8px;
+  border: 1px solid var(--st-line); background: var(--st-surface); color: var(--st-ink);
+  font: 500 13px/1 inherit; cursor: pointer;
+  transition: background .15s, border-color .15s, color .15s, box-shadow .15s;
 }
-.btn:hover { border-color: var(--accent); background: #1e2d52; }
+.btn:hover { background: var(--st-surface-2); border-color: var(--st-ink-muted); }
 .btn:disabled { opacity: .45; cursor: not-allowed; }
-.btn-primary { background: var(--accent); border-color: var(--accent); color: #fff; }
-.btn-primary:hover { background: #3b7bff; }
-.btn-danger { background: var(--red-soft); border-color: rgba(239,68,68,.5); color: #fca5a5; }
-.btn-danger:hover { background: rgba(239,68,68,.28); }
-.btn-warn { background: var(--amber-soft); border-color: rgba(245,158,11,.45); color: #fcd34d; }
-.btn-sm { padding: 5px 10px; font-size: 12px; }
-.err-msg { color: #fca5a5; font-size: 12px; margin-top: 8px; min-height: 18px; }
+.btn-primary { background: var(--st-accent); border-color: var(--st-accent); color: var(--st-accent-ink); }
+.btn-primary:hover { background: var(--st-accent-hover); border-color: var(--st-accent-hover); }
+.btn-danger { background: var(--st-surface); border-color: rgba(224,40,63,.35); color: var(--st-danger-text); }
+.btn-danger:hover { background: var(--st-danger-tint); border-color: var(--st-danger); }
+.btn-warn { background: var(--st-surface); border-color: rgba(227,155,11,.4); color: var(--st-warn-text); }
+.btn-warn:hover { background: var(--st-warn-tint); border-color: var(--st-warn); }
+.btn-ghost { background: transparent; border-color: transparent; color: var(--st-ink-muted); }
+.btn-ghost:hover { background: var(--st-surface-2); color: var(--st-ink); border-color: transparent; }
+.btn-sm { height: 28px; padding: 0 10px; font-size: 12px; border-radius: 7px; }
+.btn-xs { height: 24px; padding: 0 8px; font-size: 11.5px; border-radius: 6px; }
 
-/* Shell */
-.topbar {
-  position: sticky; top: 0; z-index: 20;
-  display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap;
-  padding: 12px 20px; background: rgba(18,26,47,.94); backdrop-filter: blur(8px);
-  border-bottom: 1px solid var(--border);
+/* Inputs */
+input[type="password"], input[type="text"], select {
+  height: 34px; padding: 0 11px; border-radius: 8px;
+  border: 1px solid var(--st-line); background: var(--st-surface); color: var(--st-ink);
+  font: 400 13px/1 inherit; outline: none; transition: border-color .15s, box-shadow .15s;
 }
-.brand { display: flex; align-items: center; gap: 10px; font-weight: 700; font-size: 15px; }
-.brand-dot { width: 10px; height: 10px; border-radius: 50%; background: var(--green); box-shadow: 0 0 10px var(--green); }
-.pills { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
-.pill { padding: 4px 10px; border-radius: 999px; font-size: 12px; border: 1px solid var(--border); background: var(--bg); color: var(--muted); }
-.pill b { color: var(--text); }
-.pill.ok { background: var(--green-soft); border-color: rgba(34,197,94,.35); color: #86efac; }
-.pill.warn { background: var(--amber-soft); border-color: rgba(245,158,11,.35); color: #fcd34d; }
-.pill.bad { background: var(--red-soft); border-color: rgba(239,68,68,.4); color: #fca5a5; }
+input:focus, select:focus { border-color: var(--st-accent); box-shadow: 0 0 0 3px var(--st-accent-tint); }
 
-.tabs { display: flex; gap: 4px; padding: 10px 20px 0; border-bottom: 1px solid var(--border); background: var(--surface); overflow-x: auto; }
-.tab { padding: 9px 16px; border: none; background: transparent; color: var(--muted); font-size: 13px; font-weight: 600; cursor: pointer; border-bottom: 2px solid transparent; white-space: nowrap; }
-.tab:hover { color: var(--text); }
-.tab.active { color: var(--accent); border-bottom-color: var(--accent); }
+/* Badges & Dots */
+.dot { width: 8px; height: 8px; border-radius: 50%; flex: none; background: var(--st-ink-muted); }
+.dot.ok { background: var(--ok); }
+.dot.warn { background: var(--st-warn); }
+.dot.bad { background: var(--st-danger); }
+.badge {
+  display: inline-flex; align-items: center; gap: 5px;
+  height: 22px; padding: 0 8px; border-radius: 999px;
+  font-size: 11.5px; font-weight: 500;
+  background: var(--st-surface-2); color: var(--st-ink-soft); border: 1px solid var(--st-line-soft);
+  white-space: nowrap;
+}
+.badge.ok { background: var(--ok-tint); color: var(--ok-text); border-color: transparent; }
+.badge.info { background: var(--st-accent-tint); color: var(--st-accent-text); border-color: transparent; }
+.badge.warn { background: var(--st-warn-tint); color: var(--st-warn-text); border-color: transparent; }
+.badge.bad { background: var(--st-danger-tint); color: var(--st-danger-text); border-color: transparent; }
 
-.main { max-width: 1440px; margin: 0 auto; padding: 18px 20px 48px; }
-.grid { display: grid; gap: 14px; }
+/* Login */
+.login-wrap {
+  min-height: 100vh; display: flex; align-items: center; justify-content: center;
+  padding: 24px; background: var(--st-bg);
+}
+.login-card {
+  width: 100%; max-width: 400px; background: var(--st-surface);
+  border: 1px solid var(--st-line); border-radius: 16px; padding: 32px 28px;
+  box-shadow: var(--st-sh-pop);
+}
+.login-logo { display: flex; align-items: center; gap: 10px; margin-bottom: 18px; }
+.login-logo img { width: 28px; height: 28px; }
+.login-logo span { font-weight: 700; font-size: 16px; letter-spacing: -.01em; }
+.login-card h1 { margin: 0 0 6px; font-size: 19px; font-weight: 700; letter-spacing: -.01em; }
+.login-card .desc { margin: 0 0 22px; font-size: 13px; color: var(--st-ink-muted); }
+.field { margin-bottom: 14px; }
+.field label { display: block; font-size: 12px; font-weight: 500; color: var(--st-ink-muted); margin-bottom: 6px; }
+.field input, .field select { width: 100%; }
+.err-text { min-height: 18px; margin-top: 10px; font-size: 12px; color: var(--st-danger-text); }
+
+/* App Shell */
+.shell { display: flex; min-height: 100vh; }
+.sidebar {
+  width: var(--sidebar-w); flex: none; position: sticky; top: 0; height: 100vh;
+  display: flex; flex-direction: column;
+  background: var(--st-surface); border-right: 1px solid var(--st-line);
+  padding: 16px 12px;
+}
+.brand {
+  display: flex; align-items: center; gap: 10px; padding: 4px 8px 16px;
+  border-bottom: 1px solid var(--st-line-soft); margin-bottom: 12px;
+}
+.brand img { width: 26px; height: 26px; flex: none; }
+.brand-name { font-weight: 700; font-size: 14.5px; letter-spacing: -.01em; line-height: 1.2; }
+.brand-sub { font-size: 11px; color: var(--st-ink-muted); font-weight: 500; }
+
+.nav { display: flex; flex-direction: column; gap: 2px; flex: 1; }
+.nav-item {
+  display: flex; align-items: center; gap: 10px; width: 100%;
+  height: 36px; padding: 0 10px; border-radius: 8px; border: none;
+  background: transparent; color: var(--st-ink-soft); font: 500 13.5px/1 inherit;
+  cursor: pointer; text-align: left; transition: background .12s, color .12s;
+}
+.nav-item svg { width: 16px; height: 16px; flex: none; stroke: currentColor; fill: none; stroke-width: 1.75; stroke-linecap: round; stroke-linejoin: round; opacity: .78; }
+.nav-item:hover { background: var(--st-surface-2); color: var(--st-ink); }
+.nav-item.active { background: var(--st-accent-tint); color: var(--st-accent-text); font-weight: 600; }
+.nav-item.active svg { opacity: 1; }
+
+.sidebar-foot {
+  border-top: 1px solid var(--st-line-soft); padding-top: 10px;
+  display: flex; flex-direction: column; gap: 4px;
+}
+.sidebar-link {
+  display: flex; align-items: center; gap: 8px; height: 32px; padding: 0 10px;
+  border-radius: 7px; font-size: 12.5px; color: var(--st-ink-muted);
+  background: transparent; border: none; cursor: pointer; text-align: left; width: 100%;
+}
+.sidebar-link:hover { background: var(--st-surface-2); color: var(--st-ink); text-decoration: none; }
+.sidebar-link svg { width: 15px; height: 15px; stroke: currentColor; fill: none; stroke-width: 1.75; stroke-linecap: round; stroke-linejoin: round; }
+
+/* Main column */
+.content-col { flex: 1; min-width: 0; display: flex; flex-direction: column; }
+.topbar {
+  position: sticky; top: 0; z-index: 10;
+  min-height: 56px; padding: 10px 24px;
+  display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap;
+  background: var(--st-surface); border-bottom: 1px solid var(--st-line);
+}
+.topbar-left { display: flex; align-items: center; gap: 10px; }
+.page-title { font-size: 15px; font-weight: 600; margin: 0; }
+.topbar-right { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.stat-chip {
+  display: inline-flex; align-items: center; gap: 6px; height: 28px; padding: 0 10px;
+  border-radius: 7px; border: 1px solid var(--st-line-soft); background: var(--st-bg);
+  font-size: 12px; color: var(--st-ink-muted);
+}
+.stat-chip b { color: var(--st-ink); font-weight: 600; }
+
+.seg {
+  display: inline-flex; padding: 2px; border-radius: 8px;
+  background: var(--st-surface-2); border: 1px solid var(--st-line-soft);
+}
+.seg button {
+  height: 24px; padding: 0 9px; border: none; border-radius: 6px;
+  background: transparent; color: var(--st-ink-muted); font: 500 12px/1 inherit; cursor: pointer;
+}
+.seg button.active { background: var(--st-surface); color: var(--st-ink); box-shadow: 0 1px 2px rgba(0,0,0,.06); }
+
+.main { max-width: 1320px; width: 100%; margin: 0 auto; padding: 20px 24px 48px; }
+
+/* Cards & Grids */
+.grid { display: grid; gap: 16px; }
 .g-2 { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 .g-3 { grid-template-columns: repeat(3, minmax(0, 1fr)); }
 .g-4 { grid-template-columns: repeat(4, minmax(0, 1fr)); }
-@media (max-width: 1050px) { .g-3, .g-4 { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
-@media (max-width: 720px) { .g-2, .g-3, .g-4 { grid-template-columns: 1fr; } }
+@media (max-width: 1120px) { .g-3, .g-4 { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+@media (max-width: 820px) {
+  .shell { flex-direction: column; }
+  .sidebar { width: 100%; height: auto; position: static; flex-direction: row; align-items: center; overflow-x: auto; padding: 10px 12px; border-right: none; border-bottom: 1px solid var(--st-line); }
+  .brand { border-bottom: none; margin: 0 12px 0 0; padding: 0; }
+  .nav { flex-direction: row; flex: none; }
+  .nav-item { width: auto; white-space: nowrap; }
+  .sidebar-foot { display: none; }
+  .g-2, .g-3, .g-4 { grid-template-columns: 1fr; }
+  .main { padding: 16px; }
+}
 
-.card { background: var(--surface); border: 1px solid var(--border); border-radius: 12px; padding: 16px; }
-.card-h { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 12px; }
-.card-h h2 { margin: 0; font-size: 14px; font-weight: 600; }
-.sub { color: var(--muted); font-size: 12px; }
+.card {
+  background: var(--st-surface); border: 1px solid var(--st-line); border-radius: 12px;
+  padding: 18px 20px; box-shadow: var(--st-sh-card);
+}
+.card-h { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; margin-bottom: 14px; }
+.card-h h2 { margin: 0; font-size: 14.5px; font-weight: 600; letter-spacing: -.01em; }
+.card-sub { font-size: 12px; color: var(--st-ink-muted); margin-top: 2px; }
+.sec-gap { margin-top: 16px; }
 
-.bar-wrap { height: 9px; background: var(--bg); border-radius: 999px; overflow: hidden; border: 1px solid var(--border); margin: 8px 0; }
-.bar-fill { height: 100%; background: var(--accent); transition: width .25s; }
-.bar-fill.green { background: var(--green); }
-.bar-fill.amber { background: var(--amber); }
-.bar-fill.red { background: var(--red); }
+/* KPI tile */
+.kpi {
+  background: var(--st-surface); border: 1px solid var(--st-line); border-radius: 12px;
+  padding: 14px 16px; box-shadow: var(--st-sh-card);
+}
+.kpi-label { font-size: 12px; color: var(--st-ink-muted); font-weight: 500; }
+.kpi-val { font-size: 22px; font-weight: 700; margin-top: 4px; letter-spacing: -.02em; font-variant-numeric: tabular-nums; }
+.kpi-foot { font-size: 11.5px; color: var(--st-ink-muted); margin-top: 4px; }
 
-.kv-row { display: flex; justify-content: space-between; font-size: 12px; padding: 3px 0; border-bottom: 1px dashed rgba(37,52,86,.5); }
-.kv-row:last-child { border-bottom: none; }
-.tag { display: inline-block; padding: 2px 7px; border-radius: 6px; font-size: 11px; background: var(--accent-soft); color: #93c5fd; margin: 2px 4px 2px 0; }
-.tag.green { background: var(--green-soft); color: #86efac; }
-.tag.amber { background: var(--amber-soft); color: #fcd34d; }
-.tag.red { background: var(--red-soft); color: #fca5a5; }
+/* Progress bar */
+.bar { height: 7px; border-radius: 999px; background: var(--st-surface-2); overflow: hidden; margin: 10px 0; }
+.bar-fill { height: 100%; border-radius: 999px; background: var(--st-accent); transition: width .25s var(--st-ease); }
+.bar-fill.ok { background: var(--ok); }
+.bar-fill.warn { background: var(--st-warn); }
+.bar-fill.bad { background: var(--st-danger); }
 
-table { width: 100%; border-collapse: collapse; font-size: 12px; }
-th, td { text-align: left; padding: 8px 10px; border-bottom: 1px solid var(--border); }
-th { color: var(--muted); font-weight: 600; background: rgba(11,16,32,.45); }
-tr:hover td { background: rgba(79,140,255,.04); }
+/* Key-value rows */
+.kv { display: flex; justify-content: space-between; align-items: center; gap: 12px; padding: 7px 0; border-bottom: 1px solid var(--st-line-soft); font-size: 12.5px; }
+.kv:last-child { border-bottom: none; }
+.kv-k { color: var(--st-ink-muted); }
+.kv-v { color: var(--st-ink); font-weight: 500; }
 
-.kpi { padding: 12px; border-radius: 10px; background: var(--bg); border: 1px solid var(--border); }
-.kpi .k { font-size: 11px; color: var(--muted); }
-.kpi .v { font-size: 20px; font-weight: 700; margin-top: 4px; font-family: var(--mono); }
+/* Tables */
+.tbl-wrap { overflow-x: auto; }
+table { width: 100%; border-collapse: collapse; font-size: 13px; }
+th, td { text-align: left; padding: 10px 12px; border-bottom: 1px solid var(--st-line-soft); }
+th { font-size: 11.5px; font-weight: 600; color: var(--st-ink-muted); background: var(--st-bg); }
+tbody tr:last-child td { border-bottom: none; }
+tbody tr:hover td { background: var(--st-bg); }
 
+/* GPU selector pills */
+.gpu-checks { display: flex; gap: 8px; flex-wrap: wrap; }
+.gpu-chk {
+  display: inline-flex; align-items: center; gap: 7px; height: 34px; padding: 0 12px;
+  border-radius: 8px; border: 1px solid var(--st-line); background: var(--st-surface);
+  cursor: pointer; font-size: 13px; font-weight: 500; user-select: none;
+}
+.gpu-chk:has(input:checked) { border-color: var(--st-accent); background: var(--st-accent-tint); color: var(--st-accent-text); }
+.gpu-chk input { accent-color: var(--st-accent); margin: 0; }
+
+.actions { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
+
+/* Slot grid */
 .slot-grid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 10px; }
-@media (max-width: 800px) { .slot-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
-.slot-box { padding: 10px; border-radius: 8px; border: 1px solid var(--border); background: var(--bg); font-size: 12px; }
-.slot-box.busy { border-color: rgba(34,197,94,.5); background: rgba(34,197,94,.07); }
+@media (max-width: 760px) { .slot-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+.slot-tile {
+  padding: 10px 12px; border-radius: 9px; border: 1px solid var(--st-line-soft); background: var(--st-bg);
+}
+.slot-tile.busy { border-color: rgba(14,159,110,.4); background: var(--ok-tint); }
+.slot-top { display: flex; justify-content: space-between; align-items: center; font-size: 12.5px; font-weight: 600; }
+.slot-meta { font-size: 11.5px; color: var(--st-ink-muted); margin-top: 4px; }
 
-.log-box {
-  background: #070b16; border: 1px solid var(--border); border-radius: 8px; padding: 12px;
-  font-family: var(--mono); font-size: 12px; line-height: 1.5; max-height: 460px;
-  overflow: auto; white-space: pre-wrap; word-break: break-all; color: #cbd5e1;
+/* Releases */
+.rel-item {
+  padding: 13px 14px; border-radius: 10px; border: 1px solid var(--st-line); background: var(--st-bg);
+  margin-bottom: 10px;
 }
-.job-banner {
-  margin-bottom: 14px; padding: 12px 14px; border-radius: 10px;
-  background: var(--surface2); border: 1px solid var(--accent);
+.rel-item:last-child { margin-bottom: 0; }
+.rel-item.current { border-color: var(--ok); background: var(--st-surface); }
+
+/* Terminal log box (always crisp dark for readability) */
+.term {
+  background: var(--st-code-bg); color: var(--st-code-ink);
+  border-radius: 9px; padding: 13px 14px;
+  font-family: var(--st-font-mono); font-size: 12px; line-height: 1.55;
+  max-height: 440px; overflow: auto; white-space: pre-wrap; word-break: break-all;
+  margin: 0;
 }
-.row-actions { display: flex; gap: 6px; flex-wrap: wrap; align-items: center; }
-.mt-12 { margin-top: 12px; }
-.mt-14 { margin-top: 14px; }
-.mb-12 { margin-bottom: 12px; }
+
+/* Active Job banner */
+.job-card {
+  margin-bottom: 16px; border: 1px solid var(--st-accent); border-radius: 12px;
+  background: var(--st-surface); padding: 14px 16px; box-shadow: var(--st-sh-card);
+}
+
+/* Custom Modal */
+.modal-bg {
+  position: fixed; inset: 0; z-index: 50; background: rgba(15,23,42,.45); backdrop-filter: blur(2px);
+  display: flex; align-items: center; justify-content: center; padding: 20px;
+}
+.modal {
+  width: 100%; max-width: 440px; background: var(--st-surface); border: 1px solid var(--st-line);
+  border-radius: 14px; padding: 22px 24px; box-shadow: var(--st-sh-pop);
+}
+.modal h3 { margin: 0 0 8px; font-size: 16px; }
+.modal p { margin: 0 0 18px; font-size: 13px; color: var(--st-ink-soft); white-space: pre-line; }
+.modal-foot { display: flex; justify-content: flex-end; gap: 8px; }
+
+/* Toast */
+.toast {
+  position: fixed; right: 20px; bottom: 20px; z-index: 60;
+  padding: 10px 15px; border-radius: 10px; background: var(--st-ink); color: var(--st-surface);
+  font-size: 13px; box-shadow: var(--st-sh-pop); max-width: 380px;
+}
 </style>
 </head>
 <body>
 
-<!-- LOGIN VIEW -->
+<!-- LOGIN -->
 <div id="loginView" class="login-wrap hidden">
   <div class="login-card">
-    <h1>SysuMirror AI Infra Console</h1>
-    <p>推理基础设施管理与调试台 · 仅管理员凭 Token 访问</p>
-    <div class="field">
-      <label>Admin Token（位于 <code>/home/cloud/deploy/infra-admin-token.txt</code>）</label>
-      <input id="tokenInput" type="password" placeholder="粘贴 sse_infra_... 管理员密钥" autocomplete="current-password"/>
+    <div class="login-logo">
+      <img src="/web/logo.svg" alt="" onerror="this.style.display='none'"/>
+      <span>SysuMirror</span>
+      <span class="badge info">Infra Console</span>
     </div>
-    <button class="btn btn-primary" style="width:100%" id="loginBtn" onclick="doLogin()">登录控制台</button>
-    <div id="loginErr" class="err-msg"></div>
+    <h1>管理员登录</h1>
+    <p class="desc">请输入开发机 <code>/home/cloud/deploy/infra-admin-token.txt</code> 中的管理员密钥。</p>
+    <form onsubmit="event.preventDefault(); doLogin();">
+      <div class="field">
+        <label for="tokenInput">Admin Token</label>
+        <input id="tokenInput" type="password" placeholder="sse_infra_..." autocomplete="current-password"/>
+      </div>
+      <button type="submit" class="btn btn-primary" style="width:100%;height:38px" id="loginBtn">进入控制台</button>
+      <div id="loginErr" class="err-text"></div>
+    </form>
   </div>
 </div>
 
-<!-- APP VIEW -->
-<div id="appView" class="hidden">
-  <div class="topbar">
+<!-- SHELL -->
+<div id="appView" class="shell hidden">
+  <aside class="sidebar">
     <div class="brand">
-      <span id="healthDot" class="brand-dot"></span>
-      <span>SysuMirror AI Infra Console</span>
-      <span class="pill mono" id="pillRelease">-</span>
-    </div>
-    <div class="pills">
-      <span class="pill" id="pillRam">RAM -</span>
-      <span class="pill" id="pillLoad">Load -</span>
-      <span class="pill" id="pillLlm">LLM -</span>
-      <select id="refreshSel" style="width:auto;padding:4px 8px;font-size:12px" onchange="setRefresh()">
-        <option value="3000">自动刷新 3s</option>
-        <option value="5000" selected>自动刷新 5s</option>
-        <option value="0">暂停自动刷新</option>
-      </select>
-      <button class="btn btn-sm" onclick="refreshAll()">立即刷新</button>
-      <button class="btn btn-sm" onclick="doLogout()">退出</button>
-    </div>
-  </div>
-
-  <div class="tabs">
-    <button class="tab active" data-tab="gpu" onclick="switchTab('gpu')">1. GPU 拓扑与切卡/腾卡</button>
-    <button class="tab" data-tab="svc" onclick="switchTab('svc')">2. 服务生命周期与版本发布</button>
-    <button class="tab" data-tab="rt" onclick="switchTab('rt')">3. 实时队列、网关保护与调参</button>
-    <button class="tab" data-tab="dbg" onclick="switchTab('dbg')">4. 在线日志、诊断压测与审计</button>
-  </div>
-
-  <div class="main">
-    <!-- Active Job Panel -->
-    <div id="jobBanner" class="job-banner hidden">
-      <div class="card-h" style="margin-bottom:6px">
-        <div><b id="jobTitle">任务运行中...</b> <span id="jobState" class="tag">running</span></div>
-        <button class="btn btn-sm" onclick="hideJobBanner()">收起</button>
+      <img src="/web/logo.svg" alt="" onerror="this.style.display='none'"/>
+      <div>
+        <div class="brand-name">SysuMirror</div>
+        <div class="brand-sub">AI Infra 控制台</div>
       </div>
-      <div id="jobLogBox" class="log-box" style="max-height:180px"></div>
     </div>
 
-    <!-- TAB 1: GPU -->
-    <section id="tab-gpu">
-      <div id="gpuCards" class="grid g-3"></div>
-      <div class="grid g-2 mt-14">
-        <div class="card">
-          <div class="card-h">
-            <h2>LLM（strata-a）灵活切卡</h2>
-            <span class="sub">修改 profile 并自动停 watchdog → 重启 → 等 /health 恢复</span>
-          </div>
-          <div class="row-actions mb-12" id="llmGpuChecks"></div>
-          <div class="row-actions mb-12">
-            <span class="sub">快捷组合：</span>
-            <button class="btn btn-sm" onclick="presetLlm([0,1])">双卡 0+1（默认）</button>
-            <button class="btn btn-sm" onclick="presetLlm([0,2])">双卡 0+2</button>
-            <button class="btn btn-sm" onclick="presetLlm([1,2])">双卡 1+2</button>
-            <button class="btn btn-sm" onclick="presetLlm([0])">单卡 0（腾卡1）</button>
-          </div>
-          <div class="row-actions">
-            <button class="btn btn-sm" onclick="applyLlmGpus(true)">Dry-Run 预览</button>
-            <button class="btn btn-primary btn-sm" onclick="applyLlmGpus(false)">应用切卡并重启 LLM</button>
-          </div>
-          <div id="llmGpuMsg" class="sub mt-12 mono"></div>
-        </div>
+    <nav class="nav">
+      <button class="nav-item active" data-tab="gpu" onclick="switchTab('gpu')">
+        <svg viewBox="0 0 24 24"><rect x="4" y="4" width="16" height="16" rx="2"/><rect x="9" y="9" width="6" height="6"/><path d="M9 1v3M15 1v3M9 20v3M15 20v3M20 9h3M20 14h3M1 9h3M1 14h3"/></svg>
+        <span>GPU 拓扑与切卡</span>
+      </button>
+      <button class="nav-item" data-tab="svc" onclick="switchTab('svc')">
+        <svg viewBox="0 0 24 24"><rect x="2" y="3" width="20" height="7" rx="2"/><rect x="2" y="14" width="20" height="7" rx="2"/><circle cx="6" cy="6.5" r=".8"/><circle cx="6" cy="17.5" r=".8"/></svg>
+        <span>服务与版本发布</span>
+      </button>
+      <button class="nav-item" data-tab="rt" onclick="switchTab('rt')">
+        <svg viewBox="0 0 24 24"><polyline points="22 12 18 12 15 21 9 3 6 12 2 12"/></svg>
+        <span>队列、网关与调参</span>
+      </button>
+      <button class="nav-item" data-tab="dbg" onclick="switchTab('dbg')">
+        <svg viewBox="0 0 24 24"><polyline points="4 17 10 11 4 5"/><line x1="12" y1="19" x2="20" y2="19"/></svg>
+        <span>日志、诊断与审计</span>
+      </button>
+    </nav>
 
-        <div class="card">
-          <div class="card-h">
-            <h2>Face 人脸切卡 & 一键释放指定卡</h2>
-            <span class="sub">人脸仅占 ~730 MiB，可 2 秒迁到其他卡或纯 CPU</span>
+    <div class="sidebar-foot">
+      <a class="sidebar-link" href="/">
+        <svg viewBox="0 0 24 24"><polyline points="15 18 9 12 15 6"/></svg>
+        <span>返回 AI 对话前台</span>
+      </a>
+      <button class="sidebar-link" onclick="toggleTheme()">
+        <svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/></svg>
+        <span id="themeLabel">切换深色主题</span>
+      </button>
+      <button class="sidebar-link" onclick="doLogout()">
+        <svg viewBox="0 0 24 24"><path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"/><polyline points="16 17 21 12 16 7"/><line x1="21" y1="12" x2="9" y2="12"/></svg>
+        <span>退出登录</span>
+      </button>
+    </div>
+  </aside>
+
+  <div class="content-col">
+    <header class="topbar">
+      <div class="topbar-left">
+        <span id="healthDot" class="dot ok"></span>
+        <h1 id="pageTitle" class="page-title">GPU 拓扑与切卡</h1>
+        <span id="pillRelease" class="badge info mono">-</span>
+      </div>
+      <div class="topbar-right">
+        <span id="chipRam" class="stat-chip num">RAM <b>-</b></span>
+        <span id="chipLoad" class="stat-chip num">Load <b>-</b></span>
+        <span id="chipLlm" class="stat-chip">LLM <b>-</b></span>
+        <div class="seg" id="refreshSeg">
+          <button data-ms="3000" onclick="setRefresh(3000)">3s</button>
+          <button data-ms="5000" class="active" onclick="setRefresh(5000)">5s</button>
+          <button data-ms="0" onclick="setRefresh(0)">暂停</button>
+        </div>
+        <button class="btn btn-sm" onclick="refreshAll()">刷新</button>
+      </div>
+    </header>
+
+    <main class="main">
+      <!-- Live Job Banner -->
+      <div id="jobBanner" class="job-card hidden">
+        <div class="card-h" style="margin-bottom:8px">
+          <div style="display:flex;align-items:center;gap:8px">
+            <b id="jobTitle">执行中...</b>
+            <span id="jobState" class="badge warn">running</span>
           </div>
-          <div class="mb-12">
-            <div class="sub mb-12" style="margin-bottom:6px">切换 <code>face-service</code> 运行位置：</div>
-            <div class="row-actions">
+          <button class="btn btn-ghost btn-xs" onclick="hideJobBanner()">收起</button>
+        </div>
+        <pre id="jobLogBox" class="term" style="max-height:180px"></pre>
+      </div>
+
+      <!-- TAB 1: GPU -->
+      <section id="tab-gpu">
+        <div id="gpuCards" class="grid g-3"></div>
+
+        <div class="grid g-2 sec-gap">
+          <div class="card">
+            <div class="card-h">
+              <div>
+                <h2>LLM（strata-a）灵活切卡</h2>
+                <div class="card-sub">自动停 watchdog → 原子更新 profile → 重启引擎 → 等 /health 恢复</div>
+              </div>
+            </div>
+            <div id="llmGpuChecks" class="gpu-checks"></div>
+            <div class="actions" style="margin-top:12px">
+              <span class="card-sub" style="margin:0">常用组合：</span>
+              <button class="btn btn-xs" onclick="presetLlm([0,1])">双卡 0+1（默认）</button>
+              <button class="btn btn-xs" onclick="presetLlm([0,2])">双卡 0+2</button>
+              <button class="btn btn-xs" onclick="presetLlm([1,2])">双卡 1+2</button>
+              <button class="btn btn-xs" onclick="presetLlm([0])">单卡 0（腾卡1）</button>
+            </div>
+            <div class="actions" style="margin-top:14px">
+              <button class="btn btn-sm" onclick="applyLlmGpus(true)">Dry-Run 预览</button>
+              <button class="btn btn-primary btn-sm" onclick="applyLlmGpus(false)">应用切卡并重启 LLM</button>
+            </div>
+            <div id="llmGpuMsg" class="card-sub mono" style="margin-top:10px"></div>
+          </div>
+
+          <div class="card">
+            <div class="card-h">
+              <div>
+                <h2>Face 迁卡 & 一键释放指定卡</h2>
+                <div class="card-sub">人脸服务仅占 ~730 MiB，切到其他卡或纯 CPU 约 2 秒生效</div>
+              </div>
+            </div>
+            <div class="card-sub" style="margin-bottom:8px">切换 <code>face-service</code> 运行位置</div>
+            <div class="actions">
               <button class="btn btn-sm" onclick="applyFaceGpu('2')">GPU 2（默认）</button>
               <button class="btn btn-sm" onclick="applyFaceGpu('0')">GPU 0</button>
               <button class="btn btn-sm" onclick="applyFaceGpu('1')">GPU 1</button>
               <button class="btn btn-warn btn-sm" onclick="applyFaceGpu('cpu')">纯 CPU 模式</button>
             </div>
-          </div>
-          <div style="border-top:1px solid var(--border);padding-top:12px">
-            <div class="sub" style="margin-bottom:6px">一键清空本 Pod 在指定 GPU 上的所有服务（腾卡给他人）：</div>
-            <div class="row-actions">
-              <button class="btn btn-danger btn-sm" onclick="releaseGpu(2)">一键释放 GPU 2</button>
-              <button class="btn btn-danger btn-sm" onclick="releaseGpu(1)">一键释放 GPU 1</button>
-              <button class="btn btn-danger btn-sm" onclick="releaseGpu(0)">一键释放 GPU 0</button>
+
+            <div style="border-top:1px solid var(--st-line-soft);margin-top:16px;padding-top:14px">
+              <div class="card-sub" style="margin-bottom:8px">一键清空本 Pod 在指定 GPU 上的所有服务（临时腾卡给他人）</div>
+              <div class="actions">
+                <button class="btn btn-danger btn-sm" onclick="releaseGpu(2)">一键释放 GPU 2</button>
+                <button class="btn btn-danger btn-sm" onclick="releaseGpu(1)">一键释放 GPU 1</button>
+                <button class="btn btn-danger btn-sm" onclick="releaseGpu(0)">一键释放 GPU 0</button>
+              </div>
             </div>
           </div>
         </div>
-      </div>
-    </section>
+      </section>
 
-    <!-- TAB 2: SERVICES & RELEASES -->
-    <section id="tab-svc" class="hidden">
-      <div class="card mb-12">
-        <div class="card-h">
-          <h2>Supervisord 受管服务</h2>
-          <div class="row-actions">
-            <button class="btn btn-warn btn-sm" onclick="llmPower('unload')">LLM 主动卸载显存 (Unload)</button>
-            <button class="btn btn-primary btn-sm" onclick="llmPower('load')">LLM 重新加载 (Load)</button>
-          </div>
-        </div>
-        <table>
-          <thead><tr><th>服务名</th><th>状态</th><th>详情</th><th>操作</th></tr></thead>
-          <tbody id="supTable"></tbody>
-        </table>
-      </div>
-
-      <div class="grid g-2 mt-14">
+      <!-- TAB 2: SERVICES & RELEASES -->
+      <section id="tab-svc" class="hidden">
         <div class="card">
           <div class="card-h">
-            <h2>不可变版本管理（maas/llm/releases/）</h2>
-            <button class="btn btn-sm" onclick="loadReleases()">刷新版本</button>
+            <div>
+              <h2>Supervisord 受管服务</h2>
+              <div class="card-sub">启停与重启实时生效；重启 LLM 时自动暂挂 watchdog</div>
+            </div>
+            <div class="actions">
+              <button class="btn btn-warn btn-sm" onclick="llmPower('unload')">LLM 卸载显存 (Unload)</button>
+              <button class="btn btn-primary btn-sm" onclick="llmPower('load')">LLM 重新加载 (Load)</button>
+            </div>
           </div>
-          <div id="releaseList"></div>
-        </div>
-        <div class="card">
-          <div class="card-h"><h2>引擎已注册插件算子（strata --plugins）</h2></div>
-          <pre id="pluginsBox" class="log-box" style="max-height:320px">加载中...</pre>
-        </div>
-      </div>
-    </section>
-
-    <!-- TAB 3: RUNTIME QUEUE, GATEWAY & CONFIG -->
-    <section id="tab-rt" class="hidden">
-      <div class="grid g-4 mb-12" id="gwKpis"></div>
-      <div class="grid g-2">
-        <div class="card">
-          <div class="card-h">
-            <h2>Strata 8 批槽 & Host KV 配额水位</h2>
-            <span class="sub mono" id="kvQuotaText">-</span>
-          </div>
-          <div class="bar-wrap"><div id="kvQuotaBar" class="bar-fill green" style="width:0%"></div></div>
-          <div id="slotGrid" class="slot-grid mt-12"></div>
-        </div>
-        <div class="card">
-          <div class="card-h"><h2>网关六道保护 & 静态缓存明细</h2></div>
-          <div id="gwDetails"></div>
-        </div>
-      </div>
-
-      <div class="card mt-14">
-        <div class="card-h">
-          <h2>Strata 运行环境变量（白名单安全调参）</h2>
-          <div class="row-actions">
-            <button class="btn btn-sm" onclick="loadConfig()">重新读取</button>
-            <button class="btn btn-sm" onclick="saveEnv(true)">预览 Diff</button>
-            <button class="btn btn-primary btn-sm" onclick="saveEnv(false)">保存至 Profile</button>
-          </div>
-        </div>
-        <div id="envGrid" class="grid g-3"></div>
-        <div id="envDiffBox" class="sub mono mt-12"></div>
-      </div>
-    </section>
-
-    <!-- TAB 4: LOGS, DIAGNOSTICS & AUDIT -->
-    <section id="tab-dbg" class="hidden">
-      <div class="card mb-12">
-        <div class="card-h">
-          <h2>在线诊断与快捷探针</h2>
-          <span class="sub">异步运行，不影响线上正常请求</span>
-        </div>
-        <div class="row-actions">
-          <button class="btn btn-primary btn-sm" onclick="runDiag('contract')">跑 20 项线上契约自检</button>
-          <button class="btn btn-sm" onclick="runDiag('text_probe')">纯文本 temp=0 延迟与准确性探针</button>
-          <button class="btn btn-sm" onclick="runDiag('vision_probe')">带图 512×512 视觉冷编码探针</button>
-        </div>
-      </div>
-
-      <div class="card mb-12">
-        <div class="card-h">
-          <h2>实时日志查看</h2>
-          <div class="row-actions">
-            <select id="logSrc" style="width:auto" onchange="loadLogs()">
-              <option value="strata-llm">strata-llm (qwen4-iq3-2gpu.log)</option>
-              <option value="rag-proxy-out">rag-proxy stdout</option>
-              <option value="rag-proxy-err">rag-proxy stderr</option>
-              <option value="face-service">face-service stdout</option>
-              <option value="face-service-err">face-service stderr</option>
-              <option value="health-watchdog">health-watchdog</option>
-              <option value="supervisord">supervisord</option>
-              <option value="audit">操作审计日志</option>
-            </select>
-            <select id="logLines" style="width:auto" onchange="loadLogs()">
-              <option value="100">100 行</option>
-              <option value="200" selected>200 行</option>
-              <option value="500">500 行</option>
-            </select>
-            <input id="logQuery" type="text" placeholder="关键词过滤..." style="width:180px" onkeydown="if(event.key==='Enter')loadLogs()"/>
-            <button class="btn btn-sm" onclick="loadLogs()">拉取</button>
-          </div>
-        </div>
-        <div id="logMeta" class="sub mono mb-12" style="margin-bottom:6px"></div>
-        <div id="logBox" class="log-box">点击拉取查看日志...</div>
-      </div>
-
-      <div class="grid g-2">
-        <div class="card">
-          <div class="card-h">
-            <h2>历史压测报告（/home/cloud/logs/*.json）</h2>
-            <button class="btn btn-sm" onclick="loadBenchmarks()">刷新</button>
-          </div>
-          <div class="row-actions mb-12">
-            <select id="benchSel" onchange="readBenchmark()"></select>
-          </div>
-          <pre id="benchBox" class="log-box" style="max-height:300px">选择一个压测 JSON 查看...</pre>
-        </div>
-        <div class="card">
-          <div class="card-h">
-            <h2>运维操作审计记录</h2>
-            <button class="btn btn-sm" onclick="loadAudit()">刷新</button>
-          </div>
-          <div style="max-height:340px;overflow:auto">
+          <div class="tbl-wrap">
             <table>
-              <thead><tr><th>时间</th><th>动作</th><th>状态</th><th>详情</th></tr></thead>
-              <tbody id="auditTable"></tbody>
+              <thead><tr><th>服务名</th><th>状态</th><th>进程信息</th><th>操作</th></tr></thead>
+              <tbody id="supTable"></tbody>
             </table>
           </div>
         </div>
-      </div>
-    </section>
+
+        <div class="grid g-2 sec-gap">
+          <div class="card">
+            <div class="card-h">
+              <div>
+                <h2>不可变版本管理</h2>
+                <div class="card-sub"><code>/home/cloud/maas/llm/releases/</code> · 切版前强制校验三件套</div>
+              </div>
+              <button class="btn btn-sm" onclick="loadReleases()">刷新</button>
+            </div>
+            <div id="releaseList"></div>
+          </div>
+
+          <div class="card">
+            <div class="card-h">
+              <div>
+                <h2>引擎插件与 CUDA 算子自省</h2>
+                <div class="card-sub"><code>strata --plugins</code></div>
+              </div>
+            </div>
+            <pre id="pluginsBox" class="term" style="max-height:340px">加载中...</pre>
+          </div>
+        </div>
+      </section>
+
+      <!-- TAB 3: RUNTIME & CONFIG -->
+      <section id="tab-rt" class="hidden">
+        <div id="gwKpis" class="grid g-4"></div>
+
+        <div class="grid g-2 sec-gap">
+          <div class="card">
+            <div class="card-h">
+              <div>
+                <h2>Strata 8 批槽 & Host KV 配额</h2>
+                <div id="kvQuotaText" class="card-sub mono">-</div>
+              </div>
+            </div>
+            <div class="bar"><div id="kvQuotaBar" class="bar-fill ok" style="width:0%"></div></div>
+            <div id="slotGrid" class="slot-grid" style="margin-top:12px"></div>
+          </div>
+
+          <div class="card">
+            <div class="card-h">
+              <div>
+                <h2>网关六道保护 & 依赖状态</h2>
+                <div class="card-sub">实时采集自 <code>rag-proxy :8080</code> 与 <code>face-service :8095</code></div>
+              </div>
+            </div>
+            <div id="gwDetails"></div>
+          </div>
+        </div>
+
+        <div class="card sec-gap">
+          <div class="card-h">
+            <div>
+              <h2>Strata 白名单运行参数</h2>
+              <div class="card-sub">修改写入 <code>qwen4-iq3-2gpu.json</code>（自动备份），需重启 <code>strata-a</code> 生效</div>
+            </div>
+            <div class="actions">
+              <button class="btn btn-sm" onclick="loadConfig()">重新读取</button>
+              <button class="btn btn-sm" onclick="saveEnv(true)">预览 Diff</button>
+              <button class="btn btn-primary btn-sm" onclick="saveEnv(false)">保存配置</button>
+            </div>
+          </div>
+          <div id="envGrid" class="grid g-3"></div>
+          <div id="envDiffBox" class="card-sub mono" style="margin-top:10px"></div>
+        </div>
+      </section>
+
+      <!-- TAB 4: LOGS & DIAGNOSTICS -->
+      <section id="tab-dbg" class="hidden">
+        <div class="card">
+          <div class="card-h">
+            <div>
+              <h2>在线诊断与轻量探针</h2>
+              <div class="card-sub">后台异步执行，结果实时显示在顶部任务栏并写入审计记录</div>
+            </div>
+          </div>
+          <div class="actions">
+            <button class="btn btn-primary btn-sm" onclick="runDiag('contract')">20 项线上契约自检</button>
+            <button class="btn btn-sm" onclick="runDiag('text_probe')">纯文本 temp=0 延迟与准确性探针</button>
+            <button class="btn btn-sm" onclick="runDiag('vision_probe')">带图 512×512 视觉冷编码探针</button>
+          </div>
+        </div>
+
+        <div class="card sec-gap">
+          <div class="card-h">
+            <div>
+              <h2>实时日志查看</h2>
+              <div id="logMeta" class="card-sub mono">-</div>
+            </div>
+            <div class="actions">
+              <select id="logSrc" onchange="loadLogs()">
+                <option value="strata-llm">strata-llm (qwen4-iq3-2gpu.log)</option>
+                <option value="rag-proxy-out">rag-proxy stdout</option>
+                <option value="rag-proxy-err">rag-proxy stderr</option>
+                <option value="face-service">face-service stdout</option>
+                <option value="face-service-err">face-service stderr</option>
+                <option value="health-watchdog">health-watchdog</option>
+                <option value="supervisord">supervisord</option>
+                <option value="audit">操作审计日志</option>
+              </select>
+              <select id="logLines" onchange="loadLogs()">
+                <option value="100">100 行</option>
+                <option value="200" selected>200 行</option>
+                <option value="500">500 行</option>
+              </select>
+              <input id="logQuery" type="text" placeholder="关键词过滤..." style="width:170px" onkeydown="if(event.key==='Enter')loadLogs()"/>
+              <button class="btn btn-sm" onclick="loadLogs()">拉取</button>
+            </div>
+          </div>
+          <pre id="logBox" class="term">点击拉取查看日志...</pre>
+        </div>
+
+        <div class="grid g-2 sec-gap">
+          <div class="card">
+            <div class="card-h">
+              <div>
+                <h2>历史压测报告</h2>
+                <div class="card-sub"><code>/home/cloud/logs/*.json</code></div>
+              </div>
+              <button class="btn btn-sm" onclick="loadBenchmarks()">刷新</button>
+            </div>
+            <div style="margin-bottom:10px">
+              <select id="benchSel" style="width:100%" onchange="readBenchmark()"></select>
+            </div>
+            <pre id="benchBox" class="term" style="max-height:300px">选择一个压测报告查看...</pre>
+          </div>
+
+          <div class="card">
+            <div class="card-h">
+              <div>
+                <h2>运维操作审计</h2>
+                <div class="card-sub">所有切卡、启停、调参、诊断均留痕</div>
+              </div>
+              <button class="btn btn-sm" onclick="loadAudit()">刷新</button>
+            </div>
+            <div class="tbl-wrap" style="max-height:340px;overflow:auto">
+              <table>
+                <thead><tr><th>时间</th><th>动作</th><th>状态</th><th>详情</th></tr></thead>
+                <tbody id="auditTable"></tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+      </section>
+    </main>
   </div>
 </div>
 
+<!-- CONFIRM MODAL -->
+<div id="modalBg" class="modal-bg hidden" onclick="if(event.target===this)closeModal(false)">
+  <div class="modal">
+    <h3 id="modalTitle">确认操作</h3>
+    <p id="modalBody"></p>
+    <div class="modal-foot">
+      <button class="btn btn-sm" onclick="closeModal(false)">取消</button>
+      <button id="modalOkBtn" class="btn btn-primary btn-sm" onclick="closeModal(true)">确认执行</button>
+    </div>
+  </div>
+</div>
+
+<div id="toast" class="toast hidden"></div>
+
 <script>
+let refreshMs = 5000;
 let refreshTimer = null;
 let jobTimer = null;
 let currentJobId = null;
-let lastOverview = null;
 let currentTab = 'gpu';
-let configCache = null;
+let modalResolver = null;
+let toastTimer = null;
+
+const TAB_TITLES = {
+  gpu: 'GPU 拓扑与切卡',
+  svc: '服务与版本发布',
+  rt: '队列、网关与调参',
+  dbg: '日志、诊断与审计',
+};
+
+function updateThemeLabel() {
+  const dark = document.documentElement.getAttribute('data-theme') === 'dark';
+  const el = document.getElementById('themeLabel');
+  if (el) el.textContent = dark ? '切换浅色主题' : '切换深色主题';
+}
+function toggleTheme() {
+  const dark = document.documentElement.getAttribute('data-theme') === 'dark';
+  if (dark) {
+    document.documentElement.removeAttribute('data-theme');
+    localStorage.setItem('sse_infra_theme', 'light');
+  } else {
+    document.documentElement.setAttribute('data-theme', 'dark');
+    localStorage.setItem('sse_infra_theme', 'dark');
+  }
+  updateThemeLabel();
+}
+
+function toast(msg) {
+  const el = document.getElementById('toast');
+  el.textContent = msg;
+  el.classList.remove('hidden');
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => el.classList.add('hidden'), 3200);
+}
+
+function askConfirm(title, body, danger = false) {
+  document.getElementById('modalTitle').textContent = title;
+  document.getElementById('modalBody').textContent = body;
+  const okBtn = document.getElementById('modalOkBtn');
+  okBtn.className = 'btn btn-sm ' + (danger ? 'btn-danger' : 'btn-primary');
+  document.getElementById('modalBg').classList.remove('hidden');
+  return new Promise(res => { modalResolver = res; });
+}
+function closeModal(ok) {
+  document.getElementById('modalBg').classList.add('hidden');
+  if (modalResolver) { const r = modalResolver; modalResolver = null; r(ok); }
+}
 
 async function api(path, opts = {}) {
   const r = await fetch(path, {
@@ -386,14 +710,14 @@ function showLogin() {
   clearInterval(refreshTimer);
   document.getElementById('appView').classList.add('hidden');
   document.getElementById('loginView').classList.remove('hidden');
-  document.getElementById('tokenInput').focus();
+  setTimeout(() => document.getElementById('tokenInput').focus(), 30);
 }
-
 function showApp() {
   document.getElementById('loginView').classList.add('hidden');
   document.getElementById('appView').classList.remove('hidden');
+  updateThemeLabel();
   refreshAll();
-  setRefresh();
+  setRefresh(refreshMs);
 }
 
 async function doLogin() {
@@ -401,10 +725,16 @@ async function doLogin() {
   const errEl = document.getElementById('loginErr');
   errEl.textContent = '';
   if (!tok) { errEl.textContent = '请输入管理员 Token'; return; }
-  const r = await api('/api/infra/login', { method: 'POST', body: JSON.stringify({ token: tok }) });
-  if (!r.ok) { errEl.textContent = r.error || '登录失败'; return; }
-  document.getElementById('tokenInput').value = '';
-  showApp();
+  const btn = document.getElementById('loginBtn');
+  btn.disabled = true;
+  try {
+    const r = await api('/api/infra/login', { method: 'POST', body: JSON.stringify({ token: tok }) });
+    if (!r.ok) { errEl.textContent = r.error || 'Token 无效'; return; }
+    document.getElementById('tokenInput').value = '';
+    showApp();
+  } finally {
+    btn.disabled = false;
+  }
 }
 
 async function doLogout() {
@@ -414,16 +744,18 @@ async function doLogout() {
 
 function switchTab(name) {
   currentTab = name;
-  document.querySelectorAll('.tab').forEach(b => b.classList.toggle('active', b.dataset.tab === name));
+  document.getElementById('pageTitle').textContent = TAB_TITLES[name] || name;
+  document.querySelectorAll('.nav-item').forEach(b => b.classList.toggle('active', b.dataset.tab === name));
   ['gpu','svc','rt','dbg'].forEach(t => document.getElementById('tab-' + t).classList.toggle('hidden', t !== name));
   if (name === 'svc') loadReleases();
   if (name === 'rt') loadConfig();
   if (name === 'dbg') { loadLogs(); loadBenchmarks(); loadAudit(); }
 }
 
-function setRefresh() {
+function setRefresh(ms) {
+  refreshMs = ms;
   clearInterval(refreshTimer);
-  const ms = parseInt(document.getElementById('refreshSel').value, 10);
+  document.querySelectorAll('#refreshSeg button').forEach(b => b.classList.toggle('active', parseInt(b.dataset.ms, 10) === ms));
   if (ms > 0) refreshTimer = setInterval(loadOverview, ms);
 }
 
@@ -443,7 +775,6 @@ async function loadOverview() {
     const r = await api('/api/infra/overview');
     if (!r.ok) return;
     const d = r.data;
-    lastOverview = d;
     renderTopbar(d);
     renderGpus(d);
     renderServices(d);
@@ -456,35 +787,35 @@ async function loadOverview() {
 
 function renderTopbar(d) {
   const ram = d.host?.ram || {};
-  document.getElementById('pillRam').innerHTML = `RAM <b>${ram.used_gib ?? '-'} / ${ram.total_gib ?? '-'} GiB</b> (${ram.pct ?? 0}%)`;
-  document.getElementById('pillLoad').innerHTML = `Load <b>${(d.host?.loadavg || []).join(' / ')}</b>`;
+  document.getElementById('chipRam').innerHTML = `RAM <b>${ram.used_gib ?? '-'} / ${ram.total_gib ?? '-'} GiB</b>`;
+  document.getElementById('chipLoad').innerHTML = `Load <b>${(d.host?.loadavg || []).slice(0,2).join(' / ')}</b>`;
   const llm = d.services?.llm || {};
   document.getElementById('pillRelease').textContent = llm.release || '-';
-  const pLlm = document.getElementById('pillLlm');
-  pLlm.className = 'pill ' + (llm.healthy ? 'ok' : 'bad');
-  pLlm.innerHTML = `LLM <b>${llm.healthy ? 'HEALTHY' : (llm.state || 'DOWN')}</b>`;
+  document.getElementById('chipLlm').innerHTML = `LLM <b style="color:${llm.healthy?'var(--ok-text)':'var(--st-danger-text)'}">${llm.healthy ? '正常' : (llm.state || '离线')}</b>`;
   const dot = document.getElementById('healthDot');
-  dot.style.background = llm.healthy ? 'var(--green)' : 'var(--amber)';
-  dot.style.boxShadow = `0 0 10px ${llm.healthy ? 'var(--green)' : 'var(--amber)'}`;
+  dot.className = 'dot ' + (llm.healthy ? 'ok' : 'warn');
 }
 
 function renderGpus(d) {
   const wrap = document.getElementById('gpuCards');
   wrap.innerHTML = (d.gpus || []).map(g => {
     const pct = Math.round((g.mem_used_mib / Math.max(1, g.mem_total_mib)) * 100);
-    const cls = pct > 90 ? 'red' : pct > 75 ? 'amber' : 'green';
-    const owners = (g.pod_owners || []).map(o => `<span class="tag ${o.includes('other')||o.includes('shared')?'amber':'green'}">${esc(o)}</span>`).join('') || '<span class="tag">空闲</span>';
-    const procs = (g.processes || []).map(p => `<div class="kv-row"><span class="mono">PID ${esc(p.pid)}</span><span class="mono">${p.mem_mib} MiB</span></div>`).join('');
+    const cls = pct > 90 ? 'bad' : pct > 75 ? 'warn' : 'ok';
+    const owners = (g.pod_owners || []).map(o => `<span class="badge ${o.includes('other')||o.includes('shared')?'warn':'ok'}">${esc(o)}</span>`).join(' ') || '<span class="badge">空闲</span>';
+    const procs = (g.processes || []).map(p => `<div class="kv"><span class="kv-k mono">PID ${esc(p.pid)}</span><span class="kv-v mono">${p.mem_mib} MiB</span></div>`).join('');
     return `<div class="card">
-      <div class="card-h">
-        <h2>GPU ${g.index} · ${esc(g.name.replace('NVIDIA GeForce ', ''))}</h2>
-        <span class="pill ${pct>92?'warn':'ok'} mono">${pct}%</span>
+      <div class="card-h" style="margin-bottom:6px">
+        <div>
+          <h2>GPU ${g.index} · ${esc(g.name.replace('NVIDIA GeForce ', ''))}</h2>
+          <div class="card-sub mono">已用 ${(g.mem_used_mib/1024).toFixed(1)} / ${(g.mem_total_mib/1024).toFixed(1)} GiB（余 ${(g.mem_free_mib/1024).toFixed(1)} GiB）</div>
+        </div>
+        <span class="badge ${cls} mono">${pct}%</span>
       </div>
-      <div class="sub mono">已用 ${g.mem_used_mib} / ${g.mem_total_mib} MiB（余 ${g.mem_free_mib} MiB）</div>
-      <div class="bar-wrap"><div class="bar-fill ${cls}" style="width:${pct}%"></div></div>
-      <div class="kv-row"><span>利用率 / 温度 / 功耗</span><span class="mono">${g.util_pct ?? '-'}% · ${g.temp_c ?? '-'}°C · ${g.power_w ?? '-'}W</span></div>
-      <div style="margin:8px 0">${owners}</div>
-      ${procs ? `<details><summary class="sub" style="cursor:pointer">显存进程明细 (${g.processes.length})</summary><div class="mt-12">${procs}</div></details>` : ''}
+      <div class="bar"><div class="bar-fill ${cls}" style="width:${pct}%"></div></div>
+      <div class="kv"><span class="kv-k">算力利用率</span><span class="kv-v mono">${g.util_pct ?? '-'}%</span></div>
+      <div class="kv"><span class="kv-k">温度 / 功耗</span><span class="kv-v mono">${g.temp_c ?? '-'}°C · ${g.power_w ?? '-'} W</span></div>
+      <div style="margin-top:10px;display:flex;gap:6px;flex-wrap:wrap">${owners}</div>
+      ${procs ? `<details style="margin-top:10px"><summary class="card-sub" style="cursor:pointer">显存进程 (${g.processes.length})</summary><div style="margin-top:6px">${procs}</div></details>` : ''}
     </div>`;
   }).join('');
 
@@ -492,9 +823,7 @@ function renderGpus(d) {
   if (!chk.dataset.init) {
     const active = new Set(d.services?.llm?.gpus || []);
     chk.innerHTML = (d.gpus || []).map(g =>
-      `<label style="display:inline-flex;align-items:center;gap:6px;padding:6px 10px;border:1px solid var(--border);border-radius:8px;cursor:pointer">
-        <input type="checkbox" class="llm-gpu-cb" value="${g.index}" ${active.has(g.index)?'checked':''}/> GPU ${g.index}
-      </label>`
+      `<label class="gpu-chk"><input type="checkbox" class="llm-gpu-cb" value="${g.index}" ${active.has(g.index)?'checked':''}/> GPU ${g.index}</label>`
     ).join('');
     chk.dataset.init = '1';
   }
@@ -504,35 +833,44 @@ function presetLlm(arr) {
   const s = new Set(arr);
   document.querySelectorAll('.llm-gpu-cb').forEach(cb => cb.checked = s.has(parseInt(cb.value, 10)));
 }
-
 function selectedLlmGpus() {
   return [...document.querySelectorAll('.llm-gpu-cb')].filter(cb => cb.checked).map(cb => parseInt(cb.value, 10));
 }
 
 async function applyLlmGpus(dryRun) {
   const gpus = selectedLlmGpus();
-  if (!gpus.length) { alert('请至少选择 1 张 GPU'); return; }
-  if (!dryRun && !confirm(`确认将 strata-llm 切换至 GPU [${gpus.join(', ')}]？将暂停 watchdog 并重启引擎（约 8~15 秒中断）。`)) return;
+  if (!gpus.length) { toast('请至少选择 1 张 GPU'); return; }
+  if (!dryRun) {
+    const ok = await askConfirm('确认切换 LLM 卡位', `将 strata-llm 切换至 GPU [${gpus.join(', ')}]。\n操作期间会自动暂停 watchdog 并重启引擎（约 8~15 秒中断）。`);
+    if (!ok) return;
+  }
   const r = await api('/api/infra/gpu/llm', { method: 'POST', body: JSON.stringify({ gpus, dry_run: dryRun }) });
-  if (!r.ok) { alert('失败: ' + r.error); return; }
+  if (!r.ok) { toast('失败: ' + r.error); return; }
   if (dryRun) {
-    document.getElementById('llmGpuMsg').textContent = 'Dry-Run: ' + JSON.stringify(r.data.result);
+    document.getElementById('llmGpuMsg').textContent = 'Dry-Run 预览：' + JSON.stringify(r.data.result);
+    toast('Dry-Run 校验通过');
   } else {
     watchJob(r.data.id);
   }
 }
 
 async function applyFaceGpu(target) {
-  if (!confirm(`确认将 face-service 切换至 ${target.toUpperCase()}（重启约 2 秒）？`)) return;
+  const ok = await askConfirm('切换人脸服务卡位', `确认将 face-service 迁移至 ${target.toUpperCase()}？\n重启约耗时 2 秒。`);
+  if (!ok) return;
   const r = await api('/api/infra/gpu/face', { method: 'POST', body: JSON.stringify({ gpu: target, dry_run: false }) });
-  if (!r.ok) { alert('失败: ' + r.error); return; }
+  if (!r.ok) { toast('失败: ' + r.error); return; }
   watchJob(r.data.id);
 }
 
 async function releaseGpu(idx) {
-  if (!confirm(`确认一键释放本 Pod 在 GPU ${idx} 上的所有服务？\n- 人脸服务将切至纯 CPU\n- 如 LLM 正在使用此卡将迁至剩余卡`)) return;
+  const ok = await askConfirm(
+    `一键释放 GPU ${idx}`,
+    `将迁移本 Pod 在 GPU ${idx} 上的全部服务：\n• 人脸服务将切至纯 CPU 模式\n• 如 LLM 正在使用此卡，将自动迁至剩余可用卡`,
+    true
+  );
+  if (!ok) return;
   const r = await api('/api/infra/gpu/release', { method: 'POST', body: JSON.stringify({ gpu: idx, face_fallback: 'cpu', dry_run: false }) });
-  if (!r.ok) { alert('失败: ' + r.error); return; }
+  if (!r.ok) { toast('失败: ' + r.error); return; }
   watchJob(r.data.id);
 }
 
@@ -540,31 +878,33 @@ function renderServices(d) {
   const sup = d.supervisor || {};
   const allowed = new Set(['strata-a','face-service','health-watchdog','tts-tunnel','rag-proxy']);
   document.getElementById('supTable').innerHTML = Object.entries(sup).map(([name, st]) => {
-    const cls = st.state === 'RUNNING' ? 'green' : (st.state === 'STOPPED' || st.state === 'EXITED' ? 'amber' : 'red');
+    const cls = st.state === 'RUNNING' ? 'ok' : (st.state === 'STOPPED' || st.state === 'EXITED' ? 'warn' : 'bad');
     const btns = allowed.has(name) ? `
-      <button class="btn btn-sm" onclick="svcAction('${name}','restart')">重启</button>
-      ${st.state === 'RUNNING' ? `<button class="btn btn-danger btn-sm" onclick="svcAction('${name}','stop')">停止</button>` : `<button class="btn btn-primary btn-sm" onclick="svcAction('${name}','start')">启动</button>`}
-    ` : '<span class="sub">只读</span>';
+      <button class="btn btn-xs" onclick="svcAction('${name}','restart')">重启</button>
+      ${st.state === 'RUNNING' ? `<button class="btn btn-danger btn-xs" onclick="svcAction('${name}','stop')">停止</button>` : `<button class="btn btn-primary btn-xs" onclick="svcAction('${name}','start')">启动</button>`}
+    ` : '<span class="card-sub">只读</span>';
     return `<tr>
       <td class="mono"><b>${esc(name)}</b></td>
-      <td><span class="tag ${cls}">${esc(st.state)}</span></td>
-      <td class="mono sub">${esc(st.info)}</td>
-      <td><div class="row-actions">${btns}</div></td>
+      <td><span class="badge ${cls}">${esc(st.state)}</span></td>
+      <td class="mono card-sub">${esc(st.info)}</td>
+      <td><div class="actions">${btns}</div></td>
     </tr>`;
   }).join('');
 }
 
 async function svcAction(name, action) {
-  if (!confirm(`确认对服务 ${name} 执行 ${action}？`)) return;
+  const ok = await askConfirm(`执行服务 ${action}`, `确认对受管服务 ${name} 执行 ${action} 操作？`, action === 'stop');
+  if (!ok) return;
   const r = await api('/api/infra/service', { method: 'POST', body: JSON.stringify({ name, action }) });
-  if (!r.ok) { alert('失败: ' + r.error); return; }
+  if (!r.ok) { toast('失败: ' + r.error); return; }
   watchJob(r.data.id);
 }
 
 async function llmPower(action) {
-  if (!confirm(`确认对 LLM 执行 ${action}？`)) return;
+  const ok = await askConfirm(`LLM ${action}`, action === 'unload' ? '主动卸载模型将立即释放两张卡显存，期间对话请求会返回不可用直到重新 Load。' : '重新加载 Qwen4 模型至显存。', action === 'unload');
+  if (!ok) return;
   const r = await api('/api/infra/llm/' + action, { method: 'POST', body: '{}' });
-  if (!r.ok) { alert('失败: ' + r.error); return; }
+  if (!r.ok) { toast('失败: ' + r.error); return; }
   watchJob(r.data.id);
 }
 
@@ -574,26 +914,30 @@ async function loadReleases() {
   const d = r.data;
   document.getElementById('pluginsBox').textContent = d.plugins?.raw || '无数据';
   document.getElementById('releaseList').innerHTML = (d.releases || []).map(rel => `
-    <div style="padding:10px;border:1px solid ${rel.is_current?'var(--green)':'var(--border)'};border-radius:8px;margin-bottom:10px;background:var(--bg)">
+    <div class="rel-item ${rel.is_current?'current':''}">
       <div class="card-h" style="margin-bottom:4px">
-        <div class="mono"><b>${esc(rel.name)}</b> ${rel.is_current ? '<span class="tag green">CURRENT</span>' : ''}</div>
-        ${rel.is_current ? '' : `<button class="btn btn-primary btn-sm" onclick="switchRelease('${esc(rel.name)}')">切换至此版本</button>`}
+        <div class="mono" style="display:flex;align-items:center;gap:8px">
+          <b>${esc(rel.name)}</b>
+          ${rel.is_current ? '<span class="badge ok">当前运行</span>' : ''}
+        </div>
+        ${rel.is_current ? '' : `<button class="btn btn-primary btn-xs" onclick="switchRelease('${esc(rel.name)}')">切换至此版本</button>`}
       </div>
-      <div class="sub mono">git: ${esc((rel.build?.git_sha || '-').slice(0,12))} · built: ${esc(rel.build?.built_at || '-')}</div>
-      <div class="sub" style="margin-top:4px">${esc(rel.build?.notes || '')}</div>
-      <div style="margin-top:6px">
-        <span class="tag ${rel.has_strata?'green':'red'}">strata</span>
-        <span class="tag ${rel.has_vision?'green':'red'}">strata-vision</span>
-        <span class="tag ${rel.has_build_json?'green':'red'}">BUILD.json</span>
+      <div class="card-sub mono">commit ${esc((rel.build?.git_sha || '-').slice(0,12))} · ${esc(rel.build?.built_at || '-')}</div>
+      <div class="card-sub" style="margin-top:4px">${esc(rel.build?.notes || '')}</div>
+      <div style="margin-top:8px;display:flex;gap:6px">
+        <span class="badge ${rel.has_strata?'ok':'bad'}">strata</span>
+        <span class="badge ${rel.has_vision?'ok':'bad'}">strata-vision</span>
+        <span class="badge ${rel.has_build_json?'ok':'bad'}">BUILD.json</span>
       </div>
     </div>
   `).join('');
 }
 
 async function switchRelease(ver) {
-  if (!confirm(`确认切换生产版本至 ${ver}？将暂停 watchdog 并重启 strata-a（约 8~15 秒）。`)) return;
+  const ok = await askConfirm('切换 LLM 不可变版本', `确认将 releases/current 切换至 ${ver} 并重启 strata-a？`);
+  if (!ok) return;
   const r = await api('/api/infra/release/switch', { method: 'POST', body: JSON.stringify({ version: ver, dry_run: false }) });
-  if (!r.ok) { alert('失败: ' + r.error); return; }
+  if (!r.ok) { toast('失败: ' + r.error); return; }
   watchJob(r.data.id);
 }
 
@@ -606,11 +950,11 @@ function renderRuntime(d) {
   const conc = llm.concurrency || {};
 
   document.getElementById('gwKpis').innerHTML = [
-    ['活跃 TCP 连接', `${conn.active ?? 0} / ${conn.max ?? 256}`],
-    ['累计请求 / 断流', `${cnt.requests ?? 0} / ${cnt.client_disconnects ?? 0}`],
-    ['限流 429 / 503 / 413', `${cnt.rate_limited_429 ?? 0} / ${cnt.inflight_503_rejects ?? 0} / ${cnt.body_413_rejects ?? 0}`],
-    ['内存静态缓存命中', `${sc.hits ?? 0} hits (${((sc.bytes||0)/1048576).toFixed(1)} MB)`],
-  ].map(([k, v]) => `<div class="kpi"><div class="k">${k}</div><div class="v">${v}</div></div>`).join('');
+    ['活跃 TCP 连接', `${conn.active ?? 0} / ${conn.max ?? 256}`, `线程池 ${conn.pool_workers ?? 256} · 拒绝 ${conn.rejected ?? 0}`],
+    ['累计请求', `${cnt.requests ?? 0}`, `断流取消 ${cnt.client_disconnects ?? 0} · 降级 ${cnt.degraded ?? 0}`],
+    ['过载拦截 (429/503/413)', `${cnt.rate_limited_429 ?? 0} / ${cnt.inflight_503_rejects ?? 0} / ${cnt.body_413_rejects ?? 0}`, `长文队满 ${cnt.long_queue_rejects ?? 0}`],
+    ['内存静态缓存', `${sc.hits ?? 0} hits`, `${sc.entries ?? 0} 文件 · ${((sc.bytes||0)/1048576).toFixed(1)} MB`],
+  ].map(([k, v, f]) => `<div class="kpi"><div class="kpi-label">${k}</div><div class="kpi-val">${v}</div><div class="kpi-foot">${f}</div></div>`).join('');
 
   const kvRes = conc.kv_reserved ?? 0;
   const kvBud = conc.kv_budget ?? 2880000;
@@ -619,32 +963,30 @@ function renderRuntime(d) {
   document.getElementById('kvQuotaText').textContent = `${kvRes.toLocaleString()} / ${kvBud.toLocaleString()} tok (${kvPct}%) · 排队 ${kvQ}`;
   const kvBar = document.getElementById('kvQuotaBar');
   kvBar.style.width = kvPct + '%';
-  kvBar.className = 'bar-fill ' + (kvPct > 85 ? 'red' : kvPct > 60 ? 'amber' : 'green');
+  kvBar.className = 'bar-fill ' + (kvPct > 85 ? 'bad' : kvPct > 60 ? 'warn' : 'ok');
 
   const slots = conc.slots || [];
   document.getElementById('slotGrid').innerHTML = slots.length ? slots.map((s, idx) => {
     const busy = !!s && (s.busy || s.phase);
-    return `<div class="slot-box ${busy?'busy':''}">
-      <div><b>Slot ${idx}</b> <span class="tag ${busy?'green':''}">${busy ? esc(s.phase || 'busy') : 'idle'}</span></div>
-      <div class="sub mono" style="margin-top:4px">${busy ? `ptok=${s.prompt_tokens ?? '-'} gen=${s.generated ?? 0}` : '空闲就绪'}</div>
+    return `<div class="slot-tile ${busy?'busy':''}">
+      <div class="slot-top"><span>Slot ${idx}</span><span class="badge ${busy?'ok':''}">${busy ? esc(s.phase || 'busy') : 'idle'}</span></div>
+      <div class="slot-meta mono">${busy ? `ptok=${s.prompt_tokens ?? '-'} gen=${s.generated ?? 0}` : '空闲就绪'}</div>
     </div>`;
-  }).join('') : '<div class="sub">LLM 暂未上报槽位信息（或正在重启中）</div>';
+  }).join('') : '<div class="card-sub">引擎暂未上报批槽状态</div>';
 
   document.getElementById('gwDetails').innerHTML = [
-    ['网关运行时间', `${gw.uptime_s ?? '-'} s`],
-    ['上游健康状态', esc(gw.upstream || '-')],
-    ['长文队列拒绝', cnt.long_queue_rejects ?? 0],
+    ['网关运行时长', `${gw.uptime_s ?? '-'} s`],
+    ['上游 LLM 探活', esc(gw.upstream || '-')],
     ['窗口守卫拦截', cnt.window_guard_rejects ?? 0],
-    ['上游错误 / 降级', `${cnt.upstream_errors ?? 0} / ${cnt.degraded ?? 0}`],
-    ['MinIO 归档队列', `ok=${gw.infer_store?.minio_ok} pending=${gw.infer_store?.pending_upload ?? 0}`],
-    ['Face 推理后端', esc((d.face_live?.model?.active_providers || []).join(', ') || '-')],
-  ].map(([k, v]) => `<div class="kv-row"><span>${k}</span><span class="mono">${v}</span></div>`).join('');
+    ['上游异常计数', cnt.upstream_errors ?? 0],
+    ['MinIO 归档状态', `ok=${gw.infer_store?.minio_ok} · 待传 ${gw.infer_store?.pending_upload ?? 0}`],
+    ['人脸识别后端', esc((d.face_live?.model?.active_providers || []).join(', ') || '-')],
+  ].map(([k, v]) => `<div class="kv"><span class="kv-k">${k}</span><span class="kv-v mono">${v}</span></div>`).join('');
 }
 
 async function loadConfig() {
   const r = await api('/api/infra/config');
   if (!r.ok) return;
-  configCache = r.data;
   const env = r.data.llm?.env || {};
   const editable = r.data.editable_env_keys || {};
   document.getElementById('envGrid').innerHTML = Object.entries(editable).map(([k, spec]) => {
@@ -660,12 +1002,16 @@ async function loadConfig() {
 async function saveEnv(dryRun) {
   const updates = {};
   document.querySelectorAll('.env-input').forEach(el => { updates[el.dataset.key] = el.value; });
-  if (!dryRun && !confirm('确认保存这些环境变量到 qwen4-iq3-2gpu.json？（需在「服务」页重启 strata-a 后生效）')) return;
+  if (!dryRun) {
+    const ok = await askConfirm('保存环境变量配置', '将变更写入 qwen4-iq3-2gpu.json（原文件会自动备份）。保存后需重启 strata-a 生效。');
+    if (!ok) return;
+  }
   const r = await api('/api/infra/config/env', { method: 'POST', body: JSON.stringify({ updates, dry_run: dryRun }) });
   const box = document.getElementById('envDiffBox');
-  if (!r.ok) { box.textContent = '错误: ' + r.error; return; }
+  if (!r.ok) { box.textContent = '错误：' + r.error; return; }
   const diff = r.data.diff || [];
-  box.textContent = diff.length ? `${dryRun ? '[预览 Diff]' : '[已保存]'} ` + JSON.stringify(diff) : '无变更';
+  box.textContent = diff.length ? `${dryRun ? '[Diff 预览]' : '[已保存]'} ` + JSON.stringify(diff) : '当前参数与线上一致，无变更';
+  toast(diff.length ? (dryRun ? '已生成 Diff 预览' : '配置已保存') : '无变更');
 }
 
 async function loadLogs() {
@@ -675,7 +1021,7 @@ async function loadLogs() {
   const r = await api(`/api/infra/logs?source=${encodeURIComponent(src)}&lines=${lines}&q=${q}`);
   if (!r.ok) return;
   const d = r.data;
-  document.getElementById('logMeta').textContent = `${d.path} · ${(d.size_bytes/1048576).toFixed(2)} MB · 匹配 ${d.matched ?? 0} 行（显示末尾 ${(d.lines||[]).length} 行）`;
+  document.getElementById('logMeta').textContent = `${d.path} · ${(d.size_bytes/1048576).toFixed(2)} MB · 匹配 ${d.matched ?? 0} 行`;
   const box = document.getElementById('logBox');
   box.textContent = (d.lines || []).join('\n') || '(空)';
   box.scrollTop = box.scrollHeight;
@@ -686,8 +1032,8 @@ async function loadBenchmarks() {
   if (!r.ok) return;
   const sel = document.getElementById('benchSel');
   const cur = sel.value;
-  sel.innerHTML = '<option value="">-- 选择压测 JSON 报告 --</option>' + (r.data || []).map(b =>
-    `<option value="${esc(b.name)}" ${b.name===cur?'selected':''}>${esc(b.name)} (${b.size_kb} KB · ${esc(b.mtime)})</option>`
+  sel.innerHTML = '<option value="">选择历史压测 JSON 报告...</option>' + (r.data || []).map(b =>
+    `<option value="${esc(b.name)}" ${b.name===cur?'selected':''}>${esc(b.name)} (${b.size_kb} KB · ${esc(b.mtime.slice(0,16).replace('T',' '))})</option>`
   ).join('');
 }
 
@@ -695,7 +1041,7 @@ async function readBenchmark() {
   const name = document.getElementById('benchSel').value;
   if (!name) return;
   const r = await api('/api/infra/benchmarks/' + encodeURIComponent(name));
-  document.getElementById('benchBox').textContent = r.ok ? JSON.stringify(r.data.data, null, 2) : ('错误: ' + r.error);
+  document.getElementById('benchBox').textContent = r.ok ? JSON.stringify(r.data.data, null, 2) : ('错误：' + r.error);
 }
 
 async function loadAudit() {
@@ -703,17 +1049,17 @@ async function loadAudit() {
   if (!r.ok) return;
   document.getElementById('auditTable').innerHTML = (r.data || []).map(a => `
     <tr>
-      <td class="mono sub">${esc((a.ts||'').replace('T',' ').slice(0,19))}</td>
+      <td class="mono card-sub">${esc((a.ts||'').replace('T',' ').slice(0,19))}</td>
       <td class="mono"><b>${esc(a.action)}</b></td>
-      <td><span class="tag ${a.ok?'green':'red'}">${a.ok?'OK':'FAIL'}</span></td>
-      <td class="mono sub">${esc(a.detail || JSON.stringify(a.params||{}))}</td>
+      <td><span class="badge ${a.ok?'ok':'bad'}">${a.ok?'OK':'FAIL'}</span></td>
+      <td class="mono card-sub">${esc(a.detail || JSON.stringify(a.params||{}))}</td>
     </tr>
-  `).join('') || '<tr><td colspan="4" class="sub">暂无操作记录</td></tr>';
+  `).join('') || '<tr><td colspan="4" class="card-sub">暂无记录</td></tr>';
 }
 
 async function runDiag(kind) {
   const r = await api('/api/infra/diag', { method: 'POST', body: JSON.stringify({ kind }) });
-  if (!r.ok) { alert('启动诊断失败: ' + r.error); return; }
+  if (!r.ok) { toast('启动失败: ' + r.error); return; }
   watchJob(r.data.id);
 }
 
@@ -725,10 +1071,10 @@ function watchJob(jid) {
     const r = await api('/api/infra/jobs/' + encodeURIComponent(jid));
     if (!r.ok) return;
     const j = r.data;
-    document.getElementById('jobTitle').textContent = `${j.label} (${j.id})`;
+    document.getElementById('jobTitle').textContent = j.label;
     const st = document.getElementById('jobState');
     st.textContent = j.state + (j.duration_ms != null ? ` · ${(j.duration_ms/1000).toFixed(1)}s` : '');
-    st.className = 'tag ' + (j.state === 'succeeded' ? 'green' : j.state === 'failed' ? 'red' : 'amber');
+    st.className = 'badge ' + (j.state === 'succeeded' ? 'ok' : j.state === 'failed' ? 'bad' : 'warn');
     const box = document.getElementById('jobLogBox');
     box.textContent = (j.logs || []).join('\n') || '等待输出...';
     box.scrollTop = box.scrollHeight;
@@ -741,10 +1087,7 @@ function watchJob(jid) {
   poll();
   jobTimer = setInterval(poll, 1000);
 }
-
-function hideJobBanner() {
-  document.getElementById('jobBanner').classList.add('hidden');
-}
+function hideJobBanner() { document.getElementById('jobBanner').classList.add('hidden'); }
 
 (async function boot() {
   try {
