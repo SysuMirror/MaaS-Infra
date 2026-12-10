@@ -515,7 +515,7 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
     src/program/job_thread/job_thread.cpp src/program/control_vectors/control_vectors.cpp
     src/program/pcie_auto/pcie_auto.cpp src/program/nibble_cache/nibble_cache.cpp
     src/program/preflight/hw_prime.cpp src/program/preflight/gated_draft.cpp src/program/preflight/fatal_exit.cpp
-    src/program/serve/startup/split_sizing.cpp src/program/serve/startup/split_search.cpp
+    src/program/serve/startup/cli_parse.cpp src/program/serve/startup/split_sizing.cpp src/program/serve/startup/split_search.cpp
     src/program/serve/runtime/pure_helpers.cpp src/program/serve/runtime/adaptive_tier.cpp)
   strata_utf8_manifest(strata)
   target_include_directories(strata PRIVATE ${_strata_gpu_include_directories})
@@ -1317,6 +1317,16 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
   add_executable(plugin_kernel_registry_test src/core/plugin_kernel_registry_test.cpp src/core/model_plugin/builtin_plugins.cpp)
   target_include_directories(plugin_kernel_registry_test PRIVATE include)
   add_test(NAME plugin_kernel_registry_test COMMAND plugin_kernel_registry_test)
+
+  add_executable(cli_parse_plugin_test
+    src/program/serve/startup/cli_parse_plugin_test.cpp
+    src/program/serve/startup/cli_parse.cpp
+    src/program/options/usage.cpp
+    src/program/options/parse.cpp
+    src/core/model_plugin/builtin_plugins.cpp)
+  target_include_directories(cli_parse_plugin_test PRIVATE include)
+  target_link_libraries(cli_parse_plugin_test PRIVATE strata_spec strata_warnings)
+  add_test(NAME cli_parse_plugin_test COMMAND cli_parse_plugin_test)
 
   # 0.2.7 (#3911): the qwen35 host sampler's penalties on a short (draft-vocab) logit row; header-only, CPU
   add_executable(qwen35_sampling_test src/qwen35/sampling_test.cpp)
