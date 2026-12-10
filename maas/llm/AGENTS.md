@@ -7,3 +7,8 @@
   - 生产唯一二进制来源：`maas/llm/releases/current -> qwen4-<sha>/`（目录 `chmod 555`，内含 `strata`、`strata-vision`、`BUILD.json`、`RELEASE.json`）。
   - 生产配置：`maas/llm/profiles/qwen4-iq3-2gpu.json`（`chmod 600`，gitignored；模板见 `*.example.json`），由 `deploy/engines/active-a.env` 引用。
   - 切版前必须先过 `tools/smoke_engine.py --exe <bin> --gpu 2 --port 8099`，切版期间先停 `health-watchdog`，切后过 `tools/verify_contract.py` 20/20 再重启 `health-watchdog`。
+
+- **引擎源码统一收口与三层 CMake 硬边界**：
+  - 冻结生产基线：`/home/cloud/maas/llm/engines/strata/baseline`（`e393e3bbf`，只读基线）
+  - 解耦开发 worktree：`/home/cloud/maas/llm/engines/strata/dev`（分支 `feat/layer-split-concurrent-admit`）
+  - 三层静态库边界：`strata_core_generic`（模型无关通用内核）→ `strata_kernels`（量化与算子注册层）→ `strata_model_qwen4`（Qwen4 专有模型插件）+ `strata_serve_runtime`（27 个已抽 serve 模块）；`strata_engine` 保持 `INTERFACE` 兼容伞目标。

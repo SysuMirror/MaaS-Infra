@@ -37,8 +37,8 @@
 - **历史归档目录**：`/home/cloud/archive/legacy-20261210/`（含完整恢复清单 `ARCHIVE-MANIFEST.md`；`book/` 已迁至 `docs/book/`）
 - **推理适配壳与前端**：`/home/cloud/Strata/serve/`（`server.py` + `web/` + `webapp/`）与 `/home/cloud/Strata/.venv/`；注意 `/home/cloud/Strata/` 内的 `build/`、`engine/`、`src/` 属历史旧引擎遗迹，**不是现产引擎源码**。
 - **引擎独立 Git 仓库（双 Worktree）**：
-  - 生产冻结基线：`/home/cloud/engines/work/qwen4-bf16-20261204/`（tag `prod-20261209-e393e3b` @ `e393e3bbf`）——**只读基线，禁止原地开发编译！**
-  - 解耦/新特性开发：`/home/cloud/engine-decouple-dev/`（分支 `feat/layer-split-concurrent-admit`，独立 `git worktree`）。
+  - 生产冻结基线：`/home/cloud/maas/llm/engines/strata/baseline/`（tag `prod-20261209-e393e3b` @ `e393e3bbf`）——**只读基线，禁止原地开发编译！**
+  - 解耦/新特性开发：`/home/cloud/maas/llm/engines/strata/dev/`（分支 `feat/layer-split-concurrent-admit`，独立 `git worktree`）。
 - **容易误删的运行期强依赖**：
   - `/home/cloud/sandbox/`（`rag_proxy.py` 在线代码沙盒硬依赖 `sandbox/run` 与 `sandbox/img/venv/bin/python`）
   - `/home/cloud/llm-study-lab/` 与 `/home/cloud/llm-lab/.venv/bin/python`（`rag_proxy.py` Lab 模块硬依赖）
@@ -82,5 +82,5 @@
 - MaaS-TTS 层：`maas/tts/AGENTS.md`
 - MaaS-Vision 层：`maas/vision/AGENTS.md`
 - Apps 应用层：`apps/AGENTS.md`
-- C++ 引擎解耦开发：`engine-decouple-dev/AGENTS.md`
+- C++ 引擎解耦开发：`maas/llm/engines/strata/dev/AGENTS.md`
 - **新模型接入与算子加速标准手册**：`docs/MODEL-ONBOARDING-SOP.md`
