@@ -1,7 +1,7 @@
 <script setup>
 import { computed, onMounted, ref } from "vue";
 import { infraApi } from "../api/client";
-import { fmtMs, fmtNum, showToast, watchJob } from "../stores/console";
+import { fmtMs, showToast, watchJob } from "../stores/console";
 import BarBreakdown from "../components/BarBreakdown.vue";
 
 // Playground state
@@ -20,7 +20,7 @@ const result = ref(null);
 // Benchmark viewer state
 const benchmarks = ref([]);
 const selectedBench = ref("");
-const benchData = ref(null);
+const benchPayload = ref(null);
 const showRawJson = ref(false);
 
 const presets = [
@@ -98,29 +98,50 @@ async function loadBenchmarks() {
 async function openBench(name) {
   selectedBench.value = name;
   const r = await infraApi.readBenchmark(name);
-  if (r.ok) benchData.value = r.data;
+  if (r.ok) benchPayload.value = r.data?.data ?? r.data;
 }
 
-// Extract structured chartable items from various bench_*.json formats
-const benchChartItems = computed(() => {
-  const d = benchData.value;
-  if (!d || typeof d !== "object") return [];
+const benchChart = computed(() => {
+  const d = benchPayload.value;
+  if (!d || typeof d !== "object") return { items: [], unit: "", title: "" };
   if (Array.isArray(d.stages)) {
-    return d.stages.map((s) => ({ label: `N=${s.concurrency} (${s.avg_ms}ms)`, count: s.agg_tps || 0 }));
+    return {
+      title: "并发总吞吐 (tok/s)",
+      unit: " tok/s",
+      items: d.stages.map((s) => ({ label: `N=${s.concurrency} (${s.avg_ms}ms)`, count: s.agg_tps || 0 })),
+    };
+  }
+  if (Array.isArray(d.V1_resolution_sweep)) {
+    return {
+      title: "分辨率冷启动首字延迟 (ms)",
+      unit: " ms",
+      items: d.V1_resolution_sweep.map((x) => ({
+        label: `${x.res || x.label} (${x.cold?.prompt_tokens ?? "-"} tok · 热缓存 ${Math.round(x.warm_cache?.ttft_ms ?? 0)}ms)`,
+        count: Math.round(x.cold?.ttft_ms ?? x.cold?.total_ms ?? 0),
+      })),
+    };
   }
   if (Array.isArray(d.results)) {
-    return d.results.slice(0, 12).map((x, i) => ({
-      label: x.name || x.case || x.scenario || `#${i + 1}`,
-      count: Math.round(x.agg_tps || x.decode_tps || x.qps || x.p50_ms || x.wall_ms || x.ms || 0),
-    }));
+    return {
+      title: "基准对比",
+      unit: "",
+      items: d.results.slice(0, 12).map((x, i) => ({
+        label: x.name || x.case || x.scenario || `#${i + 1}`,
+        count: Math.round(x.agg_tps || x.decode_tps || x.qps || x.p50_ms || x.wall_ms || x.ms || 0),
+      })),
+    };
   }
   if (d.scenarios && typeof d.scenarios === "object") {
-    return Object.entries(d.scenarios).map(([k, v]) => ({
-      label: k,
-      count: Math.round(v.qps || v.agg_tps || v.avg_ms || v.p50_ms || v.ok || 0),
-    }));
+    return {
+      title: "场景指标对比",
+      unit: "",
+      items: Object.entries(d.scenarios).map(([k, v]) => ({
+        label: k,
+        count: Math.round(v.qps || v.agg_tps || v.avg_ms || v.p50_ms || v.ok || 0),
+      })),
+    };
   }
-  return [];
+  return { items: [], unit: "", title: "" };
 });
 
 onMounted(loadBenchmarks);
@@ -139,15 +160,15 @@ onMounted(loadBenchmarks);
           </div>
         </div>
 
-        <div class="form-row" style="margin-bottom:10px">
-          <div class="field" style="max-width:165px">
+        <div class="play-params">
+          <div class="field">
             <label>调用路径</label>
             <select v-model="target">
               <option value="gateway">网关 (:8080)</option>
               <option value="direct">直连引擎 (:8093)</option>
             </select>
           </div>
-          <div class="field" style="max-width:185px">
+          <div class="field">
             <label>模型别名</label>
             <select v-model="model">
               <option value="qwen3.8-flash">qwen3.8-flash</option>
@@ -155,20 +176,20 @@ onMounted(loadBenchmarks);
               <option value="qwen3.8-flash-fast">qwen3.8-flash-fast</option>
             </select>
           </div>
-          <div class="field" style="max-width:100px">
+          <div class="field">
             <label>max_tokens</label>
             <input v-model.number="maxTokens" type="number" min="8" max="2048" />
           </div>
-          <div class="field" style="max-width:90px">
+          <div class="field">
             <label>温度</label>
             <input v-model.number="temperature" type="number" step="0.1" min="0" max="2" />
           </div>
-          <label style="display:inline-flex;align-items:center;gap:5px;font-size:12.5px;margin-top:16px;cursor:pointer">
+          <label style="display:inline-flex;align-items:center;gap:5px;font-size:12.5px;height:30px;cursor:pointer;white-space:nowrap">
             <input v-model="enableThinking" type="checkbox" /> 思考模式
           </label>
         </div>
 
-        <div class="field" style="margin-bottom:8px">
+        <div class="field" style="margin-bottom:10px">
           <label>Prompt</label>
           <textarea v-model="prompt" rows="3" placeholder="输入文本或配合图片提问…"></textarea>
         </div>
@@ -235,7 +256,7 @@ onMounted(loadBenchmarks);
             <button class="btn" @click="runDiag('vision_probe')">512² 视觉探活</button>
             <button class="btn" @click="runDiag('ecosystem_probe')">7 节点全生态探活</button>
             <button class="btn primary" @click="runDiag('contract')">20/20 契约门禁</button>
-            <button class="btn warn" style="grid-column:span 2" @click="runDiag('quick_bench')">
+            <button class="btn warn" style="grid-column:1 / -1" @click="runDiag('quick_bench')">
               在线并发压测 (N=1 & N=4 · 自动存报告)
             </button>
           </div>
@@ -246,7 +267,7 @@ onMounted(loadBenchmarks);
             <h2>压测报告库</h2>
             <button class="btn sm" @click="loadBenchmarks">刷新</button>
           </div>
-          <div style="overflow:auto;max-height:240px">
+          <div class="table-wrap" style="max-height:240px">
             <table>
               <thead>
                 <tr><th>报告文件</th><th>大小</th><th></th></tr>
@@ -261,7 +282,7 @@ onMounted(loadBenchmarks);
                   @click="openBench(b.name)"
                 >
                   <td class="mono">{{ b.name }}</td>
-                  <td class="mono muted">{{ (b.size / 1024).toFixed(1) }} KB</td>
+                  <td class="mono muted">{{ b.size_kb != null ? `${b.size_kb} KB` : "-" }}</td>
                   <td><span class="pill" :class="selectedBench === b.name ? 'info' : ''">查看</span></td>
                 </tr>
               </tbody>
@@ -272,24 +293,25 @@ onMounted(loadBenchmarks);
     </div>
 
     <!-- Bottom: Structured Benchmark Visualizer -->
-    <div v-if="benchData" class="card sec-gap">
+    <div v-if="benchPayload" class="card sec-gap">
       <div class="card-h">
         <h2>报告详情 · <span class="mono">{{ selectedBench }}</span></h2>
         <button class="btn sm" @click="showRawJson = !showRawJson">{{ showRawJson ? "可视化视图" : "原始 JSON" }}</button>
       </div>
 
-      <template v-if="!showRawJson && benchChartItems.length">
+      <template v-if="!showRawJson && benchChart.items.length">
         <div class="grid g-2">
           <div>
-            <BarBreakdown :items="benchChartItems" color="#7c3aed" />
+            <div class="muted" style="font-size:12px;margin-bottom:8px">{{ benchChart.title }}</div>
+            <BarBreakdown :items="benchChart.items" :unit="benchChart.unit" color="#7c3aed" />
           </div>
-          <div style="overflow:auto;max-height:300px">
-            <table v-if="Array.isArray(benchData.stages)">
+          <div class="table-wrap" style="max-height:300px">
+            <table v-if="Array.isArray(benchPayload.stages)">
               <thead>
                 <tr><th>并发 N</th><th>成功</th><th>墙钟耗时</th><th>均值耗时</th><th>总吞吐</th></tr>
               </thead>
               <tbody>
-                <tr v-for="s in benchData.stages" :key="s.concurrency">
+                <tr v-for="s in benchPayload.stages" :key="s.concurrency">
                   <td class="mono">N={{ s.concurrency }}</td>
                   <td><span class="pill" :class="s.ok === s.total ? 'ok' : 'err'">{{ s.ok }}/{{ s.total }}</span></td>
                   <td class="mono">{{ s.wall_s }}s</td>
@@ -298,11 +320,11 @@ onMounted(loadBenchmarks);
                 </tr>
               </tbody>
             </table>
-            <pre v-else class="logbox" style="max-height:260px">{{ JSON.stringify(benchData, null, 2) }}</pre>
+            <pre v-else class="logbox" style="max-height:260px">{{ JSON.stringify(benchPayload, null, 2) }}</pre>
           </div>
         </div>
       </template>
-      <pre v-else class="logbox" style="max-height:360px">{{ JSON.stringify(benchData, null, 2) }}</pre>
+      <pre v-else class="logbox" style="max-height:360px">{{ JSON.stringify(benchPayload, null, 2) }}</pre>
     </div>
   </div>
 </template>

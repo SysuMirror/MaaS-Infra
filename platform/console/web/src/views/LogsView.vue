@@ -44,9 +44,9 @@ const filteredAudit = computed(() => {
 function lineClass(txt) {
   const s = String(txt || "");
   const cls = [];
-  if (/error|exception|traceback|fatal|critical|\b50[0-9]\b|failed/i.test(s)) cls.push("lv-err");
-  else if (/warn|timeout|retry|429|503/i.test(s)) cls.push("lv-warn");
-  else if (/\[PASS\]|\b200\b|started|ready/i.test(s)) cls.push("lv-ok");
+  if (/\b(error|exception|traceback|fatal|critical|failed)\b|HTTP\s+50\d/i.test(s)) cls.push("lv-err");
+  else if (/\b(warn|warning|timeout|retry)\b|HTTP\s+(429|503)/i.test(s)) cls.push("lv-warn");
+  else if (/\[PASS\]|started|ready/i.test(s)) cls.push("lv-ok");
   if (query.value.trim() && s.toLowerCase().includes(query.value.trim().toLowerCase())) cls.push("lv-hit");
   return cls.join(" ");
 }
@@ -58,8 +58,9 @@ async function loadLog() {
     return;
   }
   const d = r.data;
-  logMeta.value = `${d.path || ""} · ${d.returned ?? 0} 行${d.size_bytes ? ` · ${(d.size_bytes / 1024).toFixed(1)} KB` : ""}`;
-  logLines.value = (d.lines || []).length ? d.lines : ["(空)"];
+  const arr = (d.lines || []).length ? d.lines : ["(空)"];
+  logLines.value = arr;
+  logMeta.value = `${d.path || ""} · ${d.lines ? d.lines.length : 0} 行${d.size_bytes ? ` · ${(d.size_bytes / 1024).toFixed(1)} KB` : ""}`;
   if (autoFollow.value) {
     await nextTick();
     if (logEl.value) logEl.value.scrollTop = logEl.value.scrollHeight;

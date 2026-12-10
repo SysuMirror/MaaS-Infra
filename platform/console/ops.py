@@ -240,7 +240,7 @@ class ConsoleOps:
         for g in gpu_status["gpus"]:
             eg = ext_by_idx.get(g["index"], {})
             m = dict(g)
-            for k in ("mem_pct", "mem_util_pct", "clock_sm_mhz", "clock_mem_mhz", "fan_pct", "pstate"):
+            for k in ("mem_pct", "mem_util_pct", "clock_sm_mhz", "clock_mem_mhz", "fan_pct", "pstate", "pcie_gen", "pcie_width", "processes"):
                 if k in eg:
                     m[k] = eg[k]
             if "mem_pct" not in m:

@@ -25,18 +25,34 @@ const thresh = reactive({});
 const envVals = reactive({});
 
 const threshMeta = [
-  { key: "gpu_temp_warn", label: "GPU 温度告警 (°C)" },
-  { key: "gpu_temp_crit", label: "GPU 温度严重 (°C)" },
-  { key: "gpu_mem_warn_pct", label: "显存告警 (%)" },
+  { key: "gpu_temp_warn_c", label: "GPU 温度告警 (°C)" },
+  { key: "gpu_temp_crit_c", label: "GPU 温度严重 (°C)" },
+  { key: "gpu_vram_warn_pct", label: "显存告警 (%)" },
+  { key: "gpu_vram_crit_pct", label: "显存严重 (%)" },
   { key: "kv_warn_pct", label: "KV 缓存告警 (%)" },
   { key: "ram_warn_pct", label: "内存告警 (%)" },
-  { key: "disk_warn_pct", label: "磁盘告警 (%)" },
+  { key: "ram_crit_pct", label: "内存严重 (%)" },
+  { key: "fd_warn_pct", label: "FD 句柄告警 (%)" },
   { key: "conn_warn_pct", label: "网关连接告警 (%)" },
 ];
 
+const editableEnvEntries = computed(() => {
+  const m = config.value?.editable_env_keys || {};
+  return Object.entries(m).map(([key, allowed]) => ({
+    key,
+    options: Array.isArray(allowed) ? allowed : null,
+  }));
+});
+
 const storageDonut = computed(() =>
-  (storage.value?.directories || []).map((d) => ({ label: d.label, count: Math.round(d.mb || 0) }))
+  (storage.value?.directories || []).map((d) => ({
+    label: d.desc || d.label || d.key,
+    count: Math.round((d.size_mb ?? d.mb ?? 0) / 1024 * 10) / 10,
+  }))
 );
+
+const homeDisk = computed(() => storage.value?.home_disk || {});
+const visionTmpMb = computed(() => storage.value?.vision_tmp?.size_mb ?? storage.value?.vision_tmp?.mb ?? 0);
 
 watch(
   () => store.overview?.governance,
@@ -62,15 +78,23 @@ watch(
 );
 
 async function loadAll() {
-  const [st, cf, ad] = await Promise.all([infraApi.storage(false), infraApi.config(), infraApi.admins()]);
-  if (st.ok) storage.value = st.data;
-  if (cf.ok) {
-    config.value = cf.data;
-    for (const k of cf.data.allowed_env_keys || []) {
-      envVals[k] = cf.data.llm_env?.[k] || "";
+  infraApi.config().then((cf) => {
+    if (cf.ok) {
+      config.value = cf.data;
+      const curEnv = cf.data.llm?.env || cf.data.llm_env || {};
+      for (const k of Object.keys(cf.data.editable_env_keys || {})) {
+        envVals[k] = curEnv[k] ?? "";
+      }
     }
-  }
-  if (ad.ok) admins.value = ad.data.admins || [];
+  });
+  infraApi.admins().then((ad) => {
+    if (ad.ok) {
+      admins.value = Array.isArray(ad.data) ? ad.data : (ad.data?.admins || []);
+    }
+  });
+  infraApi.storage(false).then((st) => {
+    if (st.ok) storage.value = st.data;
+  });
 }
 
 async function saveGov() {
@@ -105,7 +129,11 @@ async function saveThresh() {
 
 async function saveEnv(dryRun) {
   if (!dryRun && !(await confirmAction("应用环境变量", "将写入 strata-a 环境变量配置（需重启 strata-a 生效）。"))) return;
-  const r = await infraApi.updateEnv({ ...envVals }, dryRun);
+  const clean = {};
+  for (const [k, v] of Object.entries(envVals)) {
+    if (String(v).trim() !== "") clean[k] = String(v).trim();
+  }
+  const r = await infraApi.updateEnv(clean, dryRun);
   if (!r.ok) return showToast("失败: " + r.error);
   envDiff.value = (r.data.diff || []).join("\n") || "(无变更)";
   showToast(dryRun ? "已生成变更预览" : "配置已保存");
@@ -120,7 +148,7 @@ async function addAdmin() {
   newAdminName.value = "";
   showToast("已添加管理员");
   const ad = await infraApi.admins();
-  if (ad.ok) admins.value = ad.data.admins || [];
+  if (ad.ok) admins.value = Array.isArray(ad.data) ? ad.data : (ad.data?.admins || []);
 }
 
 async function delAdmin(sub) {
@@ -129,7 +157,7 @@ async function delAdmin(sub) {
   if (!r.ok) return showToast("失败: " + r.error);
   showToast("已移除");
   const ad = await infraApi.admins();
-  if (ad.ok) admins.value = ad.data.admins || [];
+  if (ad.ok) admins.value = Array.isArray(ad.data) ? ad.data : (ad.data?.admins || []);
 }
 
 onMounted(loadAll);
@@ -165,20 +193,20 @@ onMounted(loadAll);
       <div class="card">
         <div class="card-h">
           <h2>存储占用与清理</h2>
-          <span class="pill mono" :class="(storage?.home_disk?.pct || 0) > 85 ? 'err' : ''">
-            {{ storage?.home_disk?.used_gb ?? "-" }} / {{ storage?.home_disk?.total_gb ?? "-" }} GB ({{ storage?.home_disk?.pct ?? 0 }}%)
+          <span class="pill mono" :class="(homeDisk.pct || 0) > 85 ? 'err' : ''">
+            {{ homeDisk.used_gib ?? "-" }} / {{ homeDisk.total_gib ?? "-" }} GiB ({{ homeDisk.pct ?? 0 }}%)
           </span>
         </div>
         <div style="margin-bottom:12px">
           <DonutChart
             :items="storageDonut"
-            center-label="MB"
-            unit=" MB"
-            :size="116"
+            center-label="目录 GB"
+            unit=" GB"
+            :size="122"
           />
         </div>
         <div class="btn-row">
-          <button class="btn sm" @click="runClean('vision_tmp', '视觉临时文件')">清视觉临时 ({{ storage?.vision_tmp?.mb ?? 0 }} MB)</button>
+          <button class="btn sm" @click="runClean('vision_tmp', '视觉临时文件')">清视觉临时 ({{ visionTmpMb }} MB)</button>
           <button class="btn sm" @click="runClean('old_logs', '7 天前归档日志')">清 7 天前日志</button>
           <button class="btn sm" @click="runClean('pycache', 'Python 字节码缓存')">清 pycache</button>
         </div>
@@ -189,7 +217,7 @@ onMounted(loadAll);
     <div class="grid g-2 sec-gap">
       <div class="card">
         <div class="card-h"><h2>告警阈值配置</h2></div>
-        <div class="grid g-2" style="margin-bottom:12px">
+        <div class="grid g-3" style="margin-bottom:12px">
           <div v-for="m in threshMeta" :key="m.key" class="field">
             <label>{{ m.label }}</label>
             <input v-model.number="thresh[m.key]" type="number" />
@@ -199,11 +227,18 @@ onMounted(loadAll);
       </div>
 
       <div class="card">
-        <div class="card-h"><h2>引擎环境变量（白名单）</h2></div>
-        <div class="grid g-2" style="margin-bottom:10px">
-          <div v-for="k in config?.allowed_env_keys || []" :key="k" class="field">
-            <label class="mono">{{ k }}</label>
-            <input v-model="envVals[k]" type="text" class="mono" />
+        <div class="card-h">
+          <h2>引擎环境变量（白名单）</h2>
+          <span class="pill">{{ editableEnvEntries.length }} 项可调</span>
+        </div>
+        <div class="grid g-2" style="margin-bottom:10px;max-height:260px;overflow:auto;padding-right:4px">
+          <div v-for="item in editableEnvEntries" :key="item.key" class="field">
+            <label class="mono" style="font-size:11px">{{ item.key }}</label>
+            <select v-if="item.options" v-model="envVals[item.key]" class="mono">
+              <option value="">(未设置)</option>
+              <option v-for="opt in item.options" :key="opt" :value="opt">{{ opt }}</option>
+            </select>
+            <input v-else v-model="envVals[item.key]" type="text" class="mono" />
           </div>
         </div>
         <div class="btn-row">
@@ -216,27 +251,32 @@ onMounted(loadAll);
 
     <!-- SSO Admin Whitelist -->
     <div class="card sec-gap">
-      <div class="card-h"><h2>管理员 SSO 白名单</h2></div>
+      <div class="card-h">
+        <h2>管理员 SSO 白名单</h2>
+        <span class="pill ok">{{ admins.length }} 位管理员</span>
+      </div>
       <div class="form-row" style="margin-bottom:12px">
         <input v-model="newAdminSub" type="text" placeholder="主站用户 ID (sub)" style="width:180px" />
         <input v-model="newAdminName" type="text" placeholder="备注姓名" style="width:180px" />
         <button class="btn primary" @click="addAdmin">添加</button>
       </div>
-      <table>
-        <thead>
-          <tr><th>用户 ID</th><th>名称</th><th>添加人</th><th>时间</th><th></th></tr>
-        </thead>
-        <tbody>
-          <tr v-if="!admins.length"><td colspan="5" class="muted">暂无绑定账号</td></tr>
-          <tr v-for="a in admins" :key="a.sub">
-            <td class="mono">{{ a.sub }}</td>
-            <td>{{ a.name || "-" }}</td>
-            <td class="mono muted">{{ a.added_by || "-" }}</td>
-            <td class="mono muted">{{ (a.added_at || "").slice(0, 19).replace("T", " ") }}</td>
-            <td><button class="btn sm danger" @click="delAdmin(a.sub)">移除</button></td>
-          </tr>
-        </tbody>
-      </table>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr><th>用户 ID</th><th>名称</th><th>添加人</th><th>时间</th><th></th></tr>
+          </thead>
+          <tbody>
+            <tr v-if="!admins.length"><td colspan="5" class="muted">暂无绑定账号</td></tr>
+            <tr v-for="a in admins" :key="a.sub">
+              <td class="mono"><strong>{{ a.sub }}</strong></td>
+              <td>{{ a.name || "-" }}</td>
+              <td class="mono muted">{{ a.added_by || "-" }}</td>
+              <td class="mono muted">{{ (a.added_at || "").slice(0, 19).replace("T", " ") }}</td>
+              <td><button class="btn sm danger" @click="delAdmin(a.sub)">移除</button></td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
     </div>
   </div>
 </template>

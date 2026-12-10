@@ -27,7 +27,7 @@ const chart = computed(() => {
     const eh = ((h.errors || 0) / maxR) * cH;
     const x = pL + i * bw + Math.max(1, bw * 0.14);
     const w = Math.max(3, bw * 0.72);
-    const label = h.label || (h.hour ? h.hour.slice(11, 13) + "h" : "");
+    const label = h.label || (h.hour && h.hour.length > 5 ? h.hour.slice(11, 16) : h.hour || "");
     return {
       x,
       w,

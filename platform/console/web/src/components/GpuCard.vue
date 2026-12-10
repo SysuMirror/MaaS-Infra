@@ -10,6 +10,8 @@ const tempClass = computed(() => {
   return t >= 80 ? "err" : t >= 70 ? "warn" : "ok";
 });
 
+const owners = computed(() => props.gpu.pod_owners || props.gpu.owners || []);
+
 const memPct = computed(() =>
   ((props.gpu.mem_used_mib || 0) * 100) / Math.max(1, props.gpu.mem_total_mib || 1)
 );
@@ -18,7 +20,21 @@ const memColor = computed(() =>
   memPct.value > 92 ? "var(--err)" : memPct.value > 80 ? "var(--warn)" : "var(--accent)"
 );
 
-const segments = computed(() => props.gpu.vram_segments || []);
+const segments = computed(() => {
+  const raw = props.gpu.vram_segments || [];
+  const totalGib = Math.max(1, (props.gpu.mem_total_mib || 24564) / 1024);
+  return raw.map((seg) => {
+    const gib = seg.gib != null ? Number(seg.gib) : Number(seg.mib || 0) / 1024;
+    const pct = seg.pct != null ? Number(seg.pct) : (gib * 100) / totalGib;
+    return {
+      label: seg.label,
+      gib: Number.isFinite(gib) ? gib : 0,
+      pct: Math.max(0.5, Math.min(100, Number.isFinite(pct) ? pct : 0)),
+      color: seg.color || "var(--accent)",
+    };
+  });
+});
+
 const procs = computed(() => props.gpu.processes || []);
 </script>
 
@@ -27,7 +43,7 @@ const procs = computed(() => props.gpu.processes || []);
     <div class="card-h">
       <h2>GPU {{ gpu.index }} · {{ (gpu.name || "").replace("NVIDIA GeForce ", "") }}</h2>
       <div class="btn-row">
-        <span class="pill" :class="gpu.owners?.length ? 'info' : ''">{{ (gpu.owners || []).join(" + ") || "空闲" }}</span>
+        <span class="pill" :class="owners.length ? 'info' : ''">{{ owners.join(" + ") || "空闲" }}</span>
         <span class="pill" :class="tempClass">{{ gpu.temp_c ?? "-" }}°C</span>
       </div>
     </div>
@@ -39,7 +55,7 @@ const procs = computed(() => props.gpu.processes || []);
       </div>
       <div class="gm">
         <span>功耗</span>
-        <strong class="mono">{{ gpu.power_w ?? "-" }}W</strong>
+        <strong class="mono">{{ gpu.power_w != null ? Math.round(gpu.power_w) : "-" }}W</strong>
       </div>
       <div class="gm">
         <span>风扇 / P</span>
@@ -54,13 +70,12 @@ const procs = computed(() => props.gpu.processes || []);
       </span>
     </div>
 
-    <!-- Stacked VRAM segments if parsed from engine log, else solid bar -->
     <div v-if="segments.length" class="seg-bar">
       <div
         v-for="(seg, idx) in segments"
         :key="idx"
-        :style="{ width: seg.pct + '%', background: seg.color }"
-        :title="`${seg.label}: ${(seg.mib / 1024).toFixed(2)} GiB`"
+        :style="{ width: seg.pct.toFixed(2) + '%', background: seg.color }"
+        :title="`${seg.label}: ${seg.gib.toFixed(2)} GiB`"
       ></div>
     </div>
     <div v-else class="bar">
@@ -69,7 +84,7 @@ const procs = computed(() => props.gpu.processes || []);
 
     <div v-if="segments.length" class="seg-leg">
       <span v-for="(seg, idx) in segments" :key="idx">
-        <i :style="{ background: seg.color }"></i>{{ seg.label }} {{ (seg.mib / 1024).toFixed(1) }}G
+        <i :style="{ background: seg.color }"></i>{{ seg.label }} {{ seg.gib.toFixed(1) }}G
       </span>
     </div>
 

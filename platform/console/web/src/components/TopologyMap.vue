@@ -78,14 +78,14 @@ const nodes = computed(() => {
       <rect x="658" y="12" width="208" height="44" rx="8" fill="var(--surface-2)" stroke="#0e9f6e" />
       <text x="670" y="31" font-size="11.5" font-weight="600" fill="var(--text)">GPU 0 · 4090D</text>
       <text x="854" y="31" text-anchor="end" font-size="11" fill="var(--text-muted)">{{ nodes.g0.util_pct ?? 0 }}% · {{ nodes.g0.temp_c ?? "-" }}°C</text>
-      <text x="670" y="47" font-size="10" fill="var(--text-subtle)">{{ ((nodes.g0.mem_used_mib || 0) / 1024).toFixed(1) }}/{{ ((nodes.g0.mem_total_mib || 0) / 1024).toFixed(0) }}G · {{ (nodes.g0.owners || []).join(",") || "空闲" }}</text>
+      <text x="670" y="47" font-size="10" fill="var(--text-subtle)">{{ ((nodes.g0.mem_used_mib || 0) / 1024).toFixed(1) }}/{{ ((nodes.g0.mem_total_mib || 0) / 1024).toFixed(0) }}G · {{ (nodes.g0.pod_owners || nodes.g0.owners || []).join(",") || "空闲" }}</text>
     </g>
 
     <g class="topo-node" @click="navigate('gpu')">
       <rect x="658" y="64" width="208" height="44" rx="8" fill="var(--surface-2)" stroke="#0e9f6e" />
       <text x="670" y="83" font-size="11.5" font-weight="600" fill="var(--text)">GPU 1 · 4090D</text>
       <text x="854" y="83" text-anchor="end" font-size="11" fill="var(--text-muted)">{{ nodes.g1.util_pct ?? 0 }}% · {{ nodes.g1.temp_c ?? "-" }}°C</text>
-      <text x="670" y="99" font-size="10" fill="var(--text-subtle)">{{ ((nodes.g1.mem_used_mib || 0) / 1024).toFixed(1) }}/{{ ((nodes.g1.mem_total_mib || 0) / 1024).toFixed(0) }}G · {{ (nodes.g1.owners || []).join(",") || "空闲" }}</text>
+      <text x="670" y="99" font-size="10" fill="var(--text-subtle)">{{ ((nodes.g1.mem_used_mib || 0) / 1024).toFixed(1) }}/{{ ((nodes.g1.mem_total_mib || 0) / 1024).toFixed(0) }}G · {{ (nodes.g1.pod_owners || nodes.g1.owners || []).join(",") || "空闲" }}</text>
     </g>
 
     <g class="topo-node" @click="navigate('gpu')">
@@ -98,7 +98,7 @@ const nodes = computed(() => {
     <g class="topo-node" @click="navigate('services')">
       <rect x="658" y="172" width="208" height="44" rx="8" fill="var(--surface-2)" stroke="#7c3aed" stroke-dasharray="3,2" />
       <text x="670" y="191" font-size="11.5" font-weight="600" fill="var(--text)">远端 · Spark GB10</text>
-      <text x="854" y="191" text-anchor="end" font-size="11" fill="var(--text-muted)">{{ nodes.sp ? `${nodes.sp.util_pct}%` : "离线" }}</text>
+      <text x="854" y="191" text-anchor="end" font-size="11" fill="var(--text-muted)">{{ nodes.sp ? `${nodes.sp.util ?? nodes.sp.util_pct ?? 0}% · ${nodes.sp.temp ?? nodes.sp.temp_c ?? "-"}°C` : "离线" }}</text>
       <text x="670" y="207" font-size="10" fill="var(--text-subtle)">{{ nodes.sp ? `${(nodes.sp.used_mib / 1024).toFixed(1)}/${(nodes.sp.total_mib / 1024).toFixed(0)} GiB` : "不可达" }}</text>
     </g>
   </svg>

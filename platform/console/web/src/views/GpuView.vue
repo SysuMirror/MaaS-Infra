@@ -108,7 +108,9 @@ async function release(idx) {
     <div v-if="sparkCard" class="card sec-gap">
       <div class="card-h" style="margin-bottom:4px">
         <h2>远端 · {{ sparkCard.name }}</h2>
-        <span class="pill info">统一内存 · {{ sparkCard.temp_c ?? "-" }}°C · 算力 {{ sparkCard.util_pct }}%</span>
+        <span class="pill info">
+          {{ sparkCard.temp ?? sparkCard.temp_c ?? "-" }}°C · 算力 {{ sparkCard.util ?? sparkCard.util_pct ?? 0 }}% · {{ sparkCard.power != null ? Math.round(sparkCard.power) + "W" : "-" }} · 进程 {{ (sparkCard.procs || []).length }}
+        </span>
       </div>
       <div class="bar-label">
         <span>显存 / 统一内存</span>

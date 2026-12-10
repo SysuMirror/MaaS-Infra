@@ -6,7 +6,17 @@ import { confirmAction, jumpToLog, showToast, store, watchJob } from "../stores/
 const releases = ref(null);
 const routing = ref(null);
 const loadingRoute = ref(false);
-const procs = computed(() => store.overview?.supervisor?.processes || []);
+
+const procs = computed(() => {
+  const sup = store.overview?.supervisor;
+  if (!sup) return [];
+  if (Array.isArray(sup.processes)) return sup.processes;
+  return Object.entries(sup)
+    .filter(([, v]) => v && typeof v === "object" && "state" in v)
+    .map(([name, v]) => ({ name, state: v.state, detail: v.info || v.detail || "-" }));
+});
+
+const releaseList = computed(() => releases.value?.releases || releases.value?.versions || []);
 
 const svcLogMap = {
   "strata-a": "strata-llm",
@@ -68,12 +78,13 @@ onMounted(() => {
           <button class="btn sm ok" @click="doLlmPower('load')">Load 模型</button>
         </div>
       </div>
-      <div style="overflow:auto">
+      <div class="table-wrap">
         <table>
           <thead>
             <tr><th>进程</th><th>状态</th><th>详情</th><th>操作</th></tr>
           </thead>
           <tbody>
+            <tr v-if="!procs.length"><td colspan="4" class="muted">暂无进程信息</td></tr>
             <tr v-for="p in procs" :key="p.name">
               <td class="mono"><strong>{{ p.name }}</strong></td>
               <td>
@@ -111,7 +122,7 @@ onMounted(() => {
             {{ loadingRoute ? "探测中…" : "重新探测" }}
           </button>
         </div>
-        <div style="overflow:auto">
+        <div class="table-wrap">
           <table>
             <thead>
               <tr><th>服务节点</th><th>类型</th><th>状态</th><th>延迟</th></tr>
@@ -145,7 +156,7 @@ onMounted(() => {
             </span>
           </div>
         </div>
-        <div style="overflow:auto">
+        <div class="table-wrap">
           <table>
             <thead>
               <tr><th>对外模型名</th><th>上游地址</th></tr>
@@ -167,19 +178,29 @@ onMounted(() => {
         <h2>引擎版本切换</h2>
         <span class="pill info mono">当前 {{ releases?.current || "-" }}</span>
       </div>
-      <div style="overflow:auto">
+      <div class="table-wrap">
         <table>
           <thead>
-            <tr><th>版本</th><th>大小</th><th>状态</th><th>操作</th></tr>
+            <tr><th>版本目录</th><th>构建版本 / SHA</th><th>组件</th><th>构建时间</th><th>状态</th><th>操作</th></tr>
           </thead>
           <tbody>
-            <tr v-if="!(releases?.versions || []).length"><td colspan="4" class="muted">暂无可用版本</td></tr>
-            <tr v-for="v in releases?.versions || []" :key="v.version">
-              <td class="mono">{{ v.version }}</td>
-              <td class="mono muted">{{ (v.size_bytes / 1048576).toFixed(1) }} MB</td>
-              <td><span class="pill" :class="v.active ? 'ok' : ''">{{ v.active ? "当前" : "待机" }}</span></td>
+            <tr v-if="!releaseList.length"><td colspan="6" class="muted">暂无可用版本</td></tr>
+            <tr v-for="v in releaseList" :key="v.name || v.version">
+              <td class="mono"><strong>{{ v.name || v.version }}</strong></td>
+              <td class="mono muted">
+                {{ v.build?.version || "-" }}
+                <span v-if="v.build?.git_sha">({{ v.build.git_sha.slice(0, 8) }})</span>
+              </td>
               <td>
-                <button v-if="!v.active" class="btn sm primary" @click="doSwitchRel(v.version)">切换</button>
+                <div class="btn-row">
+                  <span v-if="v.has_strata" class="pill ok">strata</span>
+                  <span v-if="v.has_vision" class="pill info">vision</span>
+                </div>
+              </td>
+              <td class="mono muted">{{ (v.build?.built_at || "").slice(0, 19).replace("T", " ") || "-" }}</td>
+              <td><span class="pill" :class="(v.is_current || v.active) ? 'ok' : ''">{{ (v.is_current || v.active) ? "当前" : "待机" }}</span></td>
+              <td>
+                <button v-if="!(v.is_current || v.active)" class="btn sm primary" @click="doSwitchRel(v.name || v.version)">切换</button>
                 <span v-else class="muted">-</span>
               </td>
             </tr>
