@@ -96,6 +96,12 @@ from infra.rag.window_guard import (
     qwen_thinking_sampling,
     sha1,
 )
+from apps.chat.store import (
+    CHAT_MAX_BYTES,
+    CHAT_STORE_DIR,
+    ChatStore as _ChatStore,
+    chat_key as _chat_key,
+)
 from apps.tools import web_tools as _web_tools
 from apps.tools.web_tools import bing_rss_search as _bing_rss_search
 from apps.workspace.files import (
@@ -578,78 +584,25 @@ def assemble(sess: Session, body: dict, messages: list, total_tokens: int, up: s
 # ----------------------------------------------------------------------------- HTTP 服务
 
 
-# ------------------------------------------------------------------ 对话云端同步
-#
-# 登录之后对话跟着**账号**走：换设备 / 换浏览器打开同一个服务，看到的是同一批会话。
-# 存哪儿：优先 MinIO（跨 Pod 重建也在），没配置凭证就落到本机持久盘 /home/cloud/logs/chats/
-#          —— 两者都是**服务端**，所以「多端同步」这件事本身不依赖 MinIO 是否配置好。
-CHAT_STORE_DIR = os.environ.get("CHAT_STORE_DIR") or os.path.join(
-    os.path.expanduser("~"), "logs", "chats")
-CHAT_MAX_BYTES = 4 * 1024 * 1024          # 单账号上限：会话多了也不至于把桶塞爆
+# [SSE 2026-12-10] 对话云端同步已剥离至 /home/cloud/apps/chat/store.py；此处保留原符号薄委托。
+_CHAT_STORE = _ChatStore(
+    minio_client_fn=lambda: infer_store.minio_client(),
+    store_dir=CHAT_STORE_DIR,
+    max_bytes=CHAT_MAX_BYTES,
+    log_fn=log,
+)
 
 
 def _minio_client():
-    """有 MinIO 凭证就返回客户端，否则 (None, None)。
-
-    凭证来源统一走 infer_store.credentials()：先环境变量，再退回 ~/.minio.env —— 这个进程是被
-    `su -l` 的登录 shell 链条拉起来的，平台注入的环境变量常常到不了它这儿（实测：日志里
-    「minio 不可用」一次都没打过，因为压根没走到 import）。文件里那份是用户给的，稳定。
-    """
-    cli, bucket = infer_store.minio_client()
-    if cli is None:
-        return None, None
-    try:
-        if not cli.bucket_exists(bucket):
-            cli.make_bucket(bucket)
-    except Exception as e:
-        log("minio 桶不可用，对话同步退回本机盘:", repr(e))
-        return None, None
-    return cli, bucket
-
-
-def _chat_key(uid: str) -> str:
-    return "chats/%s.json" % re.sub(r"[^A-Za-z0-9_.-]", "_", str(uid))
+    return _CHAT_STORE.minio_client()
 
 
 def chats_load(uid: str):
-    """读这个账号的对话；没有就返回 {"chats": [], "activeId": None}。"""
-    cli, bucket = _minio_client()
-    if cli is not None:
-        try:
-            r = cli.get_object(bucket, _chat_key(uid))
-            try:
-                return json.loads(r.read().decode("utf-8"))
-            finally:
-                r.close()
-                r.release_conn()
-        except Exception:
-            return {"chats": [], "activeId": None, "store": "minio"}
-    path = os.path.join(CHAT_STORE_DIR, "%s.json" % _chat_key(uid).replace("chats/", ""))
-    try:
-        with open(path, "r", encoding="utf-8") as f:
-            return json.load(f)
-    except Exception:
-        return {"chats": [], "activeId": None, "store": "local"}
+    return _CHAT_STORE.load(uid)
 
 
 def chats_save(uid: str, data) -> str:
-    """写回；返回实际用的存储（minio / local），界面上可以如实标出来。"""
-    raw = json.dumps(data, ensure_ascii=False).encode("utf-8")
-    if len(raw) > CHAT_MAX_BYTES:
-        raise ValueError("对话数据过大（上限 %d MB）" % (CHAT_MAX_BYTES // 1024 // 1024))
-    cli, bucket = _minio_client()
-    if cli is not None:
-        from io import BytesIO
-        cli.put_object(bucket, _chat_key(uid), BytesIO(raw), len(raw),
-                       content_type="application/json")
-        return "minio"
-    os.makedirs(CHAT_STORE_DIR, exist_ok=True)
-    tmp = os.path.join(CHAT_STORE_DIR, "%s.json.tmp" % uid)
-    path = os.path.join(CHAT_STORE_DIR, "%s.json" % _chat_key(uid).replace("chats/", ""))
-    with open(tmp, "wb") as f:                    # 先写临时文件再原子改名：写到一半断电不会留半截 JSON
-        f.write(raw)
-    os.replace(tmp, path)
-    return "local"
+    return _CHAT_STORE.save(uid, data)
 
 
 class Handler(BaseHTTPRequestHandler):
