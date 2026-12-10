@@ -30,17 +30,20 @@ def start_console_telemetry(gw_snapshot_fn: Callable[[], dict[str, Any]] | None 
 
 
 def _send_bytes(handler, status: int, content_type: str, body: bytes, extra_headers: dict[str, str] | None = None):
-    handler.send_response(status)
-    handler.send_header("Content-Type", content_type)
-    handler.send_header("Content-Length", str(len(body)))
-    handler.send_header("Cache-Control", "no-store")
-    handler.send_header("X-Frame-Options", "DENY")
-    handler.send_header("X-Content-Type-Options", "nosniff")
-    for k, v in (extra_headers or {}).items():
-        handler.send_header(k, v)
-    handler.end_headers()
-    if getattr(handler, "command", "GET") != "HEAD":
-        handler.wfile.write(body)
+    try:
+        handler.send_response(status)
+        handler.send_header("Content-Type", content_type)
+        handler.send_header("Content-Length", str(len(body)))
+        handler.send_header("Cache-Control", "no-store")
+        handler.send_header("X-Frame-Options", "DENY")
+        handler.send_header("X-Content-Type-Options", "nosniff")
+        for k, v in (extra_headers or {}).items():
+            handler.send_header(k, v)
+        handler.end_headers()
+        if getattr(handler, "command", "GET") != "HEAD":
+            handler.wfile.write(body)
+    except (BrokenPipeError, ConnectionResetError):
+        pass
 
 
 def _send_json(handler, status: int, obj: Any, extra_headers: dict[str, str] | None = None):
@@ -161,7 +164,7 @@ def handle_infra_request(
                 added_by="self-bind-token",
             )
             try:
-                ops._ctl().write_audit(
+                ops.write_audit(
                     "admin.bind_sso",
                     {"sub": str(oauth_claims.get("sub")), "name": str(oauth_claims.get("name") or "")},
                     True, "bound via admin token", actor="self-bind",
@@ -222,6 +225,17 @@ def handle_infra_request(
                 q = (qs.get("q") or [""])[0]
                 _send_json(handler, 200, {"ok": True, "data": ops.tail_log(source, lines=lines, query=q)})
                 return True
+            if path == "/api/infra/logs/download":
+                source = (qs.get("source") or ["strata-llm"])[0]
+                lines = int((qs.get("lines") or ["1000"])[0])
+                q = (qs.get("q") or [""])[0]
+                res = ops.tail_log(source, lines=lines, query=q)
+                raw = ("\n".join(res.get("lines") or []) + "\n").encode("utf-8")
+                _send_bytes(
+                    handler, 200, "text/plain; charset=utf-8", raw,
+                    extra_headers={"Content-Disposition": f'attachment; filename="{source}.log"'},
+                )
+                return True
             if path == "/api/infra/benchmarks":
                 _send_json(handler, 200, {"ok": True, "data": ops.list_benchmarks()})
                 return True
@@ -251,10 +265,7 @@ def handle_infra_request(
                 if not gov_control or "update" not in gov_control:
                     raise ValueError("Gateway live governance controller unavailable")
                 res = gov_control["update"](body)
-                try:
-                    ops._ctl().write_audit("governance.gateway", body, True, json.dumps(res, ensure_ascii=False)[:240], actor=actor)
-                except Exception:
-                    pass
+                ops.write_audit("governance.gateway", body, True, json.dumps(res, ensure_ascii=False)[:240], actor=actor)
                 _send_json(handler, 200, {"ok": True, "data": res})
                 return True
             if path == "/api/infra/governance/cleanup":
@@ -264,29 +275,20 @@ def handle_infra_request(
                 return True
             if path == "/api/infra/alerts/thresholds":
                 th = ops.telemetry.save_thresholds(body.get("thresholds") or body)
-                try:
-                    ops._ctl().write_audit("governance.alerts", th, True, "updated thresholds", actor=actor)
-                except Exception:
-                    pass
+                ops.write_audit("governance.alerts", th, True, "updated thresholds", actor=actor)
                 _send_json(handler, 200, {"ok": True, "data": th})
                 return True
             if path == "/api/infra/admins":
                 sub = str(body.get("sub", "")).strip()
                 name = str(body.get("name", "")).strip()
                 admins = auth.add_admin(sub, name=name, added_by=actor)
-                try:
-                    ops._ctl().write_audit("admin.add", {"sub": sub, "name": name}, True, "", actor=actor)
-                except Exception:
-                    pass
+                ops.write_audit("admin.add", {"sub": sub, "name": name}, True, "", actor=actor)
                 _send_json(handler, 200, {"ok": True, "data": admins})
                 return True
             if path == "/api/infra/admins/remove":
                 sub = str(body.get("sub", "")).strip()
                 admins = auth.remove_admin(sub)
-                try:
-                    ops._ctl().write_audit("admin.remove", {"sub": sub}, True, "", actor=actor)
-                except Exception:
-                    pass
+                ops.write_audit("admin.remove", {"sub": sub}, True, "", actor=actor)
                 _send_json(handler, 200, {"ok": True, "data": admins})
                 return True
             if path == "/api/infra/gpu/llm":
@@ -332,6 +334,8 @@ def handle_infra_request(
                 return True
 
         _send_json(handler, 404, {"ok": False, "error": f"Unknown /api/infra route: {method} {path}"})
+        return True
+    except (BrokenPipeError, ConnectionResetError):
         return True
     except FileNotFoundError as e:
         _send_json(handler, 404, {"ok": False, "error": f"Not found: {e}"})

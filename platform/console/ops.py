@@ -36,11 +36,14 @@ AUDIT_LOG = LOGS_DIR / "infra-console-audit.jsonl"
 
 LOG_SOURCES: dict[str, Path] = {
     "strata-llm": HOME / "data" / "strata" / "models" / "Qwen4-35B-A3B" / "logs" / "qwen4-iq3-2gpu.log",
+    "strata-server-out": DEPLOY_LOGS_DIR / "strata-a.out.log",
+    "strata-server-err": DEPLOY_LOGS_DIR / "strata-a.err.log",
     "rag-proxy-out": DEPLOY_LOGS_DIR / "rag-proxy.out.log",
     "rag-proxy-err": DEPLOY_LOGS_DIR / "rag-proxy.err.log",
     "face-service": DEPLOY_LOGS_DIR / "face-service.out.log",
     "face-service-err": DEPLOY_LOGS_DIR / "face-service.err.log",
     "health-watchdog": LOGS_DIR / "health-watchdog.log",
+    "tts-tunnel-err": DEPLOY_LOGS_DIR / "tts-tunnel.err.log",
     "supervisord": DEPLOY_LOGS_DIR / "supervisord.log",
     "audit": AUDIT_LOG,
 }
@@ -186,11 +189,28 @@ class JobManager:
 
 
 class ConsoleOps:
-    def __init__(self):
+    def __init__(self, audit_log: Path | str | None = None):
         self.jobs = JobManager()
         self.telemetry = TelemetryStore(max_points=120, interval_s=3.0)
         self._plugins_cache: tuple[float, dict[str, Any]] = (0.0, {})
         self._gpu_ctl = None
+        self.audit_log = Path(audit_log) if audit_log else AUDIT_LOG
+
+    def write_audit(self, action: str, params: dict[str, Any], ok: bool, detail: str = "", actor: str = "admin") -> None:
+        try:
+            self.audit_log.parent.mkdir(parents=True, exist_ok=True)
+            entry = {
+                "ts": _now_iso(),
+                "actor": actor,
+                "action": action,
+                "params": params,
+                "ok": ok,
+                "detail": str(detail)[:500],
+            }
+            with open(self.audit_log, "a", encoding="utf-8") as f:
+                f.write(json.dumps(entry, ensure_ascii=False) + "\n")
+        except Exception:
+            pass
 
     def _ctl(self):
         if self._gpu_ctl is None:
@@ -212,8 +232,10 @@ class ConsoleOps:
         if not llm_live or not llm_live.get("reachable"):
             llm_live = fetch_strata_status(timeout=1.5)
 
-        # Merge extended 13-metric nvidia-smi fields into gpu_status["gpus"]
+        # Merge extended 13-metric nvidia-smi fields + live parsed VRAM breakdown into gpu_status["gpus"]
         ext_by_idx = {g["index"]: g for g in ext_gpus}
+        vram_bd = self.telemetry.get_live_vram_breakdown() if llm_live.get("loaded") else {}
+        llm_gpus = gpu_status["services"]["llm"]["gpus"]
         merged_gpus = []
         for g in gpu_status["gpus"]:
             eg = ext_by_idx.get(g["index"], {})
@@ -223,6 +245,17 @@ class ConsoleOps:
                     m[k] = eg[k]
             if "mem_pct" not in m:
                 m["mem_pct"] = round(m["mem_used_mib"] * 100.0 / max(1, m["mem_total_mib"]), 1)
+            # Only attach parsed breakdown if LLM is loaded on this card AND live used VRAM >= 10 GiB
+            if len(llm_gpus) == 2 and m["mem_used_mib"] >= 10240:
+                stage = 0 if g["index"] == llm_gpus[0] else (1 if g["index"] == llm_gpus[1] else -1)
+                if stage in vram_bd:
+                    segs = list(vram_bd[stage])
+                    known_gib = sum(s["gib"] for s in segs)
+                    used_gib = m["mem_used_mib"] / 1024.0
+                    other_gib = round(max(0.0, used_gib - known_gib), 2)
+                    if other_gib > 0.1:
+                        segs.append({"label": "Dense / Graph / 上下文", "gib": other_gib, "color": "#64748b"})
+                    m["vram_segments"] = segs
             merged_gpus.append(m)
 
         face_ok, _, face_health = _http_json("http://127.0.0.1:8095/face/health", timeout=1.5)
@@ -232,11 +265,12 @@ class ConsoleOps:
             load1 = load5 = load15 = 0.0
 
         conc = conc_snapshot or {}
+        db_recent = self.telemetry.get_recent_infer(limit=25)
         cluster = {
             "services": conc.get("services") or [],
             "spark": conc.get("spark") or {},
             "in_flight": conc.get("in_flight") or [],
-            "recent": (conc.get("recent") or [])[:20],
+            "recent": db_recent if db_recent else (conc.get("recent") or [])[:20],
             "aggregate": conc.get("aggregate") or {},
         }
 
@@ -424,11 +458,13 @@ class ConsoleOps:
         if source not in LOG_SOURCES:
             raise ValueError(f"Unknown log source '{source}'. Allowed: {sorted(LOG_SOURCES)}")
         path = LOG_SOURCES[source]
-        lines = max(10, min(1000, int(lines)))
+        lines = max(10, min(2000, int(lines)))
         if not path.exists():
-            return {"source": source, "path": str(path), "exists": False, "lines": [], "size_bytes": 0}
-        sz = path.stat().st_size
-        read_bytes = min(sz, 512 * 1024)
+            return {"source": source, "path": str(path), "exists": False, "lines": [], "size_bytes": 0, "mtime": None}
+        st = path.stat()
+        sz = st.st_size
+        mtime = datetime.fromtimestamp(st.st_mtime, timezone.utc).astimezone().isoformat(timespec="seconds")
+        read_bytes = min(sz, 1024 * 1024)  # read up to last 1 MiB for full accurate grep/tail
         with open(path, "rb") as f:
             if sz > read_bytes:
                 f.seek(sz - read_bytes)
@@ -444,6 +480,8 @@ class ConsoleOps:
             "path": str(path),
             "exists": True,
             "size_bytes": sz,
+            "mtime": mtime,
+            "truncated_window": sz > read_bytes,
             "matched": len(all_lines),
             "lines": all_lines[-lines:],
         }
@@ -471,10 +509,10 @@ class ConsoleOps:
         return {"name": name, "data": json.loads(p.read_text(encoding="utf-8"))}
 
     def list_audit(self, limit: int = 50) -> list[dict[str, Any]]:
-        if not AUDIT_LOG.exists():
+        if not self.audit_log.exists():
             return []
         rows = []
-        for line in AUDIT_LOG.read_text(encoding="utf-8", errors="replace").splitlines()[-limit:]:
+        for line in self.audit_log.read_text(encoding="utf-8", errors="replace").splitlines()[-limit:]:
             try:
                 rows.append(json.loads(line))
             except Exception:

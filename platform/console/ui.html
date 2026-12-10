@@ -351,31 +351,31 @@ tbody tr:hover td { background: var(--st-bg); }
       <img src="/web/logo.svg" alt="" onerror="this.style.display='none'"/>
       <div>
         <div class="brand-name">SysuMirror</div>
-        <div class="brand-sub">AI Infra Command Center</div>
+        <div class="brand-sub">推理平台管理台</div>
       </div>
     </div>
 
     <nav class="nav">
       <button class="nav-item active" data-tab="overview" onclick="switchTab('overview')">
         <svg viewBox="0 0 24 24"><rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/><rect x="14" y="14" width="7" height="7" rx="1"/><rect x="3" y="14" width="7" height="7" rx="1"/></svg>
-        <span>全景态势大屏</span>
+        <span>运行总览</span>
         <span id="navAlertBadge" class="nav-badge hidden">0</span>
       </button>
       <button class="nav-item" data-tab="gpu" onclick="switchTab('gpu')">
         <svg viewBox="0 0 24 24"><rect x="4" y="4" width="16" height="16" rx="2"/><rect x="9" y="9" width="6" height="6"/><path d="M9 1v3M15 1v3M9 20v3M15 20v3M20 9h3M20 14h3M1 9h3M1 14h3"/></svg>
-        <span>GPU 算力与切卡</span>
+        <span>显卡与切卡</span>
       </button>
       <button class="nav-item" data-tab="cluster" onclick="switchTab('cluster')">
         <svg viewBox="0 0 24 24"><circle cx="12" cy="5" r="3"/><circle cx="5" cy="19" r="3"/><circle cx="19" cy="19" r="3"/><path d="M10.5 7.5 6.5 16.5M13.5 7.5l4 9M8 19h8"/></svg>
-        <span>队列、集群与存储</span>
+        <span>推理队列与依赖</span>
       </button>
       <button class="nav-item" data-tab="gov" onclick="switchTab('gov')">
         <svg viewBox="0 0 24 24"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg>
-        <span>治理管控与发布</span>
+        <span>限流、告警与版本</span>
       </button>
       <button class="nav-item" data-tab="dbg" onclick="switchTab('dbg')">
         <svg viewBox="0 0 24 24"><polyline points="4 17 10 11 4 5"/><line x1="12" y1="19" x2="20" y2="19"/></svg>
-        <span>日志、诊断与审计</span>
+        <span>日志排查与自检</span>
       </button>
     </nav>
 
@@ -403,7 +403,7 @@ tbody tr:hover td { background: var(--st-bg); }
     <header class="topbar">
       <div class="topbar-left">
         <span id="healthDot" class="dot ok"></span>
-        <h1 id="pageTitle" class="page-title">全景态势大屏</h1>
+        <h1 id="pageTitle" class="page-title">运行总览</h1>
         <span id="pillRelease" class="badge info mono">-</span>
         <span id="pillMaint" class="badge bad hidden">维护模式</span>
       </div>
@@ -447,13 +447,13 @@ tbody tr:hover td { background: var(--st-bg); }
         <div class="card sec-gap">
           <div class="card-h">
             <div>
-              <h2>全链路实时服务拓扑与流量态势</h2>
-              <div class="card-sub">点击任意节点可直达对应治理面板 · 每 3 秒同步实时算力、延迟与节点状态</div>
+              <h2>系统服务链路图（实时状态）</h2>
+              <div class="card-sub">点击任意卡片可直接跳到对应管理页 · 绿色=正常，黄色=高负载/告警，红色=离线</div>
             </div>
             <div class="chart-legend">
-              <span><i style="background:var(--ok);height:8px;width:8px;border-radius:50%"></i>在线健康</span>
-              <span><i style="background:var(--st-warn);height:8px;width:8px;border-radius:50%"></i>高水位/告警</span>
-              <span><i style="background:var(--st-danger);height:8px;width:8px;border-radius:50%"></i>离线/故障</span>
+              <span><i style="background:var(--ok);height:8px;width:8px;border-radius:50%"></i>正常</span>
+              <span><i style="background:var(--st-warn);height:8px;width:8px;border-radius:50%"></i>告警/高负载</span>
+              <span><i style="background:var(--st-danger);height:8px;width:8px;border-radius:50%"></i>离线</span>
             </div>
           </div>
           <div id="topoWrap" class="topo-wrap"></div>
@@ -464,13 +464,13 @@ tbody tr:hover td { background: var(--st-bg); }
           <div class="card">
             <div class="card-h">
               <div>
-                <h2>多卡 GPU 实时算力利用率（近 6 分钟 · 3s 采样）</h2>
-                <div class="card-sub">GPU 0 (Layers 0-19) · GPU 1 (Layers 20-39+MTP) · GPU 2 (Face+邻Pod)</div>
+                <h2>显卡实时算力利用率（近 6 分钟，每 3 秒更新）</h2>
+                <div class="card-sub">纵轴为 0~100% 真实 GPU 算力占比，鼠标悬停可看具体数值</div>
               </div>
               <div class="chart-legend">
-                <span><i style="background:#1a7cf8"></i>GPU 0</span>
-                <span><i style="background:#0e9f6e"></i>GPU 1</span>
-                <span><i style="background:#d97706"></i>GPU 2</span>
+                <span><i style="background:#1a7cf8"></i>GPU 0 (0-19层)</span>
+                <span><i style="background:#0e9f6e"></i>GPU 1 (20-39层)</span>
+                <span><i style="background:#d97706"></i>GPU 2 (共享卡)</span>
               </div>
             </div>
             <div id="chartGpuUtil" class="chart-wrap"></div>
@@ -479,30 +479,29 @@ tbody tr:hover td { background: var(--st-bg); }
           <div class="card">
             <div class="card-h">
               <div>
-                <h2>实时推理速度与网关流量（近 6 分钟 · 3s 采样）</h2>
-                <div class="card-sub">Strata Decode tok/s · 网关活跃连接 · 容器 CPU%</div>
+                <h2>近 6 分钟生成速度与网关连接数（双轴独立刻度）</h2>
+                <div class="card-sub">左轴：模型解码速度 (tok/s) · 右轴：网关活跃连接数 (个)</div>
               </div>
               <div class="chart-legend">
-                <span><i style="background:#7c3aed"></i>Decode tok/s</span>
-                <span><i style="background:#0891b2"></i>活跃连接</span>
-                <span><i style="background:#d97706"></i>CPU %</span>
+                <span><i style="background:#7c3aed"></i>解码速度 (tok/s)</span>
+                <span><i style="background:#0891b2"></i>活跃连接数 (右轴)</span>
               </div>
             </div>
             <div id="chartThroughput" class="chart-wrap"></div>
           </div>
         </div>
 
-        <!-- 24h Historical infer.db Analytics + Model Breakdown -->
+        <!-- 24h Historical infer.db Analytics + Recent Requests -->
         <div class="grid g-2 sec-gap">
           <div class="card">
             <div class="card-h">
               <div>
-                <h2>24 小时推理请求量与解码速率趋势（<code>infer.db</code> 真实统计）</h2>
+                <h2>过去 24 小时请求量与平均速度（来自 <code>infer.db</code>）</h2>
                 <div id="analyticsSub" class="card-sub">加载中...</div>
               </div>
               <div class="chart-legend">
-                <span><i style="background:rgba(26,124,248,.45);height:8px"></i>每小时请求数</span>
-                <span><i style="background:#0e9f6e"></i>平均 Decode tok/s</span>
+                <span><i style="background:rgba(26,124,248,.45);height:8px"></i>每小时请求数 (左轴)</span>
+                <span><i style="background:#0e9f6e"></i>平均解码 tok/s (右轴)</span>
               </div>
             </div>
             <div id="chart24h" class="chart-wrap"></div>
@@ -511,13 +510,13 @@ tbody tr:hover td { background: var(--st-bg); }
           <div class="card">
             <div class="card-h">
               <div>
-                <h2>实时请求流水（最近 12 条 · 网关 <code>/concurrency</code>）</h2>
+                <h2>最近推理记录（在途实时 + <code>infer.db</code> 精确落库）</h2>
                 <div id="inFlightBadge" class="card-sub">在途 0 个</div>
               </div>
             </div>
             <div class="tbl-wrap" style="max-height:220px;overflow:auto">
               <table>
-                <thead><tr><th>时间</th><th>模型</th><th>Prompt / 缓存</th><th>生成</th><th>TTFT / 速率</th><th>状态</th></tr></thead>
+                <thead><tr><th>时间</th><th>模型</th><th>输入 / 缓存命中</th><th>输出</th><th>首字 / 速度</th><th>状态</th></tr></thead>
                 <tbody id="recentReqTable"></tbody>
               </table>
             </div>
@@ -806,25 +805,33 @@ tbody tr:hover td { background: var(--st-bg); }
             </div>
             <div class="actions">
               <select id="logSrc" onchange="loadLogs()">
-                <option value="strata-llm">strata-llm (qwen4-iq3-2gpu.log)</option>
-                <option value="rag-proxy-out">rag-proxy stdout</option>
-                <option value="rag-proxy-err">rag-proxy stderr</option>
-                <option value="face-service">face-service stdout</option>
-                <option value="face-service-err">face-service stderr</option>
-                <option value="health-watchdog">health-watchdog</option>
-                <option value="supervisord">supervisord</option>
-                <option value="audit">操作审计日志</option>
+                <option value="strata-llm">LLM 引擎日志 (qwen4-iq3-2gpu.log)</option>
+                <option value="strata-server-out">LLM 包装层 stdout (strata-a.out.log)</option>
+                <option value="strata-server-err">LLM 包装层 stderr (strata-a.err.log)</option>
+                <option value="rag-proxy-out">网关访问日志 (rag-proxy.out.log)</option>
+                <option value="rag-proxy-err">网关错误日志 (rag-proxy.err.log)</option>
+                <option value="face-service">人脸服务 stdout (face-service.out.log)</option>
+                <option value="face-service-err">人脸服务 stderr (face-service.err.log)</option>
+                <option value="health-watchdog">看门狗日志 (health-watchdog.log)</option>
+                <option value="tts-tunnel-err">TTS 隧道错误 (tts-tunnel.err.log)</option>
+                <option value="supervisord">进程托管日志 (supervisord.log)</option>
+                <option value="audit">管理员操作审计 (infra-console-audit.jsonl)</option>
               </select>
               <select id="logLines" onchange="loadLogs()">
-                <option value="100">100 行</option>
-                <option value="200" selected>200 行</option>
-                <option value="500">500 行</option>
+                <option value="100">末尾 100 行</option>
+                <option value="200" selected>末尾 200 行</option>
+                <option value="500">末尾 500 行</option>
+                <option value="1000">末尾 1000 行</option>
               </select>
-              <input id="logQuery" type="text" placeholder="关键词过滤..." style="width:170px" onkeydown="if(event.key==='Enter')loadLogs()"/>
-              <button class="btn btn-sm" onclick="loadLogs()">拉取</button>
+              <input id="logQuery" type="text" placeholder="按关键词筛选..." style="width:160px" onkeydown="if(event.key==='Enter')loadLogs()"/>
+              <label style="display:inline-flex;align-items:center;gap:5px;font-size:12px;color:var(--st-ink-muted);cursor:pointer">
+                <input id="logAutoTail" type="checkbox" style="accent-color:var(--st-accent)"/> 自动追尾
+              </label>
+              <button class="btn btn-sm" onclick="loadLogs()">刷新</button>
+              <button class="btn btn-sm" onclick="downloadLog()">下载日志</button>
             </div>
           </div>
-          <pre id="logBox" class="term">点击拉取查看日志...</pre>
+          <div id="logBox" class="term">点击刷新查看日志...</div>
         </div>
 
         <div class="grid g-2 sec-gap">
@@ -890,11 +897,11 @@ let toastTimer = null;
 let govFormInit = false;
 
 const TAB_TITLES = {
-  overview: '全景态势大屏',
-  gpu: 'GPU 算力与切卡',
-  cluster: '队列、集群与存储',
-  gov: '治理管控与发布',
-  dbg: '日志、诊断与审计',
+  overview: '运行总览',
+  gpu: '显卡与切卡',
+  cluster: '推理队列与依赖',
+  gov: '限流、告警与版本',
+  dbg: '日志排查与自检',
 };
 
 function updateThemeLabel() {
@@ -1020,6 +1027,7 @@ async function pollTick() {
   await loadOverview();
   tsTick++;
   if (currentTab === 'overview' || tsTick % 2 === 0) await loadTimeseries();
+  if (currentTab === 'dbg' && document.getElementById('logAutoTail')?.checked) await loadLogs();
 }
 
 async function refreshAll() {
@@ -1333,6 +1341,50 @@ function renderTopology(d) {
   document.getElementById('topoWrap').innerHTML = svg;
 }
 
+function dualAxisChartSvg(series, leftSpec, rightSpec) {
+  if (!series || !series.length) return '<div class="card-sub">正在采集实时样本...</div>';
+  const W = 600, H = 185, padL = 42, padR = 36, padT = 12, padB = 24;
+  const cw = W - padL - padR, ch = H - padT - padB;
+  const lMax = Math.max(50, Math.ceil(Math.max(...series.map(p => Number(leftSpec.get(p) || 0)), 10) * 1.15 / 20) * 20);
+  const rMax = Math.max(4, Math.ceil(Math.max(...series.map(p => Number(rightSpec.get(p) || 0)), 2) * 1.25));
+  let svg = '';
+  for (const t of [0, 0.5, 1]) {
+    const y = padT + ch * (1 - t);
+    svg += `<line x1="${padL}" y1="${y.toFixed(1)}" x2="${W-padR}" y2="${y.toFixed(1)}" stroke="var(--st-line-soft)"/>`;
+    svg += `<text x="${padL-6}" y="${(y+3.5).toFixed(1)}" text-anchor="end" font-size="10" fill="${leftSpec.color}" font-family="var(--st-font-mono)">${Math.round(lMax*t)}</text>`;
+    svg += `<text x="${W-padR+6}" y="${(y+3.5).toFixed(1)}" text-anchor="start" font-size="10" fill="${rightSpec.color}" font-family="var(--st-font-mono)">${Math.round(rMax*t)}</text>`;
+  }
+  const n = series.length;
+  for (const idx of [0, Math.floor(n/2), n-1].filter((v,i,a)=>v>=0&&a.indexOf(v)===i)) {
+    const x = padL + (n > 1 ? (idx / (n - 1)) * cw : cw / 2);
+    svg += `<text x="${x.toFixed(1)}" y="${H-6}" text-anchor="middle" font-size="10" fill="var(--st-ink-muted)" font-family="var(--st-font-mono)">${esc(series[idx].label || '')}</text>`;
+  }
+  const buildPts = (spec, ymax) => series.map((pt, i) => {
+    const x = padL + (n > 1 ? (i / (n - 1)) * cw : cw / 2);
+    const v = Math.max(0, Number(spec.get(pt) || 0));
+    const y = padT + ch * (1 - Math.min(1, v / ymax));
+    return [x, y, v, pt.label];
+  });
+  const lPts = buildPts(leftSpec, lMax);
+  const rPts = buildPts(rightSpec, rMax);
+  const lStr = lPts.map(p => `${p[0].toFixed(1)},${p[1].toFixed(1)}`).join(' ');
+  const rStr = rPts.map(p => `${p[0].toFixed(1)},${p[1].toFixed(1)}`).join(' ');
+  svg += `<polygon points="${padL},${padT+ch} ${lStr} ${padL+cw},${padT+ch}" fill="${leftSpec.fill}"/>`;
+  svg += `<polyline points="${lStr}" fill="none" stroke="${leftSpec.color}" stroke-width="2" stroke-linejoin="round"/>`;
+  svg += `<polyline points="${rStr}" fill="none" stroke="${rightSpec.color}" stroke-width="2" stroke-dasharray="4 3" stroke-linejoin="round"/>`;
+  // Interactive hover points
+  lPts.forEach((lp, i) => {
+    const rp = rPts[i];
+    svg += `<circle cx="${lp[0].toFixed(1)}" cy="${lp[1].toFixed(1)}" r="4" fill="transparent" stroke="none"><title>${lp[3]} | ${leftSpec.label}: ${lp[2]} | ${rightSpec.label}: ${rp[2]}</title></circle>`;
+  });
+  if (lPts.length) {
+    const lastL = lPts[lPts.length - 1], lastR = rPts[rPts.length - 1];
+    svg += `<circle cx="${lastL[0].toFixed(1)}" cy="${lastL[1].toFixed(1)}" r="3.2" fill="${leftSpec.color}"/>`;
+    svg += `<circle cx="${lastR[0].toFixed(1)}" cy="${lastR[1].toFixed(1)}" r="3.2" fill="${rightSpec.color}"/>`;
+  }
+  return `<svg class="chart-svg" viewBox="0 0 ${W} ${H}">${svg}</svg>`;
+}
+
 function renderCharts(ts) {
   const s = ts?.series || [];
   document.getElementById('chartGpuUtil').innerHTML = multiLineChartSvg(s, [
@@ -1341,35 +1393,36 @@ function renderCharts(ts) {
     { get: p => p.gpus?.[2]?.u ?? 0, color: '#d97706' },
   ], 100, '%');
 
-  document.getElementById('chartThroughput').innerHTML = multiLineChartSvg(s, [
-    { get: p => p.decode_tok_s ?? 0, color: '#7c3aed', fill: 'rgba(124,58,237,.10)' },
-    { get: p => (p.gw_active_conns ?? 0) * 5, color: '#0891b2' },
-    { get: p => p.cpu_pct ?? 0, color: '#d97706' },
-  ], null, '');
+  document.getElementById('chartThroughput').innerHTML = dualAxisChartSvg(
+    s,
+    { label: '解码速度 (tok/s)', get: p => p.decode_tok_s ?? 0, color: '#7c3aed', fill: 'rgba(124,58,237,.10)' },
+    { label: '活跃连接数', get: p => p.gw_active_conns ?? 0, color: '#0891b2' }
+  );
 
   const an = ts?.analytics || {};
   if (an.available) {
     const a24 = an.last_24h || {};
     document.getElementById('analyticsSub').textContent =
-      `近 24h 共 ${a24.requests} 次请求 · 均速 ${a24.avg_decode_tok_s} tok/s · 均 TTFT ${a24.avg_ttft_ms}ms · 错误 ${a24.errors}`;
+      `近 24h 共 ${a24.requests} 次请求 · 平均解码 ${a24.avg_decode_tok_s} tok/s · 平均首字 ${a24.avg_ttft_ms}ms · 错误 ${a24.errors}`;
     document.getElementById('chart24h').innerHTML = hourlyBarLineSvg(an.hourly || []);
   }
 }
 
 function renderRecentReqs(d) {
   const inf = d.cluster?.in_flight || [];
-  document.getElementById('inFlightBadge').textContent = `在途 ${inf.length} 个 · 最近完成 ${(d.cluster?.recent || []).length} 条`;
-  const rows = [...inf.map(r => ({...r, _live: true})), ...(d.cluster?.recent || []).slice(0, 12)];
+  const rec = d.cluster?.recent || [];
+  document.getElementById('inFlightBadge').textContent = `当前在途 ${inf.length} 个 · 最近完成 ${rec.length} 条（infer.db 持久化记录）`;
+  const rows = [...inf.map(r => ({...r, _live: true})), ...rec.slice(0, 15)];
   document.getElementById('recentReqTable').innerHTML = rows.map(r => {
-    const ts = r.ts ? new Date(r.ts * 1000).toTimeString().slice(0, 8) : (r.started_at ? new Date(r.started_at * 1000).toTimeString().slice(0, 8) : '-');
+    const ts = r.iso ? String(r.iso).slice(11, 19) : (r.ts ? new Date(r.ts * 1000).toTimeString().slice(0, 8) : (r.started_at ? new Date(r.started_at * 1000).toTimeString().slice(0, 8) : '-'));
     const st = r._live ? '<span class="badge info">运行中</span>' :
                (r.status >= 200 && r.status < 300 ? '<span class="badge ok">200</span>' : `<span class="badge bad">${esc(r.status || r.state || 'ERR')}</span>`);
-    const ptok = r.prompt_tokens ?? r.est_prompt_tokens ?? '-';
+    const ptok = r.prompt_tokens ?? r.est_tokens ?? '-';
     const ctok = r.cached_tokens ?? 0;
-    const gtok = r.completion_tokens ?? r.gen_tokens ?? '-';
-    const spd = r.decode_tok_s ? `${Number(r.decode_tok_s).toFixed(0)} t/s` : '-';
-    const ttft = r.ttft_ms ? `${Math.round(r.ttft_ms)}ms` : '-';
-    return `<tr>
+    const gtok = r.completion_tokens ?? '-';
+    const spd = r.decode_tok_s ? `${Number(r.decode_tok_s).toFixed(0)} t/s` : (r.tok_s ? `${Number(r.tok_s).toFixed(0)} t/s` : '-');
+    const ttft = r.ttft_ms != null ? `${Math.round(r.ttft_ms)}ms` : (r.ttft_s != null ? `${Math.round(r.ttft_s * 1000)}ms` : '-');
+    return `<tr title="${esc(r.error || r.path || '')}">
       <td class="mono card-sub">${ts}</td>
       <td class="mono">${esc((r.model || '-').slice(0, 18))}</td>
       <td class="mono">${ptok}${ctok ? ` <span style="color:var(--ok-text)">(${ctok}命中)</span>` : ''}</td>
@@ -1388,39 +1441,16 @@ function renderGpus(d) {
     const cls = pct > 94 ? 'bad' : pct > 80 ? 'warn' : 'ok';
     const owners = (g.pod_owners || []).map(o => `<span class="badge ${o.includes('other')||o.includes('shared')?'warn':'ok'}">${esc(o)}</span>`).join(' ') || '<span class="badge">空闲</span>';
 
-    // Segmented VRAM breakdown bar for GPU 0 / GPU 1 running Qwen4
+    // Real live-parsed VRAM composition bar (only rendered from parsed startup log when LLM loaded)
     let vramVisual = `<div class="bar"><div class="bar-fill ${cls}" style="width:${pct}%"></div></div>`;
-    if (llmGpus.length === 2 && g.index === llmGpus[0]) {
-      vramVisual = `
-        <div class="stack-bar" title="GPU 0 显存构成">
-          <div class="stack-seg" style="width:5%;background:#64748b" title="Dense ~1.2G"></div>
-          <div class="stack-seg" style="width:27.7%;background:#1a7cf8" title="5,120 专家 6.64G"></div>
-          <div class="stack-seg" style="width:29.6%;background:#0e9f6e" title="8槽+主会话KV 7.1G"></div>
-          <div class="stack-seg" style="width:13.3%;background:#7c3aed" title="Prefill缓冲 3.19G"></div>
-          <div class="stack-seg" style="width:10.1%;background:#d97706" title="CUDA Graph/上下文 ~2.4G"></div>
-        </div>
-        <div class="legend">
-          <span><i style="background:#1a7cf8"></i>专家 6.6G</span>
-          <span><i style="background:#0e9f6e"></i>KV 7.1G</span>
-          <span><i style="background:#7c3aed"></i>Prefill 3.2G</span>
-          <span><i style="background:#64748b"></i>Dense/Graph</span>
-        </div>`;
-    } else if (llmGpus.length === 2 && g.index === llmGpus[1]) {
-      vramVisual = `
-        <div class="stack-bar" title="GPU 1 显存构成">
-          <div class="stack-seg" style="width:6.2%;background:#64748b" title="Dense+Head ~1.5G"></div>
-          <div class="stack-seg" style="width:30.9%;background:#1a7cf8" title="5,120 专家 7.42G"></div>
-          <div class="stack-seg" style="width:29.6%;background:#0e9f6e" title="8槽+主会话KV 7.1G"></div>
-          <div class="stack-seg" style="width:8.0%;background:#e0283f" title="MTP草稿层+Head 1.93G"></div>
-          <div class="stack-seg" style="width:13.3%;background:#7c3aed" title="Prefill缓冲 3.19G"></div>
-          <div class="stack-seg" style="width:6.6%;background:#d97706" title="CUDA Graph/上下文 ~1.6G"></div>
-        </div>
-        <div class="legend">
-          <span><i style="background:#1a7cf8"></i>专家 7.4G</span>
-          <span><i style="background:#0e9f6e"></i>KV 7.1G</span>
-          <span><i style="background:#e0283f"></i>MTP 1.9G</span>
-          <span><i style="background:#7c3aed"></i>Prefill 3.2G</span>
-        </div>`;
+    if (g.vram_segments && g.vram_segments.length) {
+      const totGib = Math.max(1, g.mem_total_mib / 1024.0);
+      const segsHtml = g.vram_segments.map(s => {
+        const w = Math.min(100, (s.gib / totGib) * 100).toFixed(1);
+        return `<div class="stack-seg" style="width:${w}%;background:${s.color}" title="${esc(s.label)}: ${s.gib} GiB"></div>`;
+      }).join('');
+      const legHtml = g.vram_segments.map(s => `<span><i style="background:${s.color}"></i>${esc(s.label)} ${s.gib}G</span>`).join('');
+      vramVisual = `<div class="stack-bar">${segsHtml}</div><div class="legend">${legHtml}</div>`;
     }
 
     const procs = (g.processes || []).map(p => `<div class="kv"><span class="kv-k mono">PID ${esc(p.pid)}</span><span class="kv-v mono">${p.mem_mib} MiB</span></div>`).join('');
@@ -1759,8 +1789,25 @@ async function removeAdmin(sub) {
 async function loadLogs() {
   const src = document.getElementById('logSrc').value, lines = document.getElementById('logLines').value, q = encodeURIComponent(document.getElementById('logQuery').value.trim());
   const r = await api(`/api/infra/logs?source=${encodeURIComponent(src)}&lines=${lines}&q=${q}`); if (!r.ok) return;
-  document.getElementById('logMeta').textContent = `${r.data.path} · ${(r.data.size_bytes/1048576).toFixed(2)} MB · 匹配 ${r.data.matched ?? 0} 行`;
-  const box = document.getElementById('logBox'); box.textContent = (r.data.lines || []).join('\n') || '(空)'; box.scrollTop = box.scrollHeight;
+  const d = r.data;
+  const winNote = d.truncated_window ? '（读取文件末尾 1MB 窗口）' : '（完整文件）';
+  document.getElementById('logMeta').textContent = `${d.path} · ${(d.size_bytes/1048576).toFixed(2)} MB · 更新于 ${(d.mtime||'-').replace('T',' ').slice(0,19)} · 匹配 ${d.matched ?? 0} 行 ${winNote}`;
+  const box = document.getElementById('logBox');
+  const arr = d.lines || [];
+  if (!arr.length) { box.textContent = '(空或无匹配行)'; return; }
+  box.innerHTML = arr.map((ln, idx) => {
+    const low = ln.toLowerCase();
+    let style = '';
+    if (low.includes('error') || low.includes('traceback') || low.includes('fatal') || low.includes('fail')) style = 'color:#fca5a5';
+    else if (low.includes('warn')) style = 'color:#fcd34d';
+    else if (low.includes('[pass]') || low.includes('success') || low.includes('ready')) style = 'color:#86efac';
+    return `<div style="${style}"><span style="color:#64748b;user-select:none;display:inline-block;width:36px">${idx+1}</span>${esc(ln)}</div>`;
+  }).join('');
+  box.scrollTop = box.scrollHeight;
+}
+function downloadLog() {
+  const src = document.getElementById('logSrc').value, lines = document.getElementById('logLines').value, q = encodeURIComponent(document.getElementById('logQuery').value.trim());
+  window.open(`/api/infra/logs/download?source=${encodeURIComponent(src)}&lines=${lines}&q=${q}`, '_blank');
 }
 async function loadBenchmarks() {
   const r = await api('/api/infra/benchmarks'); if (!r.ok) return;

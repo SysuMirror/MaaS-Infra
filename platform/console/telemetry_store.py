@@ -204,6 +204,7 @@ class TelemetryStore:
         self._prev_reqs: tuple[float, int] | None = None
         self._analytics_cache: tuple[float, dict[str, Any]] = (0.0, {})
         self._storage_cache: tuple[float, dict[str, Any]] = (0.0, {})
+        self._vram_breakdown_cache: tuple[float, dict[int, list[dict[str, Any]]]] = (0.0, {})
         self._last_gpus: list[dict[str, Any]] = []
         self._last_llm: dict[str, Any] = {"reachable": False}
 
@@ -328,6 +329,93 @@ class TelemetryStore:
         self.sample_once()
         with self._lock:
             return list(self._last_gpus), dict(self._last_llm)
+
+    def get_recent_infer(self, limit: int = 25) -> list[dict[str, Any]]:
+        """Read latest exact completed inference records from infer.db (survives gateway restarts)."""
+        if not INFER_DB.exists():
+            return []
+        try:
+            conn = sqlite3.connect(f"file:{INFER_DB}?mode=ro", uri=True, timeout=2.0)
+            rows = conn.execute(
+                """SELECT id, ts, iso, path, model, http_status, state,
+                          prompt_tokens, cached_tokens, completion_tokens,
+                          ttft_ms, total_ms, decode_tok_s, error
+                   FROM infer ORDER BY ts DESC LIMIT ?""",
+                (max(1, min(100, int(limit))),),
+            ).fetchall()
+            conn.close()
+            out = []
+            for r in rows:
+                out.append({
+                    "id": r[0],
+                    "ts": r[1],
+                    "iso": r[2],
+                    "path": r[3],
+                    "model": r[4] or "-",
+                    "status": r[5],
+                    "state": r[6] or "done",
+                    "prompt_tokens": int(r[7] or 0),
+                    "cached_tokens": int(r[8] or 0),
+                    "completion_tokens": int(r[9] or 0),
+                    "ttft_ms": round(float(r[10]), 1) if r[10] is not None else None,
+                    "total_ms": round(float(r[11]), 1) if r[11] is not None else None,
+                    "decode_tok_s": round(float(r[12]), 1) if r[12] is not None else None,
+                    "error": r[13],
+                })
+            return out
+        except Exception:
+            return []
+
+    def get_live_vram_breakdown(self) -> dict[int, list[dict[str, Any]]]:
+        """Parse exact latest startup VRAM component breakdown from qwen4-iq3-2gpu.log (cached 30s)."""
+        now = time.time()
+        if now - self._vram_breakdown_cache[0] < 30.0 and self._vram_breakdown_cache[1]:
+            return self._vram_breakdown_cache[1]
+        log_path = HOME / "data" / "strata" / "models" / "Qwen4-35B-A3B" / "logs" / "qwen4-iq3-2gpu.log"
+        if not log_path.exists():
+            return {}
+        try:
+            sz = log_path.stat().st_size
+            read_b = min(sz, 1024 * 1024)
+            with open(log_path, "rb") as f:
+                if sz > read_b:
+                    f.seek(sz - read_b)
+                text = f.read(read_b).decode("utf-8", errors="replace")
+            marker = "strata generate: layer split across 2 GPUs:"
+            idx = text.rfind(marker)
+            if idx < 0:
+                return {}
+            block = text[idx:idx + 12000]
+            import re
+            def _m(pat, default=0.0):
+                m = re.search(pat, block)
+                return float(m.group(1)) if m else default
+            exp0 = _m(r"expert cache \d+ slots,\s*([0-9.]+) GiB of VRAM")
+            exp1 = _m(r"CUDA1 runs layers [^,]+, expert cache \d+ slots \(([0-9.]+) GiB\)")
+            slot0 = _m(r"--batch \d+: the slot sessions take ([0-9.]+) GiB")
+            pb0 = _m(r"CUDA0 keeps its own prompt buffers \(([0-9.]+) GiB")
+            pb1 = _m(r"CUDA1 keeps its own prompt buffers \(([0-9.]+) GiB")
+            mtp_mib = _m(r"strata mtp: draft layer loaded,\s*([0-9.]+) MiB")
+            head_mib = _m(r"strata mtp: draft head over \d+ tokens \(([0-9.]+) MiB\)")
+            mtp_gib = round((mtp_mib + head_mib) / 1024.0, 2)
+            res: dict[int, list[dict[str, Any]]] = {}
+            if exp0 > 0:
+                res[0] = [
+                    {"label": "路由专家 (5,120)", "gib": round(exp0, 2), "color": "#1a7cf8"},
+                    {"label": "8槽 KV 缓存", "gib": round(slot0, 2), "color": "#0e9f6e"},
+                    {"label": "Prefill 缓冲", "gib": round(pb0, 2), "color": "#7c3aed"},
+                ]
+            if exp1 > 0:
+                res[1] = [
+                    {"label": "路由专家 (5,120)", "gib": round(exp1, 2), "color": "#1a7cf8"},
+                    {"label": "8槽 KV 缓存", "gib": round(slot0, 2), "color": "#0e9f6e"},
+                    {"label": "MTP 草稿层+Head", "gib": mtp_gib, "color": "#e0283f"},
+                    {"label": "Prefill 缓冲", "gib": round(pb1, 2), "color": "#7c3aed"},
+                ]
+            self._vram_breakdown_cache = (now, res)
+            return res
+        except Exception:
+            return {}
 
     def get_analytics_24h(self) -> dict[str, Any]:
         now = time.time()

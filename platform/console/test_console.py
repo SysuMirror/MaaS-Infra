@@ -108,7 +108,7 @@ class TestConsoleRoutesAndSafety(unittest.TestCase):
     def test_auth_gate_and_sso_self_bind(self):
         with tempfile.TemporaryDirectory() as td:
             auth = ConsoleAuth(token_file=Path(td) / "t.txt", admins_file=Path(td) / "a.json", env_token="tok-xyz")
-            ops = ConsoleOps()
+            ops = ConsoleOps(audit_log=Path(td) / "audit.jsonl")
             sso_claims = {"sub": "561", "name": "测试管理员"}
 
             # Logged into main site but not yet whitelisted -> 401 on overview, /me exposes sso_user
