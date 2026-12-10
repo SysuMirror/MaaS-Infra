@@ -31,7 +31,7 @@ HOME = pathlib.Path.home()
 LOG = HOME / "logs" / "minio-backup.log"
 
 # 默认备份集：文档（不含 notes/）、对话记录、前端源码、代理、部署配置与工具脚本。
-DEFAULT_TARGETS = ["docs", "logs/chats", "infra/gateway/runtime", "maas/llm/runtime/serve/webapp", "maas/llm/adapters", "maas/llm/backends", "infra", "apps", "tools", "bin",
+DEFAULT_TARGETS = ["docs", "logs/chats", "platform/gateway/runtime", "maas/llm/runtime/serve/webapp", "maas/llm/adapters", "maas/llm/backends", "platform", "apps", "tools", "bin",
                    "deploy/supervisord.conf", "README.md"]
 
 # 路径级排除（目录名匹配即整棵跳过）

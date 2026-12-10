@@ -65,18 +65,18 @@ from maas.llm import router as _llm_router_mod
 from maas.llm.router import LLMRouter as _LLMRouter, split_reasoning_content
 from maas.tts import client as _maas_tts
 from maas.vision import client as _maas_vision
-from infra.monitor.services import ServiceMonitor as _ServiceMonitor, parse_prom as _parse_prom, svc_root as _svc_root
-from infra.gateway import agent_routes as _gw_agent
-from infra.gateway import auth_routes as _gw_auth
-from infra.gateway import hub_routes as _gw_hub
-from infra.gateway import tts_routes as _gw_tts
-from infra.gateway.http_server import RagHTTPServer
-from infra.gateway.static_cache import StaticAssetCache
-from infra.rag import chunking as _rag_chunking
-from infra.rag import context_engine as _rag_ctx
-from infra.rag import window_guard as _rag_wg
-from infra.rag.chunking import Chunk, Turn, Unit, _pack, classify, parse_turns, trim_at_line_tail
-from infra.rag.context_engine import (
+from monitor.services import ServiceMonitor as _ServiceMonitor, parse_prom as _parse_prom, svc_root as _svc_root
+from gateway import agent_routes as _gw_agent
+from gateway import auth_routes as _gw_auth
+from gateway import hub_routes as _gw_hub
+from gateway import tts_routes as _gw_tts
+from gateway.http_server import RagHTTPServer
+from gateway.static_cache import StaticAssetCache
+from rag import chunking as _rag_chunking
+from rag import context_engine as _rag_ctx
+from rag import window_guard as _rag_wg
+from rag.chunking import Chunk, Turn, Unit, _pack, classify, parse_turns, trim_at_line_tail
+from rag.context_engine import (
     _chunk_in_recent,
     _lexical_top,
     _query_terms,
@@ -87,7 +87,7 @@ from infra.rag.context_engine import (
     role_weight,
     session_key,
 )
-from infra.rag.window_guard import (
+from rag.window_guard import (
     _CJK_RE,
     _CTX_WIN_RE,
     _DIGIT_RE,
@@ -429,7 +429,7 @@ def failover_upstream(dead: str) -> str | None:
     return _LLM_ROUTER.failover_upstream(dead)
 
 
-# [SSE 2026-12-10] 窗口守卫 / 结构分块 / 长上下文 RAG 引擎已剥离至 /home/cloud/infra/rag/；
+# [SSE 2026-12-10] 窗口守卫 / 结构分块 / 长上下文 RAG 引擎已剥离至 /home/cloud/platform/rag/；
 # 此处保留原符号薄委托，保证全量接口与既有单测 100% 兼容。
 
 
@@ -792,7 +792,7 @@ class Handler(BaseHTTPRequestHandler):
             return API_KEY
         return ""
 
-    # ---- /auth/* 路由（委托至 infra/gateway/auth_routes.py）
+    # ---- /auth/* 路由（委托至 platform/gateway/auth_routes.py）
     def _auth_get(self, path: str, query: dict):
         _gw_auth.handle_auth_get(self, path, query, OAUTH, log)
 
@@ -1143,7 +1143,7 @@ class Handler(BaseHTTPRequestHandler):
     def _hub_route(self, method: str):
         _gw_hub.handle_hub_route(self, method, _GW_DEPS)
 
-    # ---- 服务端 Agent Runner：提交/断线重连/停止（委托至 infra/gateway/agent_routes.py）
+    # ---- 服务端 Agent Runner：提交/断线重连/停止（委托至 platform/gateway/agent_routes.py）
     def _agent_run_post(self):
         _gw_agent.handle_agent_run_post(self, _GW_DEPS)
 
@@ -1153,7 +1153,7 @@ class Handler(BaseHTTPRequestHandler):
     def _agent_stop_post(self):
         _gw_agent.handle_agent_stop_post(self, _GW_DEPS)
 
-    # ---- 胡桃 TTS（委托至 infra/gateway/tts_routes.py）
+    # ---- 胡桃 TTS（委托至 platform/gateway/tts_routes.py）
     def _tts_route(self, method: str):
         _gw_tts.handle_tts_route(self, method, _GW_DEPS)
 
@@ -2127,7 +2127,7 @@ def tool_mcp_call(uid: str, server: str, name: str, args: dict) -> dict:
 # ======================== 工作空间结束 ========================
 
 # ============================ 外部服务监控（SSE 2026-11-02） ============================
-# 已剥离至 /home/cloud/infra/monitor/services.py 与 /home/cloud/apps/tools/web_tools.py；
+# 已剥离至 /home/cloud/platform/monitor/services.py 与 /home/cloud/apps/tools/web_tools.py；
 # 此处保留原符号薄委托，保证全量接口与既有测试 100% 兼容。
 _SVC_MONITOR = _ServiceMonitor(lambda: CFG, DEFAULTS, lambda: COUNTERS)
 SVC_LOCK = _SVC_MONITOR.svc_lock

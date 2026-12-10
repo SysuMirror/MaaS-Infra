@@ -109,7 +109,7 @@ ck "未登录写对话 → 401" 401 "$(curl -s -o "$TMP/body" -w '%{http_code}' 
 COOKIE=$("$PY" - "$TMP" <<'PY2'
 import sys
 from pathlib import Path
-sys.path.insert(0, "/home/cloud/infra/gateway/runtime")
+sys.path.insert(0, "/home/cloud/platform/gateway/runtime")
 import ssecho_auth
 path = Path(sys.argv[1]) / ".session-secret"
 if not path.exists():                      # 代理可能还没写完，兜一份长度够的

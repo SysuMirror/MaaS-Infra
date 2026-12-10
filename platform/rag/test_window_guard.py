@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Unit tests for infra.rag (window_guard, chunking, context_engine)."""
+"""Unit tests for rag (window_guard, chunking, context_engine)."""
 import json
 import sys
 import threading
@@ -7,10 +7,11 @@ import unittest
 
 if "/home/cloud" not in sys.path:
     sys.path.insert(0, "/home/cloud")
+if "/home/cloud/platform" not in sys.path: sys.path.insert(1, "/home/cloud/platform")
 
-from infra.rag import window_guard as wg
-from infra.rag import chunking as ch
-from infra.rag import context_engine as ce
+from rag import window_guard as wg
+from rag import chunking as ch
+from rag import context_engine as ce
 
 
 BASE_CFG = {

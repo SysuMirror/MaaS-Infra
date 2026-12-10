@@ -3,6 +3,8 @@
 Extracted from rag-proxy/rag_proxy.py.
 """
 from __future__ import annotations
+import sys as _sys
+if "/home/cloud/platform" not in _sys.path: _sys.path.insert(0, "/home/cloud/platform")
 
 import copy
 import hashlib
@@ -13,7 +15,7 @@ import time
 import urllib.parse
 from typing import Callable
 
-from infra.rag.window_guard import http_json
+from rag.window_guard import http_json
 from maas.llm.backends.registry import BackendRegistry
 
 

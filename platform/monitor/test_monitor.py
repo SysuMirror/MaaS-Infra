@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 import sys
 sys.path.insert(0, "/home/cloud")
-from infra.monitor.services import ServiceMonitor, parse_prom, svc_root
+if "/home/cloud/platform" not in sys.path: sys.path.insert(1, "/home/cloud/platform")
+from monitor.services import ServiceMonitor, parse_prom, svc_root
 
 assert svc_root("http://x:8080/v1/embeddings") == "http://x:8080"
 assert svc_root("http://x:8080/v1/rerank/") == "http://x:8080"

@@ -7,7 +7,7 @@ from __future__ import annotations
 
 import re
 
-from infra.rag.window_guard import est_tokens, message_text, sha1
+from rag.window_guard import est_tokens, message_text, sha1
 
 
 def classify(msg: dict) -> tuple[str, str]:

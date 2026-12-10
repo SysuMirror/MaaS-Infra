@@ -11,9 +11,10 @@ from pathlib import Path
 
 import sys
 sys.path.insert(0, "/home/cloud")
+if "/home/cloud/platform" not in sys.path: sys.path.insert(1, "/home/cloud/platform")
 
-from infra.gateway.static_cache import StaticAssetCache
-from infra.gateway.http_server import RagHTTPServer
+from gateway.static_cache import StaticAssetCache
+from gateway.http_server import RagHTTPServer
 
 
 class TestStaticAssetCache(unittest.TestCase):

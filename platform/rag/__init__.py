@@ -1,5 +1,5 @@
 """Gateway RAG infrastructure: window guard, structural chunking, and context assembly engine."""
-from infra.rag.window_guard import (
+from rag.window_guard import (
     TokenCounter,
     clamp_max_tokens,
     count_image_blocks,
@@ -21,7 +21,7 @@ from infra.rag.window_guard import (
     text_tokens_upper,
     thinking_guard,
 )
-from infra.rag.chunking import (
+from rag.chunking import (
     Chunk,
     Turn,
     Unit,
@@ -34,7 +34,7 @@ from infra.rag.chunking import (
     split_unit,
     trim_at_line_tail,
 )
-from infra.rag.context_engine import (
+from rag.context_engine import (
     ContextEngine,
     Session,
     _chunk_in_recent,

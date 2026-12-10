@@ -11,6 +11,8 @@ Proves without touching production (:8080):
   5. `/face/health` still routes through `maas.vision.client` to `:8095`.
 """
 from __future__ import annotations
+import sys as _sys
+if "/home/cloud/platform" not in _sys.path: _sys.path.insert(0, "/home/cloud/platform")
 
 import json
 import os
@@ -98,7 +100,7 @@ def main() -> None:
     vllm_port = _free_port()
     gw_port = _free_port()
     api_key = Path("/home/cloud/logs/strata-api-key.txt").read_text().strip()
-    prod_cfg = json.loads(Path("/home/cloud/infra/gateway/runtime/config.json").read_text())
+    prod_cfg = json.loads(Path("/home/cloud/platform/gateway/runtime/config.json").read_text())
 
     test_cfg = dict(prod_cfg)
     test_cfg["listen_host"] = "127.0.0.1"
@@ -126,7 +128,7 @@ def main() -> None:
         cfg_path = tf.name
 
     proc = subprocess.Popen(
-        ["/home/cloud/maas/llm/runtime/.venv/bin/python", "/home/cloud/infra/gateway/runtime/rag_proxy.py", "--config", cfg_path],
+        ["/home/cloud/maas/llm/runtime/.venv/bin/python", "/home/cloud/platform/gateway/runtime/rag_proxy.py", "--config", cfg_path],
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
         text=True,

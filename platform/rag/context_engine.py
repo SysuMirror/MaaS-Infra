@@ -13,7 +13,7 @@ from typing import Callable
 
 import numpy as np
 
-from infra.rag.chunking import (
+from rag.chunking import (
     Chunk,
     Turn,
     Unit,
@@ -22,7 +22,7 @@ from infra.rag.chunking import (
     parse_turns,
     trim_at_line_tail,
 )
-from infra.rag.window_guard import (
+from rag.window_guard import (
     count_margin,
     est_prompt_tokens,
     est_tokens,
