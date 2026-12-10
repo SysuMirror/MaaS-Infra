@@ -1,12 +1,16 @@
-"""FD-exhaustion-resilient and connection-bounded ThreadingHTTPServer for the RAG gateway.
+"""FD-exhaustion-resilient, connection-bounded, thread-pooled HTTPServer for the RAG gateway.
 
-Extracted from rag-proxy/rag_proxy.py; hardened (2026-12-10) with bounded active-connection
-concurrency so sudden connection storms cannot spawn unbounded OS threads.
+Hardened (2026-12-10) with:
+- Bounded active-connection semaphore + fast-503 shedding before worker dispatch
+- Pre-warmed ThreadPoolExecutor eliminating per-connection OS thread creation/teardown overhead
+- FD exhaustion backoff in accept()
 """
 from __future__ import annotations
 
+import concurrent.futures
 import errno
 import os
+import socket
 import threading
 import time
 from http.server import ThreadingHTTPServer
@@ -24,7 +28,7 @@ _OVERLOAD_503 = (
 
 
 class RagHTTPServer(ThreadingHTTPServer):
-    """accept() 遇到 fd 耗尽时退避重试，并限制最大并发连接线程数以防突发洪峰打爆网关。"""
+    """accept() 遇到 fd 耗尽时退避重试，使用预热线程池 + 最大并发连接硬上限防突发洪峰打爆网关。"""
 
     daemon_threads = True
     request_queue_size = 256
@@ -32,7 +36,14 @@ class RagHTTPServer(ThreadingHTTPServer):
         getattr(errno, n) for n in ("EMFILE", "ENFILE", "ENOBUFS", "ENOMEM") if hasattr(errno, n)
     )
 
-    def __init__(self, *args, log_fn: Callable | None = None, max_connections: int = 256, **kwargs):
+    def __init__(
+        self,
+        *args,
+        log_fn: Callable | None = None,
+        max_connections: int = 256,
+        pool_workers: int | None = None,
+        **kwargs,
+    ):
         super().__init__(*args, **kwargs)
         self._fd_hits = 0
         self._fd_backoff = 0.0
@@ -42,6 +53,26 @@ class RagHTTPServer(ThreadingHTTPServer):
         self._conn_lock = threading.Lock()
         self._active_conns = 0
         self._rejected_conns = 0
+        workers = int(pool_workers) if pool_workers else max(32, self.max_connections or 256)
+        self._pool_workers = workers
+        self._pool = concurrent.futures.ThreadPoolExecutor(
+            max_workers=workers,
+            thread_name_prefix="gw-worker",
+        )
+        # Pre-warm a small core of worker threads so first burst pays zero pthread_create latency
+        warm = min(16, workers)
+        bar = threading.Barrier(warm)
+        def _warm_fn():
+            try:
+                bar.wait(timeout=1.0)
+            except Exception:
+                pass
+        futs = [self._pool.submit(_warm_fn) for _ in range(warm)]
+        for f in futs:
+            try:
+                f.result(timeout=1.5)
+            except Exception:
+                pass
 
     def stats(self) -> dict:
         with self._conn_lock:
@@ -50,6 +81,7 @@ class RagHTTPServer(ThreadingHTTPServer):
                 "max": self.max_connections,
                 "rejected": self._rejected_conns,
                 "fd_hits": self._fd_hits,
+                "pool_workers": self._pool_workers,
             }
 
     @staticmethod
@@ -75,10 +107,14 @@ class RagHTTPServer(ThreadingHTTPServer):
             finally:
                 self.shutdown_request(request)
             return
+        try:
+            request.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        except OSError:
+            pass
         with self._conn_lock:
             self._active_conns += 1
         try:
-            super().process_request(request, client_address)
+            self._pool.submit(self.process_request_thread, request, client_address)
         except BaseException:
             with self._conn_lock:
                 self._active_conns = max(0, self._active_conns - 1)
@@ -100,6 +136,13 @@ class RagHTTPServer(ThreadingHTTPServer):
                     self._conn_sem.release()
                 except ValueError:
                     pass
+
+    def server_close(self):
+        try:
+            self._pool.shutdown(wait=False, cancel_futures=True)
+        except Exception:
+            pass
+        super().server_close()
 
     def _handle_request_noblock(self):
         try:

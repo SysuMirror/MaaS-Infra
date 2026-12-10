@@ -316,5 +316,27 @@ class TestStrataServeAdapter(unittest.TestCase):
         t_fresh.join(timeout=3.0)
         self.assertEqual(order2, ["aged_50k", "fresh_100"], "Aged long prompt must not starve")
 
+
+    def test_kv_budget_cow_allows_two_1m_and_queues_third(self):
+        from maas.llm.adapters.strata_serve.engine_ipc import StrataEngine
+        fake = StrataEngine.__new__(StrataEngine)
+        fake.kv_budget_tokens = 2_880_000
+        fake.kv_cow_enabled = True
+        fake.slot_busy = [True, False, False, False]
+        fake.slot_info = [{"prompt_tokens": 980_000, "generated": 0}, None, None, None]
+        fake._kv_reserved = {}
+        # With CoW ON (1.05x transient peak): 980K + 1.05*980K = 2.009M <= 2.88M -> ALLOWED!
+        self.assertTrue(StrataEngine._kv_budget_allows_locked(fake, 980_000))
+        # Add 2nd active 980K slot -> 3rd 980K (1.96M + 1.029M = 2.989M > 2.88M) -> QUEUED!
+        fake.slot_busy[1] = True
+        fake.slot_info[1] = {"prompt_tokens": 980_000, "generated": 0}
+        self.assertFalse(StrataEngine._kv_budget_allows_locked(fake, 980_000))
+        # With CoW OFF (2.0x transient peak): 2nd 980K -> QUEUED!
+        fake.kv_cow_enabled = False
+        fake.slot_busy[1] = False
+        fake.slot_info[1] = None
+        self.assertFalse(StrataEngine._kv_budget_allows_locked(fake, 980_000))
+
+
 if __name__ == "__main__":
     unittest.main()

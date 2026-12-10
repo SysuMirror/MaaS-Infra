@@ -13,3 +13,9 @@
 - **长上下文排队防死等**：`LONG_SEM` 增加排队上限（`long_ctx_max_queue=8`）、等待超时（`long_ctx_max_wait_s=90`）与 `MSG_PEEK` 断连探活，排队期间已断开的客户端直接中止、不浪费 GPU prefill。
 - **全局过载 + 单客户端公平限流**：`max_inflight=64`（`503 Retry-After: 5`）、`max_inflight_per_client=48`（`429 Retry-After: 3`），且 `/health`、`/concurrency`、`/v1/status`、`/`、`/web/*` 免受 `INFLIGHT` 阻塞，保障控制面与监控页永不假死。
 - **压测脚本**：`tools/bench_gateway_stress.py`（5 场景端到端压测：48 路混流、16 路断流风暴、6×12K 长文+死连接+短文隔离、异常/40MB 超大包注入、96 路突发洪峰）。
+
+## Gateway High-QPS Acceleration (2026-12-10)
+- `infra/gateway/static_cache.py` (`StaticAssetCache`): serves `/`, `/web/*`, `/fonts/*` directly from RAM (`maas/llm/runtime/serve/web/`, prewarmed at boot, 2s stat throttle, ETag/304, strict traversal guard, byte-for-byte identical to `:8093`, zero proxy hops).
+- `infra/gateway/http_server.py` (`RagHTTPServer`): pre-warmed `ThreadPoolExecutor(max_workers=max_connections)` + `TCP_NODELAY` on every accepted socket (eliminates 40ms Nagle+Delayed-ACK stalls on keep-alive & SSE) while preserving `max_connections=256` fast-503 shedding.
+- `rag_proxy.py`: `1.0s` TTL micro-cache on upstream `/health` probe & `infer_store.status()`, and `0.15s` single-flight micro-cache on `GET /v1/status` (counters/sessions/connections remain real-time).
+- Verified ceiling (C3): control-plane & static Keep-Alive QPS `1,222–1,703 QPS` (`p50=5.5ms`), fresh-TCP under 8-slot LLM saturation `413–726 QPS` (up from `278 QPS`).

@@ -2,7 +2,7 @@
 """Unified one-command verification gate for the SSE-Strata AI Infra platform.
 
 Runs:
-  1. All Python unit tests across rag-proxy/, maas/, infra/, apps/ (19 suites)
+  1. All Python unit tests across rag-proxy/, maas/, infra/, apps/ (20 suites)
   2. Real multi-backend E2E test (live Strata + mock vLLM + face-service on shadow port)
   3. C++ CTest unit suite + `strata --plugins` check in maas/llm/engines/strata/dev
   4. Live gateway/engine/face API contract suite (verify_contract.py 20/20)
@@ -34,6 +34,7 @@ PYTHON_UNIT_TESTS = [
     "/home/cloud/infra/monitor/test_monitor.py",
     "/home/cloud/infra/rag/test_window_guard.py",
     "/home/cloud/infra/gateway/test_routes.py",
+    "/home/cloud/infra/gateway/test_static_cache.py",
     "/home/cloud/apps/workspace/test_sandbox.py",
     "/home/cloud/apps/workspace/test_files.py",
     "/home/cloud/apps/tools/test_web_tools.py",
@@ -69,7 +70,7 @@ def main() -> int:
     args = ap.parse_args()
 
     ok = True
-    print("=== 1. Python Unit Tests (19 suites) ===")
+    print("=== 1. Python Unit Tests (20 suites) ===")
     for t in PYTHON_UNIT_TESTS:
         if not run_step(Path(t).relative_to("/home/cloud").as_posix(), [PYTHON, t]):
             ok = False

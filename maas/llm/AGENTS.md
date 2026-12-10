@@ -49,3 +49,11 @@
 - **顶层裁剪**：`maas/llm/engines/strata/dev` 移除 5,200+ 上游非 CUDA/冗余文件（`metal/`、`sycl/`、`apps/`、`bench/`、`serve/`、`docs/`、`*.bat`、`setup.py` 等），仅保留 `cmake/`、`include/`、`src/`、`tests/`、`third_party/` 5 个核心目录；编译目录外置到 `maas/llm/engines/strata/build/cuda-compile-q4lite/`。
 - **`src/` 纯生产代码分层（零 `*_test`/`*_bench`/`*_parity` 混排）**：按 `kv/`、`models/{plugin,qwen4,qwen35}/`、`speculative/`、`core/`、`kernels/`、`prefill/`、`program/`、`quant/`、`artifact/`、`plan/`、`platform/`、`vision/` 分层；全部 180+ 单元/对拍/微基准测试统一迁入 `tests/unit/`。
 - **双卡惰性 KV 池并发竞态修复 (`fb7e89a98`, Release `qwen4-fb7e89a98`)**：高并发断流压测中发现 `STRATA_KV_POOL_RELEASE=1` 在释放锁后未重检 `chunk_used[c]==0` 且仅同步单卡，会导致跨卡 DMA 与 `cudaHostUnregister+madvise` 竞态并引发短请求 850ms 抖动；已修复为全卡 `sync_all_cuda_devices()` + 锁内重检 `chunk_used[c]==0` + 最低 8 个 chunk（~132 MiB，`STRATA_KV_POOL_WARM_CHUNKS=8`）常驻温区，压测后 100% 精度无损且短请求零抖动。
+
+## Paged Host KV CoW & Dual-GPU Pipeline Policy (2026-12-10, Release `qwen4-2210001d3`)
+- **True Refcounted CoW Block-Table Sharing (`STRATA_KV_PAGED_COW=1`, default ON; `=0` rollback)**:
+  - `qsa_kv_paged_cow_clone()` shares all full prompt blocks `[0 .. upto/ps)` via `++ref[pb]` + single H2D `host_block[]` upload, allocating ONLY 1 private tail block if `upto % ps != 0`.
+  - `qsa_kv_paged_ensure(..., for_write=true)` tracks `QsaState::paged_shared_hi` (zero-lock decode fast-path) and CoW-breaks shared blocks only inside the write range `[pos_lo/ps .. pos_hi/ps]`; read-only paths (`qsa_kv_resolve`, `qsa_kv_paged_gather`) pass `for_write=false`.
+  - Pipelined batch decode (`generate.cpp`) passes exact write range `sl.p .. sl.p + spec + 2` and gates dual-GPU `cudaStreamSynchronize` on `any_paged_alloc` (removing 75% of decode sync bubbles -> C2 `n=16` aggregate `192.2 -> 265.6 tok/s`, `+38.2%`).
+  - Live 1M verification: `copy_to_slot` for `925K` tokens dropped from `8,000–10,732 ms` -> **`23.8–47.5 ms`** (`~226x–450x` faster), and `engine_ipc.py` CoW multiplier (`1.05x` vs `2.0x`) enables **`2x ~1M` simultaneous in-flight** in the same 8M host pool (100% Needle PASS, 0 exhaustion).
+- **Dual-GPU `STRATA_PIPED_MTP` Policy**: Keep `STRATA_PIPED_MTP: "0"` on 2× RTX 4090 D (`qwen4-iq3-2gpu.json`). A/B verified: `STRATA_PIPED_MTP=1` drops stage busy to `34–37%` (gap `11.4ms` from per-slot draft chains & combinatorial graph captures), regresses `n=4` (`245.8 -> 233.4 tok/s`), and stalls/503s at `n=8`.

@@ -89,3 +89,8 @@
 - Active immutable release: `/home/cloud/maas/llm/releases/current -> qwen4-feb79b860` (instant atomic rollbacks preserved: `qwen4-32b2d16ba`, `qwen4-795934208`, `qwen4-e393e3bbf`).
 - Modular Strata serve adapter lives in `/home/cloud/maas/llm/adapters/strata_serve/` (with `maas/llm/runtime/serve/server.py` kept as thin re-export entrypoint).
 - Full platform gate (`python3 /home/cloud/tools/run_all_tests.py`) runs **19 Python unit suites + 6-check multi-backend E2E + 17 C++ CTests + `strata --plugins` + 20/20 live contract**.
+
+## Round 11 Software Ceiling Breakthroughs (2026-12-10)
+- Live Engine Release: `/home/cloud/maas/llm/releases/current -> qwen4-2210001d3` (rollback: `qwen4-fb7e89a98`, `qwen4-1b9de87c7`).
+- Gateway (`:8080`): in-memory `StaticAssetCache` (`static_cache.py`) + pre-warmed `ThreadPoolExecutor` + `TCP_NODELAY` (`http_server.py`) + `/health` & `/v1/status` micro-caches -> Keep-Alive `1,222–1,703 QPS`, C3 fresh-TCP under 8-slot load `278 -> 413–726 QPS`.
+- Engine (`:8093`): true refcounted Paged KV CoW (`STRATA_KV_PAGED_COW=1`) + conditional dual-GPU stage sync -> 1M `copy_to_slot` `8–10.7s -> 23.8–47.5ms`, simultaneous `2x 1M` in-flight, C2 sustained decode `192.2 -> 265.6 tok/s` (`+38.2%`), 100% deterministic quality parity.

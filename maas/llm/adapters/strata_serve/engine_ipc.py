@@ -277,6 +277,8 @@ class StrataEngine:
         self.slot_busy = [False] * self.batch
         self.kv_queued = 0
         self.kv_budget_tokens = self._compute_kv_budget_tokens(env or {})
+        _cow_env = (env or {}).get('STRATA_KV_PAGED_COW') or os.environ.get('STRATA_KV_PAGED_COW') or '1'
+        self.kv_cow_enabled = str(_cow_env) != '0'
         self._kv_reserved: dict[int, int] = {}
         self._kv_ticket_seq = 0
         # [SSE 2026-12-06] slot -> monotonic deadline before which a new BGEN should skip it: the engine refused
@@ -370,8 +372,11 @@ class StrataEngine:
             used -= int(reserved.get(exclude_ticket, 0))
         if used <= 0:
             return True   # Never deadlock a single huge (e.g. 1M) request when the engine is completely idle
-        # copy_to_slot transiently holds incoming prompt in both main session and target slot (2x)
-        return (used + 2 * int(incoming_tokens)) <= budget
+        # [SSE PagedCoW 2026-12-10] With CoW refcounted block-table sharing enabled, copy_to_slot shares
+        # all full prompt blocks (zero extra blocks; only 1 partial tail block + decode headroom -> 1.05x).
+        # With STRATA_KV_PAGED_COW=0 (fallback deep copy), keep conservative 2.0x transient peak guard.
+        mult = 1.05 if getattr(self, "kv_cow_enabled", False) else 2.0
+        return (used + int(mult * int(incoming_tokens))) <= budget
 
     def slots_status(self) -> dict:
         """[SSE 2026-11-30] 逐槽快照（serve 视角）：GET /slots 与 /v1/status 的 concurrency 用。

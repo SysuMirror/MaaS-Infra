@@ -71,6 +71,7 @@ from infra.gateway import auth_routes as _gw_auth
 from infra.gateway import hub_routes as _gw_hub
 from infra.gateway import tts_routes as _gw_tts
 from infra.gateway.http_server import RagHTTPServer
+from infra.gateway.static_cache import StaticAssetCache
 from infra.rag import chunking as _rag_chunking
 from infra.rag import context_engine as _rag_ctx
 from infra.rag import window_guard as _rag_wg
@@ -515,6 +516,12 @@ LONG_CTX_MAX_WAIT_S = 90.0 # max seconds a long request may wait on LONG_SEM
 _LONG_Q_LOCK = threading.Lock()
 _LONG_QUEUED = 0
 _GW_SERVER = None
+_STATIC_CACHE = StaticAssetCache()
+_UPSTREAM_HEALTH_LOCK = threading.Lock()
+_UPSTREAM_HEALTH_CACHE: dict = {"key": None, "ts": 0.0, "ups": {}}
+_STATUS_CACHE_LOCK = threading.Lock()
+_STATUS_FETCH_LOCK = threading.Lock()
+_STATUS_CACHE: dict = {"key": None, "ts": 0.0, "code": 200, "ct": "application/json; charset=utf-8", "body": b""}
 
 
 class _BodyTooLarge(Exception):
@@ -1299,6 +1306,70 @@ class Handler(BaseHTTPRequestHandler):
             self._send_json(200, {"object": "list", "data": backend_registry().list_models(now)})
             return
         gpath = self.path.split("?")[0]
+        if CFG.get("gateway_static_cache", True) and _STATIC_CACHE.enabled and _STATIC_CACHE.handles(gpath):
+            code, hdrs, body = _STATIC_CACHE.get(self.path, if_none_match=self.headers.get("If-None-Match"))
+            self.send_response(code)
+            for hk, hv in hdrs.items():
+                self.send_header(hk, hv)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            if body:
+                self.wfile.write(body)
+            return
+        if gpath == "/v1/status" and "?" not in self.path:
+            ttl = float(CFG.get("status_cache_ttl_s", 0.15) or 0.0)
+            up = pick_upstream(self.headers.get("X-Strata-Session") or self.path)
+            if ttl > 0:
+                now = time.monotonic()
+                with _STATUS_CACHE_LOCK:
+                    if _STATUS_CACHE["key"] == up and (now - _STATUS_CACHE["ts"]) < ttl and _STATUS_CACHE["body"]:
+                        code = _STATUS_CACHE["code"]
+                        ct = _STATUS_CACHE["ct"]
+                        body = _STATUS_CACHE["body"]
+                        hit = True
+                    else:
+                        hit = False
+                if hit:
+                    self.send_response(code)
+                    self.send_header("Content-Type", ct)
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                    return
+                try:
+                    with _STATUS_FETCH_LOCK:
+                        now2 = time.monotonic()
+                        with _STATUS_CACHE_LOCK:
+                            if _STATUS_CACHE["key"] == up and (now2 - _STATUS_CACHE["ts"]) < ttl and _STATUS_CACHE["body"]:
+                                code = _STATUS_CACHE["code"]
+                                ct = _STATUS_CACHE["ct"]
+                                body = _STATUS_CACHE["body"]
+                                hit = True
+                        if not hit:
+                            req = urllib.request.Request(f"{up}/v1/status", method="GET")
+                            auth_h = self.headers.get("Authorization")
+                            xkey_h = self.headers.get("x-api-key")
+                            if auth_h:
+                                req.add_header("Authorization", auth_h)
+                            elif xkey_h:
+                                req.add_header("x-api-key", xkey_h)
+                            elif API_KEY:
+                                req.add_header("Authorization", f"Bearer {API_KEY}")
+                            with urllib.request.urlopen(req, timeout=5) as r:
+                                body = r.read()
+                                ct = r.headers.get("Content-Type", "application/json; charset=utf-8")
+                                code = r.status
+                            if code == 200 and body:
+                                with _STATUS_CACHE_LOCK:
+                                    _STATUS_CACHE.update({"key": up, "ts": time.monotonic(), "code": code, "ct": ct, "body": body})
+                    self.send_response(code)
+                    self.send_header("Content-Type", ct)
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                    return
+                except Exception:
+                    pass
         if gpath in ("/", "/v1/status", "/slots", "/props", "/monitor") or gpath.startswith(("/web/", "/fonts/")):
             self._proxy("GET", self.path, None, up=pick_upstream(self.headers.get("X-Strata-Session") or self.path))
             return
@@ -2105,17 +2176,48 @@ def concurrency() -> dict:
                       "metrics_lane": pick_upstream("/metrics")}}
 
 
+_INFER_STATUS_LOCK = threading.Lock()
+_INFER_STATUS_CACHE: dict = {"ts": 0.0, "val": None}
+
+
+def _cached_infer_status() -> dict:
+    ttl = float(CFG.get("health_upstream_cache_ttl_s", 1.0) or 0.0)
+    if ttl <= 0:
+        return infer_store.status()
+    now = time.monotonic()
+    with _INFER_STATUS_LOCK:
+        if _INFER_STATUS_CACHE["val"] is not None and (now - _INFER_STATUS_CACHE["ts"]) < ttl:
+            return _INFER_STATUS_CACHE["val"]
+    val = infer_store.status()
+    with _INFER_STATUS_LOCK:
+        _INFER_STATUS_CACHE["ts"] = time.monotonic()
+        _INFER_STATUS_CACHE["val"] = val
+    return val
+
+
 def health() -> dict:
     with SESSIONS_LOCK:
         sess_info = [{"key": s.key[:24], "chunks": len(s.chunks), "vectors": len(s.vectors),
                       "assemblies": s.assemblies, "age_s": int(time.time() - s.created)} for s in SESSIONS.values()]
-    ups = {}
-    for u in upstreams():
-        try:
-            r = http_json(f"{u}/health", None, 5)
-            ups[u] = r.get("status", "?")
-        except Exception as e:
-            ups[u] = f"down: {e!r}"
+    up_list = tuple(upstreams())
+    up_ttl = float(CFG.get("health_upstream_cache_ttl_s", 1.0) or 0.0)
+    ups = None
+    if up_ttl > 0:
+        now_m = time.monotonic()
+        with _UPSTREAM_HEALTH_LOCK:
+            if _UPSTREAM_HEALTH_CACHE["key"] == up_list and (now_m - _UPSTREAM_HEALTH_CACHE["ts"]) < up_ttl:
+                ups = dict(_UPSTREAM_HEALTH_CACHE["ups"])
+    if ups is None:
+        ups = {}
+        for u in up_list:
+            try:
+                r = http_json(f"{u}/health", None, 5)
+                ups[u] = r.get("status", "?")
+            except Exception as e:
+                ups[u] = f"down: {e!r}"
+        if up_ttl > 0:
+            with _UPSTREAM_HEALTH_LOCK:
+                _UPSTREAM_HEALTH_CACHE.update({"key": up_list, "ts": time.monotonic(), "ups": dict(ups)})
     up = "ok" if all(v == "ok" for v in ups.values()) else ("部分不可用" if any(v == "ok" for v in ups.values()) else "down")
     with EMB_LOCK:
         emb = len(EMB_CACHE)
@@ -2123,10 +2225,11 @@ def health() -> dict:
     return {"status": "ok", "uptime_s": int(time.time() - START_TS), "upstream": up, "upstreams": ups,
             "model_routes": reg.all_model_routes(),
             "backends": reg.summary(),
-            "infer_store": infer_store.status(),
+            "infer_store": _cached_infer_status(),
             "sessions": sess_info, "embed_cache": emb, "embed_dim": _RAG_CTX.emb_dim,
             "embed_queue": EMB_QUEUE.qsize(), "counters": dict(COUNTERS),
             "connections": _GW_SERVER.stats() if _GW_SERVER is not None else None,
+            "static_cache": _STATIC_CACHE.stats(),
             "config": {k: CFG[k] for k in ("rag_enabled", "max_context", "recent_window_tokens", "chunk_tokens",
                                            "assembly_ttl_s", "score_w_rerank",
                                            "structure_chunking", "context_expand_ratio",
@@ -2266,6 +2369,9 @@ def main():
     max_conns = int(CFG.get("max_connections") or 256)
     srv = RagHTTPServer((CFG["listen_host"], CFG["listen_port"]), Handler, log_fn=log, max_connections=max_conns)
     _GW_SERVER = srv
+    if CFG.get("gateway_static_cache", True) and _STATIC_CACHE.enabled:
+        n_warm = _STATIC_CACHE.prewarm()
+        log(f"static_cache: prewarmed {n_warm} assets ({_STATIC_CACHE.stats()['bytes'] // 1024} KiB) from {_STATIC_CACHE.web_root}")
     # 客户端连接超时（防 keep-alive 线程/FD 泄漏）；配 0 或负数 = 关闭（回滚旋钮）
     tmo = float(CFG.get("client_timeout_s") or 0)
     Handler.timeout = tmo if tmo > 0 else None
