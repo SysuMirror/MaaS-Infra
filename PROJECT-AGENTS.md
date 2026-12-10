@@ -33,7 +33,7 @@
 ### 当前目录所有权与不可误删白名单
 - **受管部署中枢**：`/home/cloud/deploy/`（`supervisord.conf`、`programs/*.conf`、`engines/active-a.env`）
 - **不可变发布层（生产唯一允许运行的二进制来源）**：`/home/cloud/maas/llm/releases/<version>/`（自包含 `strata` + `strata-vision` + `BUILD.json` + `RELEASE.json`）与 `releases/current` 软链；受管配置档案放 `/home/cloud/maas/llm/profiles/`。
-- **网关与业务中间件**：`/home/cloud/rag-proxy/`（已完成第一阶段瘦身：5,730 → 4,354 行，TTS/Vision/Monitor/Workspace/KB/Agent/Tools 均已抽离至 `maas/`、`infra/`、`apps/` 且由 `BackendRegistry` 统一路由；禁止再往单文件堆无关功能；临时 `.bak` 一律放 `/home/cloud/archive/`）
+- **网关与业务中间件**：`/home/cloud/rag-proxy/`（已完成第一阶段瘦身：5,730 → 2,106 行（-63.2%），TTS/Vision/Monitor/Workspace/KB/Agent/Tools 均已抽离至 `maas/`、`infra/`、`apps/` 且由 `BackendRegistry` 统一路由；禁止再往单文件堆无关功能；临时 `.bak` 一律放 `/home/cloud/archive/`）
 - **历史归档目录**：`/home/cloud/archive/legacy-20261210/`（含完整恢复清单 `ARCHIVE-MANIFEST.md`；`book/` 已迁至 `docs/book/`）
 - **推理适配壳与前端**：`/home/cloud/Strata/serve/`（`server.py` + `web/` + `webapp/`）与 `/home/cloud/Strata/.venv/`；注意 `/home/cloud/Strata/` 内的 `build/`、`engine/`、`src/` 属历史旧引擎遗迹，**不是现产引擎源码**。
 - **引擎独立 Git 仓库（双 Worktree）**：
@@ -64,7 +64,7 @@
 1. **严禁原地编译覆盖生产二进制**：`health-watchdog` 每 15s 巡检，引擎停滞会自动 `supervisorctl restart strata-a`。如果直接编译覆盖生产正在指向的路径，看门狗重启就会把未验证二进制拉上线（2026-12-09 11:12 事故教训）。**一切发布必须走不可变目录 `maas/llm/releases/<ver>/` + 软链切换。**
 2. **编译绿 ≠ 可上线（双门禁）**：
    - 任何引擎改动必须先在隔离环境验证 **加载成功 + 算术/多轮/并发 parity**；
-   - 任何服务/网关/配置切换前后，必须执行 **`/usr/bin/python3 /home/cloud/tools/verify_contract.py`**，确认 20/20 全量对外契约全绿。
+   - 任何服务/网关/配置切换前后，必须执行 **`/usr/bin/python3 /home/cloud/tools/verify_contract.py`**，确认 20/20 全量对外契约全绿；全平台一键总验命令：`/home/cloud/Strata/.venv/bin/python /home/cloud/tools/run_all_tests.py`（覆盖 18 套 Python 单测 + 多后端 E2E + 13 套 C++ CTest + 20/20 现网契约）。
 3. **计划内重启前必须先停看门狗**：切换 `strata-a` 前先 `supervisorctl stop health-watchdog`，切完并跑绿 `verify_contract.py` 后立即 `start health-watchdog`。
 4. **先备份再动大手术**：大改动前快照存入 `/home/cloud/archive/snapshots/<date>/`（已 gitignore）并同步脱敏备份到 MinIO 桶 `qwen-3.8-flash`（凭证 `~/.minio.env`，用系统 `/usr/bin/python3`）。
 5. **密钥零泄露**：API key、`.minio.env`、`.session-secret`、`secrets/`、`deploy/engines/profiles/` 绝不进入 Git、文档、日志或脱敏 MinIO 包。
