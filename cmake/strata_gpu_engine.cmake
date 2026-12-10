@@ -519,7 +519,8 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
     src/program/serve/startup/resident_ram.cpp src/program/serve/startup/expert_tier_fill.cpp
     src/program/serve/startup/split_sizing.cpp src/program/serve/startup/split_search.cpp
     src/program/serve/runtime/pure_helpers.cpp src/program/serve/runtime/adaptive_tier.cpp
-    src/program/serve/runtime/elastic_kv.cpp src/program/serve/runtime/single_shot.cpp)
+    src/program/serve/runtime/elastic_kv.cpp src/program/serve/runtime/single_shot.cpp
+    src/program/serve/runtime/vram_elastic.cpp)
   strata_utf8_manifest(strata)
   target_include_directories(strata PRIVATE ${_strata_gpu_include_directories})
   target_link_libraries(strata PRIVATE strata_engine strata_prefill strata_spec ${_strata_gpu_runtime_target})
