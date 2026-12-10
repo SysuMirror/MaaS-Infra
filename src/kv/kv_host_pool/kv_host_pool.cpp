@@ -61,9 +61,39 @@ void pool_chunk_commit(int64_t c) {
                      (double)(P.committed_chunks * P.chunk_blocks * g_pool_block_bytes) / 1073741824.0);
 }
 
+void sync_all_cuda_devices() {
+    int prev = -1;
+    cudaGetDevice(&prev);
+    int ndev = 0;
+    if (cudaGetDeviceCount(&ndev) == cudaSuccess && ndev > 0) {
+        for (int d = 0; d < ndev; ++d) {
+            if (cudaSetDevice(d) == cudaSuccess) cudaDeviceSynchronize();
+        }
+    } else {
+        cudaDeviceSynchronize();
+    }
+    if (prev >= 0) cudaSetDevice(prev);
+}
+
+int64_t pool_warm_chunks() {
+    static const int64_t v = [] {
+        const char* e = std::getenv("STRATA_KV_POOL_WARM_CHUNKS");
+        if (e && *e) {
+            const int64_t x = std::atoll(e);
+            if (x >= 0) return x;
+        }
+        return (int64_t) 8;   // Keep chunks 0..7 (~132 MiB) warm to eliminate short-request cudaHostRegister thrash
+    }();
+    return v;
+}
+
 void pool_chunk_release(int64_t c) {
     HostBlockPool& P = g_host_pool;
-    if (!P.chunk_on[(size_t) c]) return;
+    // [SSE 2026-12-10 critical fix]
+    // 1. Re-check chunk_used[c] == 0 under lock (prevents TOCTOU unmap/MADV_DONTNEED race if another thread
+    //    re-allocated a block in chunk c while we released mu for cudaDeviceSynchronize!).
+    // 2. Keep lowest warm floor chunks registered to eliminate per-request 850ms cudaHostRegister thrashing.
+    if (!P.chunk_on[(size_t) c] || P.chunk_used[(size_t) c] > 0 || c < pool_warm_chunks()) return;
     const int64_t b0 = c * P.chunk_blocks;
     const int64_t nblk = std::min<int64_t>(P.chunk_blocks, P.nblocks - b0);
     for (int a = 0; a < 4; ++a) {
@@ -337,9 +367,15 @@ void qsa_kv_paged_free(const QsaState& st) {
         }
         cudaMemset(st.map.host_block, 0xFF, (size_t) hi * 4);
         if (g_host_pool.lazy && g_host_pool.release_on && !empty_chunks.empty()) {
-            cudaDeviceSynchronize();
-            std::lock_guard<std::mutex> lk(g_host_pool.mu);
-            for (int64_t c : empty_chunks) pool_chunk_release(c);
+            // Only sync all GPUs if at least one candidate chunk is above the warm floor
+            const int64_t warm = pool_warm_chunks();
+            bool any_releasable = false;
+            for (int64_t c : empty_chunks) if (c >= warm) { any_releasable = true; break; }
+            if (any_releasable) {
+                sync_all_cuda_devices();
+                std::lock_guard<std::mutex> lk(g_host_pool.mu);
+                for (int64_t c : empty_chunks) pool_chunk_release(c);
+            }
         }
         if (pdev >= 0 && pdev != prevdev) cudaSetDevice(prevdev);
         st.paged_frontier = -1;
@@ -353,9 +389,15 @@ void qsa_kv_paged_free(const QsaState& st) {
         if (pdev >= 0 && pdev != prevdev) cudaSetDevice(pdev);
         cudaMemset(st.map.host_block, 0xFF, (size_t) clear_hi * 4);
         if (g_host_pool.lazy && g_host_pool.release_on && !empty_chunks.empty()) {
-            cudaDeviceSynchronize();
-            std::lock_guard<std::mutex> lk(g_host_pool.mu);
-            for (int64_t c : empty_chunks) pool_chunk_release(c);
+            // Only sync all GPUs if at least one candidate chunk is above the warm floor
+            const int64_t warm = pool_warm_chunks();
+            bool any_releasable = false;
+            for (int64_t c : empty_chunks) if (c >= warm) { any_releasable = true; break; }
+            if (any_releasable) {
+                sync_all_cuda_devices();
+                std::lock_guard<std::mutex> lk(g_host_pool.mu);
+                for (int64_t c : empty_chunks) pool_chunk_release(c);
+            }
         }
         if (pdev >= 0 && pdev != prevdev) cudaSetDevice(prevdev);
     }
