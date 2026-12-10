@@ -1,4 +1,0 @@
-src/core/mtp.cpp
-src/core/native_dense.cpp
-src/core/native_head.cpp
-src/core/overlap_main.cpp

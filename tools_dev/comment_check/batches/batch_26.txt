@@ -1,8 +1,0 @@
-src/kernels/cpu/kq_avx2.cpp
-src/kernels/cpu/native_expert.cpp
-src/kernels/cpu/pool.cpp
-src/kernels/cpu/pool_stress.cpp
-src/kernels/cpu/pool_test.cpp
-src/kernels/cpu/q2_avx2.cpp
-src/kernels/cuda/bf16_gemv.cu
-src/kernels/cuda/cvec.cu

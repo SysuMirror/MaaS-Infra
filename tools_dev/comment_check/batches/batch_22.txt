@@ -1,6 +1,0 @@
-src/kernels/qsa_topk_active_parity.cpp
-src/kernels/quantize_act_parity.cpp
-src/kernels/rope_parity.cpp
-src/kernels/router_top10_parity.cpp
-src/kernels/s2_expert_grouped_parity.cpp
-src/kernels/s2_gemv_parity.cpp

@@ -1,6 +1,0 @@
-src/kernels/cuda/native_qsa_indexer.cu
-src/kernels/cuda/native_qsa_score.cu
-src/kernels/cuda/native_rope.cu
-src/kernels/cuda/native_router.cu
-src/kernels/cuda/ple.cu
-src/kernels/cuda/qsa.cu

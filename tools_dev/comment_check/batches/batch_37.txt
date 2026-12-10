@@ -1,5 +1,0 @@
-src/kernels/cuda/shared_expert.cu
-src/kernels/cuda/verify_kernels.cu
-src/ngram/ple_reader.cpp
-src/ngram/ple_reader_test.cpp
-src/plan/plan_main.cpp

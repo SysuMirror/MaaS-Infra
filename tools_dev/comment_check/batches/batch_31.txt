@@ -1,4 +1,0 @@
-src/kernels/cuda/native_mmvq.cu
-src/kernels/cuda/native_moe.cu
-src/kernels/cuda/native_ple_postops.cu
-src/kernels/cuda/native_qsa.cu

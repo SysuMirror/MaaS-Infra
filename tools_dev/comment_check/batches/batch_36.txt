@@ -1,2 +1,0 @@
-src/kernels/cuda/s_gemv.cu
-src/kernels/cuda/sampler.cu

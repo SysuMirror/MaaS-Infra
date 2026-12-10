@@ -1,3 +1,0 @@
-src/kernels/cuda/iq_kernels.cu
-src/kernels/cuda/kv_q4.cu
-src/kernels/cuda/kv_q8.cu

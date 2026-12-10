@@ -1,2 +1,0 @@
-src/kernels/cuda/qsa_decode_attn.cu
-src/kernels/cuda/qsa_prompt_attn.cu

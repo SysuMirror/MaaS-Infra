@@ -1,6 +1,0 @@
-src/kernels/iq_parity.cpp
-src/kernels/kv_hybrid_parity.cpp
-src/kernels/kv_q4_parity.cpp
-src/kernels/kv_q8_parity.cpp
-src/kernels/kv_stream_parity.cpp
-src/kernels/mmvq_multi_parity.cpp

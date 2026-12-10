@@ -1,4 +1,0 @@
-src/core/peer_experts.cpp
-src/core/pinned.cu
-src/core/pinned_shared_test.cpp
-src/core/remote_experts.cpp

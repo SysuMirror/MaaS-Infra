@@ -1,4 +1,0 @@
-src/kernels/ple_parity.cpp
-src/kernels/ple_q5_parity.cpp
-src/kernels/q5_projection_parity.cpp
-src/kernels/qsa_oracle_vectors.inc

@@ -1,4 +1,0 @@
-src/kernels/cuda/qsa_select.cu
-src/kernels/cuda/quantize_act.cu
-src/kernels/cuda/rope.cu
-src/kernels/cuda/router_top10.cu
