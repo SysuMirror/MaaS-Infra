@@ -59,9 +59,35 @@ from pathlib import Path
 
 if "/home/cloud" not in sys.path:
     sys.path.insert(0, "/home/cloud")
+from maas.llm.backends.registry import BackendRegistry as _BackendRegistry
 from maas.tts import client as _maas_tts
+from maas.vision import client as _maas_vision
 from infra.monitor.services import ServiceMonitor as _ServiceMonitor, parse_prom as _parse_prom, svc_root as _svc_root
+from apps.tools import web_tools as _web_tools
 from apps.tools.web_tools import bing_rss_search as _bing_rss_search
+from apps.workspace.files import (
+    SKILL_MAX as _SKILL_MAX,
+    WS_HIDE_PARTS,
+    WS_HIDE_SUFFIX,
+    WorkspaceFiles as _WorkspaceFiles,
+    ws_safe as _ws_safe,
+)
+from apps.kb.store import (
+    KB_CHUNK,
+    KB_MAX_CHARS,
+    KB_OVERLAP,
+    KnowledgeBaseStore as _KnowledgeBaseStore,
+    chunk_text as _chunk_text,
+)
+from apps.agent.runner import (
+    AGENT_KEEP_S,
+    AGENT_MAX_ROUNDS,
+    AGENT_TOOL_SCHEMAS,
+    CONTINUE_HINT_FOR_AGENT,
+    EMPTY_HINT_FOR_AGENT,
+    AgentRunner as _AgentRunner,
+    normalize_image_size as _agent_image_size,
+)
 from apps.workspace.sandbox import (
     DEFAULT_SANDBOX as _DEFAULT_SANDBOX,
     SandboxManager as _SandboxManager,
@@ -247,6 +273,29 @@ def upstreams() -> list[str]:
     """配置里的上游列表：`"upstreams": [...]` 用于"每卡一个引擎实例"的布局；没给就单个 `upstream`。"""
     us = CFG.get("upstreams") or [CFG["upstream"]]
     return [str(u).rstrip("/") for u in us]
+
+
+_BACKEND_REG_CACHE: tuple[str, _BackendRegistry] | None = None
+
+
+def backend_registry() -> _BackendRegistry:
+    """构造并缓存 MaaS-LLM 多后端注册表（配置变化时自动刷新，100% 向后兼容）。"""
+    global _BACKEND_REG_CACHE
+    sig = json.dumps(
+        {
+            "u": CFG.get("upstream"),
+            "us": CFG.get("upstreams"),
+            "mr": CFG.get("model_routes"),
+            "ll": CFG.get("lane_labels"),
+            "bk": CFG.get("backend_kinds"),
+            "bs": CFG.get("backends"),
+        },
+        sort_keys=True,
+        ensure_ascii=False,
+    )
+    if _BACKEND_REG_CACHE is None or _BACKEND_REG_CACHE[0] != sig:
+        _BACKEND_REG_CACHE = (sig, _BackendRegistry.from_gateway_config(CFG))
+    return _BACKEND_REG_CACHE[1]
 
 
 _STICKY: dict[str, tuple[str, float]] = {}     # 会话键 → (定的道, 最后使用时间)；S1a 最少负载路由的粘性账本
@@ -546,15 +595,15 @@ def split_reasoning_content(obj):
 
 
 def route_upstream(model: str | None, key: str) -> str:
-    """双通道路由：模型 ID 优先（`strata-a`=快道 8091、`strata-b`=普道 8092），未登记的模型走默认
-    （普道），没配默认才退回会话粘性。中转处按模型 ID 限流，网关只认 ID 不做并发限制。"""
-    routes = CFG.get("model_routes") or {}
+    """多后端统一路由（基于 maas.llm.backends.BackendRegistry）：
+    - 声明为 vllm/sglang/openai_compat 的非 Strata 后端直发对应 base_url（不走 Strata 车道调度）；
+    - Strata 模型保持原有车道调度、pinned_models 钉道与兄弟道容灾行为。"""
+    reg = backend_registry()
     m = (model or "").strip()
-    if m in routes:                      # 显式登记的模型：strata 双道交给调度器，其它保持钉道
-        u = str(routes[m]).rstrip("/")
-        # [SSE 2026-11-05] 非 Strata 的本地模型（如 vLLM 的 xiaoqiu:8093）没有 /v1/status，
-        # 不参与 strata 的存活探测/粘性，直接原样转发。
-        if u not in upstreams():
+    spec = reg.resolve_model(m) if m else None
+    if spec is not None:
+        u = spec.base_url
+        if not spec.supports_strata_status or u not in upstreams():
             return u
         # [SSE 2026-11-14] 产品的快/普道模型（qwen3.8-flash-fast / qwen3.8-flash 等）交给调度器：
         # 按实时负载、预留槽与空闲分摊重选。`pinned_models`（strata-a/strata-b 这类显式指定车道的
@@ -2411,15 +2460,18 @@ class Handler(BaseHTTPRequestHandler):
         rec = getattr(self, "_rec", None)          # 推理记录（没有就是没开记录，全部是空操作）
         exc = None
         req = urllib.request.Request(url, data=new_body if new_body is not None else body, method=method)
+        backend_spec = backend_registry().by_url(up or CFG["upstream"])
         inject_key = self._upstream_key(path)
         for k, v in self.headers.items():
             if k.lower() in ("host", "content-length", "connection", "x-strata-session",
                              "cookie"):                      # Cookie 是本机会话，不往上游泄
                 continue
-            if inject_key and k.lower() in ("authorization", "x-api-key"):
-                continue                                        # 会话优先：丢掉客户端自带的 key，用账号的
+            if (inject_key or (backend_spec and backend_spec.api_key)) and k.lower() in ("authorization", "x-api-key"):
+                continue                                        # 会话优先：丢掉客户端自带的 key，用账号/后端的
             req.add_header(k, v)
-        if inject_key:
+        if backend_spec and backend_spec.api_key:
+            req.add_header("Authorization", f"Bearer {backend_spec.api_key}")
+        elif inject_key:
             req.add_header("x-api-key", inject_key)
         # 鉴权策略（本次改动）：
         #   · 带有效会话（集市登录）→ **由代理代持引擎 key**。这正是这个功能的目的：
@@ -2622,11 +2674,10 @@ class Handler(BaseHTTPRequestHandler):
     # The face API has its own API-key system and must NOT inherit the LLM auth/RAG/window
     # logic.  Route it before _gate and before any body parsing so images pass through
     # untouched.  Everything is streamed back; only the hop-by-hop headers are dropped.
-    _FACE_PREFIX = "/face"
+    _FACE_PREFIX = _maas_vision.FACE_PREFIX
 
     def _is_face_path(self) -> bool:
-        p = self.path.split("?")[0]
-        return p == self._FACE_PREFIX or p.startswith(self._FACE_PREFIX + "/")
+        return _maas_vision.is_face_path(self.path, self._FACE_PREFIX)
 
     def _read_body_limited(self, max_bytes: int) -> bytes | None:
         n = int(self.headers.get("Content-Length") or 0)
@@ -2641,60 +2692,7 @@ class Handler(BaseHTTPRequestHandler):
         return self.rfile.read(n) if n else b""
 
     def _face_proxy(self, method: str):
-        max_body = int(CFG.get("face_max_body_mb", 64)) * 1024 * 1024
-        body = self._read_body_limited(max_body) if method in ("POST", "PUT", "PATCH", "DELETE") else b""
-        if body is None:
-            return
-        up = str(CFG.get("face_upstream") or "http://127.0.0.1:8095").rstrip("/")
-        req = urllib.request.Request(up + self.path, data=(body or None), method=method)
-        allowed = ("content-type", "accept", "accept-language", "authorization", "x-api-key",
-                   "x-admin-key", "x-request-secret", "idempotency-key", "x-request-id", "user-agent",
-                   "origin", "access-control-request-method", "access-control-request-headers")
-        for k, v in self.headers.items():
-            if k.lower() in allowed:
-                req.add_header(k, v)
-        # The face service binds loopback and trusts this header for rate limiting/audit.
-        prior = self.headers.get("X-Forwarded-For", "")
-        client = self.client_address[0] if self.client_address else ""
-        req.add_header("X-Forwarded-For", (prior + ", " + client).strip(", ") if prior else client)
-        req.add_header("X-Forwarded-Proto", "https")
-        req.add_header("X-Forwarded-Host", self.headers.get("Host", ""))
-        t0 = time.perf_counter()
-        try:
-            with urllib.request.urlopen(req, timeout=300) as r:
-                self.send_response(r.status)
-                for k, v in r.headers.items():
-                    if k.lower() in ("transfer-encoding", "connection", "content-length"):
-                        continue
-                    self.send_header(k, v)
-                self.send_header("Connection", "close")
-                self.end_headers()
-                while True:
-                    chunk = r.read1(65536)
-                    if not chunk:
-                        break
-                    self.wfile.write(chunk)
-            COUNTERS["face_requests"] = COUNTERS.get("face_requests", 0) + 1
-        except urllib.error.HTTPError as e:
-            # Face service errors are JSON; pass them through verbatim.
-            payload = e.read()
-            self.send_response(e.code)
-            self.send_header("Content-Type", e.headers.get("Content-Type", "application/json"))
-            for k, v in e.headers.items():
-                if k.lower() not in ("transfer-encoding", "connection", "content-length", "content-type"):
-                    self.send_header(k, v)
-            self.send_header("Content-Length", str(len(payload)))
-            self.send_header("Connection", "close")
-            self.end_headers()
-            self.wfile.write(payload)
-        except Exception as exc:  # noqa: BLE001 - never take the LLM gateway down for /face
-            log(f"face proxy error {method} {self.path.split('?')[0]}: {exc!r}")
-            self._send_json(502, {"ok": False, "error": {
-                "code": "face_upstream_unavailable",
-                "message": "face service is unavailable; retry shortly"}})
-        finally:
-            dbg(f"face: {method} {self.path.split('?')[0]} "
-                f"{(time.perf_counter() - t0) * 1000:.0f}ms")
+        _maas_vision.proxy_face_request(self, CFG, method, COUNTERS, log, dbg)
 
 
 
@@ -3276,12 +3274,8 @@ class Handler(BaseHTTPRequestHandler):
             self._infer_get(self.path.split("?")[0], self._query())
             return
         if self.path.split("?")[0] == "/v1/models":
-            routes = CFG.get("model_routes") or {}
             now = int(time.time())
-            self._send_json(200, {"object": "list", "data": [
-                {"id": m, "object": "model", "created": now,
-                 "owned_by": "strata", "lane": "fast" if str(u).endswith(":8091") else "normal"}
-                for m, u in routes.items()]})
+            self._send_json(200, {"object": "list", "data": backend_registry().list_models(now)})
             return
         if not self._enter_inflight():
             return
@@ -3474,15 +3468,26 @@ class Handler(BaseHTTPRequestHandler):
         infer_store.note_route(rec, model=req.get("model"), lane=up, lane_label=lane_label(up),
                                session=sess_key[:24])
         t_parse = time.perf_counter()
-        # 思考预算守卫：客户端没表达过思考偏好时，给"答复"留一份预算（见 thinking_guard 的说明）
-        req, tj_injected = thinking_guard(req)
-        _req_s = qwen_thinking_sampling(req)
-        sampling_injected = _req_s is not req
-        req = _req_s
+        reg = backend_registry()
+        req_model = str(req.get("model") or "").strip()
+        backend_spec = (reg.resolve_model(req_model) if req_model else None) or reg.by_url(up)
+        is_strata_backend = True if backend_spec is None else backend_spec.supports_strata_status
+        tj_injected = False
+        body_changed = False
+        if is_strata_backend:
+            # 思考预算守卫：客户端没表达过思考偏好时，给"答复"留一份预算（见 thinking_guard 的说明）
+            req, tj_injected = thinking_guard(req)
+            _req_s = qwen_thinking_sampling(req)
+            sampling_injected = _req_s is not req
+            req = _req_s
+            body_changed = tj_injected or sampling_injected
+        elif backend_spec and backend_spec.upstream_model:
+            req = dict(req)
+            req["model"] = backend_spec.upstream_model
+            body_changed = True
         # 文档预处理：PDF/DOCX/XLSX/XLS/CSV/文本 part 在网关抽出可读文本（扫描 PDF 渲染成页面图），
         # 并按 256K 窗口的剩余预算截断，避免整份文档一次性把 prompt 顶爆（引擎从不截断，超窗即 400）。
         doc_info = None
-        body_changed = tj_injected or sampling_injected
         if CFG.get("documents", {}).get("enabled", True):
             try:
                 parts = doc_extract.find_documents(req, path, CFG)
@@ -3527,42 +3532,37 @@ class Handler(BaseHTTPRequestHandler):
         messages = req.get("messages") or []
         # RAG 关闭模式：不检索、不组装、不建会话，纯透传；窗口交给引擎原生 256K + 400/overfit 重试。
         # 用户明确要求“去掉 RAG、回调成 256K”；外面（客户端/中转）会自己控制上下文。
-        if not CFG.get("rag_enabled", True):
+        if not CFG.get("rag_enabled", True) or not is_strata_backend:
             COUNTERS["no_rag"] += 1
             infer_store.note_route(rec, mode=(doc_info or {}).get("mode", "no_rag"))
             send_body = json.dumps(req, ensure_ascii=False).encode("utf-8") if body_changed else None
-            # 窗口预检（2026-10-19 书稿会话复盘）：透传模式以前完全不数 token，超窗请求要等引擎自己
-            # 400 才知道，客户端看见的是一串注定失败的往返。现在：上界估算说"可能装不下"→ 向 serve
-            # 要一次精确计数（同一条渲染/编码管线，只 tokenize 不跑模型）——
-            #   提示词真装不下 → 就地 400，带实测数字，不进引擎、不重试；
-            #   装得下但客户端要的 max_tokens 超余量 → 按实测压输出（旧逻辑连这个都没做）；
-            #   计数接口不可用 → 原样透传，引擎 400 的改写网兜底。
-            # 上界估算装得下的小请求仍然零开销直通。
-            window, slack = lane_window(up), CFG["ctx_slack"]   # [SSE 2026-11-23] 按道取窗口：1M 道不再被全局 256K 拦掉
-            extra = {"system": req.get("system"), "tools": req.get("tools")}
-            extra_text = str(req.get("system") or "") + json.dumps(req.get("tools") or [], ensure_ascii=False)
-            est = est_prompt_tokens(messages, extra_text)
-            if est + count_margin(est) > window - slack:
-                dialect = "openai" if self.path.split("?")[0].startswith("/v1/chat/completions") else "anthropic"
-                n = count_tokens(messages, extra, up, dialect)
-                if n is not None:
-                    n += image_allowance(messages)      # count_tokens 把一张图只数 1 个 pad，引擎会展开成几百
-                    if n + slack + count_margin(n) >= window:
-                        COUNTERS["window_guard_rejects"] += 1
-                        log(f"窗口预检(no_rag): prompt 实测 {n} + 残差 ≥ 窗口 {window}，本地拒绝（不进引擎、不浪费 GPU）")
-                        infer_store.note_route(rec, http_status=400, mode="window_guard",
-                                               est=n, error=f"prompt {n} tokens 超出窗口 {window}（网关实测计数）")
-                        self._send_json(400, overfit_error({"prompt": n, "window": window, "room": 0}))
-                        return
-                    req2, clamped = clamp_max_tokens(req, n, window=window)
-                    if clamped:
-                        if tj_injected:
-                            req2 = refit_thinking_budget(req2)   # 输出被压，补过的思考预算跟着压
-                        send_body = json.dumps(req2, ensure_ascii=False).encode("utf-8")
-                    log_ctx(req2 if clamped else req, n, "透传(no_rag·精确计数)", clamped=clamped, window=window)
-                else:
-                    log("窗口预检(no_rag): 精确计数不可用，按原样透传（残差由引擎 400 改写网兜底）")
-            self._proxy("POST", self.path, body, new_body=send_body, up=up, model=req.get("model"))
+            if is_strata_backend:
+                window, slack = lane_window(up), CFG["ctx_slack"]
+                extra = {"system": req.get("system"), "tools": req.get("tools")}
+                extra_text = str(req.get("system") or "") + json.dumps(req.get("tools") or [], ensure_ascii=False)
+                est = est_prompt_tokens(messages, extra_text)
+                if est + count_margin(est) > window - slack:
+                    dialect = "openai" if self.path.split("?")[0].startswith("/v1/chat/completions") else "anthropic"
+                    n = count_tokens(messages, extra, up, dialect)
+                    if n is not None:
+                        n += image_allowance(messages)
+                        if n + slack + count_margin(n) >= window:
+                            COUNTERS["window_guard_rejects"] += 1
+                            log(f"窗口预检(no_rag): prompt 实测 {n} + 残差 ≥ 窗口 {window}，本地拒绝（不进引擎、不浪费 GPU）")
+                            infer_store.note_route(rec, http_status=400, mode="window_guard",
+                                                   est=n, error=f"prompt {n} tokens 超出窗口 {window}（网关实测计数）")
+                            self._send_json(400, overfit_error({"prompt": n, "window": window, "room": 0}))
+                            return
+                        req2, clamped = clamp_max_tokens(req, n, window=window)
+                        if clamped:
+                            if tj_injected:
+                                req2 = refit_thinking_budget(req2)
+                            send_body = json.dumps(req2, ensure_ascii=False).encode("utf-8")
+                        log_ctx(req2 if clamped else req, n, "透传(no_rag·精确计数)", clamped=clamped, window=window)
+                    else:
+                        log("窗口预检(no_rag): 精确计数不可用，按原样透传（残差由引擎 400 改写网兜底）")
+            self._proxy("POST", self.path, body, new_body=send_body, up=up,
+                        model=req_model or req.get("model"), failover=is_strata_backend)
             return
         gen_reserve = min(int(req.get("max_tokens") or CFG["gen_reserve_default"]), CFG["gen_reserve_max"])
         window = lane_window(up)                              # [SSE 2026-11-23] 按道取窗口（RAG 组装路径同口径）
@@ -3814,251 +3814,68 @@ def _reap_stale_entries():
 #
 # 隔离口径：目录名来自 OAuth 的 sub 或 API token 的 sha256 前 16 位；所有路径都先过
 # _ws_safe()，文件名不允许出现分隔符或 ".."，保证逃不出自己的目录。
-WS_LOCK = threading.Lock()
-_SKILL_MAX = 64 * 1024
-_MCP_TOOL_TIMEOUT = 30.0
+# [SSE 2026-12-10] 工作空间文件/Lab/签名直链/检索已剥离至 /home/cloud/apps/workspace/files.py；
+# 此处保留原符号薄委托，保证全量接口与既有调用方 100% 兼容。
+_WS_FILES = _WorkspaceFiles(lambda: CFG, lambda: API_KEY, log)
+WS_LOCK = _WS_FILES.ws_lock
+_LAB_LOCK = _WS_FILES.lab_lock
+_MCP_TOOL_TIMEOUT = _web_tools.MCP_TOOL_TIMEOUT
 
 
 def _ws_root() -> Path:
-    return Path(CFG.get("workspace_root") or "/home/cloud/workspaces")
-
-
-def _ws_safe(name: str) -> str:
-    name = str(name or "").strip()
-    if not name or "/" in name or "\\" in name or name.startswith("."):
-        raise ValueError("非法文件名")
-    return name
-
-
-_LAB_LOCK = threading.Lock()
-# `.git` 要保留：START_HERE 让学员用 `git show solution:...` 对照参考答案，删了就没法看了。
-# 它不会出现在文件树里（wt_tree/ws_search 跳过隐藏路径），只是占几 MB。
-_LAB_SKIP_DIRS = {"__pycache__", ".pytest_cache", ".mypy_cache", ".venv", "venv"}
-_LAB_SKIP_FILES = {".DS_Store"}
+    return _WS_FILES.ws_root()
 
 
 def lab_cfg() -> dict:
-    lab = CFG.get("lab") or {}
-    return {
-        "template": Path(lab.get("template") or "/home/cloud/llm-study-lab"),
-        "dirname": str(lab.get("dirname") or "llm-study-lab"),
-        "python": str(lab.get("python") or "/home/cloud/llm-lab/.venv/bin/python"),
-        "gpu": str(lab.get("gpu") or "2"),
-        "enabled": bool(lab.get("enabled", True)),
-    }
+    return _WS_FILES.lab_cfg()
 
 
 def lab_dir(uid: str) -> Path:
-    return _ws_root() / uid / lab_cfg()["dirname"]
+    return _WS_FILES.lab_dir(uid)
 
 
 def ensure_lab(uid: str, force: bool = False, backup: bool = True) -> Path:
-    """每个用户一份干净、可写的 LLM Lab 副本。
-
-    模板是只读的教学工程（骨架分支）；用户写自己的副本，互不影响。`force=True` 时先把
-    旧副本改名成 `llm-study-lab.bak-<时间>`（backup=True）再拷一份新的，绝不直接删。
-    """
-    cfg = lab_cfg()
-    dest = lab_dir(uid)
-    marker = dest / ".lab-seeded"
-    with _LAB_LOCK:
-        if cfg["enabled"] and force and dest.exists():
-            if backup:
-                stamp = time.strftime("%Y%m%d-%H%M%S")
-                dest.rename(dest.with_name(dest.name + f".bak-{stamp}"))
-            else:
-                shutil.rmtree(dest, ignore_errors=True)
-        src = cfg["template"]
-        if not cfg["enabled"]:
-            return dest
-        if marker.exists():
-            # 早期副本没带 .git：补一份，让 `git show solution:...` 还能用
-            if src.is_dir() and (src / ".git").is_dir() and not (dest / ".git").exists():
-                try:
-                    shutil.copytree(src / ".git", dest / ".git", dirs_exist_ok=True)
-                except OSError as e:
-                    log(f"lab .git repair failed for {uid}: {e!r}")
-            return dest
-        if not src.is_dir():
-            log(f"lab template missing: {src}")
-            dest.mkdir(parents=True, exist_ok=True)
-            return dest
-        tmp = dest.with_name(dest.name + ".tmp")
-        shutil.rmtree(tmp, ignore_errors=True)
-        tmp.mkdir(parents=True, exist_ok=True)
-        for p in src.rglob("*"):
-            rel = p.relative_to(src)
-            if any(part in _LAB_SKIP_DIRS for part in rel.parts):
-                continue
-            if p.name in _LAB_SKIP_FILES or p.suffix in (".pyc", ".pyo") or p.name.endswith(".tar.gz"):
-                continue
-            target = tmp / rel
-            if p.is_dir():
-                target.mkdir(parents=True, exist_ok=True)
-            elif p.is_file():
-                target.parent.mkdir(parents=True, exist_ok=True)
-                try:
-                    shutil.copy2(p, target)
-                except OSError:
-                    pass
-        (tmp / "AGENTS.md").write_text(
-            "# LLM Lab 工作区说明（给 Agent）\n\n"
-            "这是你的个人副本，模板来自 ~/llm-study-lab。\n\n"
-            "- 环境：`python main.py doctor` 自检；`source activate.sh` 或直接用 lab 环境运行。\n"
-            "- 测试：`pytest -m stage1 -q` … `pytest -m stage7 -q`；每完成一个阶段就跑对应测试。\n"
-            "- 骨架：`minillm/` 里 27 个 `TODO(sX-yyy)`；参考答案在 git 分支 `solution`。\n"
-            "- 训练产物写在本目录（checkpoints/、data/），不要写到 /tmp。\n"
-            "- 改代码前先读 `START_HERE.md` 与 `docs/`；不要删测试来让它变绿。\n",
-            encoding="utf-8")
-        (tmp / ".lab-seeded").write_text(time.strftime("%Y-%m-%dT%H:%M:%S%z"), encoding="utf-8")
-        dest.mkdir(parents=True, exist_ok=True)
-        # 用目录内容替换（保留 dest 的 mtime 语义）；先清空再搬，避免旧文件残留
-        for child in list(dest.iterdir()):
-            if child.name == ".lab-seeded":
-                continue
-            if child.is_dir():
-                shutil.rmtree(child, ignore_errors=True)
-            else:
-                child.unlink(missing_ok=True)
-        for child in list(tmp.iterdir()):
-            child.rename(dest / child.name)
-        shutil.rmtree(tmp, ignore_errors=True)
-    return dest
+    return _WS_FILES.ensure_lab(uid, force=force, backup=backup)
 
 
 def ws_dir(uid: str) -> Path:
-    d = _ws_root() / uid
-    (d / "skills").mkdir(parents=True, exist_ok=True)
-    (d / "images").mkdir(parents=True, exist_ok=True)
-    try:
-        ensure_lab(uid)
-    except Exception as e:  # noqa: BLE001 - 模板拷不过去不能把整个工作空间 API 拖死
-        log(f"ensure_lab({uid}) failed: {e!r}")
-    return d
+    return _WS_FILES.ws_dir(uid)
 
 
 def ws_skills(uid: str) -> list:
-    d = ws_dir(uid) / "skills"
-    out = []
-    for f in sorted(d.glob("*.md")):
-        try:
-            head = f.read_text(encoding="utf-8", errors="replace")[:400]
-        except Exception:
-            head = ""
-        title = head.splitlines()[0].lstrip("# ").strip() if head else f.stem
-        out.append({"name": f.stem, "file": f.name, "title": title[:80],
-                    "size": f.stat().st_size, "updated": f.stat().st_mtime})
-    return out
+    return _WS_FILES.ws_skills(uid)
 
 
 def ws_mcp(uid: str) -> list:
-    p = ws_dir(uid) / "mcp.json"
-    try:
-        data = json.loads(p.read_text(encoding="utf-8"))
-        return data if isinstance(data, list) else []
-    except Exception:
-        return []
+    return _WS_FILES.ws_mcp(uid)
 
 
 def ws_write_mcp(uid: str, servers: list) -> None:
-    p = ws_dir(uid) / "mcp.json"
-    p.write_text(json.dumps(servers, ensure_ascii=False, indent=1), encoding="utf-8")
+    _WS_FILES.ws_write_mcp(uid, servers)
 
 
 def _ws_img_sig(uid: str, name: str, exp: int) -> str:
-    return hmac.new(API_KEY.encode(), f"{uid}|{name}|{exp}".encode(), hashlib.sha256).hexdigest()[:32]
+    return _WS_FILES.ws_img_sig(uid, name, exp)
 
 
 def ws_image_url(uid: str, name: str, days: int = 7) -> str:
-    """图片的签名直链。<img> 带不了 Authorization 头，所以用「uid+文件名+过期时间」的签名
-    代替登录态：签名覆盖 uid，换个目录拼不出来；过期后自动失效。"""
-    exp = int(time.time()) + days * 86400
-    return (f"/workspace/image?uid={urllib.parse.quote(uid)}&name={urllib.parse.quote(name)}"
-            f"&exp={exp}&sig={_ws_img_sig(uid, name, exp)}")
+    return _WS_FILES.ws_image_url(uid, name, days=days)
 
 
 def ws_images(uid: str) -> list:
-    d = ws_dir(uid) / "images"
-    out = []
-    for f in sorted(d.glob("*.png"), key=lambda x: x.stat().st_mtime, reverse=True)[:60]:
-        out.append({"name": f.name, "size": f.stat().st_size, "updated": f.stat().st_mtime,
-                    "url": ws_image_url(uid, f.name)})
-    return out
+    return _WS_FILES.ws_images(uid)
 
 
 def ws_path(uid: str, rel: str) -> Path:
-    """把用户给的相对路径解析到自己的工作空间内；`..`、隐藏文件、绝对路径一律拒绝。"""
-    rel = (rel or "").strip().lstrip("/")
-    if rel in ("", "."):
-        return ws_dir(uid)
-    parts = [x for x in rel.split("/") if x not in ("", ".")]
-    if any(x == ".." or x.startswith(".") for x in parts):
-        raise ValueError("非法路径")
-    return ws_dir(uid).joinpath(*parts)
-
-
-# 工作空间文件树里不展示的目录/文件：Python 缓存、依赖、VCS 元数据。
-# 2026-11-04：用户截图里整棵树被 __pycache__/*.pyc 占满，根本没法找代码 —— 这些永远不是用户要编辑的东西。
-WS_HIDE_PARTS = {"__pycache__", "node_modules", ".git", ".venv", "venv", ".ipynb_checkpoints",
-                 ".mypy_cache", ".pytest_cache", ".ruff_cache", ".cache", ".tox"}
-WS_HIDE_SUFFIX = {".pyc", ".pyo"}
+    return _WS_FILES.ws_path(uid, rel)
 
 
 def ws_tree(uid: str, max_entries: int = 4000) -> list:
-    """工作空间的扁平文件清单（前端自己按路径拼成树）。跳过隐藏文件、缓存与依赖目录。"""
-    root = ws_dir(uid)
-    out = []
-    for p in sorted(root.rglob("*")):
-        if len(out) >= max_entries:
-            break
-        rel = p.relative_to(root).as_posix()
-        if any(part.startswith(".") or part in WS_HIDE_PARTS for part in rel.split("/")):
-            continue
-        if p.suffix.lower() in WS_HIDE_SUFFIX:
-            continue
-        try:
-            st = p.stat()
-        except OSError:
-            continue
-        out.append({"path": rel, "dir": p.is_dir(),
-                    "size": 0 if p.is_dir() else st.st_size, "mtime": st.st_mtime})
-    return out
+    return _WS_FILES.ws_tree(uid, max_entries=max_entries)
 
 
 def ws_search(uid: str, q: str, limit: int = 60) -> list:
-    """在工作空间里搜文件内容。只读文本类文件，单个文件超过 1MB 跳过。"""
-    q = (q or "").strip()
-    if not q:
-        return []
-    root = ws_dir(uid)
-    out = []
-    low = q.lower()
-    TEXT_EXT = {".md", ".txt", ".json", ".yaml", ".yml", ".js", ".ts", ".py", ".css", ".html",
-                ".csv", ".log", ".toml", ".sh", ".vue"}
-    for f in root.rglob("*"):
-        if len(out) >= limit:
-            break
-        if not f.is_file() or f.suffix.lower() not in TEXT_EXT:
-            continue
-        try:
-            rel = f.relative_to(root).as_posix()
-        except ValueError:
-            continue
-        # 隐藏目录（.git / .kb / .venv）不参与全文搜索：既慢，也容易把向量/缓存搜出来
-        if any(part.startswith(".") for part in rel.split("/")):
-            continue
-        try:
-            if f.stat().st_size > 1024 * 1024:
-                continue
-            text = f.read_text(encoding="utf-8", errors="replace")
-        except OSError:
-            continue
-        for i, line in enumerate(text.splitlines(), 1):
-            if low in line.lower():
-                out.append({"path": rel, "line": i, "text": line.strip()[:200]})
-                if len(out) >= limit:
-                    break
-    return out
+    return _WS_FILES.ws_search(uid, q, limit=limit)
 
 
 # [SSE 2026-12-10] 沙盒执行与后台任务已剥离至 /home/cloud/apps/workspace/sandbox.py；
@@ -4119,187 +3936,54 @@ def job_list(uid: str, limit: int = 30) -> list:
 # 每个用户一个独立的小型向量库：<uid>/.kb/<doc>.json。文档切块后用 bge-m3 嵌入，
 # 检索时先余弦召回、再用 bge-reranker-v2-m3 精排；两个服务都在集群内，走稳定 DNS。
 # 这不是 1M 长上下文那条主 RAG（那条是 rag_enabled），而是给 agent 用的「我的资料」。
-KB_LOCK = threading.Lock()
-KB_MAX_CHARS = 1_200_000
-KB_CHUNK = 700
-KB_OVERLAP = 120
+# [SSE 2026-12-10] 个人知识库（RAG）已剥离至 /home/cloud/apps/kb/store.py；
+# 此处保留原符号薄委托，保证全量接口与既有调用方 100% 兼容。
+_KB_STORE = _KnowledgeBaseStore(
+    get_cfg=lambda: CFG,
+    ws_dir_fn=lambda uid: ws_dir(uid),
+    ws_path_fn=lambda uid, rel: ws_path(uid, rel),
+    fetch_fn=lambda url, mc: tool_fetch(url, max_chars=mc),
+    doc_extract_mod=doc_extract,
+    dbg_fn=dbg,
+)
+KB_LOCK = _KB_STORE.lock
 
 
 def _kb_root(uid: str) -> Path:
-    d = ws_dir(uid) / ".kb"
-    d.mkdir(parents=True, exist_ok=True)
-    return d
+    return _KB_STORE.kb_root(uid)
 
 
 def _embed_texts(texts: list[str]) -> list[list[float]]:
-    out: list[list[float]] = []
-    url = str(CFG.get("embed_url") or "")
-    if not url:
-        raise ValueError("嵌入服务未配置")
-    for i in range(0, len(texts), 16):
-        batch = texts[i:i + 16]
-        body = json.dumps({"model": CFG.get("embed_model") or "bge-m3", "input": batch}).encode()
-        req = urllib.request.Request(url, data=body, headers={"Content-Type": "application/json"})
-        with urllib.request.urlopen(req, timeout=float(CFG.get("embed_timeout_s") or 30)) as r:
-            data = json.loads(r.read().decode())
-        rows = data.get("data") or []
-        rows.sort(key=lambda x: x.get("index", 0))
-        out.extend([list(map(float, x.get("embedding") or [])) for x in rows])
-    if len(out) != len(texts):
-        raise ValueError("嵌入服务返回的数量不对")
-    return out
-
-
-def _chunk_text(text: str) -> list[str]:
-    text = re.sub(r"\r\n?", "\n", text or "").strip()
-    if not text:
-        return []
-    paras = [p.strip() for p in re.split(r"\n{2,}", text) if p.strip()]
-    chunks, cur = [], ""
-    for p in paras:
-        if len(cur) + len(p) + 2 <= KB_CHUNK:
-            cur = (cur + "\n\n" + p).strip()
-            continue
-        if cur:
-            chunks.append(cur)
-        if len(p) <= KB_CHUNK:
-            cur = p
-        else:  # 单段太长：滑窗切
-            step = KB_CHUNK - KB_OVERLAP
-            for j in range(0, len(p), step):
-                part = p[j:j + KB_CHUNK].strip()
-                if part:
-                    chunks.append(part)
-            cur = ""
-    if cur:
-        chunks.append(cur)
-    return chunks
+    return _KB_STORE.embed_texts(texts)
 
 
 def _doc_text_from_bytes(data: bytes, name: str) -> str:
-    ext = (name.rsplit(".", 1)[-1] or "").lower()
-    fmt = {"pdf": "pdf", "docx": "docx", "xlsx": "xlsx", "xls": "xls", "csv": "csv",
-           "md": "text", "markdown": "text", "txt": "text", "json": "text", "py": "text",
-           "js": "text", "ts": "text", "html": "html", "htm": "html", "rtf": "rtf"}.get(ext)
-    if fmt:
-        try:
-            d = doc_extract.extract_text(data, fmt, name, CFG.get("documents") or {})
-            return str(d.get("text") or "")
-        except Exception:
-            if fmt != "text":
-                raise
-    return data.decode("utf-8", "replace")
+    return _KB_STORE.doc_text_from_bytes(data, name)
 
 
 def kb_add(uid: str, name: str = "", text: str | None = None, path: str | None = None,
            url: str | None = None) -> dict:
-    source = ""
-    if path:
-        f = ws_path(uid, path)
-        if not f.is_file():
-            raise ValueError("知识库文件不存在")
-        text = _doc_text_from_bytes(f.read_bytes(), f.name)
-        source = path
-        name = name or f.name
-    elif url:
-        d = tool_fetch(url, max_chars=KB_MAX_CHARS)
-        text = str(d.get("text") or "")
-        source = url
-        name = name or str(d.get("title") or url)
-    text = str(text or "").strip()
-    if not text:
-        raise ValueError("知识库内容为空")
-    text = text[:KB_MAX_CHARS]
-    chunks = _chunk_text(text)
-    if not chunks:
-        raise ValueError("切块后没有内容")
-    if len(chunks) > 400:
-        chunks = chunks[:400]
-    vecs = _embed_texts(chunks)
-    name = (name or f"资料-{time.strftime('%m%d-%H%M%S')}")[:120]
-    doc_id = "d" + hashlib.sha256((uid + name + source + str(time.time())).encode()).hexdigest()[:12]
-    payload = {"id": doc_id, "name": name, "source": source or "(粘贴文本)", "created": time.time(),
-               "chars": len(text), "chunks": [{"text": c, "vec": v} for c, v in zip(chunks, vecs)]}
-    f = _kb_root(uid) / f"{doc_id}.json"
-    tmp = f.with_suffix(".tmp")
-    tmp.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
-    tmp.replace(f)
-    return {"id": doc_id, "name": name, "source": payload["source"], "chunks": len(chunks), "chars": len(text)}
+    return _KB_STORE.add(uid, name=name, text=text, path=path, url=url)
 
 
 def _kb_docs(uid: str) -> list[dict]:
-    docs = []
-    for p in sorted(_kb_root(uid).glob("*.json")):
-        try:
-            docs.append(json.loads(p.read_text(encoding="utf-8")))
-        except Exception:
-            continue
-    return docs
+    return _KB_STORE.docs(uid)
 
 
 def kb_list(uid: str) -> dict:
-    docs = _kb_docs(uid)
-    return {"count": len(docs), "chunks": sum(len(d.get("chunks") or []) for d in docs),
-            "docs": [{"id": d.get("id"), "name": d.get("name"), "source": d.get("source"),
-                      "chunks": len(d.get("chunks") or []), "chars": d.get("chars"),
-                      "created": d.get("created")} for d in docs]}
+    return _KB_STORE.list(uid)
 
 
 def kb_delete(uid: str, doc_id: str) -> dict:
-    doc_id = re.sub(r"[^A-Za-z0-9_.-]", "", str(doc_id or ""))
-    f = _kb_root(uid) / f"{doc_id}.json"
-    if f.exists():
-        f.unlink()
-    return {"ok": True, "id": doc_id}
+    return _KB_STORE.delete(uid, doc_id)
 
 
 def _rerank(query: str, docs: list[str]) -> list[float] | None:
-    url = str(CFG.get("rerank_url") or "")
-    if not url or not docs:
-        return None
-    try:
-        body = json.dumps({"model": "bge-reranker-v2-m3", "query": query, "documents": docs}).encode()
-        req = urllib.request.Request(url, data=body, headers={"Content-Type": "application/json"})
-        with urllib.request.urlopen(req, timeout=float(CFG.get("rerank_timeout_s") or 30)) as r:
-            data = json.loads(r.read().decode())
-        rows = sorted(data.get("results") or [], key=lambda x: x.get("index", 0))
-        return [float(x.get("relevance_score") or 0) for x in rows]
-    except Exception as e:  # noqa: BLE001 - 精排挂了就退回余弦
-        dbg(f"kb rerank failed: {e!r}")
-        return None
+    return _KB_STORE.rerank(query, docs)
 
 
 def kb_search(uid: str, q: str, k: int = 6, rerank: bool = True) -> dict:
-    q = str(q or "").strip()
-    if not q:
-        raise ValueError("检索词为空")
-    docs = _kb_docs(uid)
-    if not docs:
-        return {"query": q, "results": [], "note": "知识库还是空的，先用 kb_add 加资料"}
-    qv = np.array(_embed_texts([q])[0], dtype=np.float32)
-    qn = float(np.linalg.norm(qv)) or 1.0
-    cand = []
-    for d in docs:
-        for c in d.get("chunks") or []:
-            v = np.array(c.get("vec") or [], dtype=np.float32)
-            if not v.size:
-                continue
-            cos = float(np.dot(qv, v) / (qn * (float(np.linalg.norm(v)) or 1.0)))
-            cand.append({"text": c.get("text") or "", "name": d.get("name"),
-                         "source": d.get("source"), "cos": cos})
-    cand.sort(key=lambda x: x["cos"], reverse=True)
-    top = cand[:40]
-    scores = _rerank(q, [c["text"] for c in top]) if rerank else None
-    if scores is not None and len(scores) == len(top):
-        for c, s in zip(top, scores):
-            c["rerank"] = s
-        top.sort(key=lambda x: (x.get("rerank", 0), x["cos"]), reverse=True)
-    for c in top:
-        c["score"] = c.get("rerank", c["cos"])
-        c["text"] = c["text"][:1200]
-    return {"query": q, "count": len(top[:max(1, min(int(k or 6), 20))]),
-            "results": top[:max(1, min(int(k or 6), 20))],
-            "reranked": scores is not None}
+    return _KB_STORE.search(uid, q, k=k, rerank=rerank)
 
 
 # ------------------------------------------------------------------ 胡桃 TTS
@@ -4323,111 +4007,31 @@ def tts_say(text: str, speed: float = 1.0) -> bytes:
 
 
 def ws_meta(uid: str) -> dict:
-    d = ws_dir(uid)
-    cfg = lab_cfg()
-    return {"user": uid, "root": str(d), "skills": ws_skills(uid), "mcp": [
-        {"name": s.get("name"), "url": s.get("url")} for s in ws_mcp(uid)],
-        "images": ws_images(uid),
-        "lab": {"dir": cfg["dirname"], "python": cfg["python"], "gpu": cfg["gpu"],
-                "exists": lab_dir(uid).is_dir()},
-        "kb": kb_list(uid), "jobs": job_list(uid, 10)}
+    return _WS_FILES.ws_meta(uid, kb_list, job_list)
 
 
 def _safe_url(url: str) -> str:
-    """fetch_url 的 SSRF 闸门：只许 http/https，且解析出来的地址不能是内网/回环。"""
-    u = urllib.parse.urlparse(url or "")
-    if u.scheme not in ("http", "https") or not u.hostname:
-        raise ValueError("只支持 http/https URL")
-    try:
-        infos = socket.getaddrinfo(u.hostname, None)
-    except Exception as e:
-        raise ValueError(f"域名解析失败: {e}")
-    for info in infos:
-        ip = ipaddress.ip_address(info[4][0])
-        if ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_reserved:
-            raise ValueError("拒绝访问内网地址")
-    return url
+    return _web_tools.safe_url(url)
 
 
 def tool_fetch(url: str, max_chars: int = 8000) -> dict:
-    """抓一个网页并抽正文（去脚本/样式/标签）。拿不到就如实报错，不编内容。"""
-    _safe_url(url)
-    req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0 (compatible; strata-hub)"})
-    with urllib.request.urlopen(req, timeout=20) as r:
-        raw = r.read(2_000_000)
-        ctype = r.headers.get("Content-Type", "")
-    enc = "utf-8"
-    m = re.search(r"charset=([\w-]+)", ctype, re.I)
-    if m:
-        enc = m.group(1)
-    text = raw.decode(enc, "replace")
-    title = ""
-    mt = re.search(r"(?is)<title[^>]*>(.*?)</title>", text)
-    if mt:
-        title = html.unescape(re.sub(r"\s+", " ", mt.group(1))).strip()[:200]
-    body = re.sub(r"(?is)<(script|style|noscript)[^>]*>.*?</\1>", " ", text)
-    body = re.sub(r"(?s)<[^>]+>", " ", body)
-    body = html.unescape(re.sub(r"\s+", " ", body)).strip()
-    return {"url": url, "title": title, "chars": len(body), "truncated": len(body) > max_chars,
-            "text": body[:max_chars]}
+    return _web_tools.tool_fetch(url, max_chars=max_chars)
 
 
 def tool_image_search(q: str, n: int = 6) -> dict:
-    """搜图：Bing 图片搜索的 HTML 里带 murl（原图直链）。返回直链，交给生图当参考图。"""
-    q = (q or "").strip()
-    if not q:
-        raise ValueError("empty query")
-    url = "https://cn.bing.com/images/search?" + urllib.parse.urlencode({"q": q, "form": "HDRSC2", "first": 1})
-    req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"})
-    with urllib.request.urlopen(req, timeout=15) as r:
-        raw = r.read().decode("utf-8", "replace")
-    urls = []
-    for m in re.finditer(r'murl(?:&quot;|")\s*:\s*(?:&quot;|")([^"&]+)', raw):
-        u = html.unescape(m.group(1))
-        if u.startswith("http") and u not in urls:
-            urls.append(u)
-        if len(urls) >= n:
-            break
-    return {"query": q, "results": [{"image": u} for u in urls]}
+    return _web_tools.tool_image_search(q, n=n)
 
 
 def tool_fetch_image(url: str, max_bytes: int = 8 * 1024 * 1024) -> dict:
-    """抓一张远程图片转成 dataURL。服务端做，绕开浏览器的 CORS：
-    搜图结果里的直链在页面里既读不到像素，也画不进 canvas，但生图模型要的就是原图。"""
-    _safe_url(url)
-    req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0 (compatible; strata-hub)"})
-    with urllib.request.urlopen(req, timeout=25) as r:
-        raw = r.read(max_bytes)
-        ctype = (r.headers.get("Content-Type") or "image/png").split(";")[0].strip()
-    if not ctype.startswith("image/"):
-        raise ValueError(f"不是图片（Content-Type: {ctype}）")
-    return {"url": url, "mime": ctype, "bytes": len(raw),
-            "data": f"data:{ctype};base64," + base64.b64encode(raw).decode()}
+    return _web_tools.tool_fetch_image(url, max_bytes=max_bytes)
 
 
 def tool_mcp_list(uid: str) -> dict:
-    """把用户配置的 MCP server 逐个列工具。失败的服务标 ok=false，不拖垮其它服务。"""
-    servers, tools = [], []
-    for c in ws_mcp(uid):
-        try:
-            tl = mcp_client.list_tools(c["url"], c.get("headers"))
-            servers.append({"name": c.get("name"), "ok": True,
-                            "tools": [{"name": t.get("name"), "description": (t.get("description") or "")[:160]}
-                                      for t in tl]})
-            for t in tl:
-                tools.append({"server": c.get("name"), "name": t.get("name"),
-                              "description": (t.get("description") or "")[:300],
-                              "input_schema": t.get("inputSchema") or {"type": "object", "properties": {}}})
-        except Exception as e:  # noqa: BLE001
-            servers.append({"name": c.get("name"), "ok": False, "error": repr(e)[:200], "tools": []})
-    return {"servers": servers, "tools": tools}
+    return _web_tools.tool_mcp_list(ws_mcp, mcp_client, uid)
 
 
 def tool_mcp_call(uid: str, server: str, name: str, args: dict) -> dict:
-    for c in ws_mcp(uid):
-        if c.get("name") == server:
-            return mcp_client.call_tool(c["url"], name, args or {}, c.get("headers"), _MCP_TOOL_TIMEOUT)
-    raise ValueError(f"没有这个 MCP server: {server}")
+    return _web_tools.tool_mcp_call(ws_mcp, mcp_client, uid, server, name, args, _MCP_TOOL_TIMEOUT)
 
 
 # ======================== 工作空间结束 ========================
@@ -4544,8 +4148,10 @@ def health() -> dict:
     up = "ok" if all(v == "ok" for v in ups.values()) else ("部分不可用" if any(v == "ok" for v in ups.values()) else "down")
     with EMB_LOCK:
         emb = len(EMB_CACHE)
+    reg = backend_registry()
     return {"status": "ok", "uptime_s": int(time.time() - START_TS), "upstream": up, "upstreams": ups,
-            "model_routes": CFG.get("model_routes") or {},
+            "model_routes": reg.all_model_routes(),
+            "backends": reg.summary(),
             "infer_store": infer_store.status(),
             "sessions": sess_info, "embed_cache": emb, "embed_dim": EMB_DIM,
             "embed_queue": EMB_QUEUE.qsize(), "counters": dict(COUNTERS),
@@ -4563,133 +4169,68 @@ def health() -> dict:
 # 模型流和工具执行都要继续，页面回来时按事件 seq 重放即可。客户端只负责显示。
 #
 # 事件存两份：内存（在线客户端实时等） + /home/cloud/logs/agent-runs/<id>.jsonl（刷新重放）。
-AGENT_RUNS: dict[str, dict] = {}
-AGENT_LOCK = threading.Lock()
-AGENT_DIR = Path(CFG.get("agent_runs_dir") or "/home/cloud/logs/agent-runs")
-AGENT_MAX_ROUNDS = 8
-AGENT_KEEP_S = 86400
+# [SSE 2026-12-10] 服务端 Agent Runner 已剥离至 /home/cloud/apps/agent/runner.py；
+# 此处保留原符号薄委托，保证全量接口与既有调用方 100% 兼容。
+def _agent_upstream(model: str) -> str:
+    spec = backend_registry().resolve_model(model or "")
+    if spec is not None:
+        return spec.base_url
+    routes = CFG.get("model_routes") or {}
+    return str(routes.get(model) or CFG.get("default_upstream") or CFG["upstream"]).rstrip("/")
+
+
+_AGENT_RUNNER = _AgentRunner(
+    get_cfg=lambda: CFG,
+    get_api_key=lambda: API_KEY,
+    resolve_upstream_fn=_agent_upstream,
+    ws_dir_fn=ws_dir,
+    ws_path_fn=ws_path,
+    ws_tree_fn=ws_tree,
+    ws_search_fn=ws_search,
+    ws_image_url_fn=ws_image_url,
+    run_code_fn=run_code,
+    job_start_fn=job_start,
+    job_status_fn=job_status,
+    job_stop_fn=job_stop,
+    kb_add_fn=kb_add,
+    kb_search_fn=kb_search,
+    tool_search_fn=tool_search,
+    tool_fetch_fn=tool_fetch,
+    tool_image_search_fn=tool_image_search,
+    concurrency_fn=concurrency,
+    spark_key_fn=spark_key,
+)
+AGENT_RUNS = _AGENT_RUNNER.runs
+AGENT_LOCK = _AGENT_RUNNER.lock
+AGENT_DIR = _AGENT_RUNNER.agent_dir()
 
 
 def _agent_log(run_id: str) -> Path:
-    d = AGENT_DIR / run_id[:2]
-    d.mkdir(parents=True, exist_ok=True)
-    return d / f"{run_id}.jsonl"
+    return _AGENT_RUNNER.log_path(run_id)
 
 
 def _agent_meta_path(run_id: str) -> Path:
-    return _agent_log(run_id).with_suffix(".json")
+    return _AGENT_RUNNER.meta_path(run_id)
 
 
 def _agent_write_meta(run: dict) -> None:
-    try:
-        p = _agent_meta_path(run["id"])
-        p.write_text(json.dumps({k: run.get(k) for k in
-                                 ("id", "uid", "chat_id", "status", "created", "finished",
-                                  "model", "round", "error", "usage")}, ensure_ascii=False),
-                     encoding="utf-8")
-    except OSError:
-        pass
+    _AGENT_RUNNER.write_meta(run)
 
 
 def _agent_emit(run: dict, typ: str, **fields) -> None:
-    with AGENT_LOCK:
-        run["seq"] = int(run.get("seq") or 0) + 1
-        ev = {"seq": run["seq"], "type": typ, "ts": time.time(), **fields}
-        run["events"].append(ev)
-        if len(run["events"]) > 5000:
-            run["events"] = run["events"][-4000:]
-        try:
-            with open(run["log"], "a", encoding="utf-8") as f:
-                f.write(json.dumps(ev, ensure_ascii=False) + "\n")
-        except OSError:
-            pass
-        cond = run.get("cond")
-    if cond is not None:
-        with cond:
-            cond.notify_all()
+    _AGENT_RUNNER.emit(run, typ, **fields)
 
 
 def agent_get(run_id: str) -> dict | None:
-    with AGENT_LOCK:
-        r = AGENT_RUNS.get(run_id)
-        if r is not None:
-            return r
-    # 代理重启后内存没了：从磁盘恢复事件（状态按 meta）
-    p = _agent_log(run_id)
-    if not p.exists():
-        return None
-    events = []
-    try:
-        for line in p.read_text(encoding="utf-8").splitlines():
-            try:
-                events.append(json.loads(line))
-            except Exception:
-                pass
-    except OSError:
-        return None
-    meta = {}
-    try:
-        meta = json.loads(_agent_meta_path(run_id).read_text(encoding="utf-8"))
-    except Exception:
-        pass
-    return {"id": run_id, "events": events, "seq": events[-1]["seq"] if events else 0,
-            "status": meta.get("status") or "lost", "log": str(p), "cond": None,
-            "uid": meta.get("uid"), "chat_id": meta.get("chat_id")}
+    return _AGENT_RUNNER.get(run_id)
 
 
 def agent_events_after(run: dict, cursor: int) -> list:
-    with AGENT_LOCK:
-        return [e for e in run.get("events", []) if int(e.get("seq") or 0) > cursor]
+    return _AGENT_RUNNER.events_after(run, cursor)
 
 
 def agent_cleanup() -> None:
-    now = time.time()
-    with AGENT_LOCK:
-        for rid, r in list(AGENT_RUNS.items()):
-            if r.get("status") != "running" and now - float(r.get("created") or 0) > AGENT_KEEP_S:
-                AGENT_RUNS.pop(rid, None)
-
-
-# --- 工具 schema：和服务端执行器一一对应
-AGENT_TOOL_SCHEMAS = [
-    {"type": "function", "function": {"name": "list_files", "description": "列出工作空间文件（可给子目录 path）",
-     "parameters": {"type": "object", "properties": {"path": {"type": "string"}}}}},
-    {"type": "function", "function": {"name": "read_file", "description": "读取工作空间里的一个文本文件",
-     "parameters": {"type": "object", "properties": {"path": {"type": "string"}}, "required": ["path"]}}},
-    {"type": "function", "function": {"name": "write_file", "description": "写/覆盖一个文件（自动建目录）",
-     "parameters": {"type": "object", "properties": {"path": {"type": "string"}, "text": {"type": "string"}}, "required": ["path", "text"]}}},
-    {"type": "function", "function": {"name": "edit_file", "description": "把文件里的 old_text 替换成 new_text（先读再改）",
-     "parameters": {"type": "object", "properties": {"path": {"type": "string"}, "old_text": {"type": "string"}, "new_text": {"type": "string"}}, "required": ["path", "old_text", "new_text"]}}},
-    {"type": "function", "function": {"name": "search_files", "description": "在工作空间里全文搜索",
-     "parameters": {"type": "object", "properties": {"q": {"type": "string"}}, "required": ["q"]}}},
-    {"type": "function", "function": {"name": "run_code", "description": "运行代码/小项目；env: python/ds/node/cpp/lab；改 lab 代码后验证用 in_place=true, cwd=llm-study-lab",
-     "parameters": {"type": "object", "properties": {"env": {"type": "string"}, "code": {"type": "string"},
-      "timeout": {"type": "number"}, "in_place": {"type": "boolean"}, "cwd": {"type": "string"},
-      "force": {"type": "boolean"}, "files": {"type": "object"}}, "required": ["code"]}}},
-    {"type": "function", "function": {"name": "start_job", "description": "启动后台任务（训练/长跑），立刻返回 job id",
-     "parameters": {"type": "object", "properties": {"args": {"type": "array", "items": {"type": "string"}},
-      "env": {"type": "string"}, "cwd": {"type": "string"}, "timeout": {"type": "number"}, "force": {"type": "boolean"}}, "required": ["args"]}}},
-    {"type": "function", "function": {"name": "job_status", "description": "看后台任务状态与增量日志",
-     "parameters": {"type": "object", "properties": {"id": {"type": "string"}, "offset": {"type": "number"}}, "required": ["id"]}}},
-    {"type": "function", "function": {"name": "job_stop", "description": "停止后台任务",
-     "parameters": {"type": "object", "properties": {"id": {"type": "string"}}, "required": ["id"]}}},
-    {"type": "function", "function": {"name": "kb_add", "description": "把文本/文件/网页存进个人知识库",
-     "parameters": {"type": "object", "properties": {"name": {"type": "string"}, "text": {"type": "string"},
-      "path": {"type": "string"}, "url": {"type": "string"}}}}},
-    {"type": "function", "function": {"name": "kb_search", "description": "检索个人知识库（向量召回 + 精排）",
-     "parameters": {"type": "object", "properties": {"q": {"type": "string"}, "k": {"type": "number"}}, "required": ["q"]}}},
-    {"type": "function", "function": {"name": "search_web", "description": "联网搜索，返回标题、链接与摘要",
-     "parameters": {"type": "object", "properties": {"q": {"type": "string"}}, "required": ["q"]}}},
-    {"type": "function", "function": {"name": "fetch_url", "description": "打开网页读正文",
-     "parameters": {"type": "object", "properties": {"url": {"type": "string"}}, "required": ["url"]}}},
-    {"type": "function", "function": {"name": "image_search", "description": "搜图，返回图片直链",
-     "parameters": {"type": "object", "properties": {"q": {"type": "string"}}, "required": ["q"]}}},
-    {"type": "function", "function": {"name": "service_status", "description": "查看全部 AI 服务与 GPU 的实时状态",
-     "parameters": {"type": "object", "properties": {}}}},
-    {"type": "function", "function": {"name": "generate_image", "description": "生成图片并保存到工作空间；refs 可给参考图 URL",
-     "parameters": {"type": "object", "properties": {"prompt": {"type": "string"},
-      "size": {"type": "string"}, "steps": {"type": "integer"}, "refs": {"type": "array", "items": {"type": "string"}}}, "required": ["prompt"]}}},
-]
+    _AGENT_RUNNER.cleanup()
 
 
 def _agent_tool_uid(uid: str) -> str:
@@ -4697,333 +4238,24 @@ def _agent_tool_uid(uid: str) -> str:
 
 
 def agent_execute_tool(uid: str, name: str, args: dict) -> tuple[dict, str | None]:
-    """返回 (结果 dict, 图片 URL 或 None)。任何异常都变成 {"error": ...} 交给模型。"""
-    a = args or {}
-    if name == "list_files":
-        entries = ws_tree(uid)
-        base = str(a.get("path") or "").strip().strip("/")
-        if base:
-            entries = [e for e in entries if e["path"] == base or e["path"].startswith(base + "/")]
-        return {"entries": [e["path"] + ("/" if e["dir"] else "") for e in entries]}, None
-    if name == "read_file":
-        f = ws_path(uid, str(a.get("path") or ""))
-        if not f.is_file():
-            return {"error": "没有这个文件"}, None
-        raw = f.read_bytes()
-        if f.suffix.lower() in (".png", ".jpg", ".jpeg", ".webp", ".gif", ".pdf", ".docx", ".xlsx", ".xls", ".pptx"):
-            return {"path": a.get("path"), "binary": True, "bytes": len(raw)}, None
-        return {"path": a.get("path"), "text": raw.decode("utf-8", "replace")[:40000]}, None
-    if name == "write_file":
-        f = ws_path(uid, str(a.get("path") or ""))
-        f.parent.mkdir(parents=True, exist_ok=True)
-        f.write_text(str(a.get("text") or ""), encoding="utf-8")
-        return {"ok": True, "path": a.get("path"), "bytes": len(str(a.get("text") or ""))}, None
-    if name == "edit_file":
-        f = ws_path(uid, str(a.get("path") or ""))
-        text = f.read_text(encoding="utf-8", errors="replace") if f.is_file() else ""
-        old = str(a.get("old_text") or "")
-        if not old:
-            return {"ok": False, "error": "old_text 不能为空"}, None
-        at = text.find(old)
-        if at < 0:
-            return {"ok": False, "error": "没找到 old_text（先 read_file 确认原文，包括缩进）"}, None
-        next_text = text[:at] + str(a.get("new_text") or "") + text[at + len(old):]
-        f.write_text(next_text, encoding="utf-8")
-        return {"ok": True, "path": a.get("path"), "replaced_at": at}, None
-    if name == "search_files":
-        return {"hits": ws_search(uid, str(a.get("q") or ""))}, None
-    if name == "run_code":
-        r = run_code(uid, str(a.get("env") or "python"), str(a.get("code") or ""),
-                     float(a.get("timeout") or 60), files=a.get("files"),
-                     in_place=bool(a.get("in_place")), cwd_rel=a.get("cwd") or None,
-                     force=bool(a.get("force")))
-        return r, None
-    if name == "start_job":
-        return job_start(uid, str(a.get("env") or "lab"), a.get("args") or [],
-                         cwd_rel=a.get("cwd") or None, timeout_s=float(a.get("timeout") or 1800),
-                         force=bool(a.get("force"))), None
-    if name == "job_status":
-        return job_status(uid, str(a.get("id") or ""), int(a.get("offset") or 0)), None
-    if name == "job_stop":
-        return job_stop(uid, str(a.get("id") or "")), None
-    if name == "kb_add":
-        return kb_add(uid, str(a.get("name") or ""), text=a.get("text"), path=a.get("path"), url=a.get("url")), None
-    if name == "kb_search":
-        return kb_search(uid, str(a.get("q") or ""), int(a.get("k") or 6)), None
-    if name == "search_web":
-        return tool_search(str(a.get("q") or ""), 5), None
-    if name == "fetch_url":
-        return tool_fetch(str(a.get("url") or ""), 8000), None
-    if name == "image_search":
-        return tool_image_search(str(a.get("q") or ""), 6), None
-    if name == "service_status":
-        cur = concurrency()
-        return {"lanes": [{"label": l.get("label"), "up": l.get("up"), "model": (l.get("engine") or {}).get("model")}
-                          for l in cur.get("lanes", [])],
-                "services": [{"label": s.get("label"), "up": s.get("up"), "calls": s.get("calls")}
-                             for s in cur.get("services", [])],
-                "gpus": [{"index": g.get("index"), "used_gib": round((g.get("used_mib") or 0) / 1024, 1),
-                          "util": g.get("util")} for g in cur.get("gpus", [])]}, None
-    if name == "generate_image":
-        return _agent_generate_image(uid, a)
-    return {"error": f"unknown tool {name}"}, None
-
-
-def _agent_image_size(raw) -> str:
-    """把模型给的尺寸收敛到 Spark 能接受的档位。
-
-    Spark 的约束：宽高都必须是 16 的倍数，steps 1..8；模型经常给 "16:9"、
-    "1664x936"（936 不是 16 的倍数）或 40/50 步，直接 400。这里按最接近的
-    官方档位归一，宁可换一档尺寸也不让请求失败。
-    """
-    s = str(raw or "").strip().lower().replace("×", "x").replace(" ", "")
-    w = h = 0
-    is_ratio = (":" in s or "/" in s)
-    m = re.match(r"^(\d+)\s*[:/]\s*(\d+)$", s)
-    if m:
-        w, h = int(m.group(1)), int(m.group(2))
-    else:
-        m = re.match(r"^(\d+)\s*x\s*(\d+)$", s)
-        if m:
-            w, h = int(m.group(1)), int(m.group(2))
-    # 像素尺寸（不是 "16:9" 这种比例）且合法：直接用，只把边取到 16 的倍数
-    if not is_ratio and w > 0 and h > 0 and w * h <= 4_600_000 and min(w, h) >= 128:
-        w2 = max(256, min(2752, int(round(w / 16.0)) * 16))
-        h2 = max(256, min(2048, int(round(h / 16.0)) * 16))
-        if w2 % 16 == 0 and h2 % 16 == 0 and w2 * h2 <= 4_600_000:
-            return f"{w2}x{h2}"
-    ratio = (w / h) if (w > 0 and h > 0) else 1.0
-    area = (w * h) if (w > 0 and h > 0 and not is_ratio) else 1024 * 1024
-    allowed = [(512, 512), (832, 480), (1024, 1024), (1024, 768), (1024, 1536),
-               (832, 1248), (768, 1024), (1280, 720), (720, 1280), (2048, 864),
-               (1664, 1664), (2048, 2048), (2752, 1536)]
-    best = min(allowed, key=lambda x: (abs(math.log((x[0] / x[1]) / ratio)), abs(x[0] * x[1] - area)))
-    return f"{best[0]}x{best[1]}"
+    return _AGENT_RUNNER.execute_tool(uid, name, args)
 
 
 def _agent_generate_image(uid: str, a: dict) -> tuple[dict, str | None]:
-    prompt = str(a.get("prompt") or "").strip()
-    if not prompt:
-        return {"error": "prompt 不能为空"}, None
-    base = str((CFG.get("spark") or {}).get("base_url") or "https://spark.ssemarket.cn").rstrip("/")
-    key = spark_key()
-    size = _agent_image_size(a.get("size"))
-    try:
-        steps = int(a.get("steps") or 8)
-    except Exception:
-        steps = 8
-    steps = max(1, min(steps, 8))
-    refs = [str(x) for x in (a.get("refs") or []) if str(x).startswith(("http://", "https://"))][:1]
-    payload = {"prompt": prompt, "size": size, "steps": steps}
-    path = "/image/v1/images/generations"
-    if refs:
-        try:
-            with urllib.request.urlopen(urllib.request.Request(refs[0], headers={"User-Agent": "Mozilla/5.0"}),
-                                        timeout=30) as rr:
-                raw = rr.read(20 * 1024 * 1024)
-            payload["image"] = "data:image/png;base64," + base64.b64encode(raw).decode()
-            path = "/image/v1/images/edits"
-        except Exception:
-            pass
-    def call(p: str, data_obj: dict):
-        req = urllib.request.Request(base + p, data=json.dumps(data_obj).encode(),
-                                     headers={"Content-Type": "application/json",
-                                              **({"Authorization": "Bearer " + key} if key else {})})
-        with urllib.request.urlopen(req, timeout=300) as r:
-            return json.loads(r.read().decode("utf-8", "replace"))
-
-    try:
-        data = call(path, payload)
-    except urllib.error.HTTPError as e:
-        body = e.read().decode("utf-8", "replace")[:500]
-        # 图生图 400（参考图格式/尺寸问题）就退回纯文生图，别让整个工具失败
-        if path.endswith("/edits"):
-            payload.pop("image", None)
-            try:
-                data = call("/image/v1/images/generations", payload)
-            except urllib.error.HTTPError as e2:
-                body2 = e2.read().decode("utf-8", "replace")[:500]
-                return {"error": f"生图服务 {e2.code}: {body2}（参考图版本也失败：{body}）"}, None
-            except Exception as e2:  # noqa: BLE001
-                return {"error": f"生图请求失败: {e2!r}（参考图版本也失败：{body}）"}, None
-        else:
-            return {"error": f"生图服务 {e.code}: {body}"}, None
-    except Exception as e:  # noqa: BLE001
-        return {"error": f"生图请求失败: {e!r}"}, None
-    d = (data.get("data") or [{}])[0]
-    b64 = d.get("b64_json")
-    if not b64:
-        return {"error": "生图服务没有返回图片数据"}, None
-    payload_bytes = base64.b64decode(b64)
-    name = f"{int(time.time())}-{uuid.uuid4().hex[:6]}.png"
-    (ws_dir(uid) / "images" / name).write_bytes(payload_bytes)
-    url = ws_image_url(uid, name)
-    return {"ok": True, "seed": d.get("seed"), "image_url": url, "path": f"images/{name}",
-            "size": size, "steps": steps, "note": "图片已生成并显示在对话里"}, url
-
-def _agent_upstream(model: str) -> str:
-    routes = CFG.get("model_routes") or {}
-    return str(routes.get(model) or CFG.get("default_upstream") or CFG["upstream"]).rstrip("/")
+    return _AGENT_RUNNER.generate_image(uid, a)
 
 
 def _agent_engine_stream(up: str, body: dict):
-    req = urllib.request.Request(up + "/v1/chat/completions", data=json.dumps(body).encode(),
-                                 headers={"Content-Type": "application/json", "x-api-key": API_KEY})
-    with urllib.request.urlopen(req, timeout=600) as r:
-        for raw in r:
-            line = raw.decode("utf-8", "replace").strip()
-            if not line.startswith("data:"):
-                continue
-            data = line[5:].strip()
-            if data == "[DONE]":
-                break
-            try:
-                yield json.loads(data)
-            except Exception:
-                continue
+    return _AGENT_RUNNER.engine_stream(up, body)
 
 
 def agent_worker(run: dict) -> None:
-    uid = run["uid"]
-    messages = list(run["messages"])
-    model = run["model"]
-    up = _agent_upstream(model)
-    empty_retry = 0
-    length_retry = 0
-    try:
-        for rnd in range(1, int(run.get("max_rounds") or AGENT_MAX_ROUNDS) + 1):
-            if run["cancel"].is_set():
-                _agent_emit(run, "cancelled")
-                run["status"] = "cancelled"
-                return
-            run["round"] = rnd
-            body = {"model": model, "messages": messages, "stream": True,
-                    "tools": AGENT_TOOL_SCHEMAS, "tool_choice": "auto",
-                    "max_tokens": 16384, "temperature": 0}
-            if run.get("params"):
-                body.update({k: v for k, v in run["params"].items() if k in ("temperature", "top_p", "top_k", "reasoning_effort", "max_tokens")})
-            content_parts, reasoning_parts = [], []
-            calls: dict[int, dict] = {}
-            finish = None
-            usage = None
-            for j in _agent_engine_stream(up, body):
-                if run["cancel"].is_set():
-                    break
-                if j.get("usage"):
-                    usage = j["usage"]
-                    _agent_emit(run, "usage", usage=usage)
-                ch0 = (j.get("choices") or [{}])[0]
-                if ch0.get("finish_reason"):
-                    finish = ch0["finish_reason"]
-                d = ch0.get("delta") or {}
-                if d.get("reasoning_content"):
-                    piece = d["reasoning_content"]
-                    reasoning_parts.append(piece)
-                    _agent_emit(run, "reasoning", content=piece, round=rnd)
-                if d.get("content"):
-                    piece = d["content"]
-                    content_parts.append(piece)
-                    _agent_emit(run, "content", content=piece, round=rnd)
-                for tc in d.get("tool_calls") or []:
-                    idx = int(tc.get("index") or 0)
-                    cur = calls.setdefault(idx, {"id": tc.get("id") or f"call_{rnd}_{idx}",
-                                                 "name": "", "arguments": ""})
-                    if tc.get("id"):
-                        cur["id"] = tc["id"]
-                    fn = tc.get("function") or {}
-                    if fn.get("name"):
-                        cur["name"] += fn["name"]
-                    if fn.get("arguments"):
-                        cur["arguments"] += fn["arguments"]
-            content = "".join(content_parts)
-            reasoning = "".join(reasoning_parts)
-            if run["cancel"].is_set():
-                run["status"] = "cancelled"
-                _agent_emit(run, "cancelled")
-                return
-            if not calls:
-                # 只有 thinking 没内容：服务端直接补一句再试一次，不把空回答交给客户端
-                if not content.strip() and reasoning.strip() and empty_retry < 1:
-                    empty_retry += 1
-                    messages.append({"role": "assistant", "content": ""})
-                    messages.append({"role": "user", "content": EMPTY_HINT_FOR_AGENT})
-                    continue
-                # 长度截断：续写一次
-                if finish == "length" and content.strip() and length_retry < 2:
-                    length_retry += 1
-                    messages.append({"role": "assistant", "content": content})
-                    messages.append({"role": "user", "content": CONTINUE_HINT_FOR_AGENT})
-                    continue
-                run["usage"] = usage
-                _agent_emit(run, "done", finish=finish or "stop", usage=usage, round=rnd)
-                run["status"] = "done"
-                run["finished"] = time.time()
-                return
-            tool_calls = []
-            for idx in sorted(calls):
-                c = calls[idx]
-                try:
-                    args = json.loads(c["arguments"] or "{}")
-                except Exception:
-                    args = {}
-                tool_calls.append({"id": c["id"], "type": "function",
-                                   "function": {"name": c["name"], "arguments": c["arguments"] or "{}"}})
-                _agent_emit(run, "tool_call", id=c["id"], name=c["name"], arguments=args, round=rnd)
-            messages.append({"role": "assistant", "content": content,
-                             "tool_calls": tool_calls})
-            for idx in sorted(calls):
-                c = calls[idx]
-                if run["cancel"].is_set():
-                    break
-                try:
-                    args = json.loads(c["arguments"] or "{}")
-                except Exception:
-                    args = {}
-                t0 = time.perf_counter()
-                try:
-                    result, image = agent_execute_tool(uid, c["name"], args)
-                    ok = not (isinstance(result, dict) and result.get("error"))
-                except Exception as e:  # noqa: BLE001
-                    result, image, ok = {"error": f"{type(e).__name__}: {e}"}, None, False
-                text = json.dumps(result, ensure_ascii=False)
-                _agent_emit(run, "tool_result", id=c["id"], name=c["name"], ok=ok, text=text,
-                            image=image, ms=round((time.perf_counter() - t0) * 1000), round=rnd)
-                messages.append({"role": "tool", "tool_call_id": c["id"], "content": text})
-            # 本轮结束，继续下一轮
-        run["status"] = "done"
-        _agent_emit(run, "done", finish="limit", usage=None, round=run.get("round"))
-        run["finished"] = time.time()
-    except Exception as e:  # noqa: BLE001
-        run["status"] = "error"
-        run["error"] = f"{type(e).__name__}: {e}"
-        _agent_emit(run, "error", message=run["error"])
-        run["finished"] = time.time()
-    finally:
-        _agent_write_meta(run)
-
-
-EMPTY_HINT_FOR_AGENT = "上一次回答只输出了思考就结束了，没有给用户任何内容。请直接给出最终回答；如果需要工具，请正常发起工具调用，不要把工具调用写进思考里。"
-CONTINUE_HINT_FOR_AGENT = "上一条回答因长度上限被截断。请从断点自然接着写，不要重复已写内容，也不要重新开头或道歉。"
+    _AGENT_RUNNER.worker(run)
 
 
 def agent_start(uid: str, chat_id: str, model: str, messages: list, max_rounds: int = AGENT_MAX_ROUNDS,
                 params: dict | None = None) -> str:
-    if not isinstance(messages, list) or not messages:
-        raise ValueError("messages 不能为空")
-    if len(json.dumps(messages, ensure_ascii=False)) > 4 * 1024 * 1024:
-        raise ValueError("上下文过大（上限 4MB）")
-    rid = "ar" + uuid.uuid4().hex[:16]
-    run = {"id": rid, "uid": uid, "chat_id": chat_id, "model": model,
-           "messages": messages, "max_rounds": max_rounds, "params": params or {},
-           "status": "running", "seq": 0, "events": [], "created": time.time(),
-           "log": str(_agent_log(rid)), "cancel": threading.Event()}
-    run["cond"] = threading.Condition(AGENT_LOCK)
-    with AGENT_LOCK:
-        AGENT_RUNS[rid] = run
-    _agent_write_meta(run)
-    agent_cleanup()
-    threading.Thread(target=agent_worker, args=(run,), daemon=True).start()
-    return rid
+    return _AGENT_RUNNER.start(uid, chat_id, model, messages, max_rounds=max_rounds, params=params)
 
 
 class RagHTTPServer(ThreadingHTTPServer):
