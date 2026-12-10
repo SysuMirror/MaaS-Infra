@@ -14684,8 +14684,9 @@ int main(int argc, char** argv) {
                 if (to == pin_at && !pin_checkpoint(pin_at))
                     std::fprintf(stderr, "strata serve: pin=%lld: its checkpoint was not kept\n", (long long) pin_at);
                 // [SSE Stage 2] Capture (GDN + QSA + MTP) prefix node into HybridPrefixTree at system/turn boundary.
-                const bool hp_capture_here = (to == root_at) ||
-                    (to == turn_at && to >= std::max<int64_t>(read_from, root_at > 0 ? root_at : 0) + 1024);
+                // Capture shared system/tool prefix boundary (root_at) up to 64K tokens; private multi-turn
+                // history is handled incrementally by ConversationCache without stalling 1M prompts.
+                const bool hp_capture_here = (to == root_at) && to <= 65536;
                 if (hybrid_prefix.enabled() && req_imgs.empty() && !use_df2 &&
                     hp_capture_here && to >= hybrid_prefix.min_tokens() && to < n &&
                     !hybrid_prefix.contains(ids.data(), to, want_cvec, use_mtp, (int32_t) ids[(size_t) to])) {
