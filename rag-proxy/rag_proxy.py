@@ -65,6 +65,11 @@ from maas.llm.router import LLMRouter as _LLMRouter, split_reasoning_content
 from maas.tts import client as _maas_tts
 from maas.vision import client as _maas_vision
 from infra.monitor.services import ServiceMonitor as _ServiceMonitor, parse_prom as _parse_prom, svc_root as _svc_root
+from infra.gateway import agent_routes as _gw_agent
+from infra.gateway import auth_routes as _gw_auth
+from infra.gateway import hub_routes as _gw_hub
+from infra.gateway import tts_routes as _gw_tts
+from infra.gateway.http_server import RagHTTPServer
 from infra.rag import chunking as _rag_chunking
 from infra.rag import context_engine as _rag_ctx
 from infra.rag import window_guard as _rag_wg
@@ -729,66 +734,12 @@ class Handler(BaseHTTPRequestHandler):
             return API_KEY
         return ""
 
-    # ---- /auth/* 路由
+    # ---- /auth/* 路由（委托至 infra/gateway/auth_routes.py）
     def _auth_get(self, path: str, query: dict):
-        if OAUTH is None:
-            self._send_json(503, {"error": {"message": "登录未配置"}})
-            return
-        if path == "/auth/config":
-            if not OAUTH.cfg.configured():
-                self._send_json(200, {"configured": False, "missing": OAUTH.cfg.missing()})
-                return
-            info, err = OAUTH.check_app()
-            self._send_json(200, {"configured": True, "app_name": info.get("app_name") or "软工集市",
-                                  "app_icon": info.get("app_icon") or "", "error": err or None})
-            return
-        if path == "/auth/me":
-            claims = self._session()
-            if claims is None:
-                self._send_json(401, {"error": {"code": "NOT_LOGGED_IN", "message": "未登录"}})
-                return
-            self._send_json(200, {"user": {"id": claims.get("sub"), "name": claims.get("name"),
-                                           "email": claims.get("email"), "avatar": claims.get("avatar")}})
-            return
-        if path == "/auth/login":
-            if not OAUTH.cfg.configured():
-                self._send_html(503, "登录未配置",
-                                "服务端还没登记 OAuth 应用（缺 " + "、".join(OAUTH.cfg.missing()) + "）。"
-                                "在管理员把应用登记进 oauth2_apps 之前，可以先在「关于 → 设置」里填 API token。")
-                return
-            self._send_redirect(OAUTH.authorize_url(OAUTH.create_state()))
-            return
-        if path in ("/auth/callback", self.OAUTH_CALLBACK):
-            self._auth_callback(query)
-            return
-        if path == "/auth/logout":
-            self._send_redirect("/", cookies=[OAUTH.clear_cookie()])
-            return
-        self._send_json(404, {"error": {"message": "not found"}})
+        _gw_auth.handle_auth_get(self, path, query, OAUTH, log)
 
     def _auth_callback(self, query: dict):
-        """IdP 跳回来：校验 state → code 换 token → 拉用户信息 → 签发会话 Cookie → 回首页。"""
-        def fail(code, title, detail):
-            log(f"oauth callback failed: {title} {detail}")
-            self._send_html(code, title, detail)
-
-        if query.get("error"):
-            return fail(400, "授权被拒绝", str(query.get("error_description") or query["error"]))
-        code, state = query.get("code"), query.get("state")
-        if not code or not state:
-            return fail(400, "回调参数不完整", "没拿到 code 或 state，请重新发起登录。")
-        if not OAUTH.consume_state(state):          # 一次性消费 + HMAC 校验，防 CSRF
-            return fail(400, "登录状态无效", "state 校验失败或已过期，请重新登录。")
-        token, err = OAUTH.exchange_code(code)
-        if err:
-            return fail(401, "换取登录凭证失败", err)
-        profile, err = OAUTH.userinfo(token)
-        if err:
-            return fail(401, "获取用户信息失败", err)
-        claims = OAUTH.claims_of(profile)
-        jwt = OAUTH.session.issue(claims)
-        log(f"oauth login ok: {claims.get('name')} (id={claims.get('sub')})")
-        self._send_redirect("/", cookies=[OAUTH.cookie(jwt)])
+        _gw_auth.handle_auth_callback(self, query, OAUTH, log)
 
 
     def _proxy(self, method: str, path: str, body: bytes | None, extra_headers: dict | None = None,
@@ -1087,378 +1038,21 @@ class Handler(BaseHTTPRequestHandler):
             return {}
 
     def _hub_route(self, method: str):
-        # 图片直链：<img> 不带 Authorization，用带过期的签名代替登录态（其余端点照常要用户）
-        if method == "GET" and self.path.split("?")[0] == "/workspace/image":
-            q0 = self._query()
-            try:
-                exp = int(q0.get("exp") or 0)
-            except ValueError:
-                exp = 0
-            uid0, name0 = q0.get("uid") or "", q0.get("name") or ""
-            if exp > time.time() and uid0 and name0 and q0.get("sig") == _ws_img_sig(uid0, name0, exp):
-                try:
-                    g = _ws_root() / _ws_safe(uid0) / "images" / _ws_safe(name0)
-                except ValueError:
-                    g = None
-                payload = g.read_bytes() if (g is not None and g.exists()) else None
-                if payload is None:
-                    self._send_json(404, {"error": {"message": "没有这张图"}})
-                    return
-                self.send_response(200)
-                self.send_header("Content-Type", "image/png")
-                self.send_header("Content-Length", str(len(payload)))
-                self.send_header("Cache-Control", "private, max-age=86400")
-                self.end_headers()
-                self.wfile.write(payload)
-                return
-        if not self._require_user():
-            return
-        uid = self._ws_uid()
-        path = self.path.split("?")[0]
-        q = self._query()
-        try:
-            if method == "GET":
-                if path == "/workspace":
-                    self._send_json(200, ws_meta(uid))
-                    return
-                if path == "/workspace/envs":
-                    self._send_json(200, {"envs": [{k: e.get(k) for k in ("id", "label", "note", "ext", "compile", "lab")}
-                                                   for e in SANDBOX["envs"]]})
-                    return
-                if path == "/workspace/kb":
-                    self._send_json(200, kb_list(uid))
-                    return
-                if path == "/workspace/job":
-                    self._send_json(200, job_status(uid, q.get("id") or "", int(q.get("offset") or 0)))
-                    return
-                if path == "/workspace/jobs":
-                    self._send_json(200, {"jobs": job_list(uid)})
-                    return
-                if path == "/workspace/search":
-                    self._send_json(200, {"q": q.get("q") or "", "hits": ws_search(uid, q.get("q") or "")})
-                    return
-                if path == "/workspace/tree":
-                    self._send_json(200, {"user": uid, "entries": ws_tree(uid)})
-                    return
-                if path == "/workspace/file":
-                    f = ws_path(uid, q.get("path") or "")
-                    if not f.is_file():
-                        self._send_json(404, {"error": {"message": "没有这个文件"}})
-                        return
-                    raw = f.read_bytes()
-                    ext = f.suffix.lower()
-                    if ext in (".png", ".jpg", ".jpeg", ".webp", ".gif", ".pdf", ".docx", ".xlsx",
-                               ".xls", ".pptx", ".zip", ".gz", ".bin"):
-                        mime = {
-                            ".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg",
-                            ".webp": "image/webp", ".gif": "image/gif",
-                            ".pdf": "application/pdf",
-                            ".docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
-                            ".xlsx": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-                            ".xls": "application/vnd.ms-excel",
-                            ".pptx": "application/vnd.openxmlformats-officedocument.presentationml.presentation",
-                            ".zip": "application/zip", ".gz": "application/gzip",
-                        }.get(ext, "application/octet-stream")
-                        self._send_json(200, {"path": q.get("path"), "mime": mime,
-                                              "b64": base64.b64encode(raw).decode()})
-                    else:
-                        self._send_json(200, {"path": q.get("path"), "text": raw.decode("utf-8", "replace")})
-                    return
-                if path == "/tool/status":
-                    self._tool_get(path)
-                    return
-                if path == "/workspace/skill":
-                    f = ws_dir(uid) / "skills" / _ws_safe(q.get("name") or "")
-                    if not f.exists():
-                        self._send_json(404, {"error": {"message": "没有这个 skill"}})
-                        return
-                    self._send_json(200, {"name": f.stem, "content": f.read_text(encoding="utf-8", errors="replace")})
-                    return
-                if path == "/workspace/image":
-                    f = ws_dir(uid) / "images" / _ws_safe(q.get("name") or "")
-                    if not f.exists():
-                        self._send_json(404, {"error": {"message": "没有这张图"}})
-                        return
-                    payload = f.read_bytes()
-                    self.send_response(200)
-                    self.send_header("Content-Type", "image/png")
-                    self.send_header("Content-Length", str(len(payload)))
-                    self.send_header("Cache-Control", "private, max-age=86400")
-                    self.end_headers()
-                    self.wfile.write(payload)
-                    return
-                self._send_json(404, {"error": {"message": "未知的工作空间端点"}})
-                return
+        _gw_hub.handle_hub_route(self, method, _GW_DEPS)
 
-            body = self._hub_body()
-
-            if method == "POST":
-                if path == "/workspace/skill":
-                    name = _ws_safe(body.get("name") or "")
-                    content = str(body.get("content") or "")
-                    if len(content) > _SKILL_MAX:
-                        self._send_json(413, {"error": {"message": f"skill 超过 {_SKILL_MAX} 字节"}})
-                        return
-                    if name.endswith(".md"):
-                        name = name[:-3]
-                    f = ws_dir(uid) / "skills" / (name + ".md")
-                    with WS_LOCK:
-                        f.write_text(content, encoding="utf-8")
-                    self._send_json(200, {"ok": True, "name": name})
-                    return
-                if path == "/workspace/run":
-                    self._send_json(200, run_code(
-                        uid, str(body.get("env") or "python"), str(body.get("code") or ""),
-                        float(body.get("timeout") or 30), files=body.get("files"),
-                        stdin=str(body.get("stdin") or ""),
-                        in_place=bool(body.get("in_place")),
-                        cwd_rel=body.get("cwd") or None,
-                        force=bool(body.get("force"))))
-                    return
-                if path == "/workspace/lab":
-                    d = ensure_lab(uid, force=bool(body.get("reset")),
-                                   backup=bool(body.get("backup", True)))
-                    self._send_json(200, {"ok": True, "dir": lab_cfg()["dirname"], "path": str(d)})
-                    return
-                if path == "/workspace/kb":
-                    self._send_json(200, kb_add(uid, str(body.get("name") or ""),
-                                                text=body.get("text"), path=body.get("path"),
-                                                url=body.get("url")))
-                    return
-                if path == "/workspace/kb/search":
-                    self._send_json(200, kb_search(uid, str(body.get("q") or ""),
-                                                   int(body.get("k") or 6),
-                                                   rerank=bool(body.get("rerank", True))))
-                    return
-                if path == "/workspace/job":
-                    self._send_json(200, job_start(
-                        uid, str(body.get("env") or "lab"), body.get("args") or body.get("cmd") or [],
-                        files=body.get("files"), cwd_rel=body.get("cwd") or None,
-                        timeout_s=float(body.get("timeout") or 1800), force=bool(body.get("force"))))
-                    return
-                if path == "/workspace/job/stop":
-                    self._send_json(200, job_stop(uid, str(body.get("id") or "")))
-                    return
-                if path == "/workspace/file":
-                    rel = str(body.get("path") or "")
-                    f = ws_path(uid, rel)
-                    f.parent.mkdir(parents=True, exist_ok=True)
-                    if body.get("b64"):
-                        f.write_bytes(base64.b64decode(str(body["b64"])[:24 * 1024 * 1024]))
-                    else:
-                        f.write_text(str(body.get("text") or ""), encoding="utf-8")
-                    self._send_json(200, {"ok": True, "path": rel})
-                    return
-                if path == "/workspace/mkdir":
-                    ws_path(uid, str(body.get("path") or "")).mkdir(parents=True, exist_ok=True)
-                    self._send_json(200, {"ok": True})
-                    return
-                if path == "/workspace/mcp":
-                    name = _ws_safe(body.get("name") or "")
-                    url = str(body.get("url") or "").strip()
-                    if not url.startswith(("http://", "https://")):
-                        self._send_json(400, {"error": {"message": "MCP 只支持 http/https 的远程地址"}})
-                        return
-                    with WS_LOCK:
-                        servers = [s for s in ws_mcp(uid) if s.get("name") != name]
-                        servers.append({"name": name, "url": url,
-                                        "headers": body.get("headers") or {}})
-                        ws_write_mcp(uid, servers)
-                    self._send_json(200, {"ok": True})
-                    return
-                if path == "/workspace/image":
-                    data = str(body.get("data") or "")
-                    if "," in data and data.startswith("data:"):
-                        data = data.split(",", 1)[1]
-                    payload = base64.b64decode(data[:16 * 1024 * 1024])
-                    name = f"{int(time.time())}-{uuid.uuid4().hex[:6]}.png"
-                    (ws_dir(uid) / "images" / name).write_bytes(payload)
-                    self._send_json(200, {"ok": True, "name": name, "url": ws_image_url(uid, name)})
-                    return
-                if path == "/tool/search":
-                    self._send_json(200, tool_search(str(body.get("q") or ""), int(body.get("n") or 5)))
-                    return
-                if path == "/tool/fetch":
-                    self._send_json(200, tool_fetch(str(body.get("url") or ""), int(body.get("max_chars") or 8000)))
-                    return
-                if path == "/tool/image_search":
-                    self._send_json(200, tool_image_search(str(body.get("q") or ""), int(body.get("n") or 6)))
-                    return
-                if path == "/tool/fetch_image":
-                    self._send_json(200, tool_fetch_image(str(body.get("url") or "")))
-                    return
-                if path == "/tool/mcp/list":
-                    self._send_json(200, tool_mcp_list(uid))
-                    return
-                if path == "/tool/mcp/call":
-                    res = tool_mcp_call(uid, str(body.get("server") or ""), str(body.get("tool") or ""),
-                                        body.get("args") or {})
-                    self._send_json(200, res)
-                    return
-
-            if method == "DELETE":
-                if path == "/workspace/path":
-                    f = ws_path(uid, q.get("path") or "")
-                    if f.is_dir():
-                        import shutil as _sh
-                        _sh.rmtree(f, ignore_errors=True)
-                    elif f.exists():
-                        f.unlink()
-                    self._send_json(200, {"ok": True})
-                    return
-                if path == "/workspace/skill":
-                    f = ws_dir(uid) / "skills" / (_ws_safe(q.get("name") or "") + ".md")
-                    if f.exists():
-                        f.unlink()
-                    self._send_json(200, {"ok": True})
-                    return
-                if path == "/workspace/kb":
-                    self._send_json(200, kb_delete(uid, q.get("id") or ""))
-                    return
-                if path == "/workspace/mcp":
-                    name = _ws_safe(q.get("name") or "")
-                    with WS_LOCK:
-                        ws_write_mcp(uid, [s for s in ws_mcp(uid) if s.get("name") != name])
-                    self._send_json(200, {"ok": True})
-                    return
-
-            self._send_json(404, {"error": {"message": "未知端点"}})
-        except ValueError as e:
-            self._send_json(400, {"error": {"message": str(e)}})
-        except Exception as e:  # noqa: BLE001
-            log(f"hub route error {method} {path}: {e!r}")
-            self._send_json(502, {"error": {"message": "调用失败", "detail": repr(e)[:200]}})
-
-    # ---- 服务端 Agent Runner：提交/断线重连/停止
+    # ---- 服务端 Agent Runner：提交/断线重连/停止（委托至 infra/gateway/agent_routes.py）
     def _agent_run_post(self):
-        if not self._require_user():
-            return
-        try:
-            body = json.loads(self._read_body().decode("utf-8") or "{}")
-            if not isinstance(body, dict):
-                raise ValueError("body 需要是对象")
-            rid = agent_start(self._ws_uid(), str(body.get("chat_id") or ""),
-                              str(body.get("model") or "qwen3.8-flash"),
-                              body.get("messages") or [], int(body.get("max_rounds") or AGENT_MAX_ROUNDS),
-                              body.get("params") or {})
-            self._send_json(200, {"run_id": rid, "status": "running"})
-        except ValueError as e:
-            self._send_json(400, {"error": {"message": str(e)}})
-        except Exception as e:  # noqa: BLE001
-            log(f"agent run start error: {e!r}")
-            self._send_json(502, {"error": {"message": "agent 启动失败", "detail": repr(e)[:200]}})
+        _gw_agent.handle_agent_run_post(self, _GW_DEPS)
 
     def _agent_stream_get(self):
-        if not self._require_user():
-            return
-        q = self._query()
-        rid = str(q.get("run_id") or "")
-        try:
-            cursor = int(q.get("cursor") or 0)
-        except ValueError:
-            cursor = 0
-        run = agent_get(rid)
-        if not run:
-            self._send_json(404, {"error": {"message": "没有这个 agent run"}})
-            return
-        if run.get("uid") and run["uid"] != self._ws_uid():
-            self._send_json(403, {"error": {"message": "无权查看这个 run"}})
-            return
-        self.send_response(200)
-        self.send_header("Content-Type", "text/event-stream; charset=utf-8")
-        self.send_header("Cache-Control", "no-cache")
-        self.send_header("X-Accel-Buffering", "no")
-        self.send_header("Connection", "close")
-        self.end_headers()
-        last = max(0, cursor)
-        try:
-            while True:
-                evs = agent_events_after(run, last)
-                for ev in evs:
-                    self.wfile.write(("data: " + json.dumps(ev, ensure_ascii=False) + "\n\n").encode("utf-8"))
-                    self.wfile.flush()
-                    last = int(ev.get("seq") or last)
-                if run.get("status") != "running" and not evs:
-                    break
-                cond = run.get("cond")
-                if cond is not None:
-                    with cond:
-                        cond.wait(timeout=0.5)
-                else:
-                    time.sleep(0.5)
-        except (BrokenPipeError, ConnectionResetError, TimeoutError):
-            pass
-        finally:
-            self.close_connection = True
+        _gw_agent.handle_agent_stream_get(self, _GW_DEPS)
 
     def _agent_stop_post(self):
-        if not self._require_user():
-            return
-        try:
-            body = json.loads(self._read_body().decode("utf-8") or "{}")
-            rid = str((body or {}).get("run_id") or "")
-        except Exception:
-            rid = ""
-        run = agent_get(rid)
-        if not run:
-            self._send_json(404, {"error": {"message": "没有这个 agent run"}})
-            return
-        if run.get("uid") and run["uid"] != self._ws_uid():
-            self._send_json(403, {"error": {"message": "无权停止这个 run"}})
-            return
-        cancel = run.get("cancel")
-        if cancel is not None and run.get("status") == "running":
-            cancel.set()
-            run["status"] = "cancelled"
-            _agent_emit(run, "cancelled")
-            _agent_write_meta(run)
-        self._send_json(200, {"ok": True, "run_id": rid})
+        _gw_agent.handle_agent_stop_post(self, _GW_DEPS)
 
-    # ---- 胡桃 TTS（/tts/say = 本地 worker，/tts/* 其余仍然透传给 Voice Studio）
+    # ---- 胡桃 TTS（委托至 infra/gateway/tts_routes.py）
     def _tts_route(self, method: str):
-        if not self._require_user():
-            return
-        path = self.path.split("?")[0]
-        if method == "GET" and path == "/tts/voices":
-            v = tts_cfg()["voice"]
-            self._send_json(200, {"voices": [{"id": v.get("id") or "hutao",
-                                              "name": v.get("name") or "胡桃",
-                                              "description": "训练好的胡桃音色（Voice Studio run 122）",
-                                              "default": True}]})
-            return
-        if method == "GET" and path == "/tts/health":
-            cfg = tts_cfg()
-            ok = False
-            try:
-                with urllib.request.urlopen(cfg["local_url"] + "/", timeout=3) as r:
-                    ok = r.status < 500
-            except urllib.error.HTTPError as e:
-                ok = e.code < 500
-            except Exception:
-                ok = False
-            self._send_json(200 if ok else 503, {"ok": ok, "voice": cfg["voice"].get("name"),
-                                                 "url": cfg["local_url"]})
-            return
-        if method == "POST" and path == "/tts/say":
-            body = self._hub_body()
-            text = str(body.get("text") or "")
-            if not text.strip():
-                self._send_json(400, {"error": {"message": "没有要朗读的文字"}})
-                return
-            try:
-                data = tts_say(text, float(body.get("speed") or 1.0))
-            except ValueError as e:
-                self._send_json(502, {"error": {"message": str(e)}})
-                return
-            self.send_response(200)
-            self.send_header("Content-Type", "audio/wav")
-            self.send_header("Content-Length", str(len(data)))
-            self.send_header("Cache-Control", "private, max-age=86400")
-            self.send_header("Connection", "close")
-            self.end_headers()
-            self.wfile.write(data)
-            return
-        self._send_json(404, {"error": {"message": "未知的 TTS 端点"}})
+        _gw_tts.handle_tts_route(self, method, _GW_DEPS)
 
     # ---- 体验页的通用反向代理（/spark/* → Spark 网关，/tts/* → Voice Studio）
     #
@@ -1472,101 +1066,10 @@ class Handler(BaseHTTPRequestHandler):
         return False
 
     def _passthrough(self, method: str):
-        if not self._require_user():
-            return
-        p = self.path.split("?")[0]
-        if p == "/spark" or p.startswith("/spark/"):
-            kind = "spark"
-            rest = self.path[len("/spark"):]
-            base = str((CFG.get("spark") or {}).get("base_url") or "https://spark.ssemarket.cn").rstrip("/")
-        else:
-            kind = "tts"
-            rest = self.path[len("/tts"):]
-            base = str((CFG.get("tts") or {}).get("base_url")
-                       or DEFAULTS["tts"]["base_url"]).rstrip("/")
-        url = base + (rest or "/")
-        n = int(self.headers.get("Content-Length") or 0)
-        body = self.rfile.read(n) if n and method in ("POST", "PUT", "PATCH") else b""
-        req = urllib.request.Request(url, data=body or None, method=method)
-        for k, v in self.headers.items():
-            if k.lower() in ("host", "content-length", "connection", "cookie",
-                             "authorization", "x-api-key", "x-voice-key"):
-                continue
-            req.add_header(k, v)
-        if kind == "spark":
-            key = spark_key()
-            if key:
-                req.add_header("Authorization", "Bearer " + key)
-        else:
-            # Voice Studio 的 key 属于使用者自己：由前端放 X-Voice-Key，代理不改名、不落盘
-            vk = self.headers.get("X-Voice-Key") or ""
-            if vk:
-                req.add_header("X-API-Key", vk)
-        if body:
-            req.add_header("Content-Length", str(len(body)))
-        t0 = time.perf_counter()
-        try:
-            with urllib.request.urlopen(req, timeout=900) as r:
-                self.send_response(r.status)
-                for k, v in r.headers.items():
-                    if k.lower() in ("transfer-encoding", "connection", "content-length"):
-                        continue
-                    self.send_header(k, v)
-                self.send_header("Connection", "close")
-                self.end_headers()
-                while True:
-                    chunk = r.read1(65536)
-                    if not chunk:
-                        break
-                    self.wfile.write(chunk)
-            COUNTERS["hub_" + kind] = COUNTERS.get("hub_" + kind, 0) + 1
-        except urllib.error.HTTPError as e:
-            payload = e.read()
-            self.send_response(e.code)
-            self.send_header("Content-Type", e.headers.get("Content-Type", "application/json"))
-            self.send_header("Content-Length", str(len(payload)))
-            self.send_header("Connection", "close")
-            self.end_headers()
-            self.wfile.write(payload)
-        except Exception as exc:  # noqa: BLE001 - 体验页挂了不能带走对话网关
-            log(f"passthrough {kind} error {p}: {exc!r}")
-            self._send_json(502, {"error": {"message": f"{kind} upstream unavailable", "detail": repr(exc)[:160]}})
-        finally:
-            dbg(f"hub {kind}: {method} {p} {(time.perf_counter() - t0) * 1000:.0f}ms")
+        _gw_tts.handle_passthrough(self, method, _GW_DEPS)
 
-    # ---- agent 工具（前端 agent 模式走这里；模型拿到的结果是纯 JSON）
     def _tool_get(self, path: str):
-        if not self._require_user():
-            return
-        q = self._query()
-        if path == "/tool/status":
-            lanes = []
-            with LANE_LOCK:
-                cache = {u: dict(v) for u, v in LANE_CACHE.items()}
-            for u in upstreams():
-                c = cache.get(u) or {}
-                st = c.get("status") or {}
-                lanes.append({"url": u, "label": lane_label(u), "up": bool(st) and not c.get("error"),
-                              "model": st.get("model"), "loaded": st.get("loaded"),
-                              "max_context": st.get("max_context"),
-                              "in_flight": (st.get("activity") or {}).get("in_flight")})
-            self._send_json(200, {"time": time.time(), "lanes": lanes,
-                                  "services": services_snapshot(), "gpus": gpu_snapshot(),
-                                  "spark": spark_snapshot()})
-            return
-        # /tool/search：GET ?q= 或 POST {"q": ...}
-        text = q.get("q") or ""
-        if not text:
-            n = int(self.headers.get("Content-Length") or 0)
-            if n:
-                try:
-                    text = (json.loads(self.rfile.read(n).decode("utf-8")) or {}).get("q") or ""
-                except Exception:
-                    text = ""
-        try:
-            self._send_json(200, tool_search(text, int(q.get("n") or 5)))
-        except Exception as exc:  # noqa: BLE001
-            self._send_json(502, {"error": {"message": "search failed", "detail": repr(exc)[:200]}})
+        _gw_hub.handle_tool_get(self, path, _GW_DEPS)
 
     # ---- 在途上限（2026-11-30 事故 P0-2）
     def _enter_inflight(self) -> bool:
@@ -1659,47 +1162,7 @@ class Handler(BaseHTTPRequestHandler):
     # **内容**（/infer/raw）多一道：只认登录会话 —— 它是用户输入与模型回复的原文，
     # 界面上不展示，只为错误分析留的口子。
     def _infer_get(self, path: str, q: dict):
-        def need_login():
-            self._send_json(401, {"error": {"code": "NOT_LOGGED_IN",
-                                            "message": "推理记录需要登录（或用 API token）"}})
-
-        if path == "/infer/raw":
-            if self._session() is None:
-                need_login()
-                return
-            d = infer_store.raw(q.get("id") or "")
-            self._send_json(200 if d else 404, d or {"error": {"message": "没有这条记录"}})
-            return
-        if self._session() is None and not _authorized(self.headers):
-            need_login()
-            return
-        if path == "/infer/list":
-            st = q.get("stream")
-            f = {"model": q.get("model") or None, "state": q.get("state") or None,
-                 "lane": q.get("lane") or None, "mode": q.get("mode") or None,
-                 "q": q.get("q") or None, "limit": q.get("limit"), "offset": q.get("offset"),
-                 "stream": None if st in (None, "", "all") else (1 if st in ("1", "true") else 0),
-                 "since": float(q["since"]) if q.get("since") else None,
-                 "until": float(q["until"]) if q.get("until") else None,
-                 "min_ms": float(q["min_ms"]) if q.get("min_ms") else None}
-            out = infer_store.query(**f)
-            out["live"] = infer_store.hot()[-10:]     # L1 内存里的最新若干条，给页面「实时」用
-            self._send_json(200, out)
-            return
-        if path == "/infer/stats":
-            self._send_json(200, infer_store.stats(int(q.get("days") or 7)))
-            return
-        if path == "/infer/item":
-            d = infer_store.detail(q.get("id") or "")
-            self._send_json(200 if d else 404, d or {"error": {"message": "没有这条记录"}})
-            return
-        if path == "/infer/rag":
-            # RAG 的"前后对照"元信息（哪几段历史被检索回来、多长、多少分）——**不含正文**，
-            # 所以和 list/item 同档：登录或 API token 就能看。正文那条口子仍然是 /infer/raw。
-            d = infer_store.rag_meta(q.get("id") or "")
-            self._send_json(200 if d else 404, d or {"error": {"message": "没有这条记录"}})
-            return
-        self._send_json(404, {"error": {"message": "未知的记录端点"}})
+        _gw_hub.handle_infer_get(self, path, q, _GW_DEPS)
 
     def do_POST(self):
         self._rec = None                      # 见 do_GET 里的说明：连接复用时要按请求复位
@@ -2599,59 +2062,7 @@ def agent_start(uid: str, chat_id: str, model: str, messages: list, max_rounds: 
     return _AGENT_RUNNER.start(uid, chat_id, model, messages, max_rounds=max_rounds, params=params)
 
 
-class RagHTTPServer(ThreadingHTTPServer):
-    """accept() 遇到 fd 耗尽时退避重试，而不是忙等。
-
-    标准库 socketserver._handle_request_noblock 对 accept 的 OSError 只 return，
-    selector 随即再次报告可读 → 立即重试 → 主线程 100% CPU 空转、永不恢复
-    （2026-11-29 网关入口 11.5h 不可用即此形态）。这里加指数退避 + 首次恢复日志。
-    """
-
-    daemon_threads = True
-    request_queue_size = 128
-    _FD_ERRS = frozenset(
-        getattr(errno, n) for n in ("EMFILE", "ENFILE", "ENOBUFS", "ENOMEM") if hasattr(errno, n)
-    )
-
-    def __init__(self, *args, **kwargs):
-        super().__init__(*args, **kwargs)
-        self._fd_hits = 0
-        self._fd_backoff = 0.0
-
-    @staticmethod
-    def _open_fds():
-        try:
-            return len(os.listdir("/proc/self/fd"))
-        except OSError:
-            return -1
-
-    def _handle_request_noblock(self):
-        try:
-            request, client_address = self.get_request()
-        except OSError as e:
-            if e.errno in self._FD_ERRS:
-                self._fd_hits += 1
-                self._fd_backoff = min(2.0, max(0.05, self._fd_backoff * 2))
-                if self._fd_hits in (1, 2, 10) or self._fd_hits % 300 == 0:
-                    log(f"accept() 资源耗尽 {errno.errorcode.get(e.errno, e.errno)}: "
-                        f"第 {self._fd_hits} 次, fds={self._open_fds()}, 退避 {self._fd_backoff:.2f}s")
-                time.sleep(self._fd_backoff)
-            return
-        if self._fd_hits:
-            log(f"accept() 恢复: 此前连续失败 {self._fd_hits} 次, fds={self._open_fds()}")
-            self._fd_hits = 0
-            self._fd_backoff = 0.0
-        if self.verify_request(request, client_address):
-            try:
-                self.process_request(request, client_address)
-            except Exception:
-                self.handle_error(request, client_address)
-                self.shutdown_request(request)
-            except BaseException:
-                self.shutdown_request(request)
-                raise
-        else:
-            self.shutdown_request(request)
+_GW_DEPS = sys.modules[__name__]
 
 
 def main():
@@ -2679,7 +2090,7 @@ def main():
     threading.Thread(target=lane_poller, daemon=True).start()
     threading.Thread(target=svc_poller, daemon=True).start()   # 外部服务监控（face/邻居/Spark）   # 并发监控：后台轮询各通道引擎状态
     infer_store.init(CFG)                                       # 推理记录：元信息 + 内容留档（后台写盘/上传）
-    srv = RagHTTPServer((CFG["listen_host"], CFG["listen_port"]), Handler)
+    srv = RagHTTPServer((CFG["listen_host"], CFG["listen_port"]), Handler, log_fn=log)
     # 客户端连接超时（防 keep-alive 线程/FD 泄漏）；配 0 或负数 = 关闭（回滚旋钮）
     tmo = float(CFG.get("client_timeout_s") or 0)
     Handler.timeout = tmo if tmo > 0 else None
