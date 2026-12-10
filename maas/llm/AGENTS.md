@@ -12,3 +12,17 @@
   - 冻结生产基线：`/home/cloud/maas/llm/engines/strata/baseline`（`e393e3bbf`，只读基线）
   - 解耦开发 worktree：`/home/cloud/maas/llm/engines/strata/dev`（分支 `feat/layer-split-concurrent-admit`）
   - 三层静态库边界：`strata_core_generic`（模型无关通用内核）→ `strata_kernels`（量化与算子注册层）→ `strata_model_qwen4`（Qwen4 专有模型插件）+ `strata_serve_runtime`（27 个已抽 serve 模块）；`strata_engine` 保持 `INTERFACE` 兼容伞目标。
+
+## Stage 1–4 Architecture & Acceleration (2026-12-10, Release `qwen4-feb79b860`)
+- **KV Host Pool & Snapshot (`libstrata_core_generic.a`)**:
+  - Host-side page-table shadow mirror + O(frontier) `qsa_kv_paged_free` (zero D2H) + `PagedBlockLRU` cold eviction (`kv_host_pool_lru_test`).
+  - Incremental paged park (`unchanged_tokens` block reuse + accurate `reused_kv_bytes`) & paged `conversation_kv_restore_prefix` (`kv_paged_incremental_test`).
+  - 1-pass direct paged copy (`qsa_kv_paged_direct_copy`) & direct D2D MTP drafter copy (`STRATA_SLOT_COPY_DIRECT=1`).
+- **Multi-Stage `HybridPrefixTree` (`include/strata/core/hybrid_prefix_tree.hpp`)**:
+  - Pairs QSA KV prefix + GDN recurrent state checkpoint + MTP draft KV (guarded by `next_token` at boundary `P`) across 1..N GPU stages with O(1) LRU budget (`STRATA_HYBRID_PREFIX_MIB=2048`, `STRATA_HYBRID_PREFIX_MIN=256`).
+  - Fixed Qwen4 `root_at` scan to skip short preamble turns (`Reasoning effort`) and enabled multi-stage `ConversationCache::borrows`.
+- **Modular Serve Adapter & Batched IPC (`maas/llm/adapters/strata_serve/`)**:
+  - Extracted `detok.py`, `protocol.py`, `security.py`, `env_helpers.py`, and `engine_ipc.py` out of `Strata/serve/server.py` (3,851 → 2,000 lines, -48.1%) with 100% re-export compatibility.
+  - Added backward-compatible batched token IPC frames (`TB <slot> t1,t2,...` / `TT t1,t2,...`, opt-in `STRATA_IPC_BATCH_TOKENS=1`) via `serve/engine/ipc_emit.{hpp,cpp}`.
+- **ServeEngine & Live `KernelRegistry` (`libstrata_serve_runtime.a` / `libstrata_model_qwen4.a`)**:
+  - Extracted `serve/engine/{ipc_emit,slot_manager,scheduler}.{hpp,cpp}` (`serve_engine_test`) and bound live compiled Qwen4 CUDA layer function pointers in `KernelRegistry` (`bound_fns=4`, verified by `strata --plugins`).

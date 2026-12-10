@@ -84,3 +84,8 @@
 - Apps 应用层：`apps/AGENTS.md`
 - C++ 引擎解耦开发：`maas/llm/engines/strata/dev/AGENTS.md`
 - **新模型接入与算子加速标准手册**：`docs/MODEL-ONBOARDING-SOP.md`
+
+## Latest Engine & Adapter Architecture (2026-12-10, `qwen4-feb79b860`)
+- Active immutable release: `/home/cloud/maas/llm/releases/current -> qwen4-feb79b860` (instant atomic rollbacks preserved: `qwen4-32b2d16ba`, `qwen4-795934208`, `qwen4-e393e3bbf`).
+- Modular Strata serve adapter lives in `/home/cloud/maas/llm/adapters/strata_serve/` (with `Strata/serve/server.py` kept as thin re-export entrypoint).
+- Full platform gate (`python3 /home/cloud/tools/run_all_tests.py`) runs **19 Python unit suites + 6-check multi-backend E2E + 17 C++ CTests + `strata --plugins` + 20/20 live contract**.
