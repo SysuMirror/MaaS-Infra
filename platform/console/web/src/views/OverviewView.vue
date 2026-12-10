@@ -1,19 +1,38 @@
 <script setup>
 import { computed, onMounted, ref } from "vue";
 import { infraApi } from "../api/client";
-import { fmtMs, fmtNum, navigate, openRequestDrawer, showToast, store, watchJob } from "../stores/console";
-import SparkLine from "../components/SparkLine.vue";
+import {
+  fmtMs,
+  fmtNum,
+  logout,
+  navigate,
+  openRequestDrawer,
+  refreshAll,
+  ROUTES,
+  showToast,
+  store,
+  toggleTheme,
+  watchJob,
+} from "../stores/console";
 import TopologyMap from "../components/TopologyMap.vue";
 
 const ov = computed(() => store.overview || {});
 const ts = computed(() => store.timeseries || {});
-const series = computed(() => ts.value.series || []);
 const alerts = computed(() => ov.value.alert_summary?.alerts || []);
 const hasCrit = computed(() => alerts.value.some((a) => a.severity === "critical"));
 const routing = ref(null);
-const lastLogLine = ref("");
 
 const tabMap = { cluster: "services", gov: "governance" };
+
+const iconPaths = {
+  overview: "M3 13h8V3H3v10zm0 8h8v-6H3v6zm10 0h8V11h-8v10zm0-18v6h8V3h-8z",
+  gpu: "M4 6h16v12H4V6zm3 3v6h10V9H7zm2 2h2v2H9v-2zm4 0h2v2h-2v-2z",
+  infer: "M3 17l6-6 4 4 8-8v5h2V3h-9v2h5l-6 6-4-4-7 7 1 3z",
+  playground: "M8 5v14l11-7L8 5z",
+  services: "M4 6h16v4H4V6zm0 8h16v4H4v-4zm2 1.5v1h2v-1H6zm0-8v1h2v-1H6z",
+  governance: "M12 2L4 5v6.09c0 5.05 3.41 9.76 8 10.91 4.59-1.15 8-5.86 8-10.91V5l-8-3z",
+  logs: "M4 5h16v2H4V5zm0 4h16v2H4V9zm0 4h12v2H4v-2zm0 4h9v2H4v-2z",
+};
 
 const gpus = computed(() => ov.value.gpus || []);
 const sparkCard = computed(() => (ov.value.cluster?.spark?.cards || [])[0] || null);
@@ -24,15 +43,11 @@ const slots = computed(() => conc.value.slots || []);
 const busySlots = computed(() => slots.value.filter((x) => x && x.busy).length);
 const a24 = computed(() => ts.value.analytics?.last_24h || {});
 const hourly = computed(() => ts.value.analytics?.hourly || []);
+const llmUp = computed(() => !!llm.value.reachable && llm.value.loaded !== false);
 
 const mtpPct = computed(() =>
   (lt.value.draft_n || 0) > 0 ? `${((lt.value.draft_n_accepted * 100) / lt.value.draft_n).toFixed(1)}%` : "-"
 );
-const kvPct = computed(() => {
-  const kvIn = conc.value.kv_inflight_tokens || 0;
-  const kvBud = conc.value.kv_budget_tokens || 2880000;
-  return ((kvIn * 100) / Math.max(1, kvBud)).toFixed(1);
-});
 
 const supList = computed(() => {
   const sup = ov.value.supervisor;
@@ -47,7 +62,7 @@ const miniBars = computed(() => {
   const arr = hourly.value.slice(-14);
   const mx = Math.max(1, ...arr.map((h) => h.requests || 0));
   return arr.map((h) => ({
-    h: Math.max(8, Math.round(((h.requests || 0) * 100) / mx)),
+    h: Math.max(10, Math.round(((h.requests || 0) * 100) / mx)),
     err: (h.errors || 0) > 0,
     tip: `${h.hour || ""}: ${h.requests || 0}`,
   }));
@@ -55,11 +70,15 @@ const miniBars = computed(() => {
 
 const recentRows = computed(() => {
   const inf = (ov.value.cluster?.in_flight || []).map((r) => ({ ...r, _live: true }));
-  const rec = (ov.value.cluster?.recent || []).slice(0, 8);
-  return [...inf, ...rec];
+  const rec = (ov.value.cluster?.recent || []).slice(0, 4);
+  return [...inf, ...rec].slice(0, 4);
 });
 
-const llmUp = computed(() => !!llm.value.reachable && llm.value.loaded !== false);
+const nowDateStr = computed(() => {
+  const d = new Date();
+  const wk = ["周日", "周一", "周二", "周三", "周四", "周五", "周六"][d.getDay()];
+  return `${d.getFullYear()}/${String(d.getMonth() + 1).padStart(2, "0")}/${String(d.getDate()).padStart(2, "0")} ${wk}`;
+});
 
 function rowTime(r) {
   if (r.iso) return String(r.iso).slice(11, 19);
@@ -67,36 +86,26 @@ function rowTime(r) {
   return "-";
 }
 
-function onTileMove(e) {
-  const el = e.currentTarget;
-  const r = el.getBoundingClientRect();
-  el.style.setProperty("--mx", `${e.clientX - r.left}px`);
-  el.style.setProperty("--my", `${e.clientY - r.top}px`);
-}
-
-async function quickDiag(kind) {
-  const r = await infraApi.runDiag(kind);
+async function quickProbe() {
+  const r = await infraApi.runDiag("text_probe");
   if (!r.ok) return showToast("失败: " + r.error);
   watchJob(r.data.id);
-  showToast("已启动巡检任务");
+  showToast("已触发快速文本探活");
 }
 
 onMounted(async () => {
-  const [rt, lg] = await Promise.all([infraApi.routing(), infraApi.logs("strata-llm", 8, "")]);
+  const rt = await infraApi.routing();
   if (rt.ok) routing.value = rt.data;
-  if (lg.ok && lg.data?.lines?.length) {
-    lastLogLine.value = lg.data.lines.slice(-4).join("\n");
-  }
 });
 </script>
 
 <template>
   <div>
-    <!-- Compact Alert Banner (only when alerts exist) -->
-    <div v-if="alerts.length" class="alert-strip" :class="hasCrit ? 'critical' : 'warn'">
+    <!-- Soft Frosted Alert Banner (when alerts exist) -->
+    <div v-if="alerts.length" class="alert-strip">
       <span class="dot" :class="hasCrit ? 'err' : 'warn'"></span>
       <b style="font-size:12.5px" :style="{ color: hasCrit ? 'var(--err-text)' : 'var(--warn-text)' }">
-        {{ alerts.length }} 条告警
+        {{ alerts.length }} 项提示
       </b>
       <span
         v-for="(a, i) in alerts"
@@ -109,265 +118,240 @@ onMounted(async () => {
       </span>
     </div>
 
-    <!-- 3×3 Center-Logo Magnetic Live-Tile Bento Matrix -->
-    <section class="bento-hub">
-      <!-- NW: GPU Cluster Tile -->
-      <article class="live-tile tone-blue" @mousemove="onTileMove" @click="navigate('gpu')">
-        <div class="tile-head">
-          <span class="tile-tag"><i class="tile-ico">▦</i>显卡集群</span>
-          <span class="pill info mono">3×4090D{{ sparkCard ? " + GB10" : "" }}</span>
-        </div>
-        <div class="tile-gpu-list">
-          <div v-for="g in gpus" :key="g.index" class="tg-row">
-            <span class="mono tg-id">G{{ g.index }}</span>
-            <div class="bar" style="flex:1">
-              <i
-                :style="{
-                  width: Math.min(100, g.mem_pct || 0) + '%',
-                  background: (g.mem_pct || 0) > 92 ? 'var(--err)' : (g.mem_pct || 0) > 75 ? 'var(--accent)' : 'var(--ok)',
-                }"
-              ></i>
+    <!-- Organic 3-Column Floating Squircle Spatial Hub -->
+    <section class="spatial-hub">
+      <!-- LEFT COLUMN: Floating Vertical Nav Card + Latest Requests -->
+      <div class="sp-col sp-col-left">
+        <aside class="squircle">
+          <div class="nav-card-head">
+            <div class="nav-card-logo">
+              <img :src="'/web/logo.svg'" alt="" @error="$event.target.style.display = 'none'" />
             </div>
-            <span class="mono tg-val">{{ ((g.mem_used_mib || 0) / 1024).toFixed(1) }}G</span>
-            <span class="mono tg-tmp">{{ g.temp_c ?? "-" }}°</span>
-          </div>
-          <div v-if="sparkCard" class="tg-row">
-            <span class="mono tg-id" style="color:var(--purple)">SP</span>
-            <div class="bar" style="flex:1">
-              <i :style="{ width: Math.min(100, (sparkCard.used_mib * 100) / Math.max(1, sparkCard.total_mib)) + '%', background: 'var(--purple)' }"></i>
+            <div>
+              <span class="nav-card-title">SysuMirror</span>
+              <span class="nav-card-sub">Infra</span>
             </div>
-            <span class="mono tg-val">{{ (sparkCard.used_mib / 1024).toFixed(0) }}G</span>
-            <span class="mono tg-tmp">{{ sparkCard.temp ?? "-" }}°</span>
           </div>
-        </div>
-        <div class="tile-foot">
-          <span>切卡 / 释放 / 进程</span>
-          <span class="tile-arrow">→</span>
-        </div>
-      </article>
 
-      <!-- N: Real-time Engine Decode & Slots Tile -->
-      <article class="live-tile tone-purple" @mousemove="onTileMove" @click="navigate('infer')">
-        <div class="tile-head">
-          <span class="tile-tag"><i class="tile-ico">⚡</i>实时解码</span>
-          <span class="pill info mono">MTP {{ mtpPct }}</span>
-        </div>
-        <div class="tile-big mono">
-          {{ (lt.predicted_per_second || 0).toFixed(1) }}<small>t/s</small>
-        </div>
-        <SparkLine :values="series.map((p) => p.decode_tok_s || 0)" color="#7c3aed" fill="rgba(124,58,237,.14)" :height="28" />
-        <div class="tile-slots-row">
-          <span
-            v-for="i in 8"
-            :key="i"
-            class="slot-led"
-            :class="{ on: slots[i - 1]?.busy }"
-            :title="`Slot #${i - 1}`"
-          ></span>
-          <span class="mono muted" style="margin-left:auto;font-size:11px">
-            {{ busySlots }}/{{ conc.serving ?? 8 }} 槽 · KV {{ kvPct }}%
-          </span>
-        </div>
-      </article>
+          <div class="nav-group-label">CONSOLE</div>
+          <nav class="vnav-list">
+            <button
+              v-for="r in ROUTES"
+              :key="r.id"
+              class="vnav-item"
+              :class="{ active: store.route === r.id }"
+              @click="navigate(r.id)"
+            >
+              <svg viewBox="0 0 24 24" width="17" height="17" fill="currentColor" aria-hidden="true">
+                <path :d="iconPaths[r.id]" />
+              </svg>
+              <span>{{ r.label }}</span>
+            </button>
+          </nav>
 
-      <!-- NE: 24h Traffic & Tokens Tile -->
-      <article class="live-tile tone-cyan" @mousemove="onTileMove" @click="navigate('infer')">
-        <div class="tile-head">
-          <span class="tile-tag"><i class="tile-ico">◔</i>24h 推理</span>
-          <span class="pill ok mono">{{ a24.success_rate_pct ?? 100 }}%</span>
-        </div>
-        <div class="tile-dual">
-          <div>
-            <div class="tile-big mono">{{ fmtNum(a24.requests || 0) }}</div>
-            <span class="muted" style="font-size:11px">请求 · 累计 {{ fmtNum(ts.analytics?.all_time_requests || 0) }}</span>
+          <div class="vnav-foot">
+            <button class="btn sm" @click="toggleTheme">{{ store.theme === "dark" ? "浅色" : "深色" }}</button>
+            <a class="btn sm" href="/#chat">主站</a>
+            <button class="btn sm" @click="logout">退出</button>
           </div>
-          <div style="text-align:right">
-            <div class="tile-mid mono">{{ fmtNum(a24.total_tokens || 0) }}</div>
-            <span class="muted" style="font-size:11px">缓存命中 {{ a24.prefix_hit_pct ?? 0 }}%</span>
-          </div>
-        </div>
-        <div class="mini-bars">
-          <span
-            v-for="(b, idx) in miniBars"
-            :key="idx"
-            class="mb-col"
-            :class="{ err: b.err }"
-            :style="{ height: b.h + '%' }"
-            :title="b.tip"
-          ></span>
-        </div>
-      </article>
+        </aside>
 
-      <!-- W: Services & Cross-Node Routing Tile -->
-      <article class="live-tile tone-teal" @mousemove="onTileMove" @click="navigate('services')">
-        <div class="tile-head">
-          <span class="tile-tag"><i class="tile-ico">◫</i>服务与路由</span>
-          <span class="pill ok mono">{{ supRunning }}/{{ supList.length }} 运行</span>
-        </div>
-        <div class="tile-node-grid">
-          <div v-for="ep in (routing?.endpoints || []).slice(0, 6)" :key="ep.id" class="tn-chip">
-            <span class="dot" :class="ep.ok ? 'ok' : 'err'"></span>
-            <span class="tn-name">{{ ep.id }}</span>
-            <span class="mono muted" style="margin-left:auto;font-size:10.5px">{{ ep.ok && ep.ms != null ? Math.round(ep.ms) + "ms" : "离线" }}</span>
+        <!-- Latest Inference Requests Mini Squircle -->
+        <article class="squircle">
+          <div class="sp-title-row">
+            <h3>最近推理</h3>
+            <button class="btn sm" @click="navigate('infer')">全部</button>
           </div>
-        </div>
-        <div class="tile-foot">
-          <span>启停 · 版本 · 路由表</span>
-          <span class="tile-arrow">→</span>
-        </div>
-      </article>
-
-      <!-- ★ CENTER CORE TILE: Logo + Cluster Heartbeat + Quick Actions ★ -->
-      <article class="live-tile core-tile" @mousemove="onTileMove">
-        <div class="core-ring">
-          <img :src="'/web/logo.svg'" alt="SysuMirror" class="core-logo" @error="$event.target.style.display = 'none'" />
-        </div>
-        <h1 class="core-title">SysuMirror Infra</h1>
-        <div class="core-status">
-          <span class="dot" :class="!llmUp ? 'err' : hasCrit ? 'err' : alerts.length ? 'warn' : 'ok'"></span>
-          <span>{{ !llmUp ? "主引擎未加载" : alerts.length ? `运行中 · ${alerts.length} 告警` : "全链路运行正常" }}</span>
-        </div>
-        <div class="core-meta mono">
-          <span>{{ ov.live_point?.gw_rps ?? 0 }} RPS</span>
-          <span>·</span>
-          <span>Prefill {{ (lt.prompt_per_second || 0).toFixed(0) }} t/s</span>
-          <span>·</span>
-          <span>{{ ov.services?.llm?.gpus?.length || 2 }} GPU</span>
-        </div>
-        <div class="core-actions">
-          <button class="btn sm primary" @click.stop="navigate('playground')">在线调试</button>
-          <button class="btn sm" @click.stop="navigate('gpu')">切卡调度</button>
-          <button class="btn sm" @click.stop="store.cmdOpen = true">⌘K</button>
-        </div>
-      </article>
-
-      <!-- E: Live Playground & Diagnostics Tile -->
-      <article class="live-tile tone-indigo" @mousemove="onTileMove" @click="navigate('playground')">
-        <div class="tile-head">
-          <span class="tile-tag"><i class="tile-ico">▶</i>调试与压测</span>
-          <span class="pill info">Text & Vision</span>
-        </div>
-        <div class="tile-quick-grid">
-          <button class="tq-btn" @click.stop="quickDiag('text_probe')">文本 3 题探活</button>
-          <button class="tq-btn" @click.stop="quickDiag('vision_probe')">512² 视觉探活</button>
-          <button class="tq-btn" @click.stop="quickDiag('ecosystem_probe')">7 节点探活</button>
-          <button class="tq-btn accent" @click.stop="quickDiag('contract')">20/20 契约</button>
-        </div>
-        <div class="tile-foot">
-          <span>进入 Playground & 报告库</span>
-          <span class="tile-arrow">→</span>
-        </div>
-      </article>
-
-      <!-- SW: Gateway Governance & Storage Tile -->
-      <article class="live-tile tone-amber" @mousemove="onTileMove" @click="navigate('governance')">
-        <div class="tile-head">
-          <span class="tile-tag"><i class="tile-ico">◈</i>治理与风控</span>
-          <span class="pill" :class="ov.governance?.maintenance_mode ? 'err' : 'ok'">
-            {{ ov.governance?.maintenance_mode ? "维护中" : "正常放行" }}
-          </span>
-        </div>
-        <div class="tile-kv-grid">
-          <div class="tkv">
-            <span>网关连接</span>
-            <strong class="mono">{{ ov.gateway?.connections?.active ?? 0 }}/{{ ov.gateway?.connections?.max ?? 256 }}</strong>
+          <div class="req-mini-list">
+            <div v-if="!recentRows.length" class="muted" style="font-size:12px">暂无记录</div>
+            <div
+              v-for="(r, i) in recentRows"
+              :key="r.id || i"
+              class="req-mini-row"
+              @click="r.id && openRequestDrawer(r.id)"
+            >
+              <div style="min-width:0">
+                <div class="mono" style="font-weight:500;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">
+                  {{ r.model || "-" }}
+                </div>
+                <div class="mono muted" style="font-size:11px">
+                  {{ rowTime(r) }} · {{ fmtMs(r.ttft_ms) }}
+                </div>
+              </div>
+              <span class="pill" :class="r.http_status >= 400 || r.state === 'error' ? 'err' : 'ok'">
+                {{ r.decode_tok_s ? `${Math.round(r.decode_tok_s)}t/s` : (r.http_status || "OK") }}
+              </span>
+            </div>
           </div>
-          <div class="tkv">
-            <span>并发上限</span>
-            <strong class="mono">{{ ov.governance?.max_inflight ?? 64 }}</strong>
-          </div>
-          <div class="tkv">
-            <span>磁盘占用</span>
-            <strong class="mono">{{ ov.host?.disks?.[0]?.pct ?? "-" }}%</strong>
-          </div>
-          <div class="tkv">
-            <span>长文排队</span>
-            <strong class="mono">{{ ov.governance?.long_ctx_max_queue ?? 8 }}</strong>
-          </div>
-        </div>
-        <div class="tile-foot">
-          <span>流控 · 清理 · 阈值 · 白名单</span>
-          <span class="tile-arrow">→</span>
-        </div>
-      </article>
-
-      <!-- S: Host System Load Tile -->
-      <article class="live-tile tone-blue" @mousemove="onTileMove" @click="navigate('gpu')">
-        <div class="tile-head">
-          <span class="tile-tag"><i class="tile-ico">▤</i>主机负载</span>
-          <span class="pill mono">FD {{ ov.host?.fds?.open ?? 0 }}</span>
-        </div>
-        <div class="tile-dual" style="margin-bottom:4px">
-          <div>
-            <div class="tile-mid mono">{{ ov.live_point?.cpu_pct ?? 0 }}%</div>
-            <span class="muted" style="font-size:11px">CPU · Load {{ ov.host?.loadavg?.[0] ?? "-" }}</span>
-          </div>
-          <div style="text-align:right">
-            <div class="tile-mid mono">{{ ov.host?.ram?.pct ?? 0 }}%</div>
-            <span class="muted" style="font-size:11px">内存 {{ ov.host?.ram?.used_gib ?? "-" }}G</span>
-          </div>
-        </div>
-        <SparkLine :values="series.map((p) => p.cpu_pct || 0)" color="#1a7cf8" fill="rgba(26,124,248,.12)" :height="26" />
-        <div class="tile-foot mono" style="font-size:11px">
-          <span>RX {{ ov.live_point?.net_rx_kbps ?? 0 }} KB/s</span>
-          <span>TX {{ ov.live_point?.net_tx_kbps ?? 0 }} KB/s</span>
-        </div>
-      </article>
-
-      <!-- SE: Real-time Logs & Audit Tile -->
-      <article class="live-tile tone-slate" @mousemove="onTileMove" @click="navigate('logs')">
-        <div class="tile-head">
-          <span class="tile-tag"><i class="tile-ico">≡</i>实时日志</span>
-          <span class="pill">11 路日志</span>
-        </div>
-        <div class="tile-log-preview mono">{{ lastLogLine || "点击进入实时日志与审计记录…" }}</div>
-        <div class="tile-foot">
-          <span>自动跟随 · 下载 · 审计</span>
-          <span class="tile-arrow">→</span>
-        </div>
-      </article>
-    </section>
-
-    <!-- Bottom Dock: Interactive Topology + Clickable Recent Requests -->
-    <div class="grid g-dock sec-gap">
-      <div class="card">
-        <div class="card-h">
-          <h2>实时链路拓扑</h2>
-          <span class="pill">点击任意节点跳转</span>
-        </div>
-        <TopologyMap :overview="ov" />
+        </article>
       </div>
 
-      <div class="card">
-        <div class="card-h">
-          <h2>最近推理请求</h2>
-          <button class="btn sm" @click="navigate('infer')">全部 57 万条 →</button>
+      <!-- CENTER COLUMN: GPU Cluster + ★ Center Logo Hero ★ + Floating Icon Dock + 24h Traffic -->
+      <div class="sp-col sp-col-center">
+        <!-- Top Center: GPU Cluster Glass Card -->
+        <article class="squircle clickable-card" @click="navigate('gpu')">
+          <div class="sp-title-row">
+            <h3>显卡集群</h3>
+            <span class="pill info mono">3×4090D{{ sparkCard ? " + GB10" : "" }}</span>
+          </div>
+          <div class="tg-list">
+            <div v-for="g in gpus" :key="g.index" class="tg-row">
+              <span class="mono tg-id">G{{ g.index }}</span>
+              <div class="bar" style="flex:1">
+                <i
+                  :style="{
+                    width: Math.min(100, g.mem_pct || 0) + '%',
+                    background: (g.mem_pct || 0) > 92 ? 'var(--err)' : (g.mem_pct || 0) > 75 ? 'linear-gradient(90deg, var(--accent), var(--accent-2))' : 'var(--ok)',
+                  }"
+                ></i>
+              </div>
+              <span class="mono tg-val">{{ ((g.mem_used_mib || 0) / 1024).toFixed(1) }}G</span>
+              <span class="mono tg-tmp">{{ g.temp_c ?? "-" }}°</span>
+            </div>
+            <div v-if="sparkCard" class="tg-row">
+              <span class="mono tg-id" style="color:var(--purple)">SP</span>
+              <div class="bar" style="flex:1">
+                <i :style="{ width: Math.min(100, (sparkCard.used_mib * 100) / Math.max(1, sparkCard.total_mib)) + '%', background: 'var(--purple)' }"></i>
+              </div>
+              <span class="mono tg-val">{{ (sparkCard.used_mib / 1024).toFixed(0) }}G</span>
+              <span class="mono tg-tmp">{{ sparkCard.temp ?? "-" }}°</span>
+            </div>
+          </div>
+        </article>
+
+        <!-- ★ CENTER HERO IDENTITY SQUIRCLE ★ -->
+        <article class="squircle hero-squircle">
+          <div class="hero-medallion">
+            <img :src="'/web/logo.svg'" alt="SysuMirror" @error="$event.target.style.display = 'none'" />
+          </div>
+          <h1 class="hero-greeting">
+            SysuMirror <span>Infra</span>
+          </h1>
+          <div class="hero-sub">
+            <span class="dot" :class="!llmUp ? 'err' : hasCrit ? 'err' : alerts.length ? 'warn' : 'ok'"></span>
+            <span>{{ !llmUp ? "主引擎未加载" : alerts.length ? `运行中 · ${alerts.length} 项提示` : "集群运行正常" }}</span>
+          </div>
+          <div class="hero-stats mono">
+            <span>累计 {{ fmtNum(ts.analytics?.all_time_requests || 0) }} 请求</span>
+            <span>·</span>
+            <span>MTP {{ mtpPct }}</span>
+            <span>·</span>
+            <span>{{ ov.services?.llm?.gpus?.length || 2 }} GPU 在线</span>
+          </div>
+        </article>
+
+        <!-- Floating Squircle Quick Action Icon Dock (just like lvyovo-wiki) -->
+        <div class="icon-dock">
+          <button class="dock-tile accent-tile" title="在线调试 Playground" @click="navigate('playground')">
+            <svg viewBox="0 0 24 24" width="20" height="20" fill="currentColor"><path d="M8 5v14l11-7L8 5z" /></svg>
+          </button>
+          <button class="dock-tile" title="显卡与切卡调度" @click="navigate('gpu')">
+            <svg viewBox="0 0 24 24" width="20" height="20" fill="currentColor"><path d="M4 6h16v12H4V6zm3 3v6h10V9H7z" /></svg>
+          </button>
+          <button class="dock-tile" title="快捷命令 (⌘K)" @click="store.cmdOpen = true">
+            <svg viewBox="0 0 24 24" width="19" height="19" fill="currentColor"><path d="M15.5 14h-.79l-.28-.27A6.47 6.47 0 0016 9.5 6.5 6.5 0 109.5 16c1.61 0 3.09-.59 4.23-1.57l.27.28v.79l5 4.99L20.49 19l-4.99-5zm-6 0C7.01 14 5 11.99 5 9.5S7.01 5 9.5 5 14 7.01 14 9.5 11.99 14 9.5 14z" /></svg>
+          </button>
+          <button class="dock-tile" title="实时日志" @click="navigate('logs')">
+            <svg viewBox="0 0 24 24" width="19" height="19" fill="currentColor"><path d="M4 5h16v2H4V5zm0 4h16v2H4V9zm0 4h12v2H4v-2zm0 4h9v2H4v-2z" /></svg>
+          </button>
+          <button class="dock-tile" title="刷新实时指标" @click="refreshAll(); showToast('已刷新')">
+            <svg viewBox="0 0 24 24" width="19" height="19" fill="currentColor"><path d="M17.65 6.35A7.958 7.958 0 0012 4c-4.42 0-7.99 3.58-7.99 8s3.57 8 7.99 8c3.73 0 6.84-2.55 7.73-6h-2.08A5.99 5.99 0 0112 18c-3.31 0-6-2.69-6-6s2.69-6 6-6c1.66 0 3.14.69 4.22 1.78L13 11h7V4l-2.35 2.35z" /></svg>
+          </button>
         </div>
-        <div class="table-wrap" style="max-height:230px">
-          <table>
-            <thead>
-              <tr><th>时间</th><th>模型</th><th>首字 / 速度</th><th>状态</th></tr>
-            </thead>
-            <tbody>
-              <tr v-if="!recentRows.length"><td colspan="4" class="muted">暂无推理记录</td></tr>
-              <tr
-                v-for="(r, i) in recentRows"
-                :key="r.id || i"
-                class="clickable"
-                @click="r.id && openRequestDrawer(r.id)"
-              >
-                <td class="mono">{{ rowTime(r) }}</td>
-                <td class="mono">{{ r.model || "-" }}</td>
-                <td class="mono">{{ fmtMs(r.ttft_ms) }} / {{ r.decode_tok_s ? r.decode_tok_s.toFixed(0) + "t/s" : "-" }}</td>
-                <td>
-                  <span v-if="r._live" class="pill info">进行中</span>
-                  <span v-else-if="r.http_status >= 400 || r.state === 'error'" class="pill err">{{ r.http_status || "ERR" }}</span>
-                  <span v-else class="pill ok">{{ r.http_status || "OK" }}</span>
-                </td>
-              </tr>
-            </tbody>
-          </table>
+
+        <!-- Bottom Center: 24h Traffic & Cache Squircle -->
+        <article class="squircle clickable-card" @click="navigate('infer')">
+          <div class="sp-title-row">
+            <h3>24h 推理与缓存</h3>
+            <span class="pill ok mono">{{ a24.success_rate_pct ?? 100 }}%</span>
+          </div>
+          <div style="display:flex;justify-content:space-between;align-items:baseline">
+            <div>
+              <strong class="mono" style="font-size:24px">{{ fmtNum(a24.requests || 0) }}</strong>
+              <span class="muted" style="font-size:12px;margin-left:5px">次请求</span>
+            </div>
+            <div class="mono muted" style="font-size:12.5px">
+              {{ fmtNum(a24.total_tokens || 0) }} Tok · 缓存 {{ a24.prefix_hit_pct ?? 0 }}%
+            </div>
+          </div>
+          <div class="mini-bars">
+            <span
+              v-for="(b, idx) in miniBars"
+              :key="idx"
+              class="mb-col"
+              :class="{ err: b.err }"
+              :style="{ height: b.h + '%' }"
+              :title="b.tip"
+            ></span>
+          </div>
+        </article>
+      </div>
+
+      <!-- RIGHT COLUMN: CTA Row + Inset LCD Speed Bezel + Services Matrix + Gateway Capsule -->
+      <div class="sp-col sp-col-right">
+        <div class="cta-row">
+          <button class="btn primary" style="height:38px;padding:0 18px;border-radius:14px" @click="navigate('playground')">
+            在线调试
+          </button>
+          <span class="muted mono" style="font-size:12px">{{ nowDateStr }}</span>
         </div>
+
+        <!-- Retro-Modern Inset LCD Speed Bezel (like lvyovo-wiki 02:32 clock!) -->
+        <article class="squircle lcd-card clickable-card" @click="navigate('infer')">
+          <div class="lcd-inner">
+            <div class="lcd-digits">
+              {{ (lt.predicted_per_second || 0).toFixed(1) }}<small>t/s</small>
+            </div>
+            <div class="lcd-sub mono">
+              <span>槽 {{ busySlots }}/{{ conc.serving ?? 8 }}</span>
+              <span>·</span>
+              <span>Prefill {{ (lt.prompt_per_second || 0).toFixed(0) }} t/s</span>
+            </div>
+          </div>
+        </article>
+
+        <!-- Services & Cross-Node Matrix (like calendar card!) -->
+        <article class="squircle clickable-card" @click="navigate('services')">
+          <div class="sp-title-row">
+            <h3>服务与节点</h3>
+            <span class="pill ok mono">{{ supRunning }}/{{ supList.length }} 运行</span>
+          </div>
+          <div class="node-matrix">
+            <div v-for="ep in (routing?.endpoints || []).slice(0, 6)" :key="ep.id" class="nm-cell">
+              <span class="dot" :class="ep.ok ? 'ok' : 'err'"></span>
+              <b>{{ ep.id }}</b>
+              <span class="mono muted" style="margin-left:auto;font-size:11px">
+                {{ ep.ok && ep.ms != null ? Math.round(ep.ms) + "ms" : "离线" }}
+              </span>
+            </div>
+          </div>
+        </article>
+
+        <!-- Sleek Music-Player-Style Host & Gateway Status Capsule -->
+        <article class="squircle capsule-bar">
+          <div class="cap-info" style="cursor:pointer" @click="navigate('governance')">
+            <div class="cap-title">
+              {{ ov.governance?.maintenance_mode ? "网关维护中" : "网关正常" }} · CPU {{ ov.live_point?.cpu_pct ?? 0 }}% · RAM {{ ov.host?.ram?.pct ?? 0 }}%
+            </div>
+            <div class="cap-track">
+              <i :style="{ width: Math.min(100, ov.host?.ram?.pct || 0) + '%' }"></i>
+            </div>
+          </div>
+          <button class="cap-play" title="一键运行文本探活" @click="quickProbe">
+            <svg viewBox="0 0 24 24" width="16" height="16" fill="currentColor"><path d="M8 5v14l11-7L8 5z" /></svg>
+          </button>
+        </article>
+      </div>
+    </section>
+
+    <!-- Spacious Interactive Topology Card Underneath -->
+    <div style="max-width:1180px;margin:24px auto 0">
+      <div class="squircle">
+        <div class="sp-title-row">
+          <h3>实时链路拓扑</h3>
+          <span class="pill">点击任意节点进入详情</span>
+        </div>
+        <TopologyMap :overview="ov" />
       </div>
     </div>
   </div>

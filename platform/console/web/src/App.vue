@@ -47,6 +47,7 @@ const iconPaths = {
 };
 
 const activeComponent = computed(() => viewMap[store.route] || OverviewView);
+const isHub = computed(() => store.route === "overview");
 
 const statusInfo = computed(() => {
   const d = store.overview;
@@ -80,53 +81,57 @@ onMounted(() => {
 </script>
 
 <template>
+  <div class="ambient-canvas" aria-hidden="true"></div>
+
   <LoginView v-if="store.booted && !store.authenticated" />
 
   <div v-else-if="store.booted && store.authenticated" class="app-root">
-    <header class="topbar">
-      <div class="brand" @click="navigate('overview')">
-        <img :src="'/web/logo.svg'" alt="" @error="$event.target.style.display = 'none'" />
-        <span class="brand-full">SysuMirror Infra</span>
-        <span class="brand-short">Infra</span>
-      </div>
-
-      <nav class="nav desktop-only">
-        <button
-          v-for="r in ROUTES"
-          :key="r.id"
-          class="nav-btn"
-          :class="{ active: store.route === r.id }"
-          @click="navigate(r.id)"
-        >
-          {{ r.label }}
-        </button>
-      </nav>
-
-      <div class="spacer"></div>
-
-      <div class="top-right">
-        <button class="btn sm cmd-trigger desktop-only" title="快捷命令 (Ctrl+K)" @click="store.cmdOpen = true">
-          <span>搜索 / 命令</span>
-          <kbd>⌘K</kbd>
-        </button>
-        <div class="status-chip">
-          <span class="dot" :class="statusInfo.cls"></span>
-          <span>{{ statusInfo.text }}</span>
+    <!-- Floating Capsule Topbar: hidden on Desktop Hub (left floating glass card takes over), visible on sub-pages & mobile -->
+    <div class="topbar-wrap" :class="{ 'mobile-only': isHub }">
+      <header class="topbar">
+        <div class="brand" @click="navigate('overview')">
+          <img :src="'/web/logo.svg'" alt="" @error="$event.target.style.display = 'none'" />
+          <span class="brand-full">SysuMirror</span>
+          <span class="brand-short">Infra</span>
         </div>
-        <select class="btn sm desktop-only" :value="store.refreshMs" @change="onIntervalChange" title="自动刷新间隔">
-          <option :value="3000">3s</option>
-          <option :value="5000">5s</option>
-          <option :value="15000">15s</option>
-          <option :value="0">暂停</option>
-        </select>
-        <button class="btn sm" @click="onManualRefresh">刷新</button>
-        <button class="btn sm desktop-only" @click="toggleTheme">{{ store.theme === "dark" ? "浅色" : "深色" }}</button>
-        <span v-if="actorLabel" class="actor-name desktop-only">{{ actorLabel }}</span>
-        <a class="btn sm desktop-only" href="/#chat">主站</a>
-        <button class="btn sm desktop-only" @click="logout">退出</button>
-        <button class="btn sm mobile-only" @click="mobileMenuOpen = !mobileMenuOpen">更多</button>
-      </div>
-    </header>
+
+        <nav class="nav desktop-only">
+          <button
+            v-for="r in ROUTES"
+            :key="r.id"
+            class="nav-btn"
+            :class="{ active: store.route === r.id }"
+            @click="navigate(r.id)"
+          >
+            {{ r.label }}
+          </button>
+        </nav>
+
+        <div class="spacer"></div>
+
+        <div class="top-right">
+          <button class="btn sm cmd-trigger desktop-only" title="快捷命令 (Ctrl+K)" @click="store.cmdOpen = true">
+            <span>搜索</span>
+            <kbd>⌘K</kbd>
+          </button>
+          <div class="status-chip">
+            <span class="dot" :class="statusInfo.cls"></span>
+            <span>{{ statusInfo.text }}</span>
+          </div>
+          <select class="btn sm desktop-only" :value="store.refreshMs" @change="onIntervalChange" title="自动刷新间隔">
+            <option :value="3000">3s</option>
+            <option :value="5000">5s</option>
+            <option :value="15000">15s</option>
+            <option :value="0">暂停</option>
+          </select>
+          <button class="btn sm" @click="onManualRefresh">刷新</button>
+          <button class="btn sm desktop-only" @click="toggleTheme">{{ store.theme === "dark" ? "浅色" : "深色" }}</button>
+          <a class="btn sm desktop-only" href="/#chat">主站</a>
+          <button class="btn sm desktop-only" @click="logout">退出</button>
+          <button class="btn sm mobile-only" @click="mobileMenuOpen = !mobileMenuOpen">更多</button>
+        </div>
+      </header>
+    </div>
 
     <!-- Mobile utility popover -->
     <div v-if="mobileMenuOpen" class="mobile-menu-mask" @click="mobileMenuOpen = false">
@@ -152,11 +157,11 @@ onMounted(() => {
       </div>
     </div>
 
-    <main class="shell">
+    <main class="shell" :class="{ 'hub-mode': isHub }">
       <component :is="activeComponent" />
     </main>
 
-    <!-- Mobile fixed bottom tab bar -->
+    <!-- Mobile floating frosted bottom tab bar -->
     <nav class="mobile-tabbar mobile-only" aria-label="移动端导航">
       <button
         v-for="r in ROUTES"
