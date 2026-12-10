@@ -9,7 +9,19 @@ from typing import Any, Callable
 from console.auth import ConsoleAuth
 from console.ops import ConsoleOps
 
-UI_HTML_PATH = Path(__file__).resolve().parent / "ui.html"
+DIST_DIR = Path(__file__).resolve().parent / "dist"
+ASSETS_DIR = DIST_DIR / "assets"
+_ASSET_MIME = {
+    ".js": "application/javascript; charset=utf-8",
+    ".mjs": "application/javascript; charset=utf-8",
+    ".css": "text/css; charset=utf-8",
+    ".svg": "image/svg+xml",
+    ".png": "image/png",
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+    ".woff2": "font/woff2",
+    ".json": "application/json; charset=utf-8",
+}
 
 _SINGLETON_AUTH: ConsoleAuth | None = None
 _SINGLETON_OPS: ConsoleOps | None = None
@@ -29,12 +41,12 @@ def start_console_telemetry(gw_snapshot_fn: Callable[[], dict[str, Any]] | None 
     ops.attach_gateway(gw_snapshot_fn)
 
 
-def _send_bytes(handler, status: int, content_type: str, body: bytes, extra_headers: dict[str, str] | None = None):
+def _send_bytes(handler, status: int, content_type: str, body: bytes, extra_headers: dict[str, str] | None = None, cache_control: str = "no-store"):
     try:
         handler.send_response(status)
         handler.send_header("Content-Type", content_type)
         handler.send_header("Content-Length", str(len(body)))
-        handler.send_header("Cache-Control", "no-store")
+        handler.send_header("Cache-Control", cache_control)
         handler.send_header("X-Frame-Options", "DENY")
         handler.send_header("X-Content-Type-Options", "nosniff")
         for k, v in (extra_headers or {}).items():
@@ -86,7 +98,7 @@ def _sso_public(claims: dict[str, Any] | None) -> dict[str, Any] | None:
 
 def is_infra_path(path: str) -> bool:
     p = path.split("?", 1)[0]
-    return p in ("/infra", "/infra/") or p.startswith("/api/infra/")
+    return p == "/infra" or p.startswith("/infra/") or p.startswith("/api/infra/")
 
 
 def handle_infra_request(
@@ -116,15 +128,44 @@ def handle_infra_request(
 
     oauth_claims = oauth_session_fn() if oauth_session_fn else None
 
-    # Serve HTML UI shell
+    # Serve Vue 3 + Vite SPA shell (dist/index.html)
     if path in ("/infra", "/infra/"):
         if method not in ("GET", "HEAD"):
             _send_json(handler, 405, {"ok": False, "error": "Method not allowed"})
             return True
-        if not UI_HTML_PATH.exists():
-            _send_json(handler, 500, {"ok": False, "error": "ui.html missing"})
+        index_html = DIST_DIR / "index.html"
+        if not index_html.is_file():
+            _send_json(handler, 500, {"ok": False, "error": "dist/index.html missing; run npm run build in platform/console/web"})
             return True
-        _send_bytes(handler, 200, "text/html; charset=utf-8", UI_HTML_PATH.read_bytes())
+        _send_bytes(handler, 200, "text/html; charset=utf-8", index_html.read_bytes(), cache_control="no-store")
+        return True
+
+    # Serve fingerprinted Vite static assets (dist/assets/*)
+    if path.startswith("/infra/assets/"):
+        if method not in ("GET", "HEAD"):
+            _send_json(handler, 405, {"ok": False, "error": "Method not allowed"})
+            return True
+        rel = urllib.parse.unquote(path[len("/infra/assets/"):])
+        if not rel or "/" in rel or "\\" in rel or ".." in rel or "\x00" in rel:
+            _send_json(handler, 400, {"ok": False, "error": "Invalid asset path"})
+            return True
+        assets_root = ASSETS_DIR.resolve()
+        target = (assets_root / rel).resolve()
+        if target.parent != assets_root:
+            _send_json(handler, 400, {"ok": False, "error": "Invalid asset path"})
+            return True
+        if not target.is_file():
+            _send_json(handler, 404, {"ok": False, "error": "Asset not found"})
+            return True
+        mime = _ASSET_MIME.get(target.suffix.lower(), "application/octet-stream")
+        _send_bytes(
+            handler, 200, mime, target.read_bytes(),
+            cache_control="public, max-age=31536000, immutable",
+        )
+        return True
+
+    if path.startswith("/infra/"):
+        _send_json(handler, 404, {"ok": False, "error": "Not found"})
         return True
 
     # Auth status

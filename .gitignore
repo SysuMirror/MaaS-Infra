@@ -217,3 +217,8 @@ deploy/infra-admin-token.txt
 deploy/face-gpu.env
 deploy/infra-admins.json
 deploy/infra-alert-rules.json
+/platform/console/web/node_modules
+/platform/gateway/runtime/.session-secret
+/platform/gateway/runtime/config.json
+/platform/gateway/runtime/*.out.log
+/platform/gateway/runtime/*.jsonl

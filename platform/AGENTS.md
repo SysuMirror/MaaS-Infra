@@ -25,4 +25,6 @@
   - 独立管理员 Token + HMAC-SHA256 HttpOnly Cookie 鉴权（密钥存 `/home/cloud/deploy/infra-admin-token.txt`，`0600`，严禁入库）；
   - 与 `strata-llm` 完全解耦，绕过推理并发限流门，引擎重启/不可用期间管理台仍可秒开；
   - 复用 `tools/gpu-ctl.py` 提供 GPU 拓扑查看、LLM/Face 灵活切卡、一键释放指定卡、Supervisord 启停、LLM Unload/Load、不可变版本切换、白名单 `STRATA_*` 调参、日志 tail/过滤、在线诊断探针与审计记录（`logs/infra-console-audit.jsonl`）；
+  - 前端工程：`platform/console/web/` 为标准 Vue 3 + Vite 模块化 SPA（`src/api/`、`src/stores/`、`src/components/`、`src/views/`、`src/styles/`，hash 路由 `#/overview`·`#/gpu`·`#/infer`·`#/services`·`#/governance`·`#/logs`）；改动前端后在 `platform/console/web/` 执行 `npm run build` 生成 `platform/console/dist/`，由 `routes.py` 托管（`dist/index.html` `no-store`，`dist/assets/*` 强缓存 `immutable` + 路径穿越守卫）；
+  - 鉴权复用主站 OAuth SSO（`ssecho_session`）与管理员白名单（`deploy/infra-admins.json`，`0600`，严禁入库），首次用 Admin Token 一键绑定；
   - 单测：`platform/console/test_console.py`（已接入 `tools/run_all_tests.py`）。

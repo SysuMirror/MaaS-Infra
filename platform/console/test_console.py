@@ -101,6 +101,7 @@ class TestConsoleRoutesAndSafety(unittest.TestCase):
     def test_path_matching(self):
         self.assertTrue(is_infra_path("/infra"))
         self.assertTrue(is_infra_path("/infra/"))
+        self.assertTrue(is_infra_path("/infra/assets/index.js"))
         self.assertTrue(is_infra_path("/api/infra/overview"))
         self.assertFalse(is_infra_path("/v1/chat/completions"))
         self.assertFalse(is_infra_path("/"))
@@ -134,11 +135,26 @@ class TestConsoleRoutesAndSafety(unittest.TestCase):
             self.assertTrue(h_me2.json()["authenticated"])
             self.assertTrue(h_me2.json()["sso_is_admin"])
 
-            # HTML shell -> 200
+            # HTML shell (Vite dist/index.html) -> 200 + immutable JS/CSS assets + traversal guard
             h_ui = _MockHandler("GET")
             self.assertTrue(handle_infra_request(h_ui, "GET", "/infra", auth=auth, ops=ops))
             self.assertEqual(h_ui.status, 200)
-            self.assertIn(b"SysuMirror", h_ui.wfile.getvalue())
+            body_html = h_ui.wfile.getvalue()
+            self.assertIn(b"SysuMirror", body_html)
+            self.assertIn(b"/infra/assets/", body_html)
+
+            assets_dir = Path("/home/cloud/platform/console/dist/assets")
+            js_files = list(assets_dir.glob("*.js"))
+            self.assertTrue(js_files, "expected built Vite JS asset in dist/assets")
+            h_js = _MockHandler("GET")
+            self.assertTrue(handle_infra_request(h_js, "GET", f"/infra/assets/{js_files[0].name}", auth=auth, ops=ops))
+            self.assertEqual(h_js.status, 200)
+            self.assertIn("javascript", h_js.resp_headers.get("Content-Type", ""))
+            self.assertIn("immutable", h_js.resp_headers.get("Cache-Control", ""))
+
+            h_atrav = _MockHandler("GET")
+            handle_infra_request(h_atrav, "GET", "/infra/assets/../../etc/passwd", auth=auth, ops=ops)
+            self.assertEqual(h_atrav.status, 400)
 
             # Traversal rejected on benchmark & unknown log rejected
             h_trav = _MockHandler("GET", headers={"Authorization": "Bearer tok-xyz"})
