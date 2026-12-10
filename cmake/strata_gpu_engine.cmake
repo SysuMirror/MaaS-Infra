@@ -306,7 +306,8 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
     src/core/arch_defaults.cpp
     src/core/nv_defaults.cpp
     src/core/vmm.cpp
-    src/core/model_plugin/builtin_plugins.cpp)
+    src/core/model_plugin/builtin_plugins.cpp
+    src/core/hybrid_prefix_tree/hybrid_prefix_tree.cpp)
   target_include_directories(strata_core_generic PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
   target_link_libraries(strata_core_generic PUBLIC strata_core strata_kernels strata_kernels_cpu ${_strata_gpu_runtime_target})
 
@@ -1376,6 +1377,10 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
   add_executable(kv_host_pool_lru_test src/core/kv_host_pool_lru_test.cpp)
   target_include_directories(kv_host_pool_lru_test PRIVATE include)
   add_test(NAME kv_host_pool_lru_test COMMAND kv_host_pool_lru_test)
+
+  add_executable(hybrid_prefix_tree_test src/core/hybrid_prefix_tree_test.cpp)
+  target_include_directories(hybrid_prefix_tree_test PRIVATE include)
+  add_test(NAME hybrid_prefix_tree_test COMMAND hybrid_prefix_tree_test)
 
   add_executable(kv_paged_incremental_test src/core/kv_paged_incremental_test.cpp)
   target_link_libraries(kv_paged_incremental_test PRIVATE strata_engine)

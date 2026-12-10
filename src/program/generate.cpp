@@ -42,6 +42,7 @@
 #include "strata/core/expert_cache.hpp"
 #include "strata/core/expert_nibble.hpp"
 #include "strata/core/conversation_snapshot.hpp"
+#include "strata/core/hybrid_prefix_tree.hpp"
 #include "strata/program/conv_checkpoint.hpp"   // [SSE decouple] serve checkpoint layer (extracted verbatim)
 #include "strata/program/options.hpp"   // [SSE decouple] CLI options struct + usage/parse helpers (extracted verbatim)
 #include "strata/program/serve_env.hpp"   // [SSE decouple] serve env switches + pin tools + resident copy-back template
@@ -8080,6 +8081,21 @@ int main(int argc, char** argv) {
         strata::core::ConversationCache conversations(
             o.prompt_cache > 0 ? (size_t) o.conversation_cache_mib * 1024 * 1024 : 0,
             (size_t) o.conversation_cache_slots, o.conversation_cache_min_tokens);
+        // [SSE Stage 2 2026-12-10] HybridPrefixTree: cross-request GDN+QSA(+MTP) prefix cache across 1..N GPU stages.
+        const size_t hp_budget_mib = []() -> size_t {
+            const char* v = std::getenv("STRATA_HYBRID_PREFIX_MIB");
+            const long long m = v != nullptr ? std::atoll(v) : 0;
+            return m > 0 ? (size_t) m : (size_t) 0;
+        }();
+        const int64_t hp_min_tok = []() -> int64_t {
+            const char* v = std::getenv("STRATA_HYBRID_PREFIX_MIN");
+            const long long t = v != nullptr ? std::atoll(v) : 256;
+            return t >= 64 ? (int64_t) t : (int64_t) 256;
+        }();
+        strata::core::HybridPrefixTree hybrid_prefix(hp_budget_mib << 20, hp_min_tok);
+        if (hybrid_prefix.enabled())
+            std::fprintf(stderr, "strata serve: HybridPrefixTree enabled (budget=%zu MiB, min_tokens=%lld, stages=%zu)\n",
+                         hp_budget_mib, (long long) hp_min_tok, stages.size() + 1);
         // The park pools (park_pool_policy.hpp): memory held idle between parks so a park does not pay the first touch of fresh pages.
         //   * the segment pool: one arena for the K/V buffers of parked conversations (STRATA_PARK_SEGPOOL_MIB=N sets its size, 0 turns it
         //     off; unset: min(2 GiB, a quarter of the cache); Linux only, the OS layer of Windows and macOS is not written yet: inert there);
@@ -12661,16 +12677,18 @@ int main(int argc, char** argv) {
             }
             const auto parked = conversations.best(ids, req_imgs, want_cvec);
             std::optional<strata::core::SavedConversation> incoming;
-            // A checkpoint inside ANOTHER parked conversation (a sibling subagent's system prompt and tools, say) is
-            // borrowed: its K/V up to there and the checkpoint come over, and that conversation stays parked for its
-            // own next turn (ConversationCache::borrows).  Everything else is taken whole, as before.
-            // (a layer split restores whole stage images only, so it never borrows; a batch slot that holds a longer
-            // start of this prompt wins as before)
-            bool borrow = stages.empty() && parked.tokens > std::max(resume, slot_tokens) &&
+            std::shared_ptr<const strata::core::HybridPrefixNode> hp_hit;
+            if (hybrid_prefix.enabled() && req_imgs.empty() && !use_df2) {
+                auto cand = hybrid_prefix.find_longest(ids.data(), n, want_cvec, use_mtp);
+                if (cand && (int64_t) cand->tokens.size() > std::max({resume, slot_tokens, parked.tokens}))
+                    hp_hit = std::move(cand);
+            }
+            // [SSE Stage 2] Multi-stage prefix borrowing enabled for both single-GPU and layer-split setups.
+            bool borrow = !hp_hit && parked.tokens > std::max(resume, slot_tokens) &&
                           conversations.borrows(parked);
-            if (parked.tokens > std::max(resume, slot_tokens) && !borrow)
+            if (!hp_hit && parked.tokens > std::max(resume, slot_tokens) && !borrow)
                 incoming.emplace(conversations.take(parked.index));
-            if (incoming || borrow) slot_source = -1;
+            if (incoming || borrow || hp_hit) slot_source = -1;
             // Reject the entire image before parking/overwriting the outgoing
             // state. Invalid entries can safely fall back to its existing prefix.
             if (incoming && incoming->stage_images.size() != stages.size()) {
@@ -12737,9 +12755,21 @@ int main(int argc, char** argv) {
             }
             if (borrow) {
                 const strata::core::SavedConversation* donor = conversations.find(parked.serial);
-                if (donor == nullptr ||
-                    !strata::core::conversation_snapshot_validate(*donor, ss, g, use_mtp ? &mtp.kv_state() : nullptr,
-                                                                  err)) {
+                bool ok_b = donor != nullptr && donor->stage_images.size() == stages.size() &&
+                            strata::core::conversation_snapshot_validate(
+                                *donor, ss, g, use_mtp && (stages.empty() || mtp_first) ? &mtp.kv_state() : nullptr, err);
+                if (ok_b) {
+                    for (size_t i = 0; i < stages.size(); ++i) {
+                        const strata::core::OnDevice on(stages[i]->dev);
+                        if (!strata::core::conversation_snapshot_validate(
+                                donor->stage_images[i], stages[i]->ss, g,
+                                use_mtp && !mtp_first && i + 1 == stages.size() ? &mtp.kv_state() : nullptr, err)) {
+                            ok_b = false;
+                            break;
+                        }
+                    }
+                }
+                if (!ok_b) {
                     std::fprintf(stderr, "strata serve: conversation cache: cannot borrow from a parked conversation "
                                          "(%s)\n", err.empty() ? "gone" : err.c_str());
                     borrow = false;
@@ -12796,7 +12826,7 @@ int main(int argc, char** argv) {
                 ~ParkDrops() { f = nullptr; }
             } park_drops_reset{park_drops};
             if (park_async_env()) {
-                const bool drops_all = incoming.has_value() || borrow || slot_source >= 0 || want_cvec != cvec_cached;
+                const bool drops_all = incoming.has_value() || borrow || hp_hit != nullptr || slot_source >= 0 || want_cvec != cvec_cached;
                 park_drops = [&, drops_all](const ConvCheckpoint& c) {
                     return drops_all || (int64_t) c.ids.size() > resume || !starts_with(c.ids, c.imgs);
                 };
@@ -12823,7 +12853,7 @@ int main(int argc, char** argv) {
                         return 1;
                     }
                 }
-            } else if ((!from_live || incoming || slot_source >= 0) && !pin_sibling && !reply_replaced && park_worth &&
+            } else if ((!from_live || incoming || hp_hit || slot_source >= 0) && !pin_sibling && !reply_replaced && park_worth &&
                        !park_current(incoming ? incoming->bytes() : 0)) {
                 std::printf("ERR %s\n", err.c_str());
                 return 1;
@@ -12925,23 +12955,85 @@ int main(int argc, char** argv) {
                 std::printf("ERR the K/V cannot grow to the parked conversation: no VRAM is left\n");
                 return 1;
             }
+            if (hp_hit) {
+                if (!kvg_ensure((int64_t) hp_hit->tokens.size() + 256, kv_quiesce) &&
+                    (strata::core::conversation_park_vram_release_all() == 0 ||
+                     !kvg_ensure((int64_t) hp_hit->tokens.size() + 256, kv_quiesce))) {
+                    std::fprintf(stderr, "strata serve: HybridPrefixTree: skip restore (no VRAM to grow KV)\n");
+                    hp_hit.reset();
+                }
+            }
+            if (hp_hit) {
+                const auto t0 = Clock::now();
+                conversations.take_reuse();
+                std::vector<strata::core::SessionState*> st_ptrs;
+                std::vector<int> st_devs;
+                st_ptrs.push_back(&ss);
+                st_devs.push_back(0);
+                for (auto& st : stages) { st_ptrs.push_back(&st->ss); st_devs.push_back(st->dev); }
+                if (!strata::core::hybrid_prefix_restore(
+                        *hp_hit, st_ptrs, st_devs, g,
+                        use_mtp ? &mtp.kv_state() : nullptr, use_mtp ? mtp.device() : 0,
+                        draft_geometry, err)) {
+                    std::fprintf(stderr, "strata serve: HybridPrefixTree: restore failed (%s), falling back to cold read\n",
+                                 err.c_str());
+                    err.clear();
+                    hp_hit.reset();
+                } else {
+                    live = hp_hit->tokens;
+                    live_imgs.clear();
+                    checks.clear();
+                    cvec_cached = hp_hit->cvec;
+                    resume = (int64_t) hp_hit->tokens.size();
+                    from_live = true;
+                    lent_slot = -1;
+                    const auto hst = hybrid_prefix.stats();
+                    std::fprintf(stderr, "strata serve: HybridPrefixTree: HIT %lld tokens in %.1f ms; "
+                                 "nodes=%zu bytes=%zu hits=%llu saved_tokens=%llu\n",
+                                 (long long) resume, std::chrono::duration<double, std::milli>(Clock::now() - t0).count(),
+                                 hst.nodes, hst.bytes, (unsigned long long) hst.hits, (unsigned long long) hst.saved_tokens);
+                }
+            }
             if (borrow) {
                 const auto t0 = Clock::now();
                 const strata::core::SavedConversation* donor = conversations.find(parked.serial);   // still parked
                 if (donor == nullptr ||
-                    strata::core::conversation_snapshot_restore_prefix(*donor, parked.tokens, ss, g,
-                                                                       use_mtp ? &mtp.kv_state() : nullptr, err) !=
+                    strata::core::conversation_snapshot_restore_prefix(
+                        *donor, parked.tokens, ss, g,
+                        use_mtp && (stages.empty() || mtp_first) ? &mtp.kv_state() : nullptr, err) !=
                         strata::core::ConversationRestore::restored) {
-                    // validated above and guarded while parking: a failure here is fatal, as for a whole restore
                     std::printf("ERR restoring a borrowed conversation prefix: %s\n",
                                 err.empty() ? "gone" : err.c_str());
                     return 1;
                 }
-                // the donor's checkpoints on this prompt's path, copied: the donor keeps its own (the one at
-                // parked.tokens is mounted below, as for any checkpoint resume)
+                for (size_t i = 0; i < stages.size(); ++i) {
+                    const strata::core::OnDevice on(stages[i]->dev);
+                    if (strata::core::conversation_snapshot_restore_prefix(
+                            donor->stage_images[i], parked.tokens, stages[i]->ss, g,
+                            use_mtp && !mtp_first && i + 1 == stages.size() ? &mtp.kv_state() : nullptr, err) !=
+                            strata::core::ConversationRestore::restored ||
+                        cudaDeviceSynchronize() != cudaSuccess) {
+                        std::printf("ERR restoring a borrowed conversation prefix (stage CUDA%d): %s\n",
+                                    stages[i]->dev, err.empty() ? "sync failed" : err.c_str());
+                        return 1;
+                    }
+                }
                 checks.clear();
-                for (const ConvCheckpoint& c : donor->checkpoints)
-                    if ((int64_t) c.ids.size() <= parked.tokens && starts_with(c.ids, c.imgs)) checks.push_back(c);
+                if (stages.empty()) {
+                    for (const ConvCheckpoint& c : donor->checkpoints)
+                        if ((int64_t) c.ids.size() <= parked.tokens && starts_with(c.ids, c.imgs)) checks.push_back(c);
+                } else {
+                    strata::core::ConversationCheckpointSplit cs;
+                    for (const ConvCheckpoint& c : donor->checkpoints)
+                        if ((int64_t) c.ids.size() <= parked.tokens && starts_with(c.ids, c.imgs)) cs.stage0.push_back(c);
+                    for (const auto& si : donor->stage_images) {
+                        std::vector<ConvCheckpoint> sp_cks;
+                        for (const ConvCheckpoint& c : si.checkpoints)
+                            if ((int64_t) c.ids.size() <= parked.tokens && starts_with(c.ids, c.imgs)) sp_cks.push_back(c);
+                        cs.parts.push_back(std::move(sp_cks));
+                    }
+                    if (!strata::core::conversation_checkpoints_merge(std::move(cs), checks)) checks.clear();
+                }
                 for (const ConvCheckpoint& c : checks)
                     if ((int64_t) c.ids.size() == parked.tokens) { live = c.ids; live_imgs = c.imgs; }
                 cvec_cached = donor->cvec;
@@ -12949,8 +13041,9 @@ int main(int argc, char** argv) {
                 from_live = false;
                 conversations.count_borrow();
                 std::fprintf(stderr, "strata serve: conversation cache: borrowed %lld tokens from a parked "
-                             "conversation, which stays parked, in %.1f ms; parked=%zu bytes=%zu borrowed=%zu\n",
-                             (long long) resume, std::chrono::duration<double, std::milli>(Clock::now() - t0).count(),
+                             "conversation (%zu stages), which stays parked, in %.1f ms; parked=%zu bytes=%zu borrowed=%zu\n",
+                             (long long) resume, stages.size() + 1,
+                             std::chrono::duration<double, std::milli>(Clock::now() - t0).count(),
                              conversations.size(), conversations.bytes(), conversations.borrowed());
             }
             if (incoming) {
@@ -14569,10 +14662,16 @@ int main(int argc, char** argv) {
             const int64_t last_turn = turn_at;   // ckpt=0 drops the split there, the root is still looked for before it
             if (!req_ckpt) turn_at = -1;
             int64_t root_at = -1;
-            if (o.prompt_cache > 0 && o.turn_token >= 0 && o.prompt_cache_root > 0 && (read_from == 0 || resumed_from0))
+            const int64_t eff_root_min = (hybrid_prefix.enabled() && req_imgs.empty() && !use_df2)
+                ? std::min<int64_t>(o.prompt_cache_root > 0 ? o.prompt_cache_root : hybrid_prefix.min_tokens(),
+                                    hybrid_prefix.min_tokens())
+                : o.prompt_cache_root;
+            // [SSE Stage 2 fix] Skip leading short preamble turns (e.g. Qwen4's 12-token reasoning-effort system turn)
+            // so root_at lands on the actual <|im_start|> boundary after the shared system prompt + tools (>= eff_root_min).
+            if (o.prompt_cache > 0 && o.turn_token >= 0 && eff_root_min > 0 && (read_from == 0 || resumed_from0))
                 for (int64_t i = 1; i < last_turn; ++i)
-                    if (ids[(size_t) i] == o.turn_token) {
-                        if (i >= o.prompt_cache_root) root_at = i;
+                    if (ids[(size_t) i] == o.turn_token && i >= eff_root_min) {
+                        root_at = i;
                         break;
                     }
             static const bool message_checkpoint = [] {
@@ -14704,6 +14803,44 @@ int main(int argc, char** argv) {
                 }
                 if (to == pin_at && !pin_checkpoint(pin_at))
                     std::fprintf(stderr, "strata serve: pin=%lld: its checkpoint was not kept\n", (long long) pin_at);
+                // [SSE Stage 2] Capture (GDN + QSA + MTP) prefix node into HybridPrefixTree at system/turn boundary.
+                const bool hp_capture_here = (to == root_at) ||
+                    (to == turn_at && to >= std::max<int64_t>(read_from, root_at > 0 ? root_at : 0) + 1024);
+                if (hybrid_prefix.enabled() && req_imgs.empty() && !use_df2 &&
+                    hp_capture_here && to >= hybrid_prefix.min_tokens() && to < n &&
+                    !hybrid_prefix.contains(ids.data(), to, want_cvec, use_mtp, (int32_t) ids[(size_t) to])) {
+                    const auto th0 = Clock::now();
+                    std::string herr;
+                    bool mtp_ready = !use_mtp || mtp.idle(herr);
+                    if (mtp_ready) {
+                        auto node = std::make_shared<strata::core::HybridPrefixNode>();
+                        std::vector<int32_t> ptoks((size_t) to);
+                        for (int64_t pi = 0; pi < to; ++pi) ptoks[(size_t) pi] = (int32_t) ids[(size_t) pi];
+                        std::vector<const strata::core::SessionState*> st_ptrs;
+                        std::vector<int> st_devs;
+                        st_ptrs.push_back(&ss);
+                        st_devs.push_back(0);
+                        for (const auto& st : stages) { st_ptrs.push_back(&st->ss); st_devs.push_back(st->dev); }
+                        const int mtp_st = use_mtp ? (stages.empty() || mtp_first ? 0 : (int) stages.size()) : -1;
+                        if (strata::core::hybrid_prefix_capture(
+                                *node, ptoks, (int32_t) ids[(size_t) to], want_cvec, st_ptrs, st_devs, g,
+                                use_mtp ? &mtp.kv_state() : nullptr, use_mtp ? mtp.device() : 0,
+                                draft_geometry, mtp_st, herr)) {
+                            const size_t nbytes = node->bytes;
+                            if (hybrid_prefix.insert(std::move(node))) {
+                                const auto hst = hybrid_prefix.stats();
+                                std::fprintf(stderr, "strata serve: HybridPrefixTree: cached %lld tokens (%.1f MiB) in %.1f ms; "
+                                             "nodes=%zu bytes=%zu\n",
+                                             (long long) to, (double) nbytes / 1048576.0,
+                                             std::chrono::duration<double, std::milli>(Clock::now() - th0).count(),
+                                             hst.nodes, hst.bytes);
+                            }
+                        } else {
+                            std::fprintf(stderr, "strata serve: HybridPrefixTree: capture at %lld skipped (%s)\n",
+                                         (long long) to, herr.c_str());
+                        }
+                    }
+                }
                 if (trace && to == message_at)
                     std::fprintf(stderr, "strata serve: message boundary checkpoint: %lld tokens, %lld tail\n",
                                  (long long) message_at, (long long) (turn_at - message_at));

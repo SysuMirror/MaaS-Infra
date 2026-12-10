@@ -781,11 +781,7 @@ ConversationRestore conversation_snapshot_restore_prefix(const SavedConversation
     conversation_checkpoint_join(image.live.gdn.data());
     for (const auto& c : image.checkpoints) conversation_checkpoint_join(c.gdn.data());
     conversation_park_join_for(image);   // (STRATA_PARK_VRAM_MIB: no wait when the K/V comes from its slot)
-    // a layer split's image (stage images) is restored stage by stage, never in part
-    if (!image.stage_images.empty()) {
-        fail(error, "a layer split's image restored as a single session");
-        return ConversationRestore::invalid;
-    }
+    // Pointer overload is the stage-by-stage form (matches conversation_snapshot_restore pointer overload).
     if (!conversation_snapshot_validate(image, ss, g, draft, error)) return ConversationRestore::invalid;
     const int64_t captured = (int64_t) image.live.ids.size();
     if (upto < 1 || upto > captured) {
