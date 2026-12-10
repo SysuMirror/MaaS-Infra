@@ -33,7 +33,8 @@
 ### 当前目录所有权与不可误删白名单
 - **受管部署中枢**：`/home/cloud/deploy/`（`supervisord.conf`、`programs/*.conf`、`engines/active-a.env`）
 - **不可变发布层（生产唯一允许运行的二进制来源）**：`/home/cloud/maas/llm/releases/<version>/`（自包含 `strata` + `strata-vision` + `BUILD.json` + `RELEASE.json`）与 `releases/current` 软链；受管配置档案放 `/home/cloud/maas/llm/profiles/`。
-- **网关与业务中间件**：`/home/cloud/rag-proxy/`（禁止继续往单文件堆无关功能；新增 `.bak` 临时文件一律放 `/home/cloud/archive/`）
+- **网关与业务中间件**：`/home/cloud/rag-proxy/`（已完成第一阶段瘦身：5,730 → 4,354 行，TTS/Vision/Monitor/Workspace/KB/Agent/Tools 均已抽离至 `maas/`、`infra/`、`apps/` 且由 `BackendRegistry` 统一路由；禁止再往单文件堆无关功能；临时 `.bak` 一律放 `/home/cloud/archive/`）
+- **历史归档目录**：`/home/cloud/archive/legacy-20261210/`（含完整恢复清单 `ARCHIVE-MANIFEST.md`；`book/` 已迁至 `docs/book/`）
 - **推理适配壳与前端**：`/home/cloud/Strata/serve/`（`server.py` + `web/` + `webapp/`）与 `/home/cloud/Strata/.venv/`；注意 `/home/cloud/Strata/` 内的 `build/`、`engine/`、`src/` 属历史旧引擎遗迹，**不是现产引擎源码**。
 - **引擎独立 Git 仓库（双 Worktree）**：
   - 生产冻结基线：`/home/cloud/engines/work/qwen4-bf16-20261204/`（tag `prod-20261209-e393e3b` @ `e393e3bbf`）——**只读基线，禁止原地开发编译！**

@@ -1,22 +1,9 @@
-# MaaS-LLM 层开发与发布规范（maas/llm/AGENTS.md）
-
-> 继承 `/home/cloud/PROJECT-AGENTS.md`。本目录负责所有大语言模型与多模态（LLM/VLM）的推理发布、配置档案与引擎适配。
-
-## 目录结构
-- `releases/<version>/`：**不可变发布目录**（自包含 `strata`、`strata-vision`、`BUILD.json`、`RELEASE.json`，二进制权限 `555` 防误覆盖）；生产只认软链 `releases/current`。
-- `profiles/`：受管运行配置（实际 `*.json` 含 API key，已 gitignore，`chmod 600`；仓库仅追踪脱敏模板 `*.example.json`）。
-- 引擎源码位于独立 Git 仓库：
-  - 冻结基线：`/home/cloud/engines/work/qwen4-bf16-20261204/`（tag `prod-20261209-e393e3b`）
-  - 开发 worktree：`/home/cloud/engine-decouple-dev/`
-
-## 标准发布与回滚 SOP
-1. **发布新版本**：
-   - 在独立 worktree 编译并通过隔离环境加载 + 推理 + 并发 parity 测试；
-   - 打包进新目录 `releases/<new-ver>/`（复制 `strata` + `strata-vision` + 写 `BUILD.json` & `RELEASE.json`，`chmod 555`）；
-   - 停看门狗：`supervisorctl -c ~/deploy/supervisord.conf stop health-watchdog`；
-   - 原子切软链：`ln -sfn <new-ver> /home/cloud/maas/llm/releases/current`；
-   - 重启引擎：`supervisorctl -c ~/deploy/supervisord.conf restart strata-a`；
-   - 跑全量契约门禁：`/usr/bin/python3 /home/cloud/tools/verify_contract.py`（必须 20/20 PASS）；
-   - 恢复看门狗：`supervisorctl -c ~/deploy/supervisord.conf start health-watchdog`。
-2. **秒级回滚**：
-   - `ln -sfn qwen4-e393e3bbf /home/cloud/maas/llm/releases/current` → 重启 `strata-a` → 复跑 `verify_contract.py`。
+# MaaS-LLM 推理层规范（maas/llm/AGENTS.md）
+- 继承 `/home/cloud/PROJECT-AGENTS.md`。
+- **多后端注册与路由（已接入 `rag_proxy.py`）**：
+  - `maas/llm/backends/registry.py`（`BackendSpec` / `BackendRegistry`）：统一管理 `strata` + 声明式 `vllm` / `sglang` / `openai_compat` 后端，支持对外模型别名到 `upstream_model` 透明映射、独立后端 Bearer Key，并向非 Strata 后端自动跳过 Strata 专用参数注入与 `count_tokens`。
+  - 必跑验证：`maas/llm/backends/test_registry.py` + 端到端多后端集成测试 `maas/llm/backends/test_e2e_multibackend.py`（在影子端口实测 mock vLLM 与现产 Strata 同网关共存）。
+- **不可变发布与回滚**：
+  - 生产唯一二进制来源：`maas/llm/releases/current -> qwen4-<sha>/`（目录 `chmod 555`，内含 `strata`、`strata-vision`、`BUILD.json`、`RELEASE.json`）。
+  - 生产配置：`maas/llm/profiles/qwen4-iq3-2gpu.json`（`chmod 600`，gitignored；模板见 `*.example.json`），由 `deploy/engines/active-a.env` 引用。
+  - 切版前必须先过 `tools/smoke_engine.py --exe <bin> --gpu 2 --port 8099`，切版期间先停 `health-watchdog`，切后过 `tools/verify_contract.py` 20/20 再重启 `health-watchdog`。
