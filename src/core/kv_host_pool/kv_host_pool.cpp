@@ -230,6 +230,7 @@ bool qsa_kv_paged_ensure(const QsaState& st, const ModelGeometry& g, int64_t pos
     (void) pos_lo;
     if (allocated_out) *allocated_out = false;
     if (!kv_paged_enabled() || st.kv_mode != 1 || st.map.host_block == nullptr) return true;
+    if (pos_hi < 0) return true;
     cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
     cudaStreamIsCapturing((cudaStream_t) stream, &cap);
     if (cap != cudaStreamCaptureStatusNone) return true;

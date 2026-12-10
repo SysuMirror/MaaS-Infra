@@ -111,9 +111,13 @@ static cudaStream_t paged_move_stream_for_cur_device() {
     return streams[dev];
 }
 static bool qsa_kv_paged_move(const QsaState& st, const ModelGeometry& g, int64_t upto,
-                              ConversationBuffer* const* buf, bool to_image, std::string& e) {
+                              ConversationBuffer* const* buf, bool to_image, std::string& e,
+                              int64_t start_block = 0) {
+    if (upto <= 0) return true;
     const QsaShapes s = qsa_shapes(g); auto runs = kv_host_runs(st, s);
     const int64_t nb = std::min<int64_t>((upto + s.page_size - 1) / s.page_size, st.map.n_blocks);
+    const int64_t b0 = std::max<int64_t>(0, start_block);
+    if (b0 >= nb) return true;
     std::vector<int32_t> hb;
     if (!qsa_kv_paged_read_table(st, nb, hb)) { e = "paged move: read table failed"; return false; }
     const auto& hp = kv_host_pool();
@@ -126,7 +130,7 @@ static bool qsa_kv_paged_move(const QsaState& st, const ModelGeometry& g, int64_
         if (buf[a] == nullptr) continue;
         const int64_t bb = runs[a].bb;
         const uint8_t* base_ptr = cpu_direct ? hp.host[a] : runs[a].p;
-        int64_t b = 0;
+        int64_t b = b0;
         while (b < nb) {
             if (hb[(size_t) b] < 0) { ++b; continue; }
             int64_t b2 = b + 1;
@@ -165,17 +169,19 @@ static bool qsa_kv_paged_move(const QsaState& st, const ModelGeometry& g, int64_
                      (long long)nruns, (long long)nspans);
     return true;
 }
-bool qsa_kv_paged_gather(const QsaState& st, const ModelGeometry& g, int64_t upto, ConversationBuffer* const* buf, std::string& e) {
+bool qsa_kv_paged_gather(const QsaState& st, const ModelGeometry& g, int64_t upto, ConversationBuffer* const* buf, std::string& e, int64_t start_block) {
     if (!kv_paged_enabled() || st.kv_mode != 1 || st.map.host_block == nullptr || !st.kv_int8) return false;
+    if (upto <= 0) return true;
     // [SSE fix 2026-12-07] ensure the host blocks cover the parked range before gathering (mirrors scatter).
     // Without this, a block whose ensure ran on another stream/state read back -1 and the park aborted the engine.
     if (!qsa_kv_paged_ensure(st, g, 0, upto - 1, nullptr)) { e = "paged gather: pool exhausted"; return false; }
-    return qsa_kv_paged_move(st, g, upto, buf, true, e);
+    return qsa_kv_paged_move(st, g, upto, buf, true, e, start_block);
 }
 bool qsa_kv_paged_scatter(const QsaState& st, const ModelGeometry& g, int64_t upto, const ConversationBuffer* const* buf, std::string& e) {
     if (!kv_paged_enabled() || st.kv_mode != 1 || st.map.host_block == nullptr || !st.kv_int8) return false;
+    if (upto <= 0) return true;
     if (!qsa_kv_paged_ensure(st, g, 0, upto - 1, nullptr)) { e = "paged scatter: pool exhausted"; return false; }
-    return qsa_kv_paged_move(st, g, upto, const_cast<ConversationBuffer* const*>(buf), false, e);
+    return qsa_kv_paged_move(st, g, upto, const_cast<ConversationBuffer* const*>(buf), false, e, 0);
 }
 
 // [SSE opt 2026-12-10] 1-pass direct host-pool -> host-pool block copy between two paged states

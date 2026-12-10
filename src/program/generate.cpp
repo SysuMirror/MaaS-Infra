@@ -10401,15 +10401,12 @@ int main(int argc, char** argv) {
 #endif
             } else
             if (batch_mtp) {
-                // Admission first builds the solo draft KV; copy it into the slot before drafting.  Both drafters' K/V
-                // are on the drafter's device (the last stage's GPU with a layer split): the copy's ring refill is a
-                // kernel launch there.
+                // Admission first builds the solo draft KV; copy it directly into the slot on the drafter's device
+                // without a host ConversationKv round-trip (same device, same draft_geometry/layout).
                 const strata::core::OnDevice on_mtp(mtp.device());
-                strata::core::ConversationKv image;
                 if (!mtp.idle(e) || !slot_mtp[(size_t) b]->idle(e) ||
-                    !strata::core::conversation_kv_save(image, mtp.kv_state(), draft_geometry, upto, false, e) ||
-                    !strata::core::conversation_kv_restore(image, slot_mtp[(size_t) b]->kv_state(),
-                                                           draft_geometry, upto, false, e) ||
+                    !strata::core::conversation_kv_copy(mtp.kv_state(), slot_mtp[(size_t) b]->kv_state(),
+                                                        draft_geometry, upto, false, e, false) ||
                     cudaDeviceSynchronize() != cudaSuccess)
                     return false;
                 slot_mtp[(size_t) b]->set_prompt_len(upto);
@@ -10435,8 +10432,8 @@ int main(int argc, char** argv) {
             // [SSE SharedKV] zero-copy prefix reuse: aim the main session's host K/V reads at the slot's
             // physical blocks (host_delta) instead of copying GBs; copy only the smaller device indexer.
             // COW materializes the borrow before the slot's prefix is overwritten.  Opt-in, full reuse only.
-            static const bool kv_share_reuse = [] { const char* v = std::getenv("STRATA_KV_SHARE_PREFIX"); fprintf(stderr, "strata SharedKV: STRATA_KV_SHARE_PREFIX=%s -> %d\n", v ? v : "(null)", v && v[0] == '1'); return v && v[0] == '1'; }();
-            fprintf(stderr, "strata SharedKV: copy_from_slot b=%d at=%p kv_share_reuse=%d upto=%lld\n", b, (const void*)at, (int)kv_share_reuse, (long long)upto);
+            static const bool kv_share_reuse = [] { const char* v = std::getenv("STRATA_KV_SHARE_PREFIX"); return v && v[0] == '1'; }();
+            if (kv_share_reuse) fprintf(stderr, "strata SharedKV: copy_from_slot b=%d at=%p upto=%lld\n", b, (const void*)at, (long long)upto);
             if (kv_share_reuse && at == nullptr) {
                 const strata::kernels::QsaShapes sh = strata::core::qsa_shapes(g);
                 for (size_t k = 0; k < bslot_ss.size(); ++k) {
@@ -10490,12 +10487,19 @@ int main(int argc, char** argv) {
                         return false;
                 }
                 for (int64_t j = 0; j < from.qsa_alloc; ++j) {
-                    strata::core::ConversationKv img;
-                    if (!strata::core::conversation_kv_save(img, from.qsa_states[from.qsa_ord0 + j], g, upto, true, e))
-                        return false;
-                    if (cudaDeviceSynchronize() != cudaSuccess) { e = "batch slot restore: device sync failed"; return false; }
-                    if (!strata::core::conversation_kv_restore(img, to.qsa_states[to.qsa_ord0 + j], g, upto, true, e))
-                        return false;
+                    if (strata::core::qsa_kv_paged_on()) {
+                        // [SSE opt 2026-12-10] 1-pass direct paged copy (0 temp buf, 0 per-layer DeviceSync)
+                        if (!strata::core::conversation_kv_copy(from.qsa_states[from.qsa_ord0 + j],
+                                                                to.qsa_states[to.qsa_ord0 + j], g, upto, true, e, false))
+                            return false;
+                    } else {
+                        strata::core::ConversationKv img;
+                        if (!strata::core::conversation_kv_save(img, from.qsa_states[from.qsa_ord0 + j], g, upto, true, e))
+                            return false;
+                        if (cudaDeviceSynchronize() != cudaSuccess) { e = "batch slot restore: device sync failed"; return false; }
+                        if (!strata::core::conversation_kv_restore(img, to.qsa_states[to.qsa_ord0 + j], g, upto, true, e))
+                            return false;
+                    }
                 }
                 if (cudaDeviceSynchronize() != cudaSuccess) { e = "batch slot restore: device sync failed"; return false; }
             }
@@ -10510,13 +10514,11 @@ int main(int argc, char** argv) {
 #endif
             } else
             if (slot_drafts) {
-                // A returning solo request resumes from its slot's draft KV (on the drafter's device, as above).
+                // A returning solo request resumes from its slot's draft KV directly on the drafter's device.
                 const strata::core::OnDevice on_mtp(mtp.device());
-                strata::core::ConversationKv image;
                 if (!slot_mtp[(size_t) b]->idle(e) || !mtp.idle(e) ||
-                    !strata::core::conversation_kv_save(image, slot_mtp[(size_t) b]->kv_state(),
-                                                        draft_geometry, upto, false, e) ||
-                    !strata::core::conversation_kv_restore(image, mtp.kv_state(), draft_geometry, upto, false, e) ||
+                    !strata::core::conversation_kv_copy(slot_mtp[(size_t) b]->kv_state(), mtp.kv_state(),
+                                                        draft_geometry, upto, false, e, false) ||
                     cudaDeviceSynchronize() != cudaSuccess)
                     return false;
                 mtp.set_prompt_len(upto);

@@ -312,15 +312,27 @@ bool conversation_kv_save(ConversationKv& image, const QsaState& st, const Model
     const auto src = pools(st);
     const std::array<size_t,5> sizes = {l.data, l.value_data, l.scales, l.value_scales, l.pooled};
     const std::array<ConversationBuffer*,5> dst = {&image.k, &image.v, &image.k_scale, &image.v_scale, &image.pooled};
-    if (qsa_kv_paged_on() && st.kv_mode == 1 && st.kv_int8) {   // [SSE PagedAttention] gather pool blocks -> image
+    if (qsa_kv_paged_on() && st.kv_mode == 1 && st.kv_int8) {   // [SSE PagedAttention] incremental gather pool blocks -> image
         image.dev_tag = 0;
         ConversationBuffer* buf[4] = {&image.k, &image.v, &image.k_scale, &image.v_scale};
-        for (int a = 0; a < 4; ++a) if (sizes[a]) buf[a]->resize(sizes[a]);
-        if (!qsa_kv_paged_gather(st, g, upto, buf, error)) return false;
-        if (index && sizes[4]) {
-            image.pooled.resize(sizes[4]);
-            if (!image.pooled.visit(0, sizes[4], [&](uint8_t* p, size_t n, size_t at) {
+        const int64_t start_block = unchanged_tokens / l.page_size;
+        std::array<size_t, 5> keep{};
+        for (size_t i = 0; i < 4; ++i)
+            keep[i] = l.cells ? (sizes[i] / size_t(l.cells)) * size_t(whole_cells) : 0;
+        keep[4] = index ? size_t(unchanged_tokens / strata::kernels::qsa_real_shapes().idx_block) * g.idx_key_dim * 4 : 0;
+        for (size_t i = 0; i < 4; ++i) {
+            if (keep[i] > buf[i]->size()) { error = "conversation snapshot: missing reusable prefix"; return false; }
+        }
+        if (keep[4] > image.pooled.size()) { error = "conversation snapshot: missing reusable prefix"; return false; }
+        for (int a = 0; a < 4; ++a) buf[a]->resize(sizes[a]);
+        if (upto > 0 && !qsa_kv_paged_gather(st, g, upto, buf, error, start_block)) return false;
+        image.pooled.resize(sizes[4]);
+        if (index && sizes[4] > keep[4]) {
+            if (!image.pooled.visit(keep[4], sizes[4] - keep[4], [&](uint8_t* p, size_t n, size_t at) {
                     return transfer(p, static_cast<const uint8_t*>(pools(st)[4]) + at, n, error); })) return false;
+        }
+        if (reused_bytes) {
+            for (size_t i = 0; i < 5; ++i) *reused_bytes += keep[i];
         }
         return true;
     }
@@ -558,6 +570,14 @@ bool conversation_kv_restore_prefix(const ConversationKv& image, const QsaState&
     const std::array<const ConversationBuffer*,5> src = {&image.k, &image.v, &image.k_scale, &image.v_scale, &image.pooled};
     for (size_t i = 0; i < src.size(); ++i)
         if (sizes[i] > src[i]->size()) { error = "conversation snapshot: prefix beyond the K/V payload"; return false; }
+    if (qsa_kv_paged_on() && st.kv_mode == 1 && st.kv_int8) {   // [SSE PagedAttention] scatter prefix blocks -> pool
+        const ConversationBuffer* buf[4] = {&image.k, &image.v, &image.k_scale, &image.v_scale};
+        if (upto > 0 && !qsa_kv_paged_scatter(st, g, upto, buf, error)) return false;
+        if (index && sizes[4] > 0)
+            if (!image.pooled.visit(0, sizes[4], [&](const uint8_t* p, size_t n, size_t at) {
+                    return transfer(static_cast<uint8_t*>(pools(st)[4]) + at, p, n, error); })) return false;
+        return refresh_residency(st, g, upto, error);
+    }
     const auto dst = pools(st);
     // STRATA_PARK_VRAM_MIB: the prefix is the leading bytes of each part in the slot too
     std::array<size_t,5> off{};

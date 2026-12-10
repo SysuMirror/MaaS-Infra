@@ -351,7 +351,7 @@ bool qsa_kv_is_donated(const QsaState& st);
 /// qsa_kv_paged_on/ensure/free and the prefix-share S2 index are declared in strata/core/kv_host_pool.hpp
 /// (included above); these two snapshot helpers stay in layer.cpp next to the SharedKV sharing code.
 class ConversationBuffer;
-bool qsa_kv_paged_gather(const QsaState& st, const ModelGeometry& g, int64_t upto, ConversationBuffer* const* buf, std::string& e);
+bool qsa_kv_paged_gather(const QsaState& st, const ModelGeometry& g, int64_t upto, ConversationBuffer* const* buf, std::string& e, int64_t start_block = 0);
 bool qsa_kv_paged_scatter(const QsaState& st, const ModelGeometry& g, int64_t upto, const ConversationBuffer* const* buf, std::string& e);
 bool qsa_kv_paged_direct_copy(const QsaState& from, const QsaState& to, const ModelGeometry& g, int64_t upto, std::string& e);
 /// [SSE paged-debug 2026-12-07] under STRATA_PAGED_DEBUG: print one state's host_block/page_table head and the
