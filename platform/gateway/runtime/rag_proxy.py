@@ -1257,7 +1257,7 @@ class Handler(BaseHTTPRequestHandler):
         self._rec = None
         self._inflight_held = False
         if _is_infra_path(self.path):
-            _handle_infra_request(self, "HEAD", self.path, gw_snapshot_fn=health)
+            _handle_infra_request(self, "HEAD", self.path, gw_snapshot_fn=health, oauth_session_fn=self._session)
             return
         path0 = self.path.split("?")[0]
         if path0 == "/face/health":
@@ -1310,7 +1310,7 @@ class Handler(BaseHTTPRequestHandler):
         self._rec = None
         self._inflight_held = False
         if _is_infra_path(self.path):
-            _handle_infra_request(self, "GET", self.path, gw_snapshot_fn=health)
+            _handle_infra_request(self, "GET", self.path, gw_snapshot_fn=health, oauth_session_fn=self._session)
             return
         if self._is_face_path():
             self._face_proxy("GET")
@@ -1447,7 +1447,7 @@ class Handler(BaseHTTPRequestHandler):
         self._rec = None                      # 见 do_GET 里的说明：连接复用时要按请求复位
         self._inflight_held = False
         if _is_infra_path(self.path):
-            _handle_infra_request(self, "POST", self.path, gw_snapshot_fn=health)
+            _handle_infra_request(self, "POST", self.path, gw_snapshot_fn=health, oauth_session_fn=self._session)
             return
         if self._is_face_path():
             self._face_proxy("POST")

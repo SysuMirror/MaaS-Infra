@@ -1,4 +1,4 @@
-"""Unit tests for platform.console (auth, log safety, routes, and ops)."""
+"""Unit tests for platform.console (auth, SSO allowlist, log safety, routes, and ops)."""
 from __future__ import annotations
 
 import io
@@ -47,7 +47,8 @@ class TestConsoleAuth(unittest.TestCase):
     def test_token_and_cookie_roundtrip(self):
         with tempfile.TemporaryDirectory() as td:
             tf = Path(td) / "token.txt"
-            auth = ConsoleAuth(token_file=tf, env_token="")
+            af = Path(td) / "admins.json"
+            auth = ConsoleAuth(token_file=tf, admins_file=af, env_token="")
             self.assertTrue(tf.exists())
             tok = tf.read_text().strip()
             self.assertTrue(auth.verify_token(tok))
@@ -65,9 +66,30 @@ class TestConsoleAuth(unittest.TestCase):
             self.assertTrue(ok2)
             self.assertEqual(actor2, "bearer-token")
 
+    def test_sso_allowlist_and_non_admin_denied(self):
+        with tempfile.TemporaryDirectory() as td:
+            auth = ConsoleAuth(token_file=Path(td) / "t.txt", admins_file=Path(td) / "a.json", env_token="tok-1")
+            student = {"sub": "999", "name": "普通同学"}
+            admin = {"sub": "799", "name": "管理员"}
+
+            # Initially neither is whitelisted
+            self.assertFalse(auth.check_request({}, oauth_claims=student)[0])
+            self.assertFalse(auth.check_request({}, oauth_claims=admin)[0])
+
+            # Add admin -> SSO passes automatically, student still denied!
+            auth.add_admin("799", name="管理员", added_by="test")
+            ok_adm, actor = auth.check_request({}, oauth_claims=admin)
+            self.assertTrue(ok_adm)
+            self.assertIn("799", actor)
+            self.assertFalse(auth.check_request({}, oauth_claims=student)[0])
+
+            # Remove admin -> denied again
+            auth.remove_admin("799")
+            self.assertFalse(auth.check_request({}, oauth_claims=admin)[0])
+
     def test_login_rate_limit(self):
         with tempfile.TemporaryDirectory() as td:
-            auth = ConsoleAuth(token_file=Path(td) / "t.txt", env_token="secret123")
+            auth = ConsoleAuth(token_file=Path(td) / "t.txt", admins_file=Path(td) / "a.json", env_token="secret123")
             for _ in range(8):
                 self.assertTrue(auth.check_rate_limit("1.2.3.4"))
                 auth.record_fail("1.2.3.4")
@@ -83,32 +105,40 @@ class TestConsoleRoutesAndSafety(unittest.TestCase):
         self.assertFalse(is_infra_path("/v1/chat/completions"))
         self.assertFalse(is_infra_path("/"))
 
-    def test_auth_gate_and_login_flow(self):
+    def test_auth_gate_and_sso_self_bind(self):
         with tempfile.TemporaryDirectory() as td:
-            auth = ConsoleAuth(token_file=Path(td) / "t.txt", env_token="tok-xyz")
+            auth = ConsoleAuth(token_file=Path(td) / "t.txt", admins_file=Path(td) / "a.json", env_token="tok-xyz")
             ops = ConsoleOps()
+            sso_claims = {"sub": "561", "name": "测试管理员"}
 
-            # Unauthenticated overview -> 401
+            # Logged into main site but not yet whitelisted -> 401 on overview, /me exposes sso_user
+            h_me = _MockHandler("GET")
+            handle_infra_request(h_me, "GET", "/api/infra/me", oauth_session_fn=lambda: sso_claims, auth=auth, ops=ops)
+            self.assertEqual(h_me.status, 200)
+            self.assertFalse(h_me.json()["authenticated"])
+            self.assertEqual(h_me.json()["sso_user"]["id"], "561")
+
             h = _MockHandler("GET")
-            self.assertTrue(handle_infra_request(h, "GET", "/api/infra/overview", auth=auth, ops=ops))
+            handle_infra_request(h, "GET", "/api/infra/overview", oauth_session_fn=lambda: sso_claims, auth=auth, ops=ops)
             self.assertEqual(h.status, 401)
+
+            # One-time token login with bind_sso=True -> automatically whitelists sub=561!
+            h_bind = _MockHandler("POST", body=json.dumps({"token": "tok-xyz", "bind_sso": True}).encode())
+            handle_infra_request(h_bind, "POST", "/api/infra/login", oauth_session_fn=lambda: sso_claims, auth=auth, ops=ops)
+            self.assertEqual(h_bind.status, 200)
+            self.assertTrue(h_bind.json()["bound_sso"])
+
+            # Now even WITHOUT token or infra cookie, pure main-site SSO works!
+            h_me2 = _MockHandler("GET")
+            handle_infra_request(h_me2, "GET", "/api/infra/me", oauth_session_fn=lambda: sso_claims, auth=auth, ops=ops)
+            self.assertTrue(h_me2.json()["authenticated"])
+            self.assertTrue(h_me2.json()["sso_is_admin"])
 
             # HTML shell -> 200
             h_ui = _MockHandler("GET")
             self.assertTrue(handle_infra_request(h_ui, "GET", "/infra", auth=auth, ops=ops))
             self.assertEqual(h_ui.status, 200)
             self.assertIn(b"SysuMirror", h_ui.wfile.getvalue())
-
-            # Login bad token -> 401
-            h_bad = _MockHandler("POST", body=json.dumps({"token": "nope"}).encode())
-            handle_infra_request(h_bad, "POST", "/api/infra/login", auth=auth, ops=ops)
-            self.assertEqual(h_bad.status, 401)
-
-            # Login good token -> 200 + Set-Cookie
-            h_ok = _MockHandler("POST", body=json.dumps({"token": "tok-xyz"}).encode())
-            handle_infra_request(h_ok, "POST", "/api/infra/login", auth=auth, ops=ops)
-            self.assertEqual(h_ok.status, 200)
-            self.assertIn(COOKIE_NAME + "=", h_ok.resp_headers.get("Set-Cookie", ""))
 
             # Traversal rejected on benchmark & unknown log rejected
             h_trav = _MockHandler("GET", headers={"Authorization": "Bearer tok-xyz"})

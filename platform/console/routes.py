@@ -66,6 +66,16 @@ def _client_ip(handler) -> str:
     return ca[0] if ca else "unknown"
 
 
+def _sso_public(claims: dict[str, Any] | None) -> dict[str, Any] | None:
+    if not claims or not isinstance(claims, dict):
+        return None
+    return {
+        "id": str(claims.get("sub") or ""),
+        "name": str(claims.get("name") or ""),
+        "avatar": str(claims.get("avatar") or ""),
+    }
+
+
 def is_infra_path(path: str) -> bool:
     p = path.split("?", 1)[0]
     return p in ("/infra", "/infra/") or p.startswith("/api/infra/")
@@ -76,6 +86,7 @@ def handle_infra_request(
     method: str,
     raw_path: str,
     gw_snapshot_fn: Callable[[], dict[str, Any]] | None = None,
+    oauth_session_fn: Callable[[], dict[str, Any] | None] | None = None,
     auth: ConsoleAuth | None = None,
     ops: ConsoleOps | None = None,
 ) -> bool:
@@ -90,6 +101,8 @@ def handle_infra_request(
         auth = auth or a0
         ops = ops or o0
 
+    oauth_claims = oauth_session_fn() if oauth_session_fn else None
+
     # Serve HTML UI shell (auth checked client-side via /api/infra/me)
     if path in ("/infra", "/infra/"):
         if method not in ("GET", "HEAD"):
@@ -101,10 +114,16 @@ def handle_infra_request(
         _send_bytes(handler, 200, "text/html; charset=utf-8", UI_HTML_PATH.read_bytes())
         return True
 
-    # Auth endpoints
+    # Auth status endpoint (surfaces current ai.ssemarket.cn SSO user if logged in)
     if path == "/api/infra/me" and method == "GET":
-        ok, actor = auth.check_request(handler.headers)
-        _send_json(handler, 200, {"ok": True, "authenticated": ok, "actor": actor})
+        ok, actor = auth.check_request(handler.headers, oauth_claims=oauth_claims)
+        _send_json(handler, 200, {
+            "ok": True,
+            "authenticated": ok,
+            "actor": actor,
+            "sso_user": _sso_public(oauth_claims),
+            "sso_is_admin": auth.is_admin_claims(oauth_claims),
+        })
         return True
 
     if path == "/api/infra/login" and method == "POST":
@@ -123,10 +142,28 @@ def handle_infra_request(
             _send_json(handler, 401, {"ok": False, "error": "Invalid admin token"})
             return True
         auth.clear_fails(ip)
+
+        bound = False
+        if body.get("bind_sso") and oauth_claims and oauth_claims.get("sub"):
+            auth.add_admin(
+                str(oauth_claims.get("sub")),
+                name=str(oauth_claims.get("name") or ""),
+                added_by="self-bind-token",
+            )
+            try:
+                ops._ctl().write_audit(
+                    "admin.bind_sso",
+                    {"sub": str(oauth_claims.get("sub")), "name": str(oauth_claims.get("name") or "")},
+                    True, "bound via admin token", actor="self-bind",
+                )
+            except Exception:
+                pass
+            bound = True
+
         is_https = (handler.headers.get("X-Forwarded-Proto") or "").lower() == "https"
         _send_json(
             handler, 200,
-            {"ok": True, "authenticated": True, "actor": "admin-session"},
+            {"ok": True, "authenticated": True, "actor": "admin-session", "bound_sso": bound},
             extra_headers={"Set-Cookie": auth.make_set_cookie_header(secure=is_https)},
         )
         return True
@@ -138,8 +175,8 @@ def handle_infra_request(
         )
         return True
 
-    # All remaining /api/infra/* routes require authentication
-    authed, actor = auth.check_request(handler.headers)
+    # All remaining /api/infra/* routes require authentication (SSO admin OR Admin Token)
+    authed, actor = auth.check_request(handler.headers, oauth_claims=oauth_claims)
     if not authed:
         _send_json(handler, 401, {"ok": False, "error": "Admin authentication required"})
         return True
@@ -156,6 +193,9 @@ def handle_infra_request(
                 return True
             if path == "/api/infra/config":
                 _send_json(handler, 200, {"ok": True, "data": ops.get_config()})
+                return True
+            if path == "/api/infra/admins":
+                _send_json(handler, 200, {"ok": True, "data": auth.list_admins()})
                 return True
             if path == "/api/infra/logs":
                 source = (qs.get("source") or ["strata-llm"])[0]
@@ -188,6 +228,25 @@ def handle_infra_request(
 
         elif method == "POST":
             body = _read_json_body(handler)
+            if path == "/api/infra/admins":
+                sub = str(body.get("sub", "")).strip()
+                name = str(body.get("name", "")).strip()
+                admins = auth.add_admin(sub, name=name, added_by=actor)
+                try:
+                    ops._ctl().write_audit("admin.add", {"sub": sub, "name": name}, True, "", actor=actor)
+                except Exception:
+                    pass
+                _send_json(handler, 200, {"ok": True, "data": admins})
+                return True
+            if path == "/api/infra/admins/remove":
+                sub = str(body.get("sub", "")).strip()
+                admins = auth.remove_admin(sub)
+                try:
+                    ops._ctl().write_audit("admin.remove", {"sub": sub}, True, "", actor=actor)
+                except Exception:
+                    pass
+                _send_json(handler, 200, {"ok": True, "data": admins})
+                return True
             if path == "/api/infra/gpu/llm":
                 gpus = body.get("gpus")
                 if not isinstance(gpus, list) or not gpus:

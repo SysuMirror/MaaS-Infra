@@ -309,13 +309,41 @@ tbody tr:hover td { background: var(--st-bg); }
       <span class="badge info">Infra Console</span>
     </div>
     <h1>管理员登录</h1>
-    <p class="desc">请输入开发机 <code>/home/cloud/deploy/infra-admin-token.txt</code> 中的管理员密钥。</p>
+
+    <!-- Shown when NOT logged into ai.ssemarket.cn yet -->
+    <div id="ssoLoginBox" class="hidden" style="margin-bottom:18px">
+      <p class="desc" style="margin-bottom:14px">支持直接复用 <code>ai.ssemarket.cn</code> 主站登录态（需在管理员白名单内）。</p>
+      <a class="btn btn-primary" style="width:100%;height:38px" href="/auth/login?next=/infra">使用软工集市账号登录</a>
+      <div style="display:flex;align-items:center;gap:10px;margin:16px 0 12px;color:var(--st-ink-muted);font-size:12px">
+        <span style="flex:1;height:1px;background:var(--st-line-soft)"></span>
+        <span>或使用 Admin Token</span>
+        <span style="flex:1;height:1px;background:var(--st-line-soft)"></span>
+      </div>
+    </div>
+
+    <!-- Shown when already logged into ai.ssemarket.cn but not yet whitelisted -->
+    <div id="ssoDetectedBox" class="hidden" style="margin-bottom:16px;padding:12px;border-radius:10px;background:var(--st-bg);border:1px solid var(--st-line)">
+      <div style="display:flex;align-items:center;gap:10px">
+        <img id="ssoAvatar" src="" alt="" style="width:32px;height:32px;border-radius:50%;object-fit:cover;display:none"/>
+        <div>
+          <div style="font-weight:600;font-size:13.5px" id="ssoName">-</div>
+          <div class="card-sub mono" id="ssoId">-</div>
+        </div>
+        <span class="badge warn" style="margin-left:auto">待授权</span>
+      </div>
+      <div class="card-sub" style="margin-top:8px">已检测到主站登录态，但该账号暂不在管理员白名单。输入一次 Admin Token 绑定后，今后直接免密进入。</div>
+    </div>
+
     <form onsubmit="event.preventDefault(); doLogin();">
       <div class="field">
-        <label for="tokenInput">Admin Token</label>
+        <label for="tokenInput">Admin Token（<code>/home/cloud/deploy/infra-admin-token.txt</code>）</label>
         <input id="tokenInput" type="password" placeholder="sse_infra_..." autocomplete="current-password"/>
       </div>
-      <button type="submit" class="btn btn-primary" style="width:100%;height:38px" id="loginBtn">进入控制台</button>
+      <label id="bindSsoRow" class="hidden" style="display:flex;align-items:center;gap:8px;font-size:12.5px;color:var(--st-ink-soft);margin-bottom:14px;cursor:pointer">
+        <input id="bindSsoCheck" type="checkbox" checked style="accent-color:var(--st-accent)"/>
+        <span>同时将当前软工集市账号加入管理员白名单</span>
+      </label>
+      <button type="submit" class="btn btn-primary" style="width:100%;height:38px" id="loginBtn">验证并进入控制台</button>
       <div id="loginErr" class="err-text"></div>
     </form>
   </div>
@@ -352,6 +380,10 @@ tbody tr:hover td { background: var(--st-bg); }
     </nav>
 
     <div class="sidebar-foot">
+      <div id="userChip" class="sidebar-link" style="cursor:default;color:var(--st-ink);font-weight:500">
+        <span class="dot ok"></span>
+        <span id="userLabel" style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">-</span>
+      </div>
       <a class="sidebar-link" href="/">
         <svg viewBox="0 0 24 24"><polyline points="15 18 9 12 15 6"/></svg>
         <span>返回 AI 对话前台</span>
@@ -495,6 +527,26 @@ tbody tr:hover td { background: var(--st-bg); }
               </div>
             </div>
             <pre id="pluginsBox" class="term" style="max-height:340px">加载中...</pre>
+          </div>
+        </div>
+
+        <div class="card sec-gap">
+          <div class="card-h">
+            <div>
+              <h2>管理员白名单（复用主站 SSO 登录态）</h2>
+              <div class="card-sub">白名单内的软工集市账号打开 <code>/infra</code> 直接免密进入，无需重复输 Token</div>
+            </div>
+            <div class="actions">
+              <input id="newAdminSub" type="text" placeholder="集市用户 ID (如 799)" style="width:150px"/>
+              <input id="newAdminName" type="text" placeholder="备注名称（可选）" style="width:140px"/>
+              <button class="btn btn-primary btn-sm" onclick="addAdmin()">添加管理员</button>
+            </div>
+          </div>
+          <div class="tbl-wrap">
+            <table>
+              <thead><tr><th>集市 ID (sub)</th><th>名称</th><th>添加方式</th><th>添加时间</th><th>操作</th></tr></thead>
+              <tbody id="adminTable"></tbody>
+            </table>
           </div>
         </div>
       </section>
@@ -706,15 +758,34 @@ async function api(path, opts = {}) {
   return { status: r.status, ...d };
 }
 
-function showLogin() {
+let currentMe = null;
+
+function showLogin(me) {
   clearInterval(refreshTimer);
   document.getElementById('appView').classList.add('hidden');
   document.getElementById('loginView').classList.remove('hidden');
+  const sso = me?.sso_user;
+  if (sso && sso.id) {
+    document.getElementById('ssoLoginBox').classList.add('hidden');
+    document.getElementById('ssoDetectedBox').classList.remove('hidden');
+    document.getElementById('bindSsoRow').classList.remove('hidden');
+    document.getElementById('ssoName').textContent = sso.name || ('用户 ' + sso.id);
+    document.getElementById('ssoId').textContent = 'ssemarket ID: ' + sso.id;
+    const av = document.getElementById('ssoAvatar');
+    if (sso.avatar) { av.src = sso.avatar; av.style.display = 'block'; } else { av.style.display = 'none'; }
+  } else {
+    document.getElementById('ssoLoginBox').classList.remove('hidden');
+    document.getElementById('ssoDetectedBox').classList.add('hidden');
+    document.getElementById('bindSsoRow').classList.add('hidden');
+  }
   setTimeout(() => document.getElementById('tokenInput').focus(), 30);
 }
-function showApp() {
+function showApp(me) {
+  currentMe = me || currentMe;
   document.getElementById('loginView').classList.add('hidden');
   document.getElementById('appView').classList.remove('hidden');
+  const u = currentMe?.sso_user;
+  document.getElementById('userLabel').textContent = u?.name ? `${u.name} (#${u.id})` : (currentMe?.actor || 'Admin');
   updateThemeLabel();
   refreshAll();
   setRefresh(refreshMs);
@@ -726,12 +797,15 @@ async function doLogin() {
   errEl.textContent = '';
   if (!tok) { errEl.textContent = '请输入管理员 Token'; return; }
   const btn = document.getElementById('loginBtn');
+  const bindSso = !document.getElementById('bindSsoRow').classList.contains('hidden') && document.getElementById('bindSsoCheck').checked;
   btn.disabled = true;
   try {
-    const r = await api('/api/infra/login', { method: 'POST', body: JSON.stringify({ token: tok }) });
+    const r = await api('/api/infra/login', { method: 'POST', body: JSON.stringify({ token: tok, bind_sso: bindSso }) });
     if (!r.ok) { errEl.textContent = r.error || 'Token 无效'; return; }
     document.getElementById('tokenInput').value = '';
-    showApp();
+    const me = await api('/api/infra/me');
+    showApp(me);
+    if (r.bound_sso) toast('已将当前软工集市账号加入管理员白名单，下次免密进入');
   } finally {
     btn.disabled = false;
   }
@@ -747,7 +821,7 @@ function switchTab(name) {
   document.getElementById('pageTitle').textContent = TAB_TITLES[name] || name;
   document.querySelectorAll('.nav-item').forEach(b => b.classList.toggle('active', b.dataset.tab === name));
   ['gpu','svc','rt','dbg'].forEach(t => document.getElementById('tab-' + t).classList.toggle('hidden', t !== name));
-  if (name === 'svc') loadReleases();
+  if (name === 'svc') { loadReleases(); loadAdmins(); }
   if (name === 'rt') loadConfig();
   if (name === 'dbg') { loadLogs(); loadBenchmarks(); loadAudit(); }
 }
@@ -761,7 +835,7 @@ function setRefresh(ms) {
 
 async function refreshAll() {
   await loadOverview();
-  if (currentTab === 'svc') await loadReleases();
+  if (currentTab === 'svc') { await loadReleases(); await loadAdmins(); }
   if (currentTab === 'rt') await loadConfig();
   if (currentTab === 'dbg') { await loadLogs(); await loadAudit(); }
 }
@@ -1089,13 +1163,48 @@ function watchJob(jid) {
 }
 function hideJobBanner() { document.getElementById('jobBanner').classList.add('hidden'); }
 
+async function loadAdmins() {
+  const r = await api('/api/infra/admins');
+  if (!r.ok) return;
+  document.getElementById('adminTable').innerHTML = (r.data || []).map(a => `
+    <tr>
+      <td class="mono"><b>${esc(a.sub)}</b></td>
+      <td>${esc(a.name || '-')}</td>
+      <td class="mono card-sub">${esc(a.added_by || '-')}</td>
+      <td class="mono card-sub">${esc((a.added_at||'').replace('T',' ').slice(0,19))}</td>
+      <td><button class="btn btn-danger btn-xs" onclick="removeAdmin('${esc(a.sub)}')">移除</button></td>
+    </tr>
+  `).join('') || '<tr><td colspan="5" class="card-sub">尚未绑定集市账号（当前仅凭 Admin Token 登录）</td></tr>';
+}
+
+async function addAdmin() {
+  const sub = document.getElementById('newAdminSub').value.trim();
+  const name = document.getElementById('newAdminName').value.trim();
+  if (!sub) { toast('请输入集市用户 ID'); return; }
+  const r = await api('/api/infra/admins', { method: 'POST', body: JSON.stringify({ sub, name }) });
+  if (!r.ok) { toast('失败: ' + r.error); return; }
+  document.getElementById('newAdminSub').value = '';
+  document.getElementById('newAdminName').value = '';
+  toast('已添加到管理员白名单');
+  loadAdmins();
+}
+
+async function removeAdmin(sub) {
+  const ok = await askConfirm('移除管理员', `确认将集市账号 ID=${sub} 移出 /infra 管理员白名单？`, true);
+  if (!ok) return;
+  const r = await api('/api/infra/admins/remove', { method: 'POST', body: JSON.stringify({ sub }) });
+  if (!r.ok) { toast('失败: ' + r.error); return; }
+  toast('已移除');
+  loadAdmins();
+}
+
 (async function boot() {
   try {
     const r = await api('/api/infra/me');
-    if (r.authenticated) showApp();
-    else showLogin();
+    if (r.authenticated) showApp(r);
+    else showLogin(r);
   } catch (e) {
-    showLogin();
+    showLogin(null);
   }
 })();
 </script>
