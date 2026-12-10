@@ -72,7 +72,7 @@ from gateway import hub_routes as _gw_hub
 from gateway import tts_routes as _gw_tts
 from gateway.http_server import RagHTTPServer
 from gateway.static_cache import StaticAssetCache
-from console.routes import handle_infra_request as _handle_infra_request, is_infra_path as _is_infra_path
+from console.routes import handle_infra_request as _handle_infra_request, is_infra_path as _is_infra_path, start_console_telemetry as _start_console_telemetry
 from rag import chunking as _rag_chunking
 from rag import context_engine as _rag_ctx
 from rag import window_guard as _rag_wg
@@ -516,6 +516,49 @@ LONG_CTX_MAX_QUEUE = 8     # max waiters queued on LONG_SEM before fast-503
 LONG_CTX_MAX_WAIT_S = 90.0 # max seconds a long request may wait on LONG_SEM
 _LONG_Q_LOCK = threading.Lock()
 _LONG_QUEUED = 0
+MAINTENANCE_MODE: dict = {"enabled": False, "message": "系统维护升级中，请稍后重试"}
+
+
+def _infra_gov_get() -> dict:
+    return {
+        "maintenance": dict(MAINTENANCE_MODE),
+        "limits": {
+            "max_inflight_per_client": int(MAX_INFLIGHT_PER_CLIENT or 0),
+            "long_ctx_tokens": int(LONG_CTX_TOKENS),
+            "long_ctx_max": int(LONG_CTX_MAX),
+            "long_ctx_max_queue": int(LONG_CTX_MAX_QUEUE),
+            "long_ctx_max_wait_s": float(LONG_CTX_MAX_WAIT_S),
+        },
+    }
+
+
+def _infra_gov_update(body: dict) -> dict:
+    global MAX_INFLIGHT_PER_CLIENT, LONG_CTX_TOKENS, LONG_CTX_MAX_QUEUE, LONG_CTX_MAX_WAIT_S
+    if "maintenance_enabled" in body:
+        MAINTENANCE_MODE["enabled"] = bool(body["maintenance_enabled"])
+    if "maintenance_message" in body and isinstance(body["maintenance_message"], str):
+        MAINTENANCE_MODE["message"] = body["maintenance_message"].strip()[:200] or "系统维护升级中，请稍后重试"
+    if "max_inflight_per_client" in body:
+        v = int(body["max_inflight_per_client"])
+        if v < 0 or v > 512:
+            raise ValueError("max_inflight_per_client must be 0..512")
+        MAX_INFLIGHT_PER_CLIENT = v
+    if "long_ctx_tokens" in body:
+        v = int(body["long_ctx_tokens"])
+        if v < 1024 or v > 500000:
+            raise ValueError("long_ctx_tokens must be 1024..500000")
+        LONG_CTX_TOKENS = v
+    if "long_ctx_max_queue" in body:
+        v = int(body["long_ctx_max_queue"])
+        if v < 0 or v > 64:
+            raise ValueError("long_ctx_max_queue must be 0..64")
+        LONG_CTX_MAX_QUEUE = v
+    if "long_ctx_max_wait_s" in body:
+        v = float(body["long_ctx_max_wait_s"])
+        if v < 5 or v > 600:
+            raise ValueError("long_ctx_max_wait_s must be 5..600")
+        LONG_CTX_MAX_WAIT_S = v
+    return _infra_gov_get()
 _GW_SERVER = None
 _STATIC_CACHE = StaticAssetCache()
 _UPSTREAM_HEALTH_LOCK = threading.Lock()
@@ -1257,7 +1300,7 @@ class Handler(BaseHTTPRequestHandler):
         self._rec = None
         self._inflight_held = False
         if _is_infra_path(self.path):
-            _handle_infra_request(self, "HEAD", self.path, gw_snapshot_fn=health, oauth_session_fn=self._session)
+            _handle_infra_request(self, "HEAD", self.path, gw_snapshot_fn=health, oauth_session_fn=self._session, concurrency_fn=concurrency, gov_control={"get": _infra_gov_get, "update": _infra_gov_update})
             return
         path0 = self.path.split("?")[0]
         if path0 == "/face/health":
@@ -1310,7 +1353,7 @@ class Handler(BaseHTTPRequestHandler):
         self._rec = None
         self._inflight_held = False
         if _is_infra_path(self.path):
-            _handle_infra_request(self, "GET", self.path, gw_snapshot_fn=health, oauth_session_fn=self._session)
+            _handle_infra_request(self, "GET", self.path, gw_snapshot_fn=health, oauth_session_fn=self._session, concurrency_fn=concurrency, gov_control={"get": _infra_gov_get, "update": _infra_gov_update})
             return
         if self._is_face_path():
             self._face_proxy("GET")
@@ -1447,7 +1490,7 @@ class Handler(BaseHTTPRequestHandler):
         self._rec = None                      # 见 do_GET 里的说明：连接复用时要按请求复位
         self._inflight_held = False
         if _is_infra_path(self.path):
-            _handle_infra_request(self, "POST", self.path, gw_snapshot_fn=health, oauth_session_fn=self._session)
+            _handle_infra_request(self, "POST", self.path, gw_snapshot_fn=health, oauth_session_fn=self._session, concurrency_fn=concurrency, gov_control={"get": _infra_gov_get, "update": _infra_gov_update})
             return
         if self._is_face_path():
             self._face_proxy("POST")
@@ -2421,7 +2464,8 @@ def main():
             "此时只能在「关于 → 设置」里填 API token")
     threading.Thread(target=embedding_worker, daemon=True).start()
     threading.Thread(target=lane_poller, daemon=True).start()
-    threading.Thread(target=svc_poller, daemon=True).start()   # 外部服务监控（face/邻居/Spark）   # 并发监控：后台轮询各通道引擎状态
+    threading.Thread(target=svc_poller, daemon=True).start()
+    _start_console_telemetry(health)   # 外部服务监控（face/邻居/Spark）   # 并发监控：后台轮询各通道引擎状态
     infer_store.init(CFG)                                       # 推理记录：元信息 + 内容留档（后台写盘/上传）
     global _GW_SERVER
     max_conns = int(CFG.get("max_connections") or 256)

@@ -24,6 +24,11 @@ def get_console_singletons() -> tuple[ConsoleAuth, ConsoleOps]:
     return _SINGLETON_AUTH, _SINGLETON_OPS
 
 
+def start_console_telemetry(gw_snapshot_fn: Callable[[], dict[str, Any]] | None = None) -> None:
+    _, ops = get_console_singletons()
+    ops.attach_gateway(gw_snapshot_fn)
+
+
 def _send_bytes(handler, status: int, content_type: str, body: bytes, extra_headers: dict[str, str] | None = None):
     handler.send_response(status)
     handler.send_header("Content-Type", content_type)
@@ -87,6 +92,8 @@ def handle_infra_request(
     raw_path: str,
     gw_snapshot_fn: Callable[[], dict[str, Any]] | None = None,
     oauth_session_fn: Callable[[], dict[str, Any] | None] | None = None,
+    concurrency_fn: Callable[[], dict[str, Any]] | None = None,
+    gov_control: dict[str, Callable[..., Any]] | None = None,
     auth: ConsoleAuth | None = None,
     ops: ConsoleOps | None = None,
 ) -> bool:
@@ -101,9 +108,12 @@ def handle_infra_request(
         auth = auth or a0
         ops = ops or o0
 
+    if gw_snapshot_fn is not None:
+        ops.attach_gateway(gw_snapshot_fn)
+
     oauth_claims = oauth_session_fn() if oauth_session_fn else None
 
-    # Serve HTML UI shell (auth checked client-side via /api/infra/me)
+    # Serve HTML UI shell
     if path in ("/infra", "/infra/"):
         if method not in ("GET", "HEAD"):
             _send_json(handler, 405, {"ok": False, "error": "Method not allowed"})
@@ -114,7 +124,7 @@ def handle_infra_request(
         _send_bytes(handler, 200, "text/html; charset=utf-8", UI_HTML_PATH.read_bytes())
         return True
 
-    # Auth status endpoint (surfaces current ai.ssemarket.cn SSO user if logged in)
+    # Auth status
     if path == "/api/infra/me" and method == "GET":
         ok, actor = auth.check_request(handler.headers, oauth_claims=oauth_claims)
         _send_json(handler, 200, {
@@ -175,7 +185,7 @@ def handle_infra_request(
         )
         return True
 
-    # All remaining /api/infra/* routes require authentication (SSO admin OR Admin Token)
+    # Auth gate for all operational APIs
     authed, actor = auth.check_request(handler.headers, oauth_claims=oauth_claims)
     if not authed:
         _send_json(handler, 401, {"ok": False, "error": "Admin authentication required"})
@@ -186,7 +196,16 @@ def handle_infra_request(
         if method == "GET":
             if path == "/api/infra/overview":
                 snap = gw_snapshot_fn() if gw_snapshot_fn else {}
-                _send_json(handler, 200, {"ok": True, "data": ops.get_overview(snap)})
+                conc = concurrency_fn() if concurrency_fn else {}
+                gov = gov_control["get"]() if (gov_control and "get" in gov_control) else {}
+                _send_json(handler, 200, {"ok": True, "data": ops.get_overview(snap, conc, gov)})
+                return True
+            if path == "/api/infra/timeseries":
+                _send_json(handler, 200, {"ok": True, "data": ops.get_timeseries()})
+                return True
+            if path == "/api/infra/storage":
+                force = (qs.get("force") or ["0"])[0] == "1"
+                _send_json(handler, 200, {"ok": True, "data": ops.get_storage(force=force)})
                 return True
             if path == "/api/infra/releases":
                 _send_json(handler, 200, {"ok": True, "data": ops.list_releases()})
@@ -228,6 +247,29 @@ def handle_infra_request(
 
         elif method == "POST":
             body = _read_json_body(handler)
+            if path == "/api/infra/governance/gateway":
+                if not gov_control or "update" not in gov_control:
+                    raise ValueError("Gateway live governance controller unavailable")
+                res = gov_control["update"](body)
+                try:
+                    ops._ctl().write_audit("governance.gateway", body, True, json.dumps(res, ensure_ascii=False)[:240], actor=actor)
+                except Exception:
+                    pass
+                _send_json(handler, 200, {"ok": True, "data": res})
+                return True
+            if path == "/api/infra/governance/cleanup":
+                target = str(body.get("target", "")).strip()
+                res = ops.run_cleanup(target, actor=actor)
+                _send_json(handler, 200, {"ok": True, "data": res})
+                return True
+            if path == "/api/infra/alerts/thresholds":
+                th = ops.telemetry.save_thresholds(body.get("thresholds") or body)
+                try:
+                    ops._ctl().write_audit("governance.alerts", th, True, "updated thresholds", actor=actor)
+                except Exception:
+                    pass
+                _send_json(handler, 200, {"ok": True, "data": th})
+                return True
             if path == "/api/infra/admins":
                 sub = str(body.get("sub", "")).strip()
                 name = str(body.get("name", "")).strip()

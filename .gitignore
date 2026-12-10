@@ -216,3 +216,4 @@ rag-proxy/config-test-failover.json
 deploy/infra-admin-token.txt
 deploy/face-gpu.env
 deploy/infra-admins.json
+deploy/infra-alert-rules.json

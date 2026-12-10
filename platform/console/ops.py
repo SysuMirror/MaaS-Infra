@@ -1,7 +1,8 @@
-"""Operations, telemetry, logs, config tuning, and async job runner for /infra console."""
+"""Operations, telemetry, logs, config tuning, governance actions, and async job runner for /infra console."""
 from __future__ import annotations
 
 import collections
+import glob
 import importlib.util
 import json
 import os
@@ -16,6 +17,13 @@ import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable
+
+from console.telemetry_store import (
+    TelemetryStore,
+    fetch_strata_status,
+    read_cgroup_ram,
+    read_process_fds,
+)
 
 HOME = Path("/home/cloud")
 GPU_CTL_PATH = HOME / "tools" / "gpu-ctl.py"
@@ -48,7 +56,7 @@ ALLOWED_ENV_KEYS = {
     "STRATA_KV_POOL_LAZY": {"0", "1"},
     "STRATA_KV_POOL_RELEASE": {"0", "1"},
     "STRATA_KV_FREE_IDLE": {"0", "1"},
-    "STRATA_HYBRID_PREFIX_MIB": None,  # numeric string
+    "STRATA_HYBRID_PREFIX_MIB": None,
 }
 
 BENCH_NAME_RE = re.compile(r"^[A-Za-z0-9._-]+\.json$")
@@ -65,45 +73,6 @@ def _load_gpu_ctl():
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
     return mod
-
-
-def _read_cgroup_ram() -> dict[str, Any]:
-    """Read real container cgroup v2/v1 memory limit and usage."""
-    try:
-        cur_p = Path("/sys/fs/cgroup/memory.current")
-        max_p = Path("/sys/fs/cgroup/memory.max")
-        if cur_p.exists() and max_p.exists():
-            used = int(cur_p.read_text().strip())
-            raw_max = max_p.read_text().strip()
-            total = int(raw_max) if raw_max.isdigit() else None
-            if total and total > 0:
-                return {
-                    "used_gib": round(used / (1024**3), 2),
-                    "total_gib": round(total / (1024**3), 2),
-                    "pct": round(used * 100.0 / total, 1),
-                    "source": "cgroup-v2",
-                }
-    except Exception:
-        pass
-    try:
-        info = {}
-        for line in Path("/proc/meminfo").read_text().splitlines():
-            parts = line.split()
-            if len(parts) >= 2:
-                info[parts[0].rstrip(":")] = int(parts[1]) * 1024
-        tot = info.get("MemTotal", 0)
-        avail = info.get("MemAvailable", 0)
-        used = max(0, tot - avail)
-        if tot > 0:
-            return {
-                "used_gib": round(used / (1024**3), 2),
-                "total_gib": round(tot / (1024**3), 2),
-                "pct": round(used * 100.0 / tot, 1),
-                "source": "proc-meminfo",
-            }
-    except Exception:
-        pass
-    return {"used_gib": 0, "total_gib": 0, "pct": 0, "source": "unknown"}
 
 
 def _read_disk(path: Path) -> dict[str, Any]:
@@ -219,6 +188,7 @@ class JobManager:
 class ConsoleOps:
     def __init__(self):
         self.jobs = JobManager()
+        self.telemetry = TelemetryStore(max_points=120, interval_s=3.0)
         self._plugins_cache: tuple[float, dict[str, Any]] = (0.0, {})
         self._gpu_ctl = None
 
@@ -227,35 +197,113 @@ class ConsoleOps:
             self._gpu_ctl = _load_gpu_ctl()
         return self._gpu_ctl
 
-    def get_overview(self, gw_snapshot: dict[str, Any] | None = None) -> dict[str, Any]:
+    def attach_gateway(self, gw_snapshot_fn: Callable[[], dict[str, Any]] | None) -> None:
+        self.telemetry.attach_gateway(gw_snapshot_fn)
+
+    def get_overview(
+        self,
+        gw_snapshot: dict[str, Any] | None = None,
+        conc_snapshot: dict[str, Any] | None = None,
+        gov_state: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
         ctl = self._ctl()
         gpu_status = ctl.get_full_status()
+        ext_gpus, llm_live = self.telemetry.get_latest_hardware()
+        if not llm_live or not llm_live.get("reachable"):
+            llm_live = fetch_strata_status(timeout=1.5)
 
-        # Fetch live strata-llm /v1/status (non-fatal if LLM is down/restarting!)
-        llm_ok, _, llm_status = _http_json("http://127.0.0.1:8093/v1/status", timeout=1.5)
+        # Merge extended 13-metric nvidia-smi fields into gpu_status["gpus"]
+        ext_by_idx = {g["index"]: g for g in ext_gpus}
+        merged_gpus = []
+        for g in gpu_status["gpus"]:
+            eg = ext_by_idx.get(g["index"], {})
+            m = dict(g)
+            for k in ("mem_pct", "mem_util_pct", "clock_sm_mhz", "clock_mem_mhz", "fan_pct", "pstate"):
+                if k in eg:
+                    m[k] = eg[k]
+            if "mem_pct" not in m:
+                m["mem_pct"] = round(m["mem_used_mib"] * 100.0 / max(1, m["mem_total_mib"]), 1)
+            merged_gpus.append(m)
+
         face_ok, _, face_health = _http_json("http://127.0.0.1:8095/face/health", timeout=1.5)
-
         try:
             load1, load5, load15 = os.getloadavg()
         except Exception:
             load1 = load5 = load15 = 0.0
 
-        return {
+        conc = conc_snapshot or {}
+        cluster = {
+            "services": conc.get("services") or [],
+            "spark": conc.get("spark") or {},
+            "in_flight": conc.get("in_flight") or [],
+            "recent": (conc.get("recent") or [])[:20],
+            "aggregate": conc.get("aggregate") or {},
+        }
+
+        series = self.telemetry.get_series()
+        latest_pt = series[-1] if series else {}
+
+        overview = {
             "ts": _now_iso(),
             "host": {
-                "ram": _read_cgroup_ram(),
+                "ram": read_cgroup_ram(),
+                "fds": read_process_fds(),
+                "cpu_pct": latest_pt.get("cpu_pct", 0.0),
                 "cpu_count": os.cpu_count() or 0,
                 "loadavg": [round(load1, 2), round(load5, 2), round(load15, 2)],
                 "disks": [_read_disk(HOME), _read_disk(Path("/tmp"))],
             },
-            "gpus": gpu_status["gpus"],
+            "gpus": merged_gpus,
             "services": gpu_status["services"],
             "supervisor": gpu_status["supervisor"],
-            "llm_live": {"reachable": llm_ok, **(llm_status if isinstance(llm_status, dict) else {})},
+            "llm_live": llm_live,
             "face_live": {"reachable": face_ok, **(face_health.get("data", {}) if isinstance(face_health, dict) else {})},
             "gateway": gw_snapshot or {},
+            "cluster": cluster,
+            "governance": gov_state or {},
+            "live_point": latest_pt,
             "active_jobs": [j for j in self.jobs.list_all(10) if j["state"] == "running"],
         }
+        overview["alert_summary"] = self.telemetry.evaluate_alerts(overview)
+        return overview
+
+    def get_timeseries(self) -> dict[str, Any]:
+        return {
+            "series": self.telemetry.get_series(),
+            "analytics": self.telemetry.get_analytics_24h(),
+        }
+
+    def get_storage(self, force: bool = False) -> dict[str, Any]:
+        return self.telemetry.get_storage_breakdown(force=force)
+
+    def run_cleanup(self, target: str, actor: str = "admin") -> dict[str, Any]:
+        ctl = self._ctl()
+        if target == "vision_stale_dirs":
+            removed = 0
+            for d in glob.glob("/tmp/strata-vision-*"):
+                try:
+                    if os.path.isdir(d) and not os.listdir(d):
+                        os.rmdir(d)
+                        removed += 1
+                except OSError:
+                    pass
+            res = {"ok": True, "target": target, "removed_dirs": removed}
+        elif target == "old_backups":
+            bdir = HOME / "deploy" / "backups"
+            removed = 0
+            freed_b = 0
+            if bdir.is_dir():
+                files = sorted((p for p in bdir.iterdir() if p.is_file()), key=lambda x: x.stat().st_mtime, reverse=True)
+                for p in files[10:]:  # always retain newest 10 backups
+                    freed_b += p.stat().st_size
+                    p.unlink(missing_ok=True)
+                    removed += 1
+            res = {"ok": True, "target": target, "removed_files": removed, "freed_kb": round(freed_b / 1024, 1)}
+        else:
+            raise ValueError(f"Unsupported cleanup target '{target}'. Allowed: vision_stale_dirs, old_backups")
+        self.telemetry.get_storage_breakdown(force=True)
+        ctl.write_audit("governance.cleanup", {"target": target}, True, json.dumps(res), actor=actor)
+        return res
 
     def list_releases(self) -> dict[str, Any]:
         cur_link = RELEASES_DIR / "current"
@@ -572,13 +620,12 @@ class ConsoleOps:
                     if ok and isinstance(data, dict):
                         ans = (data.get("choices") or [{}])[0].get("message", {}).get("content", "")
                     hit = ok and (exp.lower() in ans.lower())
-                    log(f"[{ 'PASS' if hit else 'FAIL' }] {q} -> {ms}ms ans={ans!r}")
+                    log(f"[{'PASS' if hit else 'FAIL'}] {q} -> {ms}ms ans={ans!r}")
                     results.append({"prompt": q, "expected": exp, "ms": ms, "ok": hit, "answer": ans})
                 all_ok = all(r["ok"] for r in results)
                 ctl.write_audit("diag.text_probe", {}, all_ok, f"{sum(r['ok'] for r in results)}/{len(results)}", actor=actor)
                 return {"ok": all_ok, "cases": results}
 
-            # vision_probe: generate 512x512 synthetic test image and verify OCR + color
             import base64, io
             from PIL import Image, ImageDraw, ImageFont
             im = Image.new("RGB", (512, 512), (35, 95, 220))
@@ -587,7 +634,6 @@ class ConsoleOps:
             font = ImageFont.load_default(size=128)
             bb = draw.textbbox((0, 0), "42", font=font)
             draw.text(((512 - (bb[2] - bb[0])) // 2 - bb[0], (512 - (bb[3] - bb[1])) // 2 - bb[1]), "42", fill=(15, 15, 15), font=font)
-            # unique pixel so we test real cold encode
             im.putpixel((0, 0), (int(time.time()) % 255, 11, 22))
             buf = io.BytesIO()
             im.save(buf, format="JPEG", quality=85)
@@ -617,7 +663,7 @@ class ConsoleOps:
                 ans = (data.get("choices") or [{}])[0].get("message", {}).get("content", "")
                 ptok = (data.get("usage") or {}).get("prompt_tokens")
             hit = ok and ("42" in ans) and ("blue" in ans.lower() or "蓝" in ans)
-            log(f"[{ 'PASS' if hit else 'FAIL' }] 512x512 cold image -> {ms}ms ptok={ptok} ans={ans!r}")
+            log(f"[{'PASS' if hit else 'FAIL'}] 512x512 cold image -> {ms}ms ptok={ptok} ans={ans!r}")
             ctl.write_audit("diag.vision_probe", {}, hit, f"ms={ms}", actor=actor)
             return {"ok": hit, "ms": ms, "prompt_tokens": ptok, "answer": ans}
 
