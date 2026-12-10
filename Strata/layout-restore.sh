@@ -31,6 +31,7 @@ fi
 case "$MODE" in
   qwen4-2gpu|dual|hy4)
     echo "layout-restore: port ${PORT} not ready (mode=${MODE}), starting strata-a (and strata-b placeholder if dual)..."
+    $SC stop strata || true
     $SC start strata-a || true
     [ "$MODE" = "dual" ] && ($SC start strata-b || true)
     ;;
