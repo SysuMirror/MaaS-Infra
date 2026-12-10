@@ -288,7 +288,7 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
     src/core/remote_expert_opt.cu
     src/core/expert_cache.cpp src/core/native_head.cpp src/core/native_dense.cpp src/core/verify.cpp src/core/mtp.cpp src/core/dflash2.cpp
     src/core/conversation_snapshot.cpp src/core/conversation_state.cpp src/core/conversation_memory.cpp src/core/peer_experts.cpp
-    src/core/arch_defaults.cpp src/core/nv_defaults.cpp src/core/vmm.cpp src/core/conversation_file.cpp)
+    src/core/arch_defaults.cpp src/core/nv_defaults.cpp src/core/vmm.cpp src/core/conversation_file.cpp src/core/model_plugin/builtin_plugins.cpp)
   target_include_directories(strata_engine PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
   target_link_libraries(strata_engine PUBLIC strata_core strata_kernels strata_kernels_cpu ${_strata_gpu_runtime_target})
   if(STRATA_BUILD_TESTS AND STRATA_ENABLE_CUDA AND NOT STRATA_HIP_GFX906)
@@ -1308,6 +1308,15 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
   add_executable(auto_cache_test src/core/auto_cache_test.cpp)
   target_include_directories(auto_cache_test PRIVATE include)
   add_test(NAME auto_cache_test COMMAND auto_cache_test)
+
+  # [SSE 2026-12-10] Prefix-share S1 radix test + ModelPlugin/KernelRegistry unit test
+  add_executable(prefix_share_test src/core/prefix_share_test.cpp)
+  target_include_directories(prefix_share_test PRIVATE include)
+  add_test(NAME prefix_share_test COMMAND prefix_share_test)
+
+  add_executable(plugin_kernel_registry_test src/core/plugin_kernel_registry_test.cpp src/core/model_plugin/builtin_plugins.cpp)
+  target_include_directories(plugin_kernel_registry_test PRIVATE include)
+  add_test(NAME plugin_kernel_registry_test COMMAND plugin_kernel_registry_test)
 
   # 0.2.7 (#3911): the qwen35 host sampler's penalties on a short (draft-vocab) logit row; header-only, CPU
   add_executable(qwen35_sampling_test src/qwen35/sampling_test.cpp)
