@@ -238,6 +238,7 @@ struct QsaState {
     int kv_mode = 0;
     int64_t n_slots = 0;
     mutable int64_t paged_frontier = -1;   ///< [SSE PagedAttention] highest logical block allocated host-side (-1 none); ensure is a no-op below it
+    mutable int64_t paged_shared_hi = -1;  ///< [SSE PagedCoW] highest logical block potentially shared (ref>1); -1 = all private
     /// The elastic K/V (qsa_set_kv_elastic): this state's pools are in a VMM range mapped only as far as the
     /// context needs - its index in layer.cpp's registry; -1: carved from the arena as before.
     int32_t kv_elastic = -1;

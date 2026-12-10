@@ -240,6 +240,65 @@ int main() {
                     ms, (16384.0 * 4224.0 / (1024.0 * 1024.0 * 1024.0)) / std::max(ms / 1000.0, 1e-6));
     }
 
+    // 8. [SSE PagedCoW 2026-12-10] True refcounted CoW sharing, tail-block isolation, CoW-break on write,
+    //    read-only ensure non-break, and donor-first out-of-order free (zero leaks)
+    if (qsa_kv_paged_cow_on()) {
+        PagedFixture fa(g, 32), fb(g, 32);
+        std::string err;
+        const int64_t t_cow = 8 * ps + 2;   // 8 full blocks (0..7) + 1 partial tail block (8)
+        check(qsa_kv_paged_ensure(fa.st, g, 0, t_cow - 1, nullptr), "cow: ensure fa");
+        for (int64_t b = 0; b < 9; ++b) fa.fill_block(b, (uint8_t) (40 + b));
+
+        const int64_t alloc_before = kv_host_pool_stats().allocated_blocks;
+        check(conversation_kv_copy(fa.st, fb.st, g, t_cow, true, err, false), "cow: clone fa -> fb");
+        const int64_t alloc_after = kv_host_pool_stats().allocated_blocks;
+        check(alloc_after - alloc_before == 1, "cow: clone allocated ONLY 1 private tail block (0 full blocks)");
+
+        std::vector<int32_t> tha, thb;
+        check(qsa_kv_paged_read_table(fa.st, 9, tha) && qsa_kv_paged_read_table(fb.st, 9, thb), "cow: read tables");
+        for (int64_t b = 0; b < 8; ++b) {
+            check(tha[(size_t) b] == thb[(size_t) b], "cow: full block shared (same pb)");
+            check(kv_host_pool().ref[(size_t) tha[(size_t) b]] == 2, "cow: full block ref == 2");
+        }
+        check(tha[8] != thb[8], "cow: partial tail block is private (distinct pb)");
+        check(kv_host_pool().ref[(size_t) tha[8]] == 1 && kv_host_pool().ref[(size_t) thb[8]] == 1, "cow: tail refs == 1");
+        for (int64_t b = 0; b < 9; ++b) check(fb.block_matches_tag(b, (uint8_t) (40 + b)), "cow: fb bit-exact");
+
+        // 8a. Mutating fb's private tail block must NOT touch fa
+        fb.fill_block(8, 200);
+        check(fa.block_matches_tag(8, 48), "cow: fa tail untouched after fb tail write");
+        check(fb.block_matches_tag(8, 200), "cow: fb tail updated");
+
+        // 8b. Read-only ensure on fb must NOT break CoW
+        bool ro_alloc = false;
+        check(qsa_kv_paged_ensure(fb.st, g, 0, t_cow - 1, nullptr, &ro_alloc, /*for_write=*/false), "cow: read-only ensure");
+        check(!ro_alloc, "cow: read-only ensure did not break CoW");
+        check(kv_host_pool().ref[(size_t) tha[2]] == 2, "cow: block 2 still shared after read-only ensure");
+
+        // 8c. Write ensure on fa covering blocks 2..3 MUST CoW-break ONLY blocks 2..3
+        bool wr_alloc = false;
+        check(qsa_kv_paged_ensure(fa.st, g, 2 * ps, 3 * ps + 1, nullptr, &wr_alloc, /*for_write=*/true), "cow: write ensure fa 2..3");
+        check(wr_alloc, "cow: write ensure signaled CoW-break");
+        std::vector<int32_t> tha2;
+        check(qsa_kv_paged_read_table(fa.st, 9, tha2), "cow: read fa table post-break");
+        check(tha2[2] != thb[2] && tha2[3] != thb[3], "cow: blocks 2..3 now private");
+        check(tha2[0] == thb[0] && tha2[1] == thb[1] && tha2[4] == thb[4] && tha2[7] == thb[7], "cow: other full blocks still shared");
+        check(kv_host_pool().ref[(size_t) thb[2]] == 1 && kv_host_pool().ref[(size_t) thb[3]] == 1, "cow: old pb ref dropped to 1");
+        fa.fill_block(2, 222);
+        fa.fill_block(3, 223);
+        check(fb.block_matches_tag(2, 42) && fb.block_matches_tag(3, 43), "cow: fb blocks 2..3 untouched after fa cow-break write");
+        check(fa.block_matches_tag(2, 222) && fa.block_matches_tag(3, 223), "cow: fa blocks 2..3 updated");
+
+        // 8d. Free donor fa FIRST while fb is still alive -> fb remains 100% intact!
+        qsa_kv_paged_free(fa.st);
+        for (int64_t b = 0; b < 8; ++b) {
+            check(kv_host_pool().ref[(size_t) thb[(size_t) b]] == 1, "cow: fb blocks ref == 1 after donor free");
+            check(fb.block_matches_tag(b, (uint8_t) (40 + b)), "cow: fb blocks intact after donor free");
+        }
+        check(fb.block_matches_tag(8, 200), "cow: fb tail intact after donor free");
+        qsa_kv_paged_free(fb.st);
+    }
+
     // Both fixtures destroyed -> zero pool block leaks!
     const HostPoolStats st = kv_host_pool_stats();
     check(st.allocated_blocks == 0, "zero host pool block leaks after fixture teardown");

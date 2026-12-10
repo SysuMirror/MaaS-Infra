@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <list>
 #include <mutex>
+#include <string>
 #include <unordered_map>
 #include <vector>
 
@@ -105,7 +106,11 @@ void host_pool_init(const strata::kernels::QsaShapes& s);
 bool qsa_kv_paged_on();
 /// Allocate host pool blocks for [pos_lo, pos_hi]. Sets `*allocated_out = true` iff >= 1 new block was mapped.
 bool qsa_kv_paged_ensure(const QsaState& st, const ModelGeometry& g, int64_t pos_lo, int64_t pos_hi,
-                         void* stream, bool* allocated_out = nullptr);
+                         void* stream, bool* allocated_out = nullptr, bool for_write = true);
+/// True when refcounted CoW block-table sharing is enabled (default ON when paged host pool is on; STRATA_KV_PAGED_COW=0 disables).
+bool qsa_kv_paged_cow_on();
+/// Zero-copy CoW clone of full logical blocks [0 .. upto/ps) + private copy of partial tail block into `to`.
+bool qsa_kv_paged_cow_clone(const QsaState& from, const QsaState& to, const ModelGeometry& g, int64_t upto, std::string& e);
 /// Return this state's host pool blocks (O(frontier) host-shadow path, zero D2H cudaMemcpy).
 void qsa_kv_paged_free(const QsaState& st);
 /// Read logical block mapping [0..count) from host shadow (falls back to D2H only if shadow absent).

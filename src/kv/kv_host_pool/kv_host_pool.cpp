@@ -255,9 +255,17 @@ bool qsa_kv_paged_read_table(const QsaState& st, int64_t count, std::vector<int3
     return true;
 }
 
+bool qsa_kv_paged_cow_on() {
+    static const bool on = [] {
+        const char* e = std::getenv("STRATA_KV_PAGED_COW");
+        if (e && e[0] == '0') return false;
+        return true;   // default ON when STRATA_KV_PAGED_HOST=1
+    }();
+    return on && kv_paged_enabled();
+}
+
 bool qsa_kv_paged_ensure(const QsaState& st, const ModelGeometry& g, int64_t pos_lo, int64_t pos_hi,
-                         void* stream, bool* allocated_out) {
-    (void) pos_lo;
+                         void* stream, bool* allocated_out, bool for_write) {
     if (allocated_out) *allocated_out = false;
     if (!kv_paged_enabled() || st.kv_mode != 1 || st.map.host_block == nullptr) return true;
     if (pos_hi < 0) return true;
@@ -265,8 +273,77 @@ bool qsa_kv_paged_ensure(const QsaState& st, const ModelGeometry& g, int64_t pos
     cudaStreamIsCapturing((cudaStream_t) stream, &cap);
     if (cap != cudaStreamCaptureStatusNone) return true;
     const QsaShapes s = qsa_shapes(g);
-    const int64_t bhi = pos_hi / s.page_size + 1;
-    if (bhi <= st.paged_frontier + 1) return true;   // common case: already allocated -> zero CUDA calls!
+    const int64_t ps = s.page_size;
+    const int64_t bhi = std::min<int64_t>(pos_hi / ps + 1, st.map.n_blocks);
+    const int64_t cow_blo = std::max<int64_t>(0, pos_lo / ps);
+    const bool need_alloc = (bhi > st.paged_frontier + 1);
+    const bool need_cow = for_write && (st.paged_shared_hi >= cow_blo) && (st.paged_frontier >= cow_blo);
+    if (!need_alloc && !need_cow) return true;   // common decode path: zero locks, zero CUDA calls!
+
+    // Step A: CoW-break any shared blocks (ref > 1) inside the write range [cow_blo, cow_bhi)
+    int64_t cow_mod_lo = -1, cow_mod_hi = -1;
+    std::vector<int32_t> cow_slice;
+    if (need_cow) {
+        const int64_t cow_bhi = std::min<int64_t>(bhi, std::min<int64_t>(st.paged_frontier + 1, st.paged_shared_hi + 1));
+        std::vector<std::pair<int64_t, std::pair<int32_t, int32_t>>> broken;  // (b, (old_pb, new_pb))
+        {
+            std::lock_guard<std::mutex> lk(g_host_pool.mu);
+            auto& sh = shadow_locked(st);
+            for (int64_t b = cow_blo; b < cow_bhi; ++b) {
+                const int32_t old_pb = sh[(size_t) b];
+                if (old_pb < 0 || (size_t) old_pb >= g_host_pool.ref.size() || g_host_pool.ref[(size_t) old_pb] <= 1) continue;
+                const int32_t new_pb = alloc_block_locked();
+                if (new_pb < 0) {
+                    std::fprintf(stderr, "strata PagedCoW: host pool exhausted during cow-break (alloc=%lld/%lld)\n",
+                                 (long long) g_host_pool.allocated_blocks, (long long) g_host_pool.nblocks);
+                    // Roll back every CoW break done in this call
+                    for (const auto& item : broken) {
+                        const int64_t rb_idx = item.first;
+                        const int32_t rb_old = item.second.first;
+                        const int32_t rb_new = item.second.second;
+                        sh[(size_t) rb_idx] = rb_old;
+                        ++g_host_pool.ref[(size_t) rb_old];
+                        g_host_pool.ref[(size_t) rb_new] = 0;
+                        g_host_pool.free_list.push_back(rb_new);
+                        --g_host_pool.allocated_blocks;
+                        if (g_host_pool.lazy) --g_host_pool.chunk_used[(size_t) (rb_new / g_host_pool.chunk_blocks)];
+                    }
+                    return false;
+                }
+                for (int a = 0; a < 4; ++a) {
+                    const int64_t bb = g_host_pool.bb[a];
+                    std::memcpy(g_host_pool.host[a] + (int64_t) new_pb * bb,
+                                g_host_pool.host[a] + (int64_t) old_pb * bb, (size_t) bb);
+                }
+                --g_host_pool.ref[(size_t) old_pb];   // was > 1, so stays >= 1
+                sh[(size_t) b] = new_pb;
+                broken.push_back({b, {old_pb, new_pb}});
+                if (cow_mod_lo < 0) cow_mod_lo = b;
+                cow_mod_hi = b + 1;
+            }
+            if (cow_mod_lo >= 0) {
+                cow_slice.assign(sh.begin() + cow_mod_lo, sh.begin() + cow_mod_hi);
+            }
+            // Tighten paged_shared_hi downward past any trailing non-shared blocks
+            while (st.paged_shared_hi >= 0) {
+                const int32_t pb = sh[(size_t) st.paged_shared_hi];
+                if (pb >= 0 && (size_t) pb < g_host_pool.ref.size() && g_host_pool.ref[(size_t) pb] > 1) break;
+                --st.paged_shared_hi;
+            }
+        }
+        if (!cow_slice.empty()) {
+            int prevdev = -1; cudaGetDevice(&prevdev);
+            cudaPointerAttributes attr{}; cudaPointerGetAttributes(&attr, st.map.host_block);
+            const int pdev = attr.device;
+            if (pdev >= 0 && pdev != prevdev) cudaSetDevice(pdev);
+            cudaMemcpy(st.map.host_block + cow_mod_lo, cow_slice.data(), cow_slice.size() * sizeof(int32_t), cudaMemcpyHostToDevice);
+            if (pdev >= 0 && pdev != prevdev) cudaSetDevice(prevdev);
+            if (allocated_out) *allocated_out = true;
+        }
+    }
+
+    // Step B: Allocate new blocks beyond paged_frontier if needed
+    if (!need_alloc) return true;
     const int64_t blo = st.paged_frontier + 1;
     std::vector<int32_t> vals;
     vals.reserve((size_t) (bhi - blo));
@@ -279,7 +356,6 @@ bool qsa_kv_paged_ensure(const QsaState& st, const ModelGeometry& g, int64_t pos
                 std::fprintf(stderr, "strata PagedAttention: host pool exhausted (alloc=%lld/%lld, evictions=%lld)\n",
                              (long long) g_host_pool.allocated_blocks, (long long) g_host_pool.nblocks,
                              (long long) g_host_pool.evictions);
-                // Roll back blocks allocated in this partial ensure call so none leak
                 for (size_t k = 0; k < vals.size(); ++k) {
                     const int32_t rb = vals[k];
                     sh[(size_t) (blo + (int64_t) k)] = -1;
@@ -307,6 +383,93 @@ bool qsa_kv_paged_ensure(const QsaState& st, const ModelGeometry& g, int64_t pos
     return true;
 }
 
+bool qsa_kv_paged_cow_clone(const QsaState& from, const QsaState& to, const ModelGeometry& g, int64_t upto, std::string& e) {
+    if (!qsa_kv_paged_cow_on() || from.kv_mode != 1 || !from.kv_int8 || to.kv_mode != 1 || !to.kv_int8 ||
+        from.map.host_block == nullptr || to.map.host_block == nullptr) return false;
+    if (upto <= 0 || &from == &to) return true;
+    if (!g_host_pool.ready || !g_host_pool.host[0] || !g_host_pool.host[1] || !g_host_pool.host[2] || !g_host_pool.host[3]) return false;
+    // Ensure source covers [0, upto) WITHOUT breaking CoW on source
+    if (!qsa_kv_paged_ensure(from, g, 0, upto - 1, nullptr, nullptr, /*for_write=*/false)) {
+        e = "paged cow clone: source pool exhausted";
+        return false;
+    }
+    // Release any previous blocks held by target so target starts completely clean
+    qsa_kv_paged_free(to);
+
+    const QsaShapes s = qsa_shapes(g);
+    const int64_t ps = s.page_size;
+    const int64_t max_b = std::min<int64_t>(from.map.n_blocks, to.map.n_blocks);
+    const int64_t full_blocks = std::min<int64_t>(upto / ps, max_b);
+    const bool has_tail = (upto % ps != 0) && (full_blocks < max_b);
+    const int64_t nb = full_blocks + (has_tail ? 1 : 0);
+    if (nb <= 0) return true;
+
+    std::vector<int32_t> vals((size_t) nb, -1);
+    {
+        std::lock_guard<std::mutex> lk(g_host_pool.mu);
+        auto it = g_host_pool.host_shadows.find(from.map.host_block);
+        if (it == g_host_pool.host_shadows.end() || (int64_t) it->second.size() < nb) {
+            e = "paged cow clone: source shadow missing";
+            return false;
+        }
+        const auto& fsh = it->second;
+        for (int64_t b = 0; b < nb; ++b) {
+            const int32_t pb = fsh[(size_t) b];
+            if (pb < 0 || (size_t) pb >= g_host_pool.ref.size() || g_host_pool.ref[(size_t) pb] <= 0) {
+                e = "paged cow clone: invalid source block";
+                return false;
+            }
+        }
+        int32_t tail_pb = -1;
+        if (has_tail) {
+            tail_pb = alloc_block_locked();
+            if (tail_pb < 0) {
+                e = "paged cow clone: host pool exhausted on tail block";
+                return false;
+            }
+            const int32_t src_tail = fsh[(size_t) full_blocks];
+            for (int a = 0; a < 4; ++a) {
+                const int64_t bb = g_host_pool.bb[a];
+                std::memcpy(g_host_pool.host[a] + (int64_t) tail_pb * bb,
+                            g_host_pool.host[a] + (int64_t) src_tail * bb, (size_t) bb);
+            }
+        }
+        auto& tsh = shadow_locked(to);
+        for (int64_t b = 0; b < full_blocks; ++b) {
+            const int32_t pb = fsh[(size_t) b];
+            g_host_pool.lru.unmark_evictable(pb);
+            ++g_host_pool.ref[(size_t) pb];
+            tsh[(size_t) b] = pb;
+            vals[(size_t) b] = pb;
+        }
+        if (has_tail) {
+            tsh[(size_t) full_blocks] = tail_pb;
+            vals[(size_t) full_blocks] = tail_pb;
+        }
+        if (full_blocks > 0) {
+            from.paged_shared_hi = std::max<int64_t>(from.paged_shared_hi, full_blocks - 1);
+            to.paged_shared_hi = full_blocks - 1;
+        } else {
+            to.paged_shared_hi = -1;
+        }
+    }
+
+    int prevdev = -1; cudaGetDevice(&prevdev);
+    cudaPointerAttributes attr{}; cudaPointerGetAttributes(&attr, to.map.host_block);
+    const int pdev = attr.device;
+    if (pdev >= 0 && pdev != prevdev) cudaSetDevice(pdev);
+    const cudaError_t ce = cudaMemcpy(to.map.host_block, vals.data(), vals.size() * sizeof(int32_t), cudaMemcpyHostToDevice);
+    if (pdev >= 0 && pdev != prevdev) cudaSetDevice(prevdev);
+    if (ce != cudaSuccess) {
+        to.paged_frontier = nb - 1;
+        qsa_kv_paged_free(to);
+        e = std::string("paged cow clone: H2D table upload failed: ") + cudaGetErrorString(ce);
+        return false;
+    }
+    to.paged_frontier = nb - 1;
+    return true;
+}
+
 void qsa_kv_paged_free(const QsaState& st) {
     if (!kv_paged_enabled() || st.kv_mode != 1 || st.map.host_block == nullptr) return;
     int64_t clear_hi = 0;
@@ -321,6 +484,7 @@ void qsa_kv_paged_free(const QsaState& st) {
             const int64_t hi = std::min<int64_t>(st.paged_frontier + 1, (int64_t) sh.size());
             if (hi <= 0) {
                 st.paged_frontier = -1;
+                st.paged_shared_hi = -1;
                 return;   // already clean -> ZERO CUDA calls!
             }
             clear_hi = hi;
@@ -379,6 +543,7 @@ void qsa_kv_paged_free(const QsaState& st) {
         }
         if (pdev >= 0 && pdev != prevdev) cudaSetDevice(prevdev);
         st.paged_frontier = -1;
+        st.paged_shared_hi = -1;
         return;
     }
     // Fast path: ZERO D2H cudaMemcpy, clear only [0..clear_hi) via GPU cudaMemset(0xFF == -1)
@@ -402,6 +567,7 @@ void qsa_kv_paged_free(const QsaState& st) {
         if (pdev >= 0 && pdev != prevdev) cudaSetDevice(prevdev);
     }
     st.paged_frontier = -1;
+    st.paged_shared_hi = -1;
 }
 
 bool qsa_kv_prefix_share_on() {
@@ -440,6 +606,7 @@ int64_t qsa_kv_prefix_borrow(const QsaState& st, const ModelGeometry& g, const i
     cudaMemcpy(st.map.host_block, vals.data(), vals.size() * sizeof(int32_t), cudaMemcpyHostToDevice);
     if (pdev >= 0 && pdev != prevdev) cudaSetDevice(prevdev);
     st.paged_frontier = (int64_t) vals.size() - 1;
+    st.paged_shared_hi = std::max<int64_t>(st.paged_shared_hi, (int64_t) vals.size() - 1);
     return (int64_t) vals.size() * ps;
 }
 

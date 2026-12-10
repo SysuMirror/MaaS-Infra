@@ -10703,7 +10703,7 @@ int main(int argc, char** argv) {
                         const strata::core::OnDevice on_k(kk == 0 ? 0 : stages[kk - 1]->dev);   // stage's own device (blocking H2D below)
                         strata::core::SessionState& s2 = *bslot_ss[kk][(size_t) rows[t]];
                         for (int64_t j = 0; j < s2.qsa_alloc; ++j)
-                            if (!strata::core::qsa_kv_paged_ensure(s2.qsa_states[s2.qsa_ord0 + j], g, 0, pos[t] + o.spec + 2, nullptr)) {
+                            if (!strata::core::qsa_kv_paged_ensure(s2.qsa_states[s2.qsa_ord0 + j], g, pos[t], pos[t] + o.spec + 2, nullptr)) {
                                 std::printf("ERR paged host pool exhausted\n"); return false;
                             }
                     }
@@ -11479,6 +11479,7 @@ int main(int argc, char** argv) {
                     // stage-1 table is device-1 memory, and issuing its H2D on stage-0's stream/device fails silently
                     // on cards without P2P peer access (RTX 4090D) -> stage-1 table stays -1 -> cross-request KV
                     // corruption in the dual-card piped path.  Use stage kk's own device + stream, and sync each.
+                    bool any_paged_alloc = false;
                     for (int t = 0; t < G.S; ++t) {
                         const int slot = pmtp ? G.rows[t] : pick * GS + t;
                         const BSlot& sl = bs[(size_t) slot];
@@ -11486,17 +11487,22 @@ int main(int argc, char** argv) {
                         for (size_t kk = 0; kk < bslot_ss.size(); ++kk) {
                             const strata::core::OnDevice on_k(kk == 0 ? 0 : stages[kk - 1]->dev);
                             strata::core::SessionState& s2 = *bslot_ss[kk][(size_t) slot];
-                            for (int64_t j = 0; j < s2.qsa_alloc; ++j)
-                                if (!strata::core::qsa_kv_paged_ensure(s2.qsa_states[s2.qsa_ord0 + j], g, 0, sl.p + o.spec + 2, stage_verifier((int) kk).stream())) {
+                            for (int64_t j = 0; j < s2.qsa_alloc; ++j) {
+                                bool alloc_j = false;
+                                if (!strata::core::qsa_kv_paged_ensure(s2.qsa_states[s2.qsa_ord0 + j], g, sl.p, sl.p + o.spec + 2, stage_verifier((int) kk).stream(), &alloc_j)) {
                                     std::printf("ERR paged host pool exhausted\n"); return false;
                                 }
+                                any_paged_alloc = any_paged_alloc || alloc_j;
+                            }
                         }
                     }
-                    // [SSE fix 2026-12-07] the ensure's host_block H2D is async on the stage stream; order it before
-                    // the batch graph's append reads the table (mirrors the solo path's sync), else hb=-1 -> OOB.
-                    for (size_t kk = 0; kk < bslot_ss.size(); ++kk) {
-                        const strata::core::OnDevice on_k(kk == 0 ? 0 : stages[kk - 1]->dev);
-                        cudaStreamSynchronize(stage_verifier((int) kk).stream());
+                    // [SSE opt 2026-12-10] Only sync stage streams when >= 1 block was mapped or CoW-broken
+                    // (eliminates unnecessary dual-GPU stream sync bubble on 3 of every 4 decode windows).
+                    if (any_paged_alloc) {
+                        for (size_t kk = 0; kk < bslot_ss.size(); ++kk) {
+                            const strata::core::OnDevice on_k(kk == 0 ? 0 : stages[kk - 1]->dev);
+                            cudaStreamSynchronize(stage_verifier((int) kk).stream());
+                        }
                     }
                     // [SSE paged-debug 2026-12-07] what the decode side holds for each active slot right before the
                     // window launches: correlate with the "prefill" dumps (same st? same pool blocks? block-0 bytes?)

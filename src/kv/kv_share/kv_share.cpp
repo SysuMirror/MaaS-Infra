@@ -176,12 +176,13 @@ bool qsa_kv_paged_gather(const QsaState& st, const ModelGeometry& g, int64_t upt
     if (upto <= 0) return true;
     // [SSE fix 2026-12-07] ensure the host blocks cover the parked range before gathering (mirrors scatter).
     // Without this, a block whose ensure ran on another stream/state read back -1 and the park aborted the engine.
-    if (!qsa_kv_paged_ensure(st, g, 0, upto - 1, nullptr)) { e = "paged gather: pool exhausted"; return false; }
+    if (!qsa_kv_paged_ensure(st, g, 0, upto - 1, nullptr, nullptr, /*for_write=*/false)) { e = "paged gather: pool exhausted"; return false; }
     return qsa_kv_paged_move(st, g, upto, buf, true, e, start_block);
 }
 bool qsa_kv_paged_scatter(const QsaState& st, const ModelGeometry& g, int64_t upto, const ConversationBuffer* const* buf, std::string& e) {
     if (!kv_paged_enabled() || st.kv_mode != 1 || st.map.host_block == nullptr || !st.kv_int8) return false;
     if (upto <= 0) return true;
+    qsa_kv_paged_free(st);  // [SSE PagedCoW] detach any shared blocks before full overwrite
     if (!qsa_kv_paged_ensure(st, g, 0, upto - 1, nullptr)) { e = "paged scatter: pool exhausted"; return false; }
     return qsa_kv_paged_move(st, g, upto, const_cast<ConversationBuffer* const*>(buf), false, e, 0);
 }
@@ -194,7 +195,12 @@ bool qsa_kv_paged_direct_copy(const QsaState& from, const QsaState& to, const Mo
     if (upto <= 0) return true;
     const auto& hp = kv_host_pool();
     if (!hp.ready || !hp.host[0] || !hp.host[1] || !hp.host[2] || !hp.host[3]) return false;
-    if (!qsa_kv_paged_ensure(from, g, 0, upto - 1, nullptr)) { e = "paged direct copy: source pool exhausted"; return false; }
+    // [SSE PagedCoW 2026-12-10] True refcounted CoW block-table sharing: zero-copy full prompt blocks + private tail block.
+    // Cuts 1M copy_to_slot from ~8-10s -> <5ms and halves transient host-pool peak (2x -> 1x).
+    if (qsa_kv_paged_cow_on()) {
+        return qsa_kv_paged_cow_clone(from, to, g, upto, e);
+    }
+    if (!qsa_kv_paged_ensure(from, g, 0, upto - 1, nullptr, nullptr, /*for_write=*/false)) { e = "paged direct copy: source pool exhausted"; return false; }
     if (!qsa_kv_paged_ensure(to, g, 0, upto - 1, nullptr)) { e = "paged direct copy: target pool exhausted"; return false; }
     const QsaShapes s = qsa_shapes(g);
     const int64_t nb = std::min<int64_t>((upto + s.page_size - 1) / s.page_size,

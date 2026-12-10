@@ -628,7 +628,7 @@ void qsa_kv_resolve(const QsaState& st, const ModelGeometry& g, const int32_t* i
             std::fprintf(stderr, "[resolve_dbg] st=%p nkv=%d hb0_before=%d frontier=%lld\n",
                          (const void*) &st, nkv, hb0, (long long) st.paged_frontier);
         }
-        if (nkv > 0) qsa_kv_paged_ensure(st, g, 0, nkv - 1, stream);
+        if (nkv > 0) qsa_kv_paged_ensure(st, g, 0, nkv - 1, stream, nullptr, /*for_write=*/false);
     }
     strata::kernels::kv_stream_resolve(st.map, qsa_attn_pools(st), st.host, qsa_kv_format(st), ids, steps, n_q, cap,
                                        qsa_shapes(g), stream);
