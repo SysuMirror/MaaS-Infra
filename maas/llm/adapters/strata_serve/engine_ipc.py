@@ -93,6 +93,85 @@ class GpuBusy(RuntimeError):
 
 
 
+
+class _CtlPriorityLock:
+    """[SSE 2026-12-10] SJF + anti-starvation aging lock for Strata's control line (prefill/admit).
+
+    Eliminates two pathologies observed during 1M-context concurrent stress testing:
+      1. Raw threading.Lock wakes waiters in arbitrary OS-futex order, allowing 48-token requests
+         to starve for 300s+ behind back-to-back 1M prefills.
+      2. acquire(timeout=10.0) caused up to 10s polling jitter; Condition-based handoff wakes the
+         highest-priority waiter in <0.1ms while still honoring timeout for 10s SSE heartbeats.
+
+    Priority score = prompt_tokens - waited_s * aging_tok_s (lower wins; ties break FIFO by seq).
+    """
+
+    def __init__(self, aging_tok_s: float | None = None):
+        if aging_tok_s is None:
+            try:
+                aging_tok_s = float(os.environ.get("STRATA_CTL_AGING_TOK_S") or 16384.0)
+            except ValueError:
+                aging_tok_s = 16384.0
+        self.aging_tok_s = max(1.0, float(aging_tok_s))
+        self._cv = threading.Condition()
+        self._held = False
+        self._seq = 0
+        # list of [seq, prompt_tokens, arrived_mono]
+        self._waiters: list[list] = []
+
+    def _is_best_locked(self, my_seq: int, now: float) -> bool:
+        best_seq = None
+        best_key = None
+        for seq, ptok, arrived in self._waiters:
+            score = float(ptok) - (now - arrived) * self.aging_tok_s
+            key = (score, seq)
+            if best_key is None or key < best_key:
+                best_key = key
+                best_seq = seq
+        return best_seq == my_seq
+
+    def acquire(self, blocking: bool = True, timeout: float = -1.0, *, prompt_tokens: int = 0) -> bool:
+        with self._cv:
+            if not self._held and not self._waiters:
+                self._held = True
+                return True
+            if not blocking:
+                return False
+            self._seq += 1
+            my_seq = self._seq
+            now = time.monotonic()
+            entry = [my_seq, max(0, int(prompt_tokens)), now]
+            self._waiters.append(entry)
+            deadline = None if timeout is None or timeout < 0 else (now + float(timeout))
+            try:
+                while True:
+                    cur = time.monotonic()
+                    if not self._held and self._is_best_locked(my_seq, cur):
+                        self._held = True
+                        return True
+                    if deadline is not None:
+                        rem = deadline - cur
+                        if rem <= 0:
+                            return False
+                        self._cv.wait(timeout=rem)
+                    else:
+                        self._cv.wait()
+            finally:
+                try:
+                    self._waiters.remove(entry)
+                except ValueError:
+                    pass
+                # If we left due to timeout/exception while lock is free, wake whoever is now best
+                if not self._held and self._waiters:
+                    self._cv.notify_all()
+
+    def release(self) -> None:
+        with self._cv:
+            if not self._held:
+                raise RuntimeError("release unlocked _CtlPriorityLock")
+            self._held = False
+            self._cv.notify_all()
+
 class StrataEngine:
     """The resident engine: `strata --serve` reads `GEN <max_new> <ids>` lines and streams `T <id>` lines, then
     `DONE ...`.  Requests are serialized by the service's FIFO, so one pipe is enough.
@@ -196,6 +275,10 @@ class StrataEngine:
         self.slot_order = [g * gs + t for t in range(gs) for g in range(groups)]
         self.slot_q = [queue.Queue() for _ in range(self.batch)]
         self.slot_busy = [False] * self.batch
+        self.kv_queued = 0
+        self.kv_budget_tokens = self._compute_kv_budget_tokens(env or {})
+        self._kv_reserved: dict[int, int] = {}
+        self._kv_ticket_seq = 0
         # [SSE 2026-12-06] slot -> monotonic deadline before which a new BGEN should skip it: the engine refused
         # it ("no such free slot") because its KV is still a SharedKV donor / not torn down. A short cooldown so
         # the next request does not hammer the same locked slot; cleared naturally as the deadlines pass.
@@ -209,7 +292,7 @@ class StrataEngine:
         self.ctl_holder: dict | None = None             # 当前持有控制行（prefill/准入）的请求
         self._req_seq = int(getattr(self, "_req_seq", 0))
         self.waiting = 0                                # requests waiting for the control lines (ctl)
-        self.ctl = threading.Lock()                     # one admission or solo request on the control lines at a time
+        self.ctl = _CtlPriorityLock()                   # [SSE 2026-12-10] SJF + aging control-line lock
         self.wlock = threading.Lock()                   # stdin writes from several request threads
         # Local hardening (PR #559 review): restart() replaces every queue/lock above; a request still in flight
         # when that happens must fail with EngineDied instead of reading the new engine's lines or freeing its slots.
@@ -245,6 +328,50 @@ class StrataEngine:
         with self.slot_cv:
             self._req_seq += 1
             return self._req_seq
+
+    @staticmethod
+    def _compute_kv_budget_tokens(env: dict) -> int:
+        """[SSE 2026-12-10] Derive safe in-flight KV token budget from STRATA_KV_POOL_BLOCKS for admission backpressure."""
+        explicit = env.get("STRATA_MAX_INFLIGHT_KV_TOKENS") or os.environ.get("STRATA_MAX_INFLIGHT_KV_TOKENS")
+        if explicit:
+            try:
+                return max(0, int(explicit))
+            except ValueError:
+                pass
+        paged = env.get("STRATA_KV_PAGED_HOST") or os.environ.get("STRATA_KV_PAGED_HOST") or ""
+        if str(paged) != "1":
+            return 0
+        try:
+            blocks = int(env.get("STRATA_KV_POOL_BLOCKS") or os.environ.get("STRATA_KV_POOL_BLOCKS") or 2000000)
+            bpt = float(env.get("STRATA_KV_BLOCKS_PER_TOKEN") or os.environ.get("STRATA_KV_BLOCKS_PER_TOKEN") or 2.5)
+        except ValueError:
+            return 0
+        return max(0, int((blocks / max(bpt, 0.1)) * 0.90))
+
+    def _kv_inflight_tokens_locked(self, include_reserved: bool = True) -> int:
+        used = 0
+        for b, busy in enumerate(self.slot_busy):
+            if not busy:
+                continue
+            info = self.slot_info[b] or {}
+            used += int(info.get("prompt_tokens") or 0) + int(info.get("generated") or 0)
+        if include_reserved:
+            reserved = getattr(self, "_kv_reserved", None) or {}
+            used += sum(int(v) for v in reserved.values())
+        return used
+
+    def _kv_budget_allows_locked(self, incoming_tokens: int, *, exclude_ticket: int | None = None) -> bool:
+        budget = int(getattr(self, "kv_budget_tokens", 0) or 0)
+        if budget <= 0:
+            return True
+        used = self._kv_inflight_tokens_locked(include_reserved=True)
+        if exclude_ticket is not None:
+            reserved = getattr(self, "_kv_reserved", None) or {}
+            used -= int(reserved.get(exclude_ticket, 0))
+        if used <= 0:
+            return True   # Never deadlock a single huge (e.g. 1M) request when the engine is completely idle
+        # copy_to_slot transiently holds incoming prompt in both main session and target slot (2x)
+        return (used + 2 * int(incoming_tokens)) <= budget
 
     def slots_status(self) -> dict:
         """[SSE 2026-11-30] 逐槽快照（serve 视角）：GET /slots 与 /v1/status 的 concurrency 用。
@@ -283,6 +410,9 @@ class StrataEngine:
             if holder and holder.get("started"):
                 holder["elapsed_s"] = round(now - holder["started"], 1)
             return {"epoch": self.epoch, "batch": self.batch, "waiting": self.waiting,
+                    "kv_budget_tokens": int(getattr(self, "kv_budget_tokens", 0) or 0),
+                    "kv_inflight_tokens": StrataEngine._kv_inflight_tokens_locked(self),
+                    "kv_queued": int(getattr(self, "kv_queued", 0) or 0),
                     "slot_order": list(self.slot_order), "slots": slots, "ctl_holder": holder}
 
     def death_note(self) -> str:
@@ -555,22 +685,65 @@ class StrataEngine:
         out: list[int] = []
         pending: list[int] = []
         my_ctl = self.ctl           # captured: a restart replaces self.ctl, and we must release the lock we took
+        # [SSE 2026-12-10] Atomic KV pool token-budget reservation BEFORE acquiring ctl:
+        # oversized requests queue here without head-of-line blocking smaller concurrent requests
+        # and without racing simultaneous arrivals before ctl_holder/slot_busy is populated.
+        kv_ticket: int | None = None
+        if int(getattr(self, "kv_budget_tokens", 0) or 0) > 0:
+            with self.slot_cv:
+                if not self._kv_budget_allows_locked(len(ids)):
+                    self.kv_queued += 1
+                    sched(f"kv-budget queue: prompt {len(ids)} tok waiting (inflight={self._kv_inflight_tokens_locked()}, budget={self.kv_budget_tokens})")
+                    try:
+                        last_ping = time.monotonic()
+                        while not self._kv_budget_allows_locked(len(ids)):
+                            if cancel.is_set():
+                                return
+                            if self.epoch != epoch0:
+                                raise EngineDied("the engine was restarted while this request waited for KV budget")
+                            self.slot_cv.wait(timeout=2.0)
+                            if time.monotonic() - last_ping >= 10.0:
+                                last_ping = time.monotonic()
+                                yield None
+                    finally:
+                        if self.epoch == epoch0:
+                            self.kv_queued = max(0, self.kv_queued - 1)
+                self._kv_ticket_seq += 1
+                kv_ticket = self._kv_ticket_seq
+                self._kv_reserved[kv_ticket] = len(ids)
+
+        def _release_kv_ticket():
+            nonlocal kv_ticket
+            if kv_ticket is not None:
+                t = kv_ticket
+                kv_ticket = None
+                if self.epoch == epoch0:
+                    with self.slot_cv:
+                        if self._kv_reserved.pop(t, None) is not None:
+                            self.slot_cv.notify_all()
+
         with self.slot_cv:
             self.waiting += 1
         t_wait0 = time.time()
+        ctl_acquired = False
         try:
-            while not my_ctl.acquire(timeout=10.0):
+            _ctl_kw = {"prompt_tokens": len(ids)} if isinstance(my_ctl, _CtlPriorityLock) else {}
+            while not my_ctl.acquire(timeout=10.0, **_ctl_kw):
                 if cancel.is_set():
                     return
                 if self.epoch != epoch0:
                     raise EngineDied("the engine was restarted while this request was waiting")
                 yield None
+            ctl_acquired = True
         finally:
             if self.epoch == epoch0:                     # after a restart this counter belongs to the new engine
                 with self.slot_cv:
                     self.waiting -= 1
+            if not ctl_acquired:
+                _release_kv_ticket()
         if self.epoch != epoch0:                         # took the (old) lock just as the engine was replaced
             my_ctl.release()
+            _release_kv_ticket()
             raise EngineDied("the engine was restarted while this request was waiting")
         holding = True
         waited = time.time() - t_wait0
@@ -645,12 +818,15 @@ class StrataEngine:
                         now = time.monotonic()
                         slot = next((b for b in self.slot_order if not self.slot_busy[b] and b not in skip
                                      and self.slot_retry_after.get(b, 0.0) <= now), None)
-                        if slot is not None:
+                        if slot is not None and self._kv_budget_allows_locked(len(prompt), exclude_ticket=kv_ticket):
                             self.slot_busy[slot] = True
                             self.slot_info[slot] = {"request": rid, "started": time.time(),
                                                     "prompt_tokens": len(prompt), "generated": 0,
                                                     "first_token": None, "phase": "admit",
                                                     "last_at": time.time()}
+                            if kv_ticket is not None:
+                                self._kv_reserved.pop(kv_ticket, None)
+                                kv_ticket = None
                             break
                         if cancel.is_set():
                             return
@@ -708,6 +884,9 @@ class StrataEngine:
                 self.ctl_holder = None
             my_ctl.release()
             holding = False
+            if self.epoch == epoch0:
+                with self.slot_cv:
+                    self.slot_cv.notify_all()
             if not cont:
                 return
             while True:
@@ -784,6 +963,7 @@ class StrataEngine:
                 my_ctl.release()
                 if self.epoch == epoch0:                     # after a restart this belongs to the new engine
                     self.ctl_holder = None                   # [SSE 2026-11-30] /slots: the control lines are free
+            _release_kv_ticket()
             if slot is not None and self.epoch == epoch0:    # local hardening: never touch a restarted engine's slots
                 if phase == "slot":
                     self._release_slot_when_done(slot, epoch0)    # freed at its BDONE

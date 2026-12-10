@@ -15,6 +15,7 @@ from maas.llm.adapters.strata_serve.engine_ipc import (
     MockEngine,
     ModelBusy,
     StrataEngine,
+    _CtlPriorityLock,
 )
 from maas.llm.adapters.strata_serve.env_helpers import (
     DRAFT_HEAD_FAIL,

@@ -26,3 +26,21 @@
   - Added backward-compatible batched token IPC frames (`TB <slot> t1,t2,...` / `TT t1,t2,...`, opt-in `STRATA_IPC_BATCH_TOKENS=1`) via `serve/engine/ipc_emit.{hpp,cpp}`.
 - **ServeEngine & Live `KernelRegistry` (`libstrata_serve_runtime.a` / `libstrata_model_qwen4.a`)**:
   - Extracted `serve/engine/{ipc_emit,slot_manager,scheduler}.{hpp,cpp}` (`serve_engine_test`) and bound live compiled Qwen4 CUDA layer function pointers in `KernelRegistry` (`bound_fns=4`, verified by `strata --plugins`).
+
+## 1M Long-Context, Admission Queueing & Stress-Test Hardening (2026-12-10, Release `qwen4-1b9de87c7`)
+- **Lazy Virtual Host KV Pool (`profiles/qwen4-iq3-2gpu.json`)**:
+  - Qwen4 has 10 QSA layers (`page_size=4`, 4,224 B/block) → 1M tokens = **2,621,440 blocks** (~10.3 GiB); `copy_to_slot` transiently holds 2× (`5.24M` blocks).
+  - Enabled `STRATA_KV_POOL_LAZY=1`, `STRATA_KV_POOL_RELEASE=1`, `STRATA_KV_POOL_CHUNK=4096`, `STRATA_KV_POOL_BLOCKS=8000000` (31.47 GiB virtual, ~0 GiB idle RAM, `madvise(MADV_DONTNEED)` immediate OS reclamation), `STRATA_KV_FREE_IDLE=1`. Dual-4090D cold load dropped to **7–8s** and freed **+20.5 GiB** idle RAM.
+  - Scoped `HybridPrefixTree` capture strictly to shared `root_at` with `to <= 65536` (`3163945d7`) so 1M prompts and private multi-turn chats never stall prefix capture.
+- **Serve-Layer KV-Budget Admission Queueing & SJF Control Lock (`maas/llm/adapters/strata_serve/engine_ipc.py`)**:
+  - **Atomic KV Reservation Ledger (`_kv_reserved`)**: derives safe token budget `kv_budget_tokens = int(pool_blocks / 2.5 * 0.90)` = **2,880,000** tokens for 8M blocks (override via `STRATA_MAX_INFLIGHT_KV_TOKENS`). Oversubscribed huge prompts queue cleanly BEFORE acquiring `ctl` (emitting 10s SSE heartbeats, never holding `ctl`), while short concurrent requests bypass with zero head-of-line blocking. Exposed via `/v1/status` (`concurrency.kv_budget_tokens`, `kv_inflight_tokens`, `kv_queued`).
+  - **`_CtlPriorityLock` (SJF + Anti-Starvation Aging)**: replaces raw `threading.Lock` on the control line with priority score `prompt_tokens - waited_s * STRATA_CTL_AGING_TOK_S` (default `16384 tok/s`, FIFO tie-break, `<0.1ms` wakeup). Eliminates the 300s+ short-request starvation observed under back-to-back 1M prefills while guaranteeing long requests never starve.
+- **Parallel Paged Direct Copy (`src/core/kv_share/kv_share.cpp`, `1b9de87c7`)**:
+  - Stress testing exposed single-threaded `qsa_kv_paged_direct_copy` taking **8.2–10.7s** for 981K `copy_to_slot` (10.3 GiB across 10 QSA layers). Parallelized across up to 8 CPU threads when `nb >= 4096` (>=16K tok), verified bit-exact across 106 GPU checks in `kv_paged_incremental_test`.
+  - **Phase B Next-Step Roadmap**: True refcounted **Copy-on-Write (CoW) physical block table sharing** between `main_ss` and `slot_ss` to reduce 1M `copy_to_slot` to `<1ms` and transient pool peak from `2×` to `1×` (doubling concurrent 1M capacity).
+- **Verified Dual-4090D 1M + Concurrency + Queueing Stress Benchmarks (`tools/bench_1m_concurrent.py`)**:
+  - `78.7K` + decode probe + 3 conc: **13,220.6 tok/s** prefill (TTFT `5.95s`), Needle **PASS**, concurrent decode **86.3 tok/s**, 3/3 conc **PASS**.
+  - `325.2K` + decode probe + 3 conc: **12,496.2 tok/s** prefill (TTFT `26.02s`), Needle **PASS**, concurrent decode **33.4 tok/s**, 3/3 conc **PASS**.
+  - `650.3K` + decode probe + 3 conc: **10,303.8 tok/s** prefill (TTFT `63.11s`), Needle **PASS**, concurrent decode **26.6 tok/s** (1,406 rows decoded concurrently), 3/3 conc **PASS**, `+14.34 GiB` RAM reclaimed.
+  - `981.7K (~1M)` + decode probe + 3 conc: **8,354.8 tok/s** prefill (TTFT `117.50s`), Needle **PASS** (at 490K depth), concurrent decode **254.8 tok/s**, 3/3 conc **PASS**, `+19.91 GiB` RAM reclaimed.
+  - **Oversubscribed `2× 981.7K` + `2× short` + live user traffic (all 8 slots active)**: `max_kv_queued=1` triggered cleanly (`inflight=986,677 / 2,880,000`), short requests bypassed in `9.1–9.9s`, BOTH 981.7K requests **PASS** distinct Needles with zero cross-slot contamination, **0 `host pool exhausted`**, **0 crashes**, **0 watchdog restarts**.
