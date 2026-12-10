@@ -1396,7 +1396,7 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
   target_link_libraries(kv_paged_incremental_test PRIVATE strata_engine)
   add_test(NAME kv_paged_incremental_test COMMAND kv_paged_incremental_test)
   set_tests_properties(kv_paged_incremental_test PROPERTIES
-    ENVIRONMENT "STRATA_KV_PAGED_HOST=1;STRATA_KV_POOL_BLOCKS=512"
+    ENVIRONMENT "STRATA_KV_PAGED_HOST=1;STRATA_KV_POOL_LAZY=1;STRATA_KV_POOL_BLOCKS=40000"
     SKIP_RETURN_CODE 77 TIMEOUT 60)
 
   add_executable(cli_parse_plugin_test
