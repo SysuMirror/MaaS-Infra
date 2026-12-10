@@ -1,175 +1,164 @@
 <script setup>
-import { nextTick, onMounted, onUnmounted, ref } from "vue";
+import { computed, nextTick, onMounted, onUnmounted, ref, watch } from "vue";
 import { infraApi } from "../api/client";
-import { showToast, watchJob } from "../stores/console";
+import { store } from "../stores/console";
 
-const LOG_OPTIONS = [
-  ["strata-llm", "LLM 引擎 (qwen4-iq3-2gpu.log)"],
-  ["strata-server-out", "LLM 包装层 stdout"],
-  ["strata-server-err", "LLM 包装层 stderr"],
-  ["rag-proxy-out", "网关 stdout"],
-  ["rag-proxy-err", "网关 stderr"],
-  ["face-service", "人脸 stdout"],
-  ["face-service-err", "人脸 stderr"],
-  ["health-watchdog", "看门狗日志"],
-  ["tts-tunnel-err", "TTS 隧道 stderr"],
-  ["supervisord", "Supervisord"],
-  ["audit", "操作审计"],
+const sources = [
+  { id: "strata-llm", label: "strata-llm (主引擎日志)" },
+  { id: "strata-server-out", label: "strata-server stdout" },
+  { id: "strata-server-err", label: "strata-server stderr" },
+  { id: "rag-proxy-out", label: "rag-proxy stdout" },
+  { id: "rag-proxy-err", label: "rag-proxy stderr" },
+  { id: "face-service", label: "face-service stdout" },
+  { id: "face-service-err", label: "face-service stderr" },
+  { id: "health-watchdog", label: "health-watchdog" },
+  { id: "tts-tunnel-err", label: "tts-tunnel stderr" },
+  { id: "supervisord", label: "supervisord" },
+  { id: "audit", label: "控制台审计日志" },
 ];
 
 const source = ref("strata-llm");
-const lineCount = ref(200);
+const lines = ref(200);
 const query = ref("");
-const autoTail = ref(false);
-const logMeta = ref("-");
+const autoFollow = ref(false);
 const logLines = ref([]);
-const logBox = ref(null);
+const logMeta = ref("");
+const logEl = ref(null);
+const auditRows = ref([]);
+const auditFilter = ref("");
+let followTimer = null;
 
-const benchmarks = ref([]);
-const selectedBench = ref("");
-const benchJson = ref("选择一份报告查看...");
-const audits = ref([]);
-let tailTimer = null;
+const downloadUrl = computed(() => infraApi.logDownloadUrl(source.value, lines.value, query.value));
 
-function lineColor(ln) {
-  const low = ln.toLowerCase();
-  if (low.includes("error") || low.includes("traceback") || low.includes("fatal") || low.includes("fail")) return "#fca5a5";
-  if (low.includes("warn")) return "#fcd34d";
-  if (low.includes("[pass]") || low.includes("success") || low.includes("ready")) return "#86efac";
-  return "";
+const filteredAudit = computed(() => {
+  const kw = auditFilter.value.trim().toLowerCase();
+  if (!kw) return auditRows.value;
+  return auditRows.value.filter(
+    (a) =>
+      (a.action || "").toLowerCase().includes(kw) ||
+      (a.actor || "").toLowerCase().includes(kw) ||
+      (a.detail || "").toLowerCase().includes(kw)
+  );
+});
+
+function lineClass(txt) {
+  const s = String(txt || "");
+  const cls = [];
+  if (/error|exception|traceback|fatal|critical|\b50[0-9]\b|failed/i.test(s)) cls.push("lv-err");
+  else if (/warn|timeout|retry|429|503/i.test(s)) cls.push("lv-warn");
+  else if (/\[PASS\]|\b200\b|started|ready/i.test(s)) cls.push("lv-ok");
+  if (query.value.trim() && s.toLowerCase().includes(query.value.trim().toLowerCase())) cls.push("lv-hit");
+  return cls.join(" ");
 }
 
-async function loadLogs() {
-  const r = await infraApi.logs(source.value, lineCount.value, query.value.trim());
-  if (!r.ok) return;
+async function loadLog() {
+  const r = await infraApi.logs(source.value, lines.value, query.value);
+  if (!r.ok) {
+    logLines.value = ["错误: " + r.error];
+    return;
+  }
   const d = r.data;
-  logMeta.value = `${d.path} · ${(d.size_bytes / 1048576).toFixed(2)} MB · ${String(d.mtime || "-").replace("T", " ").slice(0, 19)} · ${d.matched ?? 0} 行${d.truncated_window ? " (末尾1MB)" : ""}`;
-  logLines.value = d.lines || [];
-  await nextTick();
-  if (logBox.value) logBox.value.scrollTop = logBox.value.scrollHeight;
-}
-
-function downloadLog() {
-  window.open(infraApi.logDownloadUrl(source.value, lineCount.value, query.value.trim()), "_blank");
-}
-
-async function loadBenchmarks() {
-  const r = await infraApi.benchmarks();
-  if (r.ok) benchmarks.value = r.data || [];
-}
-
-async function readBench() {
-  if (!selectedBench.value) return;
-  const r = await infraApi.readBenchmark(selectedBench.value);
-  benchJson.value = r.ok ? JSON.stringify(r.data.data, null, 2) : "错误: " + r.error;
+  logMeta.value = `${d.path || ""} · ${d.returned ?? 0} 行${d.size_bytes ? ` · ${(d.size_bytes / 1024).toFixed(1)} KB` : ""}`;
+  logLines.value = (d.lines || []).length ? d.lines : ["(空)"];
+  if (autoFollow.value) {
+    await nextTick();
+    if (logEl.value) logEl.value.scrollTop = logEl.value.scrollHeight;
+  }
 }
 
 async function loadAudit() {
-  const r = await infraApi.audit(40);
-  if (r.ok) audits.value = r.data || [];
+  const r = await infraApi.audit(60);
+  if (r.ok) auditRows.value = r.data || [];
 }
 
-async function runDiag(kind) {
-  const r = await infraApi.runDiag(kind);
-  if (!r.ok) return showToast("启动失败: " + r.error);
-  watchJob(r.data.id);
-}
-
-onMounted(() => {
-  loadLogs();
-  loadBenchmarks();
-  loadAudit();
-  tailTimer = setInterval(() => {
-    if (autoTail.value) loadLogs();
-  }, 3000);
+watch(autoFollow, (on) => {
+  clearInterval(followTimer);
+  if (on) {
+    loadLog();
+    followTimer = setInterval(loadLog, 3000);
+  }
 });
 
-onUnmounted(() => clearInterval(tailTimer));
+watch(
+  () => store.logTargetSource,
+  (target) => {
+    if (target && sources.some((s) => s.id === target)) {
+      source.value = target;
+      store.logTargetSource = "";
+      loadLog();
+    }
+  },
+  { immediate: true }
+);
+
+onMounted(() => {
+  if (store.logTargetSource && sources.some((s) => s.id === store.logTargetSource)) {
+    source.value = store.logTargetSource;
+    store.logTargetSource = "";
+  }
+  loadLog();
+  loadAudit();
+});
+
+onUnmounted(() => {
+  clearInterval(followTimer);
+});
 </script>
 
 <template>
   <div>
     <div class="card">
       <div class="card-h">
-        <h2>实时日志</h2>
-        <div class="actions">
-          <select v-model="source" @change="loadLogs">
-            <option v-for="[k, lbl] in LOG_OPTIONS" :key="k" :value="k">{{ lbl }}</option>
+        <h2>实时日志查看</h2>
+        <div class="btn-row">
+          <select v-model="source" @change="loadLog">
+            <option v-for="s in sources" :key="s.id" :value="s.id">{{ s.label }}</option>
           </select>
-          <select v-model.number="lineCount" @change="loadLogs">
+          <select v-model.number="lines" @change="loadLog">
             <option :value="100">100 行</option>
             <option :value="200">200 行</option>
             <option :value="500">500 行</option>
             <option :value="1000">1000 行</option>
           </select>
-          <input v-model="query" type="text" placeholder="筛选关键词..." style="width:150px" @keydown.enter="loadLogs" />
-          <label class="tail-chk"><input v-model="autoTail" type="checkbox" /> 自动刷新</label>
-          <button class="btn btn-sm" @click="loadLogs">刷新</button>
-          <button class="btn btn-sm" @click="downloadLog">下载</button>
+          <input v-model="query" type="text" placeholder="关键词过滤…" style="width:160px" @keydown.enter="loadLog" />
+          <button class="btn sm primary" @click="loadLog">刷新</button>
+          <button class="btn sm" :class="{ 'active-seg': autoFollow }" @click="autoFollow = !autoFollow">
+            {{ autoFollow ? "跟随中 (3s)" : "自动跟随" }}
+          </button>
+          <a class="btn sm" :href="downloadUrl" target="_blank">下载</a>
         </div>
       </div>
-      <div class="muted mono" style="margin-bottom:8px">{{ logMeta }}</div>
-      <div ref="logBox" class="term">
-        <div v-if="!logLines.length">(空)</div>
-        <div v-for="(ln, i) in logLines" :key="i" :style="{ color: lineColor(ln) }">
-          <span class="lno">{{ i + 1 }}</span>{{ ln }}
-        </div>
+      <div class="mono muted" style="font-size:11.5px;margin-bottom:8px">{{ logMeta }}</div>
+      <div ref="logEl" class="logbox">
+        <div v-for="(ln, idx) in logLines" :key="idx" class="log-line" :class="lineClass(ln)">{{ ln }}</div>
       </div>
     </div>
 
     <div class="card sec-gap">
-      <div class="card-h" style="margin-bottom:0">
-        <h2>在线自检探针</h2>
-        <div class="actions">
-          <button class="btn btn-primary btn-sm" @click="runDiag('contract')">20 项契约检查</button>
-          <button class="btn btn-sm" @click="runDiag('text_probe')">纯文本 temp=0 探针</button>
-          <button class="btn btn-sm" @click="runDiag('vision_probe')">视觉 512² 探针</button>
+      <div class="card-h">
+        <h2>操作审计记录</h2>
+        <div class="btn-row">
+          <input v-model="auditFilter" type="text" placeholder="筛选动作 / 操作人…" style="width:170px" />
+          <button class="btn sm" @click="loadAudit">刷新</button>
         </div>
       </div>
-    </div>
-
-    <div class="grid g-2 sec-gap">
-      <div class="card">
-        <div class="card-h">
-          <h2>压测报告</h2>
-          <button class="btn btn-sm" @click="loadBenchmarks">刷新</button>
-        </div>
-        <div style="margin-bottom:10px">
-          <select v-model="selectedBench" style="width:100%" @change="readBench">
-            <option value="">选择报告...</option>
-            <option v-for="b in benchmarks" :key="b.name" :value="b.name">{{ b.name }} ({{ b.size_kb }} KB)</option>
-          </select>
-        </div>
-        <pre class="term" style="max-height:280px">{{ benchJson }}</pre>
-      </div>
-
-      <div class="card">
-        <div class="card-h">
-          <h2>操作审计</h2>
-          <button class="btn btn-sm" @click="loadAudit">刷新</button>
-        </div>
-        <div class="tbl-wrap" style="max-height:320px;overflow:auto">
-          <table>
-            <thead><tr><th>时间</th><th>动作</th><th>操作人</th><th>状态</th><th>详情</th></tr></thead>
-            <tbody>
-              <tr v-for="(a, i) in audits" :key="i">
-                <td class="mono muted">{{ String(a.ts || "").replace("T", " ").slice(0, 19) }}</td>
-                <td class="mono"><b>{{ a.action }}</b></td>
-                <td class="mono muted">{{ a.actor || "-" }}</td>
-                <td><span class="badge" :class="a.ok ? 'ok' : 'bad'">{{ a.ok ? "OK" : "FAIL" }}</span></td>
-                <td class="mono muted">{{ a.detail || JSON.stringify(a.params || {}) }}</td>
-              </tr>
-              <tr v-if="!audits.length"><td colspan="5" class="muted">暂无记录</td></tr>
-            </tbody>
-          </table>
-        </div>
+      <div style="overflow:auto;max-height:320px">
+        <table>
+          <thead>
+            <tr><th>时间</th><th>操作人</th><th>动作</th><th>状态</th><th>详情</th></tr>
+          </thead>
+          <tbody>
+            <tr v-if="!filteredAudit.length"><td colspan="5" class="muted">暂无审计记录</td></tr>
+            <tr v-for="(a, i) in filteredAudit" :key="i">
+              <td class="mono">{{ (a.ts || "").slice(0, 19).replace("T", " ") }}</td>
+              <td class="mono">{{ a.actor || "-" }}</td>
+              <td class="mono"><strong>{{ a.action }}</strong></td>
+              <td><span class="pill" :class="a.ok ? 'ok' : 'err'">{{ a.ok ? "成功" : "失败" }}</span></td>
+              <td class="mono muted">{{ a.detail || JSON.stringify(a.params || {}) }}</td>
+            </tr>
+          </tbody>
+        </table>
       </div>
     </div>
   </div>
 </template>
-
-<style scoped>
-.tail-chk { display: inline-flex; align-items: center; gap: 5px; font-size: 12px; color: var(--st-ink-muted); cursor: pointer; }
-.tail-chk input { accent-color: var(--st-accent); }
-.lno { color: #64748b; user-select: none; display: inline-block; width: 38px; }
-</style>

@@ -51,7 +51,8 @@ def query_nvidia_extended() -> list[dict[str, Any]]:
         p = subprocess.run([
             "nvidia-smi",
             "--query-gpu=index,name,uuid,memory.used,memory.total,utilization.gpu,utilization.memory,"
-            "temperature.gpu,power.draw,power.limit,clocks.sm,clocks.mem,fan.speed,pstate",
+            "temperature.gpu,power.draw,power.limit,clocks.sm,clocks.mem,fan.speed,pstate,"
+            "pcie.link.gen.current,pcie.link.width.current",
             "--format=csv,noheader,nounits",
         ], capture_output=True, text=True, timeout=6.0)
         if p.returncode != 0 or not p.stdout.strip():
@@ -96,6 +97,8 @@ def query_nvidia_extended() -> list[dict[str, Any]]:
             "clock_mem_mhz": _i(cols[11]),
             "fan_pct": _i(cols[12]),
             "pstate": cols[13],
+            "pcie_gen": _i(cols[14]) if len(cols) > 14 else None,
+            "pcie_width": _i(cols[15]) if len(cols) > 15 else None,
             "processes": [],
         }
         gpus.append(g)
@@ -111,9 +114,27 @@ def query_nvidia_extended() -> list[dict[str, Any]]:
             for line in p2.stdout.strip().splitlines():
                 cols = [c.strip() for c in line.split(",")]
                 if len(cols) >= 4 and cols[0] in by_uuid:
+                    pid_s = cols[1]
+                    raw_name = cols[2]
+                    scope = "neighbor"
+                    cmd_short = raw_name
+                    try:
+                        cmd_p = Path(f"/proc/{pid_s}/cmdline")
+                        if cmd_p.exists():
+                            scope = "local"
+                            parts = [x for x in cmd_p.read_bytes().decode("utf-8", "ignore").split(chr(0)) if x]
+                            if parts:
+                                base = Path(parts[0]).name
+                                cmd_short = (base + " " + " ".join(parts[1:3]))[:72]
+                    except Exception:
+                        pass
+                    if raw_name == "[Not Found]" and scope == "neighbor":
+                        cmd_short = "邻 Pod / 宿主机进程"
                     by_uuid[cols[0]]["processes"].append({
-                        "pid": cols[1],
-                        "name": cols[2],
+                        "pid": pid_s,
+                        "name": cmd_short,
+                        "raw_name": raw_name,
+                        "scope": scope,
                         "mem_mib": _i(cols[3]) or 0,
                     })
     except Exception:
@@ -201,6 +222,7 @@ class TelemetryStore:
         self._gw_snapshot_fn: Callable[[], dict[str, Any]] | None = None
         self._started = False
         self._prev_cpu: tuple[int, int] | None = None
+        self._prev_net: tuple[float, int, int] | None = None
         self._prev_reqs: tuple[float, int] | None = None
         self._analytics_cache: tuple[float, dict[str, Any]] = (0.0, {})
         self._storage_cache: tuple[float, dict[str, Any]] = (0.0, {})
@@ -241,6 +263,7 @@ class TelemetryStore:
         ram = read_cgroup_ram()
         fds = read_process_fds()
         cpu_pct = self._read_cpu_pct()
+        net_rx_kbps, net_tx_kbps = self._read_net_kbps(now)
 
         gw = {}
         if self._gw_snapshot_fn:
@@ -270,6 +293,8 @@ class TelemetryStore:
             "ts": round(now, 1),
             "label": datetime.fromtimestamp(now).strftime("%H:%M:%S"),
             "cpu_pct": cpu_pct,
+            "net_rx_kbps": net_rx_kbps,
+            "net_tx_kbps": net_tx_kbps,
             "ram_gib": ram["used_gib"],
             "ram_pct": ram["pct"],
             "fd_open": fds["open"],
@@ -706,3 +731,328 @@ class TelemetryStore:
             })
 
         return {"thresholds": th, "alerts": alerts, "rules": rules}
+
+    def _read_net_kbps(self, now: float) -> tuple[float, float]:
+        try:
+            rx = tx = 0
+            for line in Path("/proc/net/dev").read_text().splitlines()[2:]:
+                if ":" not in line:
+                    continue
+                iface, rest = line.split(":", 1)
+                if iface.strip() == "lo":
+                    continue
+                cols = rest.split()
+                if len(cols) >= 9:
+                    rx += int(cols[0])
+                    tx += int(cols[8])
+            if self._prev_net is None or now <= self._prev_net[0]:
+                self._prev_net = (now, rx, tx)
+                return 0.0, 0.0
+            dt = now - self._prev_net[0]
+            drx = max(0, rx - self._prev_net[1])
+            dtx = max(0, tx - self._prev_net[2])
+            self._prev_net = (now, rx, tx)
+            return round(drx / 1024.0 / dt, 1), round(dtx / 1024.0 / dt, 1)
+        except Exception:
+            return 0.0, 0.0
+
+    def get_infer_analytics(self, range_key: str = "24h") -> dict[str, Any]:
+        """Rich latency percentiles, histograms, trends, and breakdowns from infer.db."""
+        ranges = {
+            "1h": (3600, 300, "%H:%M"),
+            "6h": (6 * 3600, 1800, "%H:%M"),
+            "24h": (24 * 3600, 3600, "%H:00"),
+            "7d": (7 * 86400, 86400, "%m-%d"),
+        }
+        if range_key not in ranges:
+            range_key = "24h"
+        span_s, bucket_s, fmt = ranges[range_key]
+        now = time.time()
+        since = now - span_s
+
+        out: dict[str, Any] = {
+            "range": range_key,
+            "summary": {},
+            "buckets": [],
+            "ttft_hist": [],
+            "decode_hist": [],
+            "by_model": [],
+            "by_finish": [],
+            "by_status": [],
+            "by_mode": [],
+            "by_ua": [],
+        }
+        if not INFER_DB.exists():
+            return out
+
+        def _pct(arr: list[float], q: float) -> float | None:
+            if not arr:
+                return None
+            idx = min(len(arr) - 1, max(0, int(round((len(arr) - 1) * q))))
+            return round(arr[idx], 1)
+
+        try:
+            con = sqlite3.connect(f"file:{INFER_DB}?mode=ro", uri=True, timeout=3.0)
+            cur = con.cursor()
+            rows = cur.execute(
+                """SELECT ts, model, lane_label, state, http_status, mode,
+                          prompt_tokens, cached_tokens, completion_tokens,
+                          ttft_ms, total_ms, decode_tok_s, finish_reason,
+                          reasoning_chars, tool_calls, ua
+                   FROM infer WHERE ts >= ? ORDER BY ts ASC""",
+                (since,),
+            ).fetchall()
+            con.close()
+        except Exception as e:
+            out["error"] = str(e)
+            return out
+
+        total = len(rows)
+        ok_cnt = err_cnt = rag_cnt = reason_cnt = tool_cnt = 0
+        ptok_sum = ctok_sum = cmp_sum = 0
+        ttfts: list[float] = []
+        totals: list[float] = []
+        decs: list[float] = []
+
+        ttft_bins = [
+            ("<100ms", 0, 100),
+            ("100-300ms", 100, 300),
+            ("300-800ms", 300, 800),
+            ("0.8-2s", 800, 2000),
+            ("2-5s", 2000, 5000),
+            (">5s", 5000, 1e12),
+        ]
+        ttft_counts = [0] * len(ttft_bins)
+        dec_bins = [
+            ("<30 t/s", 0, 30),
+            ("30-60", 30, 60),
+            ("60-100", 60, 100),
+            ("100-140", 100, 140),
+            (">140 t/s", 140, 1e12),
+        ]
+        dec_counts = [0] * len(dec_bins)
+
+        bmap: dict[int, dict[str, Any]] = {}
+        start_b = int(since // bucket_s) * bucket_s
+        end_b = int(now // bucket_s) * bucket_s
+        cur_b = start_b
+        while cur_b <= end_b:
+            bmap[cur_b] = {
+                "ts": cur_b,
+                "label": datetime.fromtimestamp(cur_b).strftime(fmt),
+                "requests": 0,
+                "tokens": 0,
+                "errors": 0,
+                "ttft_sum": 0.0,
+                "ttft_n": 0,
+                "dec_sum": 0.0,
+                "dec_n": 0,
+            }
+            cur_b += bucket_s
+
+        m_stats: dict[str, dict[str, Any]] = {}
+        f_stats: dict[str, int] = {}
+        s_stats: dict[str, int] = {}
+        md_stats: dict[str, int] = {}
+        ua_stats: dict[str, int] = {}
+
+        for (ts, model, lane, state, http_s, mode, ptok, ctok, cmp_tok,
+             ttft, tot_ms, dec, finish, rchars, tcalls, ua) in rows:
+            is_err = (state == "error") or (http_s is not None and int(http_s) >= 400)
+            if is_err:
+                err_cnt += 1
+            else:
+                ok_cnt += 1
+            if mode and mode != "no_rag":
+                rag_cnt += 1
+            if (rchars or 0) > 0:
+                reason_cnt += 1
+            if (tcalls or 0) > 0:
+                tool_cnt += 1
+
+            p_i = int(ptok or 0)
+            c_i = int(ctok or 0)
+            o_i = int(cmp_tok or 0)
+            ptok_sum += p_i
+            ctok_sum += c_i
+            cmp_sum += o_i
+
+            if ttft is not None and ttft >= 0:
+                tf = float(ttft)
+                ttfts.append(tf)
+                for idx, (_, lo, hi) in enumerate(ttft_bins):
+                    if lo <= tf < hi:
+                        ttft_counts[idx] += 1
+                        break
+            if tot_ms is not None and tot_ms >= 0:
+                totals.append(float(tot_ms))
+            if dec is not None and dec > 0:
+                df = float(dec)
+                decs.append(df)
+                for idx, (_, lo, hi) in enumerate(dec_bins):
+                    if lo <= df < hi:
+                        dec_counts[idx] += 1
+                        break
+
+            bk = int(float(ts) // bucket_s) * bucket_s
+            if bk in bmap:
+                b = bmap[bk]
+                b["requests"] += 1
+                b["tokens"] += p_i + o_i
+                if is_err:
+                    b["errors"] += 1
+                if ttft is not None and ttft >= 0:
+                    b["ttft_sum"] += float(ttft)
+                    b["ttft_n"] += 1
+                if dec is not None and dec > 0:
+                    b["dec_sum"] += float(dec)
+                    b["dec_n"] += 1
+
+            mkey = model or "unknown"
+            ms = m_stats.setdefault(mkey, {
+                "label": mkey, "count": 0, "tokens": 0, "errors": 0,
+                "ttft_sum": 0.0, "ttft_n": 0, "dec_sum": 0.0, "dec_n": 0,
+            })
+            ms["count"] += 1
+            ms["tokens"] += p_i + o_i
+            if is_err:
+                ms["errors"] += 1
+            if ttft is not None and ttft >= 0:
+                ms["ttft_sum"] += float(ttft)
+                ms["ttft_n"] += 1
+            if dec is not None and dec > 0:
+                ms["dec_sum"] += float(dec)
+                ms["dec_n"] += 1
+
+            fk = finish or ("error" if is_err else "other")
+            f_stats[fk] = f_stats.get(fk, 0) + 1
+            sk = str(http_s) if http_s is not None else "unknown"
+            s_stats[sk] = s_stats.get(sk, 0) + 1
+            mdk = mode or "no_rag"
+            md_stats[mdk] = md_stats.get(mdk, 0) + 1
+            uak = (ua or "unknown").split("/")[0][:24]
+            ua_stats[uak] = ua_stats.get(uak, 0) + 1
+
+        ttfts.sort()
+        totals.sort()
+        decs.sort()
+
+        out["summary"] = {
+            "requests": total,
+            "ok_requests": ok_cnt,
+            "error_requests": err_cnt,
+            "success_rate_pct": round(ok_cnt * 100.0 / total, 2) if total else 100.0,
+            "prompt_tokens": ptok_sum,
+            "cached_tokens": ctok_sum,
+            "completion_tokens": cmp_sum,
+            "total_tokens": ptok_sum + cmp_sum,
+            "prefix_hit_pct": round(ctok_sum * 100.0 / ptok_sum, 1) if ptok_sum else 0.0,
+            "avg_ttft_ms": round(sum(ttfts) / len(ttfts), 1) if ttfts else None,
+            "p50_ttft_ms": _pct(ttfts, 0.50),
+            "p90_ttft_ms": _pct(ttfts, 0.90),
+            "p95_ttft_ms": _pct(ttfts, 0.95),
+            "p99_ttft_ms": _pct(ttfts, 0.99),
+            "avg_total_ms": round(sum(totals) / len(totals), 1) if totals else None,
+            "p50_total_ms": _pct(totals, 0.50),
+            "p95_total_ms": _pct(totals, 0.95),
+            "avg_decode_tps": round(sum(decs) / len(decs), 1) if decs else None,
+            "p50_decode_tps": _pct(decs, 0.50),
+            "p95_decode_tps": _pct(decs, 0.95),
+            "rag_requests": rag_cnt,
+            "reasoning_requests": reason_cnt,
+            "tool_call_requests": tool_cnt,
+        }
+        out["buckets"] = [
+            {
+                "label": b["label"],
+                "requests": b["requests"],
+                "tokens": b["tokens"],
+                "errors": b["errors"],
+                "avg_ttft_ms": round(b["ttft_sum"] / b["ttft_n"], 1) if b["ttft_n"] else None,
+                "avg_decode_tps": round(b["dec_sum"] / b["dec_n"], 1) if b["dec_n"] else None,
+            }
+            for _, b in sorted(bmap.items())
+        ]
+        out["ttft_hist"] = [{"label": b[0], "count": c} for b, c in zip(ttft_bins, ttft_counts)]
+        out["decode_hist"] = [{"label": b[0], "count": c} for b, c in zip(dec_bins, dec_counts)]
+        out["by_model"] = sorted(
+            [
+                {
+                    "label": m["label"],
+                    "count": m["count"],
+                    "tokens": m["tokens"],
+                    "errors": m["errors"],
+                    "avg_ttft_ms": round(m["ttft_sum"] / m["ttft_n"], 1) if m["ttft_n"] else None,
+                    "avg_decode_tps": round(m["dec_sum"] / m["dec_n"], 1) if m["dec_n"] else None,
+                }
+                for m in m_stats.values()
+            ],
+            key=lambda x: -x["count"],
+        )
+        out["by_finish"] = [{"label": k, "count": v} for k, v in sorted(f_stats.items(), key=lambda kv: -kv[1])]
+        out["by_status"] = [{"label": k, "count": v} for k, v in sorted(s_stats.items(), key=lambda kv: -kv[1])]
+        out["by_mode"] = [{"label": k, "count": v} for k, v in sorted(md_stats.items(), key=lambda kv: -kv[1])]
+        out["by_ua"] = [{"label": k, "count": v} for k, v in sorted(ua_stats.items(), key=lambda kv: -kv[1])[:8]]
+        return out
+
+    def query_infer_requests(
+        self,
+        q: str = "",
+        model: str = "",
+        errors_only: bool = False,
+        limit: int = 40,
+        offset: int = 0,
+    ) -> dict[str, Any]:
+        """Filtered paginated explorer over infer.db."""
+        limit = max(1, min(int(limit), 100))
+        offset = max(0, int(offset))
+        if not INFER_DB.exists():
+            return {"total": 0, "items": [], "models": []}
+        try:
+            con = sqlite3.connect(f"file:{INFER_DB}?mode=ro", uri=True, timeout=3.0)
+            con.row_factory = sqlite3.Row
+            cur = con.cursor()
+            where = []
+            params: list[Any] = []
+            if q:
+                like = f"%{q}%"
+                where.append("(id LIKE ? OR session LIKE ? OR model LIKE ? OR error LIKE ? OR ua LIKE ?)")
+                params.extend([like, like, like, like, like])
+            if model:
+                where.append("model = ?")
+                params.append(model)
+            if errors_only:
+                where.append("(state = 'error' OR (http_status IS NOT NULL AND http_status >= 400))")
+            wsql = ("WHERE " + " AND ".join(where)) if where else ""
+            total = cur.execute(f"SELECT COUNT(*) FROM infer {wsql}", params).fetchone()[0]
+            rows = cur.execute(
+                f"""SELECT id, ts, iso, path, model, lane_label, session, state, http_status, error, mode,
+                           prompt_tokens, cached_tokens, completion_tokens, ttft_ms, total_ms,
+                           decode_tok_s, finish_reason, content_chars, reasoning_chars, tool_calls, ua
+                    FROM infer {wsql} ORDER BY ts DESC LIMIT ? OFFSET ?""",
+                params + [limit, offset],
+            ).fetchall()
+            models = [
+                r[0]
+                for r in cur.execute(
+                    "SELECT DISTINCT model FROM infer WHERE ts >= ? AND model IS NOT NULL ORDER BY model",
+                    (time.time() - 7 * 86400,),
+                ).fetchall()
+            ]
+            con.close()
+            return {"total": total, "items": [dict(r) for r in rows], "models": models}
+        except Exception as e:
+            return {"total": 0, "items": [], "models": [], "error": str(e)}
+
+    def get_infer_request_detail(self, req_id: str) -> dict[str, Any] | None:
+        if not INFER_DB.exists() or not req_id:
+            return None
+        try:
+            con = sqlite3.connect(f"file:{INFER_DB}?mode=ro", uri=True, timeout=3.0)
+            con.row_factory = sqlite3.Row
+            row = con.execute("SELECT * FROM infer WHERE id = ? LIMIT 1", (req_id,)).fetchone()
+            con.close()
+            return dict(row) if row else None
+        except Exception:
+            return None
+

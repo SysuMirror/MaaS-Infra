@@ -186,7 +186,7 @@ def handle_infra_request(
             _send_json(handler, 429, {"ok": False, "error": "Too many failed attempts; retry in 60s"})
             return True
         try:
-            body = _read_json_body(handler)
+            body = _read_json_body(handler, max_bytes=12 * 1024 * 1024 if path == "/api/infra/playground" else 1024 * 1024)
         except Exception as e:
             _send_json(handler, 400, {"ok": False, "error": str(e)})
             return True
@@ -244,6 +244,33 @@ def handle_infra_request(
                 gov = gov_control["get"]() if (gov_control and "get" in gov_control) else {}
                 _send_json(handler, 200, {"ok": True, "data": ops.get_overview(snap, conc, gov)})
                 return True
+            if path == "/api/infra/infer/analytics":
+                rng = (qs.get("range") or ["24h"])[0]
+                _send_json(handler, 200, {"ok": True, "data": ops.get_infer_analytics(rng)})
+                return True
+
+            if path == "/api/infra/infer/requests":
+                q_s = (qs.get("q") or [""])[0]
+                mdl = (qs.get("model") or [""])[0]
+                errs = (qs.get("errors_only") or ["0"])[0] in ("1", "true", "yes")
+                lim = int((qs.get("limit") or ["40"])[0])
+                off = int((qs.get("offset") or ["0"])[0])
+                _send_json(handler, 200, {"ok": True, "data": ops.query_infer_requests(q=q_s, model=mdl, errors_only=errs, limit=lim, offset=off)})
+                return True
+
+            if path.startswith("/api/infra/infer/requests/"):
+                rid = urllib.parse.unquote(path[len("/api/infra/infer/requests/"):])
+                det = ops.get_infer_request_detail(rid)
+                if not det:
+                    _send_json(handler, 404, {"ok": False, "error": f"Request {rid} not found"})
+                else:
+                    _send_json(handler, 200, {"ok": True, "data": det})
+                return True
+
+            if path == "/api/infra/routing":
+                _send_json(handler, 200, {"ok": True, "data": ops.get_routing_topology()})
+                return True
+
             if path == "/api/infra/timeseries":
                 _send_json(handler, 200, {"ok": True, "data": ops.get_timeseries()})
                 return True
@@ -369,6 +396,11 @@ def handle_infra_request(
                 res = ops.update_llm_env(body.get("updates") or {}, bool(body.get("dry_run", True)), actor)
                 _send_json(handler, 200, {"ok": True, "data": res})
                 return True
+            if path == "/api/infra/playground":
+                res = ops.run_playground(body, actor=actor)
+                _send_json(handler, 200, {"ok": bool(res.get("ok")), "data": res, "error": res.get("error")})
+                return True
+
             if path == "/api/infra/diag":
                 res = ops.submit_diagnostic(str(body.get("kind", "")), actor)
                 _send_json(handler, 200, {"ok": True, "data": res})

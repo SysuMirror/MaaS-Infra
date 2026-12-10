@@ -9,6 +9,16 @@ const gpus = computed(() => store.overview?.gpus || []);
 const sparkCard = computed(() => (store.overview?.cluster?.spark?.cards || [])[0] || null);
 const series = computed(() => store.timeseries?.series || []);
 
+const allProcs = computed(() => {
+  const rows = [];
+  for (const g of gpus.value) {
+    for (const p of g.processes || []) {
+      rows.push({ gpu: g.index, ...p });
+    }
+  }
+  return rows.sort((a, b) => (b.mem_mib || 0) - (a.mem_mib || 0));
+});
+
 const selectedGpus = ref([]);
 const dryRunMsg = ref("");
 
@@ -39,6 +49,14 @@ const powerLines = [
   { label: "GPU 0", get: (p) => p.gpus?.[0]?.w ?? 0, color: "#1a7cf8", fill: "rgba(26,124,248,.08)" },
   { label: "GPU 1", get: (p) => p.gpus?.[1]?.w ?? 0, color: "#0e9f6e", fill: "rgba(14,159,110,.08)" },
   { label: "GPU 2", get: (p) => p.gpus?.[2]?.w ?? 0, color: "#d97706" },
+];
+const cpuRamLines = [
+  { label: "CPU", get: (p) => p.cpu_pct ?? 0, color: "#1a7cf8", fill: "rgba(26,124,248,.10)" },
+  { label: "内存", get: (p) => p.ram_pct ?? 0, color: "#0e9f6e" },
+];
+const netLines = [
+  { label: "RX 入向", get: (p) => p.net_rx_kbps ?? 0, color: "#0891b2", fill: "rgba(8,145,178,.10)" },
+  { label: "TX 出向", get: (p) => p.net_tx_kbps ?? 0, color: "#7c3aed" },
 ];
 
 function toggleGpu(idx) {
@@ -81,113 +99,134 @@ async function release(idx) {
 
 <template>
   <div>
+    <!-- 3x 4090D Cards -->
     <div class="grid g-3">
       <GpuCard v-for="g in gpus" :key="g.index" :gpu="g" />
     </div>
 
+    <!-- Spark GB10 Card -->
     <div v-if="sparkCard" class="card sec-gap">
       <div class="card-h" style="margin-bottom:4px">
         <h2>远端 · {{ sparkCard.name }}</h2>
-        <span class="badge info mono">
-          {{ (sparkCard.used_mib / 1024).toFixed(1) }}/{{ (sparkCard.total_mib / 1024).toFixed(0) }}G · {{ sparkCard.temp_c }}°C · {{ sparkCard.power_w }}W
-        </span>
+        <span class="pill info">统一内存 · {{ sparkCard.temp_c ?? "-" }}°C · 算力 {{ sparkCard.util_pct }}%</span>
+      </div>
+      <div class="bar-label">
+        <span>显存 / 统一内存</span>
+        <span class="mono">{{ (sparkCard.used_mib / 1024).toFixed(1) }} / {{ (sparkCard.total_mib / 1024).toFixed(0) }} GiB</span>
       </div>
       <div class="bar">
-        <div class="bar-fill" :style="{ width: Math.round((sparkCard.used_mib * 100) / Math.max(1, sparkCard.total_mib)) + '%' }"></div>
+        <i :style="{ width: Math.min(100, (sparkCard.used_mib * 100) / Math.max(1, sparkCard.total_mib)).toFixed(1) + '%', background: '#7c3aed' }"></i>
       </div>
     </div>
 
+    <!-- 4 GPU Charts (Interactive Hover) -->
     <div class="grid g-2 sec-gap">
       <div class="card">
-        <div class="card-h">
-          <h2>GPU 算力利用率 (%)</h2>
-          <div class="chart-legend">
-            <span><i style="background:#1a7cf8"></i>GPU 0</span>
-            <span><i style="background:#0e9f6e"></i>GPU 1</span>
-            <span><i style="background:#d97706"></i>GPU 2</span>
-          </div>
-        </div>
+        <div class="card-h"><h2>GPU 算力利用率</h2></div>
         <LineChart :series="series" :lines="utilLines" :y-max="100" unit="%" />
       </div>
       <div class="card">
-        <div class="card-h">
-          <h2>GPU 显存占用 (GiB)</h2>
-          <div class="chart-legend">
-            <span><i style="background:#1a7cf8"></i>GPU 0</span>
-            <span><i style="background:#0e9f6e"></i>GPU 1</span>
-            <span><i style="background:#d97706"></i>GPU 2</span>
-          </div>
-        </div>
+        <div class="card-h"><h2>显存占用</h2></div>
         <LineChart :series="series" :lines="vramLines" :y-max="24" unit="G" />
       </div>
       <div class="card">
-        <div class="card-h">
-          <h2>GPU 温度 (°C)</h2>
-          <div class="chart-legend">
-            <span><i style="background:#1a7cf8"></i>GPU 0</span>
-            <span><i style="background:#0e9f6e"></i>GPU 1</span>
-            <span><i style="background:#d97706"></i>GPU 2</span>
-          </div>
-        </div>
-        <LineChart :series="series" :lines="tempLines" :y-max="90" unit="°" />
+        <div class="card-h"><h2>GPU 温度</h2></div>
+        <LineChart :series="series" :lines="tempLines" :y-max="95" unit="°C" />
       </div>
       <div class="card">
-        <div class="card-h">
-          <h2>GPU 功耗 (W)</h2>
-          <div class="chart-legend">
-            <span><i style="background:#1a7cf8"></i>GPU 0</span>
-            <span><i style="background:#0e9f6e"></i>GPU 1</span>
-            <span><i style="background:#d97706"></i>GPU 2</span>
-          </div>
-        </div>
-        <LineChart :series="series" :lines="powerLines" unit="W" />
+        <div class="card-h"><h2>GPU 功耗</h2></div>
+        <LineChart :series="series" :lines="powerLines" :y-max="450" unit="W" />
       </div>
     </div>
 
+    <!-- Host CPU/RAM & Network I/O -->
     <div class="grid g-2 sec-gap">
       <div class="card">
-        <div class="card-h"><h2>LLM 卡位分配</h2></div>
-        <div class="gpu-checks">
-          <label v-for="g in gpus" :key="g.index" class="gpu-chk" :class="{ checked: selectedGpus.includes(g.index) }">
-            <input type="checkbox" :checked="selectedGpus.includes(g.index)" @change="toggleGpu(g.index)" />
-            GPU {{ g.index }}
-          </label>
+        <div class="card-h"><h2>主机 CPU 与内存</h2></div>
+        <LineChart :series="series" :lines="cpuRamLines" :y-max="100" unit="%" :height="155" />
+      </div>
+      <div class="card">
+        <div class="card-h"><h2>主机网络吞吐</h2></div>
+        <LineChart :series="series" :lines="netLines" unit=" KB/s" :height="155" />
+      </div>
+    </div>
+
+    <!-- Live GPU Compute Processes -->
+    <div class="card sec-gap">
+      <div class="card-h">
+        <h2>显卡实时进程</h2>
+        <span class="pill">{{ allProcs.length }} 个计算进程</span>
+      </div>
+      <div style="overflow:auto">
+        <table>
+          <thead>
+            <tr><th>显卡</th><th>PID</th><th>归属</th><th>进程 / 命令</th><th>显存占用</th></tr>
+          </thead>
+          <tbody>
+            <tr v-if="!allProcs.length"><td colspan="5" class="muted">当前无 GPU 计算进程</td></tr>
+            <tr v-for="(p, i) in allProcs" :key="`${p.gpu}-${p.pid}-${i}`">
+              <td><span class="pill info">GPU {{ p.gpu }}</span></td>
+              <td class="mono">{{ p.pid }}</td>
+              <td>
+                <span class="pill" :class="p.scope === 'local' ? 'ok' : 'warn'">
+                  {{ p.scope === "local" ? "本 Pod" : "邻 Pod / 宿主机" }}
+                </span>
+              </td>
+              <td class="mono">{{ p.name }}</td>
+              <td class="mono"><strong>{{ (p.mem_mib / 1024).toFixed(2) }} GiB</strong> <span class="muted">({{ p.mem_mib }} MiB)</span></td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+    </div>
+
+    <!-- GPU Scheduler -->
+    <div class="grid g-2 sec-gap">
+      <div class="card">
+        <div class="card-h">
+          <h2>LLM 显卡分配</h2>
+          <span class="pill info">当前 [{{ (store.overview?.services?.llm?.gpus || []).join(", ") }}]</span>
         </div>
-        <div class="actions" style="margin-top:12px">
-          <button class="btn btn-xs" @click="selectedGpus = [0, 1]">0+1 默认</button>
-          <button class="btn btn-xs" @click="selectedGpus = [0, 2]">0+2</button>
-          <button class="btn btn-xs" @click="selectedGpus = [1, 2]">1+2</button>
-          <button class="btn btn-xs" @click="selectedGpus = [0]">单卡 0</button>
-          <span style="flex:1"></span>
-          <button class="btn btn-sm" @click="applyLlm(true)">预检</button>
-          <button class="btn btn-primary btn-sm" @click="applyLlm(false)">应用切卡</button>
+        <div class="gpu-pick" style="margin-bottom:12px">
+          <div
+            v-for="idx in [0, 1, 2]"
+            :key="idx"
+            class="gpu-opt"
+            :class="{ on: selectedGpus.includes(idx) }"
+            @click="toggleGpu(idx)"
+          >
+            GPU {{ idx }}
+          </div>
         </div>
-        <div v-if="dryRunMsg" class="muted mono" style="margin-top:8px">{{ dryRunMsg }}</div>
+        <div class="btn-row">
+          <button class="btn primary" @click="applyLlm(false)">应用切卡</button>
+          <button class="btn" @click="applyLlm(true)">预检</button>
+        </div>
+        <div v-if="dryRunMsg" class="mono muted" style="font-size:12px;margin-top:8px">{{ dryRunMsg }}</div>
       </div>
 
       <div class="card">
-        <div class="card-h"><h2>人脸卡位与一键腾卡</h2></div>
-        <div class="actions" style="margin-bottom:12px">
-          <span class="muted">人脸服务：</span>
-          <button class="btn btn-sm" @click="applyFace('2')">GPU 2</button>
-          <button class="btn btn-sm" @click="applyFace('0')">GPU 0</button>
-          <button class="btn btn-sm" @click="applyFace('1')">GPU 1</button>
-          <button class="btn btn-warn btn-sm" @click="applyFace('cpu')">纯 CPU</button>
+        <div class="card-h">
+          <h2>人脸设备 & 一键释放</h2>
+          <span class="pill">人脸 {{ (store.overview?.services?.face?.target || "cpu").toUpperCase() }}</span>
         </div>
-        <div class="actions" style="padding-top:12px;border-top:1px solid var(--st-line-soft)">
-          <span class="muted">腾空显卡：</span>
-          <button class="btn btn-danger btn-sm" @click="release(2)">释放 GPU 2</button>
-          <button class="btn btn-danger btn-sm" @click="release(1)">释放 GPU 1</button>
-          <button class="btn btn-danger btn-sm" @click="release(0)">释放 GPU 0</button>
+        <div class="btn-row" style="margin-bottom:12px">
+          <button
+            v-for="t in ['cpu', '0', '1', '2']"
+            :key="t"
+            class="btn sm"
+            :class="{ primary: store.overview?.services?.face?.target === t }"
+            @click="applyFace(t)"
+          >
+            {{ t === "cpu" ? "CPU" : `GPU ${t}` }}
+          </button>
+        </div>
+        <div class="btn-row">
+          <button class="btn danger sm" @click="release(0)">释放 GPU 0</button>
+          <button class="btn danger sm" @click="release(1)">释放 GPU 1</button>
+          <button class="btn danger sm" @click="release(2)">释放 GPU 2</button>
         </div>
       </div>
     </div>
   </div>
 </template>
-
-<style scoped>
-.gpu-checks { display: flex; gap: 8px; flex-wrap: wrap; }
-.gpu-chk { display: inline-flex; align-items: center; gap: 7px; height: 32px; padding: 0 11px; border-radius: 8px; border: 1px solid var(--st-line); background: var(--st-surface); cursor: pointer; font-size: 13px; font-weight: 500; user-select: none; }
-.gpu-chk.checked { border-color: var(--st-accent); background: var(--st-accent-tint); color: var(--st-accent-text); }
-.gpu-chk input { accent-color: var(--st-accent); margin: 0; }
-</style>

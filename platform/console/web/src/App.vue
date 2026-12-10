@@ -1,5 +1,5 @@
 <script setup>
-import { computed, onMounted } from "vue";
+import { computed, onMounted, ref } from "vue";
 import {
   bootAuth,
   logout,
@@ -7,6 +7,7 @@ import {
   refreshAll,
   ROUTES,
   setRefreshInterval,
+  showToast,
   store,
   toggleTheme,
 } from "./stores/console";
@@ -14,103 +15,167 @@ import LoginView from "./views/LoginView.vue";
 import OverviewView from "./views/OverviewView.vue";
 import GpuView from "./views/GpuView.vue";
 import InferView from "./views/InferView.vue";
+import PlaygroundView from "./views/PlaygroundView.vue";
 import ServicesView from "./views/ServicesView.vue";
 import GovernanceView from "./views/GovernanceView.vue";
 import LogsView from "./views/LogsView.vue";
 import ConfirmModal from "./components/ConfirmModal.vue";
 import JobDrawer from "./components/JobDrawer.vue";
+import RequestDrawer from "./components/RequestDrawer.vue";
+import CommandPalette from "./components/CommandPalette.vue";
 
-const VIEW_MAP = {
+const mobileMenuOpen = ref(false);
+
+const viewMap = {
   overview: OverviewView,
   gpu: GpuView,
   infer: InferView,
+  playground: PlaygroundView,
   services: ServicesView,
   governance: GovernanceView,
   logs: LogsView,
 };
 
-const activeView = computed(() => VIEW_MAP[store.route] || OverviewView);
-const activeTitle = computed(() => ROUTES.find((r) => r.id === store.route)?.label || "总览");
-const alerts = computed(() => store.overview?.alert_summary?.alerts || []);
-const healthClass = computed(() => (alerts.value.some((a) => a.severity === "critical") ? "bad" : alerts.value.length ? "warn" : "ok"));
-const userLabel = computed(() => store.me?.sso_user?.name || store.me?.actor || "Admin");
-const ram = computed(() => store.overview?.host?.ram || {});
-const fds = computed(() => store.overview?.host?.fds || {});
+const iconPaths = {
+  overview: "M3 13h8V3H3v10zm0 8h8v-6H3v6zm10 0h8V11h-8v10zm0-18v6h8V3h-8z",
+  gpu: "M4 6h16v12H4V6zm3 3v6h10V9H7zm2 2h2v2H9v-2zm4 0h2v2h-2v-2z",
+  infer: "M3 17l6-6 4 4 8-8v5h2V3h-9v2h5l-6 6-4-4-7 7 1 3z",
+  playground: "M8 5v14l11-7L8 5z",
+  services: "M4 6h16v4H4V6zm0 8h16v4H4v-4zm2 1.5v1h2v-1H6zm0-8v1h2v-1H6z",
+  governance: "M12 2L4 5v6.09c0 5.05 3.41 9.76 8 10.91 4.59-1.15 8-5.86 8-10.91V5l-8-3z",
+  logs: "M4 5h16v2H4V5zm0 4h16v2H4V9zm0 4h12v2H4v-2zm0 4h9v2H4v-2z",
+};
 
-onMounted(bootAuth);
+const activeComponent = computed(() => viewMap[store.route] || OverviewView);
+
+const statusInfo = computed(() => {
+  const d = store.overview;
+  if (!d) return { cls: "warn", text: "连接中…" };
+  const alerts = d.alert_summary?.alerts || [];
+  const hasCrit = alerts.some((a) => a.severity === "critical");
+  const llmUp = !!d.llm_live?.reachable && d.llm_live?.loaded !== false;
+  if (hasCrit) return { cls: "err", text: `${alerts.length} 告警` };
+  if (alerts.length) return { cls: "warn", text: `${alerts.length} 告警` };
+  return { cls: llmUp ? "ok" : "warn", text: llmUp ? "运行中" : "未加载" };
+});
+
+const actorLabel = computed(() => {
+  const me = store.me;
+  if (!me) return "";
+  return me.sso_user?.name || me.actor || "";
+});
+
+function onIntervalChange(e) {
+  setRefreshInterval(Number(e.target.value));
+}
+
+async function onManualRefresh() {
+  await refreshAll();
+  showToast("已刷新");
+}
+
+onMounted(() => {
+  bootAuth();
+});
 </script>
 
 <template>
   <LoginView v-if="store.booted && !store.authenticated" />
 
-  <div v-else-if="store.authenticated" class="shell">
-    <aside class="sidebar">
-      <div class="brand">
+  <div v-else-if="store.booted && store.authenticated" class="app-root">
+    <header class="topbar">
+      <div class="brand" @click="navigate('overview')">
         <img :src="'/web/logo.svg'" alt="" @error="$event.target.style.display = 'none'" />
-        <span class="brand-name">SysuMirror</span>
+        <span class="brand-full">SysuMirror Infra</span>
+        <span class="brand-short">Infra</span>
       </div>
 
-      <nav class="nav">
-        <button v-for="r in ROUTES" :key="r.id" class="nav-item" :class="{ active: store.route === r.id }" @click="navigate(r.id)">
-          <svg v-if="r.id === 'overview'" viewBox="0 0 24 24"><rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/><rect x="14" y="14" width="7" height="7" rx="1"/><rect x="3" y="14" width="7" height="7" rx="1"/></svg>
-          <svg v-else-if="r.id === 'gpu'" viewBox="0 0 24 24"><rect x="4" y="4" width="16" height="16" rx="2"/><rect x="9" y="9" width="6" height="6"/><path d="M9 1v3M15 1v3M9 20v3M15 20v3M20 9h3M20 14h3M1 9h3M1 14h3"/></svg>
-          <svg v-else-if="r.id === 'infer'" viewBox="0 0 24 24"><polyline points="22 12 18 12 15 21 9 3 6 12 2 12"/></svg>
-          <svg v-else-if="r.id === 'services'" viewBox="0 0 24 24"><rect x="2" y="3" width="20" height="7" rx="2"/><rect x="2" y="14" width="20" height="7" rx="2"/><circle cx="6" cy="6.5" r=".8"/><circle cx="6" cy="17.5" r=".8"/></svg>
-          <svg v-else-if="r.id === 'governance'" viewBox="0 0 24 24"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg>
-          <svg v-else viewBox="0 0 24 24"><polyline points="4 17 10 11 4 5"/><line x1="12" y1="19" x2="20" y2="19"/></svg>
-          <span>{{ r.label }}</span>
-          <span v-if="r.id === 'overview' && alerts.length" class="nav-badge">{{ alerts.length }}</span>
+      <nav class="nav desktop-only">
+        <button
+          v-for="r in ROUTES"
+          :key="r.id"
+          class="nav-btn"
+          :class="{ active: store.route === r.id }"
+          @click="navigate(r.id)"
+        >
+          {{ r.label }}
         </button>
       </nav>
 
-      <div class="sidebar-foot">
-        <div class="sidebar-link" style="cursor:default;color:var(--st-ink);font-weight:500">
-          <span class="dot ok"></span>
-          <span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">{{ userLabel }}</span>
+      <div class="spacer"></div>
+
+      <div class="top-right">
+        <button class="btn sm cmd-trigger desktop-only" title="快捷命令 (Ctrl+K)" @click="store.cmdOpen = true">
+          <span>搜索 / 命令</span>
+          <kbd>⌘K</kbd>
+        </button>
+        <div class="status-chip">
+          <span class="dot" :class="statusInfo.cls"></span>
+          <span>{{ statusInfo.text }}</span>
         </div>
-        <a class="sidebar-link" href="/">
-          <svg viewBox="0 0 24 24"><polyline points="15 18 9 12 15 6"/></svg>
-          <span>返回对话页</span>
-        </a>
-        <button class="sidebar-link" @click="toggleTheme">
-          <svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/></svg>
-          <span>{{ store.theme === "dark" ? "浅色主题" : "深色主题" }}</span>
-        </button>
-        <button class="sidebar-link" @click="logout">
-          <svg viewBox="0 0 24 24"><path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"/><polyline points="16 17 21 12 16 7"/><line x1="21" y1="12" x2="9" y2="12"/></svg>
-          <span>退出</span>
-        </button>
+        <select class="btn sm desktop-only" :value="store.refreshMs" @change="onIntervalChange" title="自动刷新间隔">
+          <option :value="3000">3s</option>
+          <option :value="5000">5s</option>
+          <option :value="15000">15s</option>
+          <option :value="0">暂停</option>
+        </select>
+        <button class="btn sm" @click="onManualRefresh">刷新</button>
+        <button class="btn sm desktop-only" @click="toggleTheme">{{ store.theme === "dark" ? "浅色" : "深色" }}</button>
+        <span v-if="actorLabel" class="actor-name desktop-only">{{ actorLabel }}</span>
+        <a class="btn sm desktop-only" href="/#chat">主站</a>
+        <button class="btn sm desktop-only" @click="logout">退出</button>
+        <button class="btn sm mobile-only" @click="mobileMenuOpen = !mobileMenuOpen">更多</button>
       </div>
-    </aside>
+    </header>
 
-    <div class="content-col">
-      <header class="topbar">
-        <div class="topbar-left">
-          <span class="dot" :class="healthClass"></span>
-          <h1 class="page-title">{{ activeTitle }}</h1>
-          <span class="badge info mono">{{ store.overview?.services?.llm?.release || "-" }}</span>
-          <span v-if="store.overview?.governance?.maintenance?.enabled" class="badge bad">维护模式</span>
+    <!-- Mobile utility popover -->
+    <div v-if="mobileMenuOpen" class="mobile-menu-mask" @click="mobileMenuOpen = false">
+      <div class="mobile-menu" @click.stop>
+        <div v-if="actorLabel" class="mm-user">当前账号：<strong>{{ actorLabel }}</strong></div>
+        <div class="mm-row">
+          <span>刷新频率</span>
+          <select class="btn sm" :value="store.refreshMs" @change="onIntervalChange">
+            <option :value="3000">3s</option>
+            <option :value="5000">5s</option>
+            <option :value="15000">15s</option>
+            <option :value="0">暂停</option>
+          </select>
         </div>
-        <div class="topbar-right">
-          <span class="stat-chip num">内存 <b>{{ ram.used_gib ?? "-" }}/{{ ram.total_gib ?? "-" }}G</b></span>
-          <span class="stat-chip num">FD <b>{{ fds.open ?? 0 }}/{{ fds.soft ?? 1024 }}</b></span>
-          <span class="stat-chip num">CPU <b>{{ store.overview?.host?.cpu_pct ?? 0 }}%</b></span>
-          <div class="seg">
-            <button :class="{ active: store.refreshMs === 3000 }" @click="setRefreshInterval(3000)">3s</button>
-            <button :class="{ active: store.refreshMs === 5000 }" @click="setRefreshInterval(5000)">5s</button>
-            <button :class="{ active: store.refreshMs === 0 }" @click="setRefreshInterval(0)">暂停</button>
-          </div>
-          <button class="btn btn-sm" @click="refreshAll">刷新</button>
+        <div class="mm-actions">
+          <button class="btn sm" @click="toggleTheme(); mobileMenuOpen = false">
+            切换{{ store.theme === "dark" ? "浅色" : "深色" }}
+          </button>
+          <button class="btn sm" @click="store.cmdOpen = true; mobileMenuOpen = false">快捷命令</button>
+          <a class="btn sm" href="/#chat">返回主站</a>
+          <button class="btn sm danger" @click="mobileMenuOpen = false; logout()">退出登录</button>
         </div>
-      </header>
-
-      <main class="main">
-        <JobDrawer />
-        <component :is="activeView" />
-      </main>
+      </div>
     </div>
-  </div>
 
-  <ConfirmModal />
-  <div v-if="store.toastMsg" class="toast">{{ store.toastMsg }}</div>
+    <main class="shell">
+      <component :is="activeComponent" />
+    </main>
+
+    <!-- Mobile fixed bottom tab bar -->
+    <nav class="mobile-tabbar mobile-only" aria-label="移动端导航">
+      <button
+        v-for="r in ROUTES"
+        :key="r.id"
+        class="mtab"
+        :class="{ active: store.route === r.id }"
+        @click="navigate(r.id)"
+      >
+        <svg viewBox="0 0 24 24" width="18" height="18" fill="currentColor" aria-hidden="true">
+          <path :d="iconPaths[r.id]" />
+        </svg>
+        <span>{{ r.label }}</span>
+      </button>
+    </nav>
+
+    <ConfirmModal />
+    <JobDrawer />
+    <RequestDrawer />
+    <CommandPalette />
+    <div v-if="store.toastMsg" class="toast">{{ store.toastMsg }}</div>
+  </div>
 </template>

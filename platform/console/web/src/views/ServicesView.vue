@@ -1,92 +1,185 @@
 <script setup>
 import { computed, onMounted, ref } from "vue";
 import { infraApi } from "../api/client";
-import { confirmAction, showToast, store, watchJob } from "../stores/console";
+import { confirmAction, jumpToLog, showToast, store, watchJob } from "../stores/console";
 
-const releases = ref([]);
-const pluginsRaw = ref("加载中...");
+const releases = ref(null);
+const routing = ref(null);
+const loadingRoute = ref(false);
+const procs = computed(() => store.overview?.supervisor?.processes || []);
 
-const ALLOWED = new Set(["strata-a", "face-service", "health-watchdog", "tts-tunnel", "rag-proxy"]);
-
-const supEntries = computed(() => Object.entries(store.overview?.supervisor || {}));
-const clusterRows = computed(() => {
-  const svcs = store.overview?.cluster?.services || [];
-  const minio = store.overview?.gateway?.infer_store || {};
-  return [
-    ...svcs.map((s) => ({
-      name: `${s.id} (${s.label})`,
-      group: s.group,
-      up: !!s.up,
-      lat: s.latency_ms != null ? `${s.latency_ms.toFixed(1)} ms` : "-",
-      note: s.up ? s.health?.model || s.health?.data?.model?.model || "OK" : s.error || "离线",
-    })),
-    {
-      name: `MinIO (${minio.bucket || "qwen-3.8-flash"})`,
-      group: "存储",
-      up: !!minio.minio_ok,
-      lat: "-",
-      note: `已传 ${minio.segments_uploaded ?? 0}/${minio.segments_total ?? 0} · 待传 ${minio.pending_upload ?? 0}`,
-    },
-  ];
-});
+const svcLogMap = {
+  "strata-a": "strata-llm",
+  "strata-b": "strata-server-out",
+  "rag-proxy": "rag-proxy-out",
+  "face-service": "face-service",
+  "health-watchdog": "health-watchdog",
+  "tts-tunnel": "tts-tunnel-err",
+};
 
 async function loadReleases() {
   const r = await infraApi.releases();
-  if (!r.ok) return;
-  releases.value = r.data.releases || [];
-  pluginsRaw.value = r.data.plugins?.raw || "-";
+  if (r.ok) releases.value = r.data;
 }
 
-async function svcAction(name, action) {
+async function loadRouting() {
+  loadingRoute.value = true;
+  const r = await infraApi.routing();
+  loadingRoute.value = false;
+  if (r.ok) routing.value = r.data;
+}
+
+async function doSvc(name, action) {
   if (!(await confirmAction(`${action} ${name}`, `确认对 ${name} 执行 ${action}？`, action === "stop"))) return;
   const r = await infraApi.serviceAction(name, action);
   if (!r.ok) return showToast("失败: " + r.error);
   watchJob(r.data.id);
 }
 
-async function llmPower(action) {
-  if (!(await confirmAction(`LLM ${action}`, action === "unload" ? "卸载模型释放显存。" : "重新加载模型。", action === "unload"))) return;
+async function doLlmPower(action) {
+  const label = action === "unload" ? "卸载模型释放显存" : "重新加载模型";
+  if (!(await confirmAction(label, `确认向 strata-a 发送 ${action}？`, action === "unload"))) return;
   const r = await infraApi.llmPower(action);
   if (!r.ok) return showToast("失败: " + r.error);
-  watchJob(r.data.id);
+  showToast(r.data?.ok ? "操作完成" : "失败: " + JSON.stringify(r.data));
 }
 
-async function switchRel(ver) {
-  if (!(await confirmAction("切换引擎版本", `切换 releases/current 至 ${ver} 并重启 strata-a？`))) return;
-  const r = await infraApi.switchRelease(ver, false);
+async function doSwitchRel(version) {
+  if (!(await confirmAction(`切换版本 ${version}`, `自动暂挂 watchdog、更新 current 软链并重启 strata-a？`))) return;
+  const r = await infraApi.switchRelease(version, false);
   if (!r.ok) return showToast("失败: " + r.error);
   watchJob(r.data.id);
 }
 
-onMounted(loadReleases);
+onMounted(() => {
+  loadReleases();
+  loadRouting();
+});
 </script>
 
 <template>
   <div>
+    <!-- Process Control Table -->
     <div class="card">
       <div class="card-h">
-        <h2>本机托管进程（Supervisord）</h2>
-        <div class="actions">
-          <button class="btn btn-warn btn-sm" @click="llmPower('unload')">卸载 LLM 显存</button>
-          <button class="btn btn-primary btn-sm" @click="llmPower('load')">加载 LLM</button>
+        <h2>进程管理 (Supervisord)</h2>
+        <div class="btn-row">
+          <button class="btn sm warn" @click="doLlmPower('unload')">Unload 显存</button>
+          <button class="btn sm ok" @click="doLlmPower('load')">Load 模型</button>
         </div>
       </div>
-      <div class="tbl-wrap">
+      <div style="overflow:auto">
         <table>
-          <thead><tr><th>服务</th><th>状态</th><th>进程信息</th><th>操作</th></tr></thead>
+          <thead>
+            <tr><th>进程</th><th>状态</th><th>详情</th><th>操作</th></tr>
+          </thead>
           <tbody>
-            <tr v-for="[name, st] in supEntries" :key="name">
-              <td class="mono"><b>{{ name }}</b></td>
+            <tr v-for="p in procs" :key="p.name">
+              <td class="mono"><strong>{{ p.name }}</strong></td>
               <td>
-                <span class="badge" :class="st.state === 'RUNNING' ? 'ok' : st.state === 'STOPPED' || st.state === 'EXITED' ? 'warn' : 'bad'">{{ st.state }}</span>
+                <span class="pill" :class="p.state === 'RUNNING' ? 'ok' : p.state === 'FATAL' ? 'err' : 'warn'">
+                  {{ p.state }}
+                </span>
               </td>
-              <td class="mono muted">{{ st.info }}</td>
+              <td class="mono muted">{{ p.detail || "-" }}</td>
               <td>
-                <div v-if="ALLOWED.has(name)" class="actions">
-                  <button class="btn btn-xs" @click="svcAction(name, 'restart')">重启</button>
-                  <button v-if="st.state === 'RUNNING'" class="btn btn-danger btn-xs" @click="svcAction(name, 'stop')">停止</button>
-                  <button v-else class="btn btn-primary btn-xs" @click="svcAction(name, 'start')">启动</button>
+                <div class="btn-row">
+                  <button class="btn sm" @click="doSvc(p.name, 'restart')">重启</button>
+                  <button class="btn sm" @click="doSvc(p.name, 'start')">启动</button>
+                  <button class="btn sm danger" @click="doSvc(p.name, 'stop')">停止</button>
+                  <button
+                    v-if="svcLogMap[p.name]"
+                    class="btn sm"
+                    @click="jumpToLog(svcLogMap[p.name])"
+                  >
+                    日志
+                  </button>
                 </div>
+              </td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+    </div>
+
+    <!-- Gateway Routing & Downstream Endpoints -->
+    <div class="grid g-2 sec-gap">
+      <div class="card">
+        <div class="card-h">
+          <h2>下游与跨节点探测</h2>
+          <button class="btn sm" :disabled="loadingRoute" @click="loadRouting">
+            {{ loadingRoute ? "探测中…" : "重新探测" }}
+          </button>
+        </div>
+        <div style="overflow:auto">
+          <table>
+            <thead>
+              <tr><th>服务节点</th><th>类型</th><th>状态</th><th>延迟</th></tr>
+            </thead>
+            <tbody>
+              <tr v-if="!(routing?.endpoints || []).length"><td colspan="4" class="muted">加载中…</td></tr>
+              <tr v-for="ep in routing?.endpoints || []" :key="ep.id">
+                <td><strong>{{ ep.name }}</strong></td>
+                <td><span class="pill">{{ ep.kind }}</span></td>
+                <td>
+                  <span class="pill" :class="ep.ok ? 'ok' : 'err'">
+                    {{ ep.ok ? `HTTP ${ep.code}` : (ep.code ? `HTTP ${ep.code}` : "离线") }}
+                  </span>
+                </td>
+                <td class="mono">{{ ep.ms != null ? ep.ms + "ms" : "-" }}</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-h">
+          <h2>网关模型路由表</h2>
+          <div class="btn-row">
+            <span class="pill" :class="routing?.flags?.least_load_routing ? 'ok' : ''">
+              {{ routing?.flags?.least_load_routing ? "最小负载路由" : "静态路由" }}
+            </span>
+            <span class="pill" :class="routing?.flags?.thinking_budget_guard ? 'info' : ''">
+              {{ routing?.flags?.thinking_budget_guard ? "思考预算守卫" : "无守卫" }}
+            </span>
+          </div>
+        </div>
+        <div style="overflow:auto">
+          <table>
+            <thead>
+              <tr><th>对外模型名</th><th>上游地址</th></tr>
+            </thead>
+            <tbody>
+              <tr v-for="(up, m) in routing?.model_routes || {}" :key="m">
+                <td class="mono"><strong>{{ m }}</strong></td>
+                <td class="mono muted">{{ up }}</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </div>
+
+    <!-- Immutable Release Switcher -->
+    <div class="card sec-gap">
+      <div class="card-h">
+        <h2>引擎版本切换</h2>
+        <span class="pill info mono">当前 {{ releases?.current || "-" }}</span>
+      </div>
+      <div style="overflow:auto">
+        <table>
+          <thead>
+            <tr><th>版本</th><th>大小</th><th>状态</th><th>操作</th></tr>
+          </thead>
+          <tbody>
+            <tr v-if="!(releases?.versions || []).length"><td colspan="4" class="muted">暂无可用版本</td></tr>
+            <tr v-for="v in releases?.versions || []" :key="v.version">
+              <td class="mono">{{ v.version }}</td>
+              <td class="mono muted">{{ (v.size_bytes / 1048576).toFixed(1) }} MB</td>
+              <td><span class="pill" :class="v.active ? 'ok' : ''">{{ v.active ? "当前" : "待机" }}</span></td>
+              <td>
+                <button v-if="!v.active" class="btn sm primary" @click="doSwitchRel(v.version)">切换</button>
                 <span v-else class="muted">-</span>
               </td>
             </tr>
@@ -94,54 +187,5 @@ onMounted(loadReleases);
         </table>
       </div>
     </div>
-
-    <div class="card sec-gap">
-      <div class="card-h"><h2>外部与集群节点</h2></div>
-      <div class="tbl-wrap">
-        <table>
-          <thead><tr><th>节点</th><th>分组</th><th>状态</th><th>延迟</th><th>详情</th></tr></thead>
-          <tbody>
-            <tr v-for="r in clusterRows" :key="r.name">
-              <td class="mono"><b>{{ r.name }}</b></td>
-              <td><span class="badge">{{ r.group }}</span></td>
-              <td><span class="badge" :class="r.up ? 'ok' : 'bad'">{{ r.up ? "在线" : "离线" }}</span></td>
-              <td class="mono">{{ r.lat }}</td>
-              <td class="muted mono" style="max-width:280px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap" :title="r.note">{{ r.note }}</td>
-            </tr>
-          </tbody>
-        </table>
-      </div>
-    </div>
-
-    <div class="grid g-2 sec-gap">
-      <div class="card">
-        <div class="card-h">
-          <h2>引擎版本（releases/）</h2>
-          <button class="btn btn-sm" @click="loadReleases">刷新</button>
-        </div>
-        <div v-for="rel in releases" :key="rel.name" class="rel-item" :class="{ current: rel.is_current }">
-          <div class="card-h" style="margin-bottom:4px">
-            <div class="mono" style="display:flex;align-items:center;gap:8px">
-              <b>{{ rel.name }}</b>
-              <span v-if="rel.is_current" class="badge ok">当前</span>
-            </div>
-            <button v-if="!rel.is_current" class="btn btn-primary btn-xs" @click="switchRel(rel.name)">切换</button>
-          </div>
-          <div class="muted mono">{{ String(rel.build?.git_sha || "-").slice(0, 12) }} · {{ rel.build?.built_at || "-" }}</div>
-          <div class="muted" style="margin-top:3px">{{ rel.build?.notes || "" }}</div>
-        </div>
-      </div>
-
-      <div class="card">
-        <div class="card-h"><h2>CUDA 插件算子</h2></div>
-        <pre class="term" style="max-height:280px">{{ pluginsRaw }}</pre>
-      </div>
-    </div>
   </div>
 </template>
-
-<style scoped>
-.rel-item { padding: 12px 14px; border-radius: 10px; border: 1px solid var(--st-line); background: var(--st-bg); margin-bottom: 10px; }
-.rel-item:last-child { margin-bottom: 0; }
-.rel-item.current { border-color: var(--ok); background: var(--st-surface); }
-</style>

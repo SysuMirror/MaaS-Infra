@@ -3,123 +3,104 @@ import { computed } from "vue";
 import { navigate } from "../stores/console";
 
 const props = defineProps({
-  overview: { type: Object, required: true },
+  overview: { type: Object, default: () => ({}) },
 });
 
-const cOk = "#0e9f6e";
-const cWarn = "#e39b0b";
-const cBad = "#e0283f";
-const cBlue = "#1a7cf8";
-
-const m = computed(() => {
-  const d = props.overview;
+const nodes = computed(() => {
+  const d = props.overview || {};
   const gpus = d.gpus || [];
+  const llm = d.llm_live || {};
+  const face = d.face_live || {};
+  const sp = (d.cluster?.spark?.cards || [])[0];
+  const llmUp = !!llm.reachable && llm.loaded !== false;
+  const faceUp = !!face.reachable;
+  const gwConns = d.gateway?.connections?.active ?? 0;
+  const busySlots = (llm.concurrency?.slots || []).filter((s) => s && s.busy).length;
   const g0 = gpus[0] || {};
   const g1 = gpus[1] || {};
   const g2 = gpus[2] || {};
-  const svcs = d.cluster?.services || [];
-  const nb = svcs.filter((s) => s.group === "邻居 pod");
-  const sp = svcs.filter((s) => s.group === "Spark");
-  const nbUp = nb.filter((s) => s.up).length;
-  const spUp = sp.filter((s) => s.up).length;
-  const llmOk = !!d.services?.llm?.healthy;
-  const faceOk = !!d.services?.face?.healthy;
-  const busy = (d.llm_live?.concurrency?.slots || []).some((s) => s && s.busy) || (g0.util_pct || 0) > 5;
-  const spCard = d.cluster?.spark?.cards?.[0];
-
-  return {
-    busy,
-    llmOk,
-    faceOk,
-    nbColor: nbUp === nb.length ? cOk : cWarn,
-    spColor: spUp === sp.length ? cOk : cWarn,
-    nodes: [
-      { x: 12, y: 87, w: 154, h: 68, title: "Nginx HTTPS", l1: "ai.ssemarket.cn", l2: "公网入口", color: cBlue, tab: "overview" },
-      {
-        x: 222, y: 83, w: 200, h: 76, title: "Gateway :8080",
-        l1: `连接 ${d.gateway?.connections?.active ?? 0}/256 · ${d.live_point?.gw_rps ?? 0} RPS`,
-        l2: `缓存 ${d.gateway?.static_cache?.hits ?? 0} · MinIO ${d.gateway?.infer_store?.minio_ok ? "OK" : "ERR"}`,
-        color: d.governance?.maintenance?.enabled ? cWarn : cOk, tab: "governance",
-      },
-      {
-        x: 488, y: 16, w: 210, h: 68, title: "Strata LLM :8093",
-        l1: `Qwen4-35B · ${d.services?.llm?.release || "-"}`,
-        l2: "8槽 · KV 2.88M · Vision CPU",
-        color: llmOk ? cOk : cBad, tab: "infer",
-      },
-      {
-        x: 488, y: 96, w: 210, h: 68, title: "Face :8095",
-        l1: "SCRFD + ArcFace + Liveness",
-        l2: `GPU ${d.services?.face?.gpu ?? "2"}`,
-        color: faceOk ? cOk : cBad, tab: "gpu",
-      },
-      {
-        x: 488, y: 174, w: 210, h: 62, title: "邻居 Pod",
-        l1: `在线 ${nbUp}/${nb.length}`,
-        l2: "rerank / embed / tts",
-        color: nbUp === nb.length ? cOk : cWarn, tab: "services",
-      },
-      {
-        x: 758, y: 10, w: 195, h: 64, title: "GPU 0 · 4090 D",
-        l1: `L0-19 · ${(g0.mem_used_mib / 1024 || 0).toFixed(1)}/${(g0.mem_total_mib / 1024 || 24).toFixed(0)}G`,
-        l2: `算力 ${g0.util_pct ?? 0}% · ${g0.temp_c ?? "-"}°C · ${g0.power_w ?? "-"}W`,
-        color: (g0.mem_pct || 0) > 94 ? cWarn : cOk, tab: "gpu",
-      },
-      {
-        x: 758, y: 84, w: 195, h: 64, title: "GPU 1 · 4090 D",
-        l1: `L20-39+MTP · ${(g1.mem_used_mib / 1024 || 0).toFixed(1)}/${(g1.mem_total_mib / 1024 || 24).toFixed(0)}G`,
-        l2: `算力 ${g1.util_pct ?? 0}% · ${g1.temp_c ?? "-"}°C · ${g1.power_w ?? "-"}W`,
-        color: (g1.mem_pct || 0) > 95 ? cWarn : cOk, tab: "gpu",
-      },
-      {
-        x: 758, y: 158, w: 195, h: 74, title: "GPU 2 · 共享卡",
-        l1: `Face+邻Pod · ${(g2.mem_used_mib / 1024 || 0).toFixed(1)}/${(g2.mem_total_mib / 1024 || 24).toFixed(0)}G`,
-        l2: `算力 ${g2.util_pct ?? 0}% · ${g2.temp_c ?? "-"}°C`,
-        color: cBlue, tab: "gpu",
-      },
-      {
-        x: 972, y: 84, w: 136, h: 148, title: "Spark GB10",
-        l1: `在线 ${spUp}/${sp.length}`,
-        l2: spCard ? `${(spCard.used_mib / 1024).toFixed(0)}/120G` : "离线",
-        color: spUp === sp.length ? cOk : cWarn, tab: "services",
-      },
-    ],
-  };
+  const g2Color = (g2.mem_used_mib || 0) > 1000 ? "#d97706" : "#64748b";
+  return { llmUp, faceUp, gwConns, busySlots, g0, g1, g2, g2Color, sp, llm, face, d };
 });
-
-function curve(x1, y1, x2, y2) {
-  const mx = (x1 + x2) / 2;
-  return `M${x1},${y1} C${mx},${y1} ${mx},${y2} ${x2},${y2}`;
-}
 </script>
 
 <template>
-  <div class="topo-wrap">
-    <svg class="topo-svg" viewBox="0 0 1120 242">
-      <path :d="curve(166, 121, 222, 121)" fill="none" :stroke="cBlue" stroke-width="1.8" class="flow-anim" opacity="0.8" />
-      <path :d="curve(422, 105, 488, 54)" fill="none" :stroke="m.llmOk ? cOk : cBad" stroke-width="1.8" :class="{ 'flow-anim': m.busy }" opacity="0.8" />
-      <path :d="curve(422, 121, 488, 130)" fill="none" :stroke="m.faceOk ? cOk : cBad" stroke-width="1.8" opacity="0.8" />
-      <path :d="curve(422, 137, 488, 206)" fill="none" :stroke="m.nbColor" stroke-width="1.8" opacity="0.8" />
-      <path :d="curve(698, 40, 758, 40)" fill="none" :stroke="cOk" stroke-width="1.8" :class="{ 'flow-anim': m.busy }" opacity="0.8" />
-      <path :d="curve(698, 68, 758, 114)" fill="none" :stroke="cOk" stroke-width="1.8" :class="{ 'flow-anim': m.busy }" opacity="0.8" />
-      <path :d="curve(698, 130, 758, 194)" fill="none" :stroke="m.faceOk ? cOk : cWarn" stroke-width="1.8" opacity="0.8" />
+  <div class="topo-scroll">
+  <svg viewBox="0 0 880 230" width="100%" class="topo-svg" style="display:block;max-height:230px">
+    <defs>
+      <marker id="arr-topo" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+        <path d="M0,1 L9,5 L0,9 z" fill="var(--text-subtle)" />
+      </marker>
+    </defs>
 
-      <g v-for="n in m.nodes" :key="n.title" class="topo-node" @click="navigate(n.tab)">
-        <rect :x="n.x" :y="n.y" :width="n.w" :height="n.h" rx="10" fill="var(--st-surface)" :stroke="n.color" stroke-width="1.5" />
-        <circle :cx="n.x + 14" :cy="n.y + 18" r="4.2" :fill="n.color" />
-        <text :x="n.x + 25" :y="n.y + 22" font-size="12.5" font-weight="650" fill="var(--st-ink)">{{ n.title }}</text>
-        <text :x="n.x + 12" :y="n.y + 42" font-size="11" fill="var(--st-ink-soft)" font-family="var(--st-font-mono)">{{ n.l1 }}</text>
-        <text :x="n.x + 12" :y="n.y + 58" font-size="10.5" fill="var(--st-ink-muted)" font-family="var(--st-font-mono)">{{ n.l2 }}</text>
-      </g>
-    </svg>
+    <!-- Edges -->
+    <path d="M135,112 L205,112" stroke="var(--text-subtle)" stroke-width="1.5" marker-end="url(#arr-topo)" />
+    <path d="M355,98 C395,98 405,60 445,60" fill="none" stroke="var(--accent)" stroke-width="2" marker-end="url(#arr-topo)" />
+    <path d="M355,118 C395,118 405,152 445,152" fill="none" stroke="#0891b2" stroke-width="1.6" marker-end="url(#arr-topo)" />
+    <path d="M355,128 C395,180 410,202 655,202" fill="none" stroke="#7c3aed" stroke-width="1.4" stroke-dasharray="4,3" marker-end="url(#arr-topo)" />
+    <path d="M595,48 L655,34" stroke="#0e9f6e" stroke-width="1.5" marker-end="url(#arr-topo)" />
+    <path d="M595,72 L655,86" stroke="#0e9f6e" stroke-width="1.5" marker-end="url(#arr-topo)" />
+    <path d="M595,152 L655,140" stroke="#0891b2" stroke-width="1.5" marker-end="url(#arr-topo)" />
+
+    <!-- Ingress (clickable -> infer) -->
+    <g class="topo-node" @click="navigate('infer')">
+      <rect x="14" y="84" width="120" height="56" rx="10" fill="var(--surface-2)" stroke="var(--border-strong)" />
+      <text x="74" y="106" text-anchor="middle" font-size="12" font-weight="600" fill="var(--text)">外部流量</text>
+      <text x="74" y="125" text-anchor="middle" font-size="10.5" fill="var(--text-muted)">{{ nodes.d.live_point?.gw_rps ?? 0 }} RPS</text>
+    </g>
+
+    <!-- Gateway (clickable -> governance) -->
+    <g class="topo-node" @click="navigate('governance')">
+      <rect x="208" y="76" width="146" height="72" rx="10" fill="var(--accent-bg)" stroke="var(--accent)" stroke-width="1.5" />
+      <text x="281" y="99" text-anchor="middle" font-size="12.5" font-weight="600" fill="var(--text)">网关 :8080</text>
+      <text x="281" y="117" text-anchor="middle" font-size="10.5" fill="var(--text-muted)">连接 {{ nodes.gwConns }} / 256</text>
+      <text x="281" y="134" text-anchor="middle" font-size="10" fill="var(--accent)">{{ nodes.d.governance?.maintenance_mode ? "维护模式" : "正常放行" }}</text>
+    </g>
+
+    <!-- strata-a (clickable -> playground) -->
+    <g class="topo-node" @click="navigate('playground')">
+      <rect x="448" y="24" width="146" height="72" rx="10" fill="var(--surface)" :stroke="nodes.llmUp ? '#0e9f6e' : '#dc2626'" stroke-width="1.5" />
+      <text x="521" y="46" text-anchor="middle" font-size="12" font-weight="600" fill="var(--text)">strata-a :8093</text>
+      <text x="521" y="64" text-anchor="middle" font-size="10.5" fill="var(--text-muted)">槽 {{ nodes.busySlots }}/{{ nodes.llm.concurrency?.serving ?? 8 }} · {{ (nodes.llm.last_timings?.predicted_per_second || 0).toFixed(0) }} t/s</text>
+      <text x="521" y="82" text-anchor="middle" font-size="10" :fill="nodes.llmUp ? '#0e9f6e' : '#dc2626'">{{ nodes.llmUp ? "运行中" : "离线" }}</text>
+    </g>
+
+    <!-- face-service (clickable -> services) -->
+    <g class="topo-node" @click="navigate('services')">
+      <rect x="448" y="118" width="146" height="66" rx="10" fill="var(--surface)" :stroke="nodes.faceUp ? '#0891b2' : '#dc2626'" stroke-width="1.5" />
+      <text x="521" y="140" text-anchor="middle" font-size="12" font-weight="600" fill="var(--text)">face :8095</text>
+      <text x="521" y="158" text-anchor="middle" font-size="10.5" fill="var(--text-muted)">{{ (nodes.d.services?.face?.target || "cpu").toUpperCase() }}</text>
+      <text x="521" y="174" text-anchor="middle" font-size="10" :fill="nodes.faceUp ? '#0891b2' : '#dc2626'">{{ nodes.faceUp ? "正常" : "异常" }}</text>
+    </g>
+
+    <!-- GPU 0, 1, 2 (clickable -> gpu) -->
+    <g class="topo-node" @click="navigate('gpu')">
+      <rect x="658" y="12" width="208" height="44" rx="8" fill="var(--surface-2)" stroke="#0e9f6e" />
+      <text x="670" y="31" font-size="11.5" font-weight="600" fill="var(--text)">GPU 0 · 4090D</text>
+      <text x="854" y="31" text-anchor="end" font-size="11" fill="var(--text-muted)">{{ nodes.g0.util_pct ?? 0 }}% · {{ nodes.g0.temp_c ?? "-" }}°C</text>
+      <text x="670" y="47" font-size="10" fill="var(--text-subtle)">{{ ((nodes.g0.mem_used_mib || 0) / 1024).toFixed(1) }}/{{ ((nodes.g0.mem_total_mib || 0) / 1024).toFixed(0) }}G · {{ (nodes.g0.owners || []).join(",") || "空闲" }}</text>
+    </g>
+
+    <g class="topo-node" @click="navigate('gpu')">
+      <rect x="658" y="64" width="208" height="44" rx="8" fill="var(--surface-2)" stroke="#0e9f6e" />
+      <text x="670" y="83" font-size="11.5" font-weight="600" fill="var(--text)">GPU 1 · 4090D</text>
+      <text x="854" y="83" text-anchor="end" font-size="11" fill="var(--text-muted)">{{ nodes.g1.util_pct ?? 0 }}% · {{ nodes.g1.temp_c ?? "-" }}°C</text>
+      <text x="670" y="99" font-size="10" fill="var(--text-subtle)">{{ ((nodes.g1.mem_used_mib || 0) / 1024).toFixed(1) }}/{{ ((nodes.g1.mem_total_mib || 0) / 1024).toFixed(0) }}G · {{ (nodes.g1.owners || []).join(",") || "空闲" }}</text>
+    </g>
+
+    <g class="topo-node" @click="navigate('gpu')">
+      <rect x="658" y="116" width="208" height="44" rx="8" fill="var(--surface-2)" :stroke="nodes.g2Color" />
+      <text x="670" y="135" font-size="11.5" font-weight="600" fill="var(--text)">GPU 2 · 4090D</text>
+      <text x="854" y="135" text-anchor="end" font-size="11" fill="var(--text-muted)">{{ nodes.g2.util_pct ?? 0 }}% · {{ nodes.g2.temp_c ?? "-" }}°C</text>
+      <text x="670" y="151" font-size="10" fill="var(--text-subtle)">{{ ((nodes.g2.mem_used_mib || 0) / 1024).toFixed(1) }}/{{ ((nodes.g2.mem_total_mib || 0) / 1024).toFixed(0) }}G · 进程 {{ (nodes.g2.processes || []).length }}</text>
+    </g>
+
+    <g class="topo-node" @click="navigate('services')">
+      <rect x="658" y="172" width="208" height="44" rx="8" fill="var(--surface-2)" stroke="#7c3aed" stroke-dasharray="3,2" />
+      <text x="670" y="191" font-size="11.5" font-weight="600" fill="var(--text)">远端 · Spark GB10</text>
+      <text x="854" y="191" text-anchor="end" font-size="11" fill="var(--text-muted)">{{ nodes.sp ? `${nodes.sp.util_pct}%` : "离线" }}</text>
+      <text x="670" y="207" font-size="10" fill="var(--text-subtle)">{{ nodes.sp ? `${(nodes.sp.used_mib / 1024).toFixed(1)}/${(nodes.sp.total_mib / 1024).toFixed(0)} GiB` : "不可达" }}</text>
+    </g>
+  </svg>
   </div>
 </template>
-
-<style scoped>
-.topo-wrap { width: 100%; overflow-x: auto; }
-.topo-svg { width: 100%; min-width: 820px; height: 242px; display: block; }
-.topo-node { cursor: pointer; transition: opacity .15s; }
-.topo-node:hover { opacity: .86; }
-@keyframes flowDash { to { stroke-dashoffset: -24; } }
-.flow-anim { stroke-dasharray: 6 6; animation: flowDash 1.2s linear infinite; }
-</style>

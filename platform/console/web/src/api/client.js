@@ -25,6 +25,16 @@ export const infraApi = {
   logout: () => request("/api/infra/logout", { method: "POST", body: "{}" }),
   overview: () => request("/api/infra/overview"),
   timeseries: () => request("/api/infra/timeseries"),
+  inferAnalytics: (range = "24h") => request(`/api/infra/infer/analytics?range=${encodeURIComponent(range)}`),
+  inferRequests: ({ q = "", model = "", errors_only = false, limit = 40, offset = 0 } = {}) =>
+    request(
+      `/api/infra/infer/requests?q=${encodeURIComponent(q)}&model=${encodeURIComponent(model)}&errors_only=${
+        errors_only ? "1" : "0"
+      }&limit=${limit}&offset=${offset}`
+    ),
+  inferRequestDetail: (id) => request(`/api/infra/infer/requests/${encodeURIComponent(id)}`),
+  routing: () => request("/api/infra/routing"),
+  playground: (payload) => request("/api/infra/playground", { method: "POST", body: JSON.stringify(payload) }),
   storage: (force = false) => request(`/api/infra/storage?force=${force ? "1" : "0"}`),
   releases: () => request("/api/infra/releases"),
   config: () => request("/api/infra/config"),
@@ -39,7 +49,7 @@ export const infraApi = {
     `/api/infra/logs/download?source=${encodeURIComponent(source)}&lines=${lines}&q=${encodeURIComponent(q || "")}`,
   benchmarks: () => request("/api/infra/benchmarks"),
   readBenchmark: (name) => request(`/api/infra/benchmarks/${encodeURIComponent(name)}`),
-  audit: (limit = 40) => request(`/api/infra/audit?limit=${limit}`),
+  audit: (limit = 50) => request(`/api/infra/audit?limit=${limit}`),
   job: (id) => request(`/api/infra/jobs/${encodeURIComponent(id)}`),
   setLlmGpus: (gpus, dry_run = false) =>
     request("/api/infra/gpu/llm", { method: "POST", body: JSON.stringify({ gpus, dry_run }) }),

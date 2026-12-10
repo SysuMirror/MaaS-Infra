@@ -165,6 +165,17 @@ class TestConsoleRoutesAndSafety(unittest.TestCase):
             handle_infra_request(h_log, "GET", "/api/infra/logs?source=../../etc/passwd", auth=auth, ops=ops)
             self.assertEqual(h_log.status, 400)
 
+            # New v2 observability endpoints -> 200
+            h_an = _MockHandler("GET", headers={"Authorization": "Bearer tok-xyz"})
+            handle_infra_request(h_an, "GET", "/api/infra/infer/analytics?range=1h", auth=auth, ops=ops)
+            self.assertEqual(h_an.status, 200)
+            self.assertIn("summary", h_an.json()["data"])
+
+            h_rq = _MockHandler("GET", headers={"Authorization": "Bearer tok-xyz"})
+            handle_infra_request(h_rq, "GET", "/api/infra/infer/requests?limit=2", auth=auth, ops=ops)
+            self.assertEqual(h_rq.status, 200)
+            self.assertIn("items", h_rq.json()["data"])
+
             # Disallowed env key rejected
             h_env = _MockHandler("POST", headers={"Authorization": "Bearer tok-xyz"},
                                  body=json.dumps({"updates": {"LD_PRELOAD": "/tmp/evil.so"}, "dry_run": True}).encode())

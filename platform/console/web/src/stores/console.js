@@ -5,6 +5,7 @@ export const ROUTES = [
   { id: "overview", label: "总览" },
   { id: "gpu", label: "显卡" },
   { id: "infer", label: "推理" },
+  { id: "playground", label: "调试" },
   { id: "services", label: "服务" },
   { id: "governance", label: "治理" },
   { id: "logs", label: "日志" },
@@ -30,6 +31,9 @@ export const store = reactive({
   jobHidden: false,
   toastMsg: "",
   modal: { open: false, title: "", body: "", danger: false },
+  requestDrawer: { open: false, loading: false, id: "", data: null, error: "" },
+  logTargetSource: "",
+  cmdOpen: false,
 });
 
 let pollTimer = null;
@@ -44,6 +48,31 @@ export function navigate(routeId) {
   if (window.location.hash !== `#/${target}`) {
     window.location.hash = `#/${target}`;
   }
+}
+
+export function jumpToLog(source) {
+  store.logTargetSource = source;
+  navigate("logs");
+}
+
+export async function openRequestDrawer(reqId) {
+  if (!reqId) return;
+  store.requestDrawer.open = true;
+  store.requestDrawer.loading = true;
+  store.requestDrawer.id = reqId;
+  store.requestDrawer.data = null;
+  store.requestDrawer.error = "";
+  const r = await infraApi.inferRequestDetail(reqId);
+  store.requestDrawer.loading = false;
+  if (r.ok && r.data) {
+    store.requestDrawer.data = r.data;
+  } else {
+    store.requestDrawer.error = r.error || "未找到该请求记录";
+  }
+}
+
+export function closeRequestDrawer() {
+  store.requestDrawer.open = false;
 }
 
 window.addEventListener("hashchange", () => {
@@ -158,4 +187,10 @@ export function fmtNum(n) {
   if (v >= 1e6) return (v / 1e6).toFixed(2) + "M";
   if (v >= 1e3) return (v / 1e3).toFixed(1) + "K";
   return String(Math.round(v));
+}
+
+export function fmtMs(ms) {
+  if (ms == null || Number.isNaN(Number(ms))) return "-";
+  const v = Number(ms);
+  return v >= 1000 ? `${(v / 1000).toFixed(2)}s` : `${v.toFixed(0)}ms`;
 }

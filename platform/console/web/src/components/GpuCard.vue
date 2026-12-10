@@ -5,71 +5,79 @@ const props = defineProps({
   gpu: { type: Object, required: true },
 });
 
-const pct = computed(() => props.gpu.mem_pct ?? Math.round((props.gpu.mem_used_mib * 100) / Math.max(1, props.gpu.mem_total_mib)));
-const tone = computed(() => (pct.value > 94 ? "bad" : pct.value > 80 ? "warn" : "ok"));
-const totGib = computed(() => Math.max(1, props.gpu.mem_total_mib / 1024));
-const shortName = computed(() => String(props.gpu.name || "").replace("NVIDIA GeForce ", ""));
+const tempClass = computed(() => {
+  const t = props.gpu.temp_c || 0;
+  return t >= 80 ? "err" : t >= 70 ? "warn" : "ok";
+});
+
+const memPct = computed(() =>
+  ((props.gpu.mem_used_mib || 0) * 100) / Math.max(1, props.gpu.mem_total_mib || 1)
+);
+
+const memColor = computed(() =>
+  memPct.value > 92 ? "var(--err)" : memPct.value > 80 ? "var(--warn)" : "var(--accent)"
+);
+
+const segments = computed(() => props.gpu.vram_segments || []);
+const procs = computed(() => props.gpu.processes || []);
 </script>
 
 <template>
   <div class="card">
-    <div class="card-h" style="margin-bottom:4px">
-      <h2>GPU {{ gpu.index }} · {{ shortName }}</h2>
-      <span class="badge mono" :class="tone">
-        {{ (gpu.mem_used_mib / 1024).toFixed(1) }}/{{ (gpu.mem_total_mib / 1024).toFixed(0) }}G ({{ pct }}%)
+    <div class="card-h">
+      <h2>GPU {{ gpu.index }} · {{ (gpu.name || "").replace("NVIDIA GeForce ", "") }}</h2>
+      <div class="btn-row">
+        <span class="pill" :class="gpu.owners?.length ? 'info' : ''">{{ (gpu.owners || []).join(" + ") || "空闲" }}</span>
+        <span class="pill" :class="tempClass">{{ gpu.temp_c ?? "-" }}°C</span>
+      </div>
+    </div>
+
+    <div class="gpu-kpis">
+      <div class="gm">
+        <span>算力</span>
+        <strong class="mono">{{ gpu.util_pct ?? 0 }}%</strong>
+      </div>
+      <div class="gm">
+        <span>功耗</span>
+        <strong class="mono">{{ gpu.power_w ?? "-" }}W</strong>
+      </div>
+      <div class="gm">
+        <span>风扇 / P</span>
+        <strong class="mono">{{ gpu.fan_pct ?? "-" }}% · {{ gpu.pstate || "-" }}</strong>
+      </div>
+    </div>
+
+    <div class="bar-label">
+      <span>显存</span>
+      <span class="mono">
+        {{ ((gpu.mem_used_mib || 0) / 1024).toFixed(1) }} / {{ ((gpu.mem_total_mib || 0) / 1024).toFixed(1) }} GiB ({{ gpu.mem_pct }}%)
       </span>
     </div>
 
-    <template v-if="gpu.vram_segments?.length">
-      <div class="stack-bar">
-        <div v-for="s in gpu.vram_segments" :key="s.label" class="stack-seg"
-             :style="{ width: Math.min(100, (s.gib / totGib) * 100).toFixed(1) + '%', background: s.color }"
-             :title="`${s.label}: ${s.gib} GiB`"></div>
-      </div>
-      <div class="legend">
-        <span v-for="s in gpu.vram_segments" :key="s.label">
-          <i :style="{ background: s.color }"></i>{{ s.label }} {{ s.gib }}G
-        </span>
-      </div>
-    </template>
+    <!-- Stacked VRAM segments if parsed from engine log, else solid bar -->
+    <div v-if="segments.length" class="seg-bar">
+      <div
+        v-for="(seg, idx) in segments"
+        :key="idx"
+        :style="{ width: seg.pct + '%', background: seg.color }"
+        :title="`${seg.label}: ${(seg.mib / 1024).toFixed(2)} GiB`"
+      ></div>
+    </div>
     <div v-else class="bar">
-      <div class="bar-fill" :class="tone" :style="{ width: pct + '%' }"></div>
+      <i :style="{ width: Math.min(100, memPct).toFixed(1) + '%', background: memColor }"></i>
     </div>
 
-    <div class="kv" style="margin-top:8px">
-      <span class="kv-k">算力 / 显存带宽</span>
-      <span class="kv-v mono">{{ gpu.util_pct ?? 0 }}% · {{ gpu.mem_util_pct ?? 0 }}%</span>
-    </div>
-    <div class="kv">
-      <span class="kv-k">温度 / 风扇 / 功耗</span>
-      <span class="kv-v mono">{{ gpu.temp_c ?? "-" }}°C · {{ gpu.fan_pct ?? "-" }}% · {{ gpu.power_w ?? "-" }}/{{ gpu.power_limit_w ?? 425 }}W</span>
-    </div>
-    <div class="kv">
-      <span class="kv-k">主频 SM / Mem</span>
-      <span class="kv-v mono">{{ gpu.clock_sm_mhz ?? "-" }} / {{ gpu.clock_mem_mhz ?? "-" }} MHz ({{ gpu.pstate || "-" }})</span>
+    <div v-if="segments.length" class="seg-leg">
+      <span v-for="(seg, idx) in segments" :key="idx">
+        <i :style="{ background: seg.color }"></i>{{ seg.label }} {{ (seg.mib / 1024).toFixed(1) }}G
+      </span>
     </div>
 
-    <div class="owners">
-      <span v-for="o in gpu.pod_owners || []" :key="o" class="badge" :class="o.includes('other') || o.includes('shared') ? 'warn' : 'ok'">{{ o }}</span>
-      <span v-if="!(gpu.pod_owners || []).length" class="badge">空闲</span>
+    <div class="gpu-hw-foot mono">
+      <span>SM {{ gpu.clock_sm_mhz ?? "-" }}MHz</span>
+      <span>MEM {{ gpu.clock_mem_mhz ?? "-" }}MHz</span>
+      <span v-if="gpu.pcie_gen">PCIe Gen{{ gpu.pcie_gen }}×{{ gpu.pcie_width }}</span>
+      <span>进程 {{ procs.length }}</span>
     </div>
-
-    <details v-if="gpu.processes?.length" style="margin-top:8px">
-      <summary class="muted" style="cursor:pointer">显存进程 ({{ gpu.processes.length }})</summary>
-      <div style="margin-top:4px">
-        <div v-for="p in gpu.processes" :key="p.pid" class="kv">
-          <span class="kv-k mono">PID {{ p.pid }}</span>
-          <span class="kv-v mono">{{ p.mem_mib }} MiB</span>
-        </div>
-      </div>
-    </details>
   </div>
 </template>
-
-<style scoped>
-.stack-bar { display: flex; height: 10px; border-radius: 999px; overflow: hidden; background: var(--st-surface-2); margin: 8px 0 6px; }
-.stack-seg { height: 100%; }
-.legend { display: flex; gap: 10px; flex-wrap: wrap; font-size: 11px; color: var(--st-ink-muted); }
-.legend i { display: inline-block; width: 8px; height: 8px; border-radius: 2px; margin-right: 4px; vertical-align: middle; }
-.owners { margin-top: 8px; display: flex; gap: 6px; flex-wrap: wrap; }
-</style>

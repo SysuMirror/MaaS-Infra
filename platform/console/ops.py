@@ -630,6 +630,61 @@ class ConsoleOps:
             api_key = (LOGS_DIR / "strata-api-key.txt").read_text(encoding="utf-8").strip()
             hdrs = {"Authorization": f"Bearer {api_key}"}
 
+            if kind == "ecosystem_probe":
+                topo = self.get_routing_topology()
+                eps = topo.get("endpoints") or []
+                for ep in eps:
+                    st = "PASS" if ep["ok"] else "FAIL"
+                    log(f"[{st}] {ep['name']} -> HTTP {ep['code']} ({ep['ms']}ms) {ep['detail']}")
+                all_ok = all(ep["ok"] for ep in eps if ep["id"] in ("strata-a", "face"))
+                ctl.write_audit("diag.ecosystem_probe", {}, all_ok, f"{sum(e['ok'] for e in eps)}/{len(eps)} online", actor=actor)
+                return {"ok": all_ok, "endpoints": eps}
+
+            if kind == "quick_bench":
+                from concurrent.futures import ThreadPoolExecutor
+
+                def _one(idx: int) -> dict[str, Any]:
+                    t0 = time.perf_counter()
+                    ok, code, data = _http_json(
+                        "http://127.0.0.1:8080/v1/chat/completions",
+                        method="POST",
+                        headers=hdrs,
+                        body={
+                            "model": "qwen3.8-flash",
+                            "messages": [{"role": "user", "content": f"请用60字简要说明 KV Cache 的作用（样本 {idx}）。"}],
+                            "max_tokens": 96,
+                            "temperature": 0.1,
+                            "chat_template_kwargs": {"enable_thinking": False},
+                            "stream": False,
+                        },
+                        timeout=45.0,
+                    )
+                    ms = round((time.perf_counter() - t0) * 1000, 1)
+                    u = (data or {}).get("usage") if isinstance(data, dict) else {}
+                    ctok = int((u or {}).get("completion_tokens") or 0)
+                    return {"ok": ok, "code": code, "ms": ms, "completion_tokens": ctok}
+
+                stages = []
+                for conc in (1, 4):
+                    log(f"--- Stage N={conc} ---")
+                    ts0 = time.perf_counter()
+                    with ThreadPoolExecutor(max_workers=conc) as pool:
+                        res_list = list(pool.map(_one, range(conc)))
+                    wall_s = round(time.perf_counter() - ts0, 3)
+                    ok_n = sum(1 for r in res_list if r["ok"])
+                    tot_toks = sum(r["completion_tokens"] for r in res_list)
+                    avg_ms = round(sum(r["ms"] for r in res_list) / len(res_list), 1)
+                    agg_tps = round(tot_toks / max(0.01, wall_s), 1)
+                    log(f"N={conc}: ok={ok_n}/{conc} wall={wall_s}s avg={avg_ms}ms agg_tps={agg_tps} tok/s")
+                    stages.append({"concurrency": conc, "ok": ok_n, "total": conc, "wall_s": wall_s, "avg_ms": avg_ms, "agg_tps": agg_tps})
+                report = {"ts": _now_iso(), "kind": "console_quick_bench", "stages": stages}
+                rname = f"bench_console_{datetime.now().strftime('%Y%m%d_%H%M%S')}.json"
+                (LOGS_DIR / rname).write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
+                log(f"Saved report: {rname}")
+                all_ok = all(s["ok"] == s["total"] for s in stages)
+                ctl.write_audit("diag.quick_bench", {"report": rname}, all_ok, f"N=1/4 -> {stages[-1]['agg_tps']} tok/s", actor=actor)
+                return {"ok": all_ok, "report": rname, "stages": stages}
+
             if kind == "text_probe":
                 cases = [
                     ("17*23=?", "391"),
@@ -706,3 +761,250 @@ class ConsoleOps:
             return {"ok": hit, "ms": ms, "prompt_tokens": ptok, "answer": ans}
 
         return self.jobs.submit(f"diag_{kind}", f"Diagnostic: {kind}", _run, exclusive=False)
+
+    def get_infer_analytics(self, range_key: str = "24h") -> dict[str, Any]:
+        return self.telemetry.get_infer_analytics(range_key)
+
+    def query_infer_requests(
+        self, q: str = "", model: str = "", errors_only: bool = False, limit: int = 40, offset: int = 0
+    ) -> dict[str, Any]:
+        return self.telemetry.query_infer_requests(q=q, model=model, errors_only=errors_only, limit=limit, offset=offset)
+
+    def get_infer_request_detail(self, req_id: str) -> dict[str, Any] | None:
+        return self.telemetry.get_infer_request_detail(req_id)
+
+    def get_routing_topology(self) -> dict[str, Any]:
+        """Return sanitized gateway routing table + live downstream latency probes."""
+        from concurrent.futures import ThreadPoolExecutor
+
+        cfg_path = HOME / "platform" / "gateway" / "runtime" / "config.json"
+        cfg: dict[str, Any] = {}
+        try:
+            cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+        except Exception:
+            pass
+
+        spark_cfg = cfg.get("spark") or {}
+        tts_cfg = cfg.get("tts") or {}
+        endpoints = [
+            {"id": "strata-a", "name": "LLM 主引擎 (strata-a)", "url": "http://127.0.0.1:8093/health", "kind": "llm"},
+            {"id": "face", "name": "人脸识别 (face-service)", "url": f"{cfg.get('face_upstream', 'http://127.0.0.1:8095')}/face/health", "kind": "vision"},
+            {"id": "embed", "name": "向量嵌入 (Embedding)", "url": str(cfg.get("embed_url") or "").replace("/v1/embeddings", "/health"), "kind": "rag"},
+            {"id": "rerank", "name": "精排服务 (Rerank)", "url": str(cfg.get("rerank_url") or "").replace("/v1/rerank", "/health"), "kind": "rag"},
+            {"id": "tts", "name": "语音合成 (TTS)", "url": f"{str(tts_cfg.get('base_url') or '').rstrip('/')}/health" if tts_cfg.get("base_url") else "", "kind": "audio"},
+            {"id": "spark", "name": "远端节点 (Spark GB10)", "url": f"{str(spark_cfg.get('base_url') or '').rstrip('/')}/health" if spark_cfg.get("base_url") else "", "kind": "remote"},
+        ]
+
+        def _probe(ep: dict[str, Any]) -> dict[str, Any]:
+            url = ep["url"]
+            if not url:
+                return {**ep, "ok": False, "code": 0, "ms": None, "detail": "未配置"}
+            t0 = time.perf_counter()
+            try:
+                req = urllib.request.Request(url, method="GET")
+                with urllib.request.urlopen(req, timeout=1.5) as resp:
+                    ms = round((time.perf_counter() - t0) * 1000, 1)
+                    raw = resp.read(256).decode("utf-8", "ignore")
+                    return {**ep, "ok": 200 <= resp.status < 400, "code": resp.status, "ms": ms, "detail": raw[:120]}
+            except urllib.error.HTTPError as he:
+                ms = round((time.perf_counter() - t0) * 1000, 1)
+                # 401/404/405 still proves service is reachable
+                reachable = he.code in (401, 403, 404, 405)
+                return {**ep, "ok": reachable, "code": he.code, "ms": ms, "detail": f"HTTP {he.code}"}
+            except Exception as e:
+                ms = round((time.perf_counter() - t0) * 1000, 1)
+                return {**ep, "ok": False, "code": 0, "ms": ms, "detail": str(e)[:80]}
+
+        with ThreadPoolExecutor(max_workers=6) as pool:
+            probed = list(pool.map(_probe, endpoints))
+
+        return {
+            "default_upstream": cfg.get("default_upstream"),
+            "upstreams": cfg.get("upstreams") or [],
+            "model_routes": cfg.get("model_routes") or {},
+            "lane_labels": cfg.get("lane_labels") or {},
+            "flags": {
+                "rag_enabled": bool(cfg.get("rag_enabled")),
+                "thinking_budget_guard": bool(cfg.get("thinking_budget_guard")),
+                "least_load_routing": bool(cfg.get("least_load_routing")),
+                "max_context": cfg.get("max_context"),
+                "long_ctx_tokens": cfg.get("long_ctx_tokens"),
+                "tts_voice": (tts_cfg.get("voice") or {}).get("name"),
+            },
+            "endpoints": probed,
+        }
+
+    def run_playground(self, payload: dict[str, Any], actor: str = "admin") -> dict[str, Any]:
+        """Interactive streaming chat/vision test bench with exact TTFT & decode speed."""
+        import base64
+        import io as _io
+
+        target = str(payload.get("target") or "gateway")
+        model = str(payload.get("model") or "qwen3.8-flash")
+        prompt = str(payload.get("prompt") or "").strip()
+        system_msg = str(payload.get("system") or "").strip()
+        max_tokens = max(8, min(int(payload.get("max_tokens") or 256), 2048))
+        temperature = max(0.0, min(float(payload.get("temperature") if payload.get("temperature") is not None else 0.2), 2.0))
+        enable_thinking = bool(payload.get("enable_thinking", False))
+        image_data_url = str(payload.get("image_data_url") or "").strip()
+        synth = str(payload.get("synthetic_image") or "").strip()
+
+        if not prompt:
+            raise ValueError("prompt 不能为空")
+
+        if synth in ("512", "1024") and not image_data_url:
+            from PIL import Image, ImageDraw, ImageFont
+            sz = int(synth)
+            im = Image.new("RGB", (sz, sz), (24, 92, 210))
+            draw = ImageDraw.Draw(im)
+            pad = sz // 5
+            draw.rectangle([pad, pad, sz - pad, sz - pad], fill=(250, 250, 252), outline=(25, 25, 25), width=max(3, sz // 128))
+            num_txt = str(int(time.time()) % 90 + 10)
+            font = ImageFont.load_default(size=sz // 4)
+            bb = draw.textbbox((0, 0), num_txt, font=font)
+            draw.text(
+                ((sz - (bb[2] - bb[0])) // 2 - bb[0], (sz - (bb[3] - bb[1])) // 2 - bb[1]),
+                num_txt, fill=(18, 22, 32), font=font,
+            )
+            im.putpixel((0, 0), (int(time.time() * 10) % 255, 19, 77))
+            buf = _io.BytesIO()
+            im.save(buf, format="JPEG", quality=85)
+            image_data_url = "data:image/jpeg;base64," + base64.b64encode(buf.getvalue()).decode("ascii")
+
+        messages: list[dict[str, Any]] = []
+        if system_msg:
+            messages.append({"role": "system", "content": system_msg})
+        if image_data_url:
+            messages.append({
+                "role": "user",
+                "content": [
+                    {"type": "image_url", "image_url": {"url": image_data_url}},
+                    {"type": "text", "text": prompt},
+                ],
+            })
+        else:
+            messages.append({"role": "user", "content": prompt})
+
+        if target == "direct":
+            url = "http://127.0.0.1:8093/v1/chat/completions"
+            key = ""
+            try:
+                key = json.loads((HOME / "maas" / "llm" / "profiles" / "qwen4-iq3-2gpu.json").read_text()).get("api_key", "")
+            except Exception:
+                pass
+        else:
+            url = "http://127.0.0.1:8080/v1/chat/completions"
+            key = (LOGS_DIR / "strata-api-key.txt").read_text(encoding="utf-8").strip()
+
+        req_body = {
+            "model": model,
+            "messages": messages,
+            "max_tokens": max_tokens,
+            "temperature": temperature,
+            "stream": True,
+            "stream_options": {"include_usage": True},
+            "chat_template_kwargs": {"enable_thinking": enable_thinking},
+        }
+        raw_req = json.dumps(req_body, ensure_ascii=False).encode("utf-8")
+        req = urllib.request.Request(
+            url,
+            data=raw_req,
+            method="POST",
+            headers={"Content-Type": "application/json", "Authorization": f"Bearer {key}"},
+        )
+
+        t0 = time.perf_counter()
+        first_tok_t: float | None = None
+        content_parts: list[str] = []
+        reasoning_parts: list[str] = []
+        usage: dict[str, Any] = {}
+        timings: dict[str, Any] = {}
+        finish_reason = ""
+        chunks = 0
+        http_status = 0
+
+        try:
+            with urllib.request.urlopen(req, timeout=90.0) as resp:
+                http_status = resp.status
+                for raw_line in resp:
+                    line = raw_line.decode("utf-8", "ignore").strip()
+                    if not line.startswith("data:"):
+                        continue
+                    data_str = line[5:].strip()
+                    if not data_str or data_str == "[DONE]":
+                        continue
+                    try:
+                        evt = json.loads(data_str)
+                    except Exception:
+                        continue
+                    if isinstance(evt.get("usage"), dict) and evt["usage"]:
+                        usage = evt["usage"]
+                    if isinstance(evt.get("timings"), dict) and evt["timings"]:
+                        timings = evt["timings"]
+                    choices = evt.get("choices") or []
+                    if choices:
+                        c0 = choices[0]
+                        if c0.get("finish_reason"):
+                            finish_reason = str(c0["finish_reason"])
+                        delta = c0.get("delta") or {}
+                        rc = delta.get("reasoning_content") or ""
+                        cc = delta.get("content") or ""
+                        if rc or cc:
+                            if first_tok_t is None:
+                                first_tok_t = time.perf_counter()
+                            chunks += 1
+                            if rc:
+                                reasoning_parts.append(rc)
+                            if cc:
+                                content_parts.append(cc)
+        except urllib.error.HTTPError as he:
+            err_body = he.read(512).decode("utf-8", "ignore")
+            self.write_audit("playground.chat", {"target": target, "model": model}, False, f"HTTP {he.code}", actor=actor)
+            return {"ok": False, "http_status": he.code, "error": f"HTTP {he.code}: {err_body}"}
+
+        t_end = time.perf_counter()
+        total_ms = round((t_end - t0) * 1000, 1)
+        ttft_ms = round(((first_tok_t or t_end) - t0) * 1000, 1)
+        gen_s = max(0.001, t_end - (first_tok_t or t0))
+        comp_toks = int(usage.get("completion_tokens") or timings.get("predicted_n") or chunks)
+        decode_tps = round(
+            float(timings.get("predicted_per_second"))
+            if timings.get("predicted_per_second")
+            else (comp_toks / gen_s if comp_toks > 0 else 0.0),
+            1,
+        )
+        prefill_tps = round(float(timings.get("prompt_per_second") or 0.0), 1) or None
+        ptok = int(usage.get("prompt_tokens") or 0)
+        cached = int((usage.get("prompt_tokens_details") or {}).get("cached_tokens") or 0)
+
+        self.write_audit(
+            "playground.chat",
+            {"target": target, "model": model, "has_image": bool(image_data_url), "thinking": enable_thinking},
+            True,
+            f"ttft={ttft_ms}ms dec={decode_tps}t/s",
+            actor=actor,
+        )
+        return {
+            "ok": True,
+            "http_status": http_status,
+            "target": target,
+            "model": model,
+            "has_image": bool(image_data_url),
+            "content": "".join(content_parts),
+            "reasoning": "".join(reasoning_parts),
+            "finish_reason": finish_reason or "stop",
+            "metrics": {
+                "ttft_ms": ttft_ms,
+                "total_ms": total_ms,
+                "decode_tps": decode_tps,
+                "prefill_tps": prefill_tps,
+                "prompt_tokens": ptok,
+                "cached_tokens": cached,
+                "cache_hit_pct": round(cached * 100.0 / ptok, 1) if ptok else 0.0,
+                "completion_tokens": comp_toks,
+                "chunks": chunks,
+            },
+            "timings": timings,
+            "usage": usage,
+        }
+

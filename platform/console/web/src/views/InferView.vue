@@ -1,113 +1,266 @@
 <script setup>
-import { computed } from "vue";
-import { fmtNum, store } from "../stores/console";
+import { computed, onMounted, ref } from "vue";
+import { infraApi } from "../api/client";
+import { fmtMs, fmtNum, openRequestDrawer, store } from "../stores/console";
 import LineChart from "../components/LineChart.vue";
+import HourlyChart from "../components/HourlyChart.vue";
+import BarBreakdown from "../components/BarBreakdown.vue";
+import DonutChart from "../components/DonutChart.vue";
 
-const gw = computed(() => store.overview?.gateway || {});
-const llm = computed(() => store.overview?.llm_live || {});
-const conc = computed(() => llm.value.concurrency || {});
-const lt = computed(() => llm.value.last_timings || {});
+const range = ref("24h");
+const analytics = ref(null);
+const loadingAnalytics = ref(false);
+
+const reqQ = ref("");
+const reqModel = ref("");
+const reqErrorsOnly = ref(false);
+const reqOffset = ref(0);
+const reqLimit = 30;
+const reqData = ref({ total: 0, items: [], models: [] });
+const loadingReqs = ref(false);
+
 const series = computed(() => store.timeseries?.series || []);
-const models = computed(() => store.timeseries?.analytics?.models || []);
+const conc = computed(() => store.overview?.llm_live?.concurrency || {});
+const slots = computed(() => conc.value.slots || []);
+const summary = computed(() => analytics.value?.summary || {});
 
-const kvIn = computed(() => conc.value.kv_inflight_tokens ?? 0);
-const kvBud = computed(() => conc.value.kv_budget_tokens ?? 2880000);
-const kvPct = computed(() => Math.min(100, Math.round((kvIn.value * 100) / Math.max(1, kvBud.value))));
-const kvTone = computed(() => (kvPct.value > 85 ? "bad" : kvPct.value > 60 ? "warn" : "ok"));
-
-const kpis = computed(() => {
-  const cnt = gw.value.counters || {};
-  const conn = gw.value.connections || {};
-  const sc = gw.value.static_cache || {};
-  return [
-    { k: "活跃连接", v: `${conn.active ?? 0} / ${conn.max ?? 256}`, f: `拒绝 ${conn.rejected ?? 0}` },
-    { k: "累计请求", v: `${cnt.requests ?? 0}`, f: `断流 ${cnt.client_disconnects ?? 0} · 降级 ${cnt.degraded ?? 0}` },
-    { k: "限流 429/503/413", v: `${cnt.rate_limited_429 ?? 0}/${cnt.inflight_503_rejects ?? 0}/${cnt.body_413_rejects ?? 0}`, f: `长文队满 ${cnt.long_queue_rejects ?? 0}` },
-    { k: "静态缓存", v: `${sc.hits ?? 0} hits`, f: `${((sc.bytes || 0) / 1048576).toFixed(1)} MB` },
-  ];
-});
-
-const tpLines = [
-  { label: "Decode tok/s", get: (p) => p.decode_tok_s ?? 0, color: "#7c3aed", fill: "rgba(124,58,237,.10)", axis: "left" },
-  { label: "活跃连接", get: (p) => p.gw_active_conns ?? 0, color: "#0891b2", axis: "right", dashed: true },
+const perfLines = [
+  { label: "解码 t/s", get: (p) => p.decode_tok_s || 0, color: "#7c3aed", fill: "rgba(124,58,237,.10)", unit: " t/s" },
+  { label: "KV %", get: (p) => p.kv_pct || 0, color: "#0e9f6e", axis: "right", unit: "%" },
+  { label: "并发", get: (p) => p.llm_inflight || 0, color: "#1a7cf8", axis: "right", dash: "4,3", unit: "" },
 ];
+
+async function loadAnalytics(rng = range.value) {
+  range.value = rng;
+  loadingAnalytics.value = true;
+  const r = await infraApi.inferAnalytics(rng);
+  loadingAnalytics.value = false;
+  if (r.ok) analytics.value = r.data;
+}
+
+async function loadRequests(resetPage = false) {
+  if (resetPage) reqOffset.value = 0;
+  loadingReqs.value = true;
+  const r = await infraApi.inferRequests({
+    q: reqQ.value.trim(),
+    model: reqModel.value,
+    errors_only: reqErrorsOnly.value,
+    limit: reqLimit,
+    offset: reqOffset.value,
+  });
+  loadingReqs.value = false;
+  if (r.ok) reqData.value = r.data;
+}
+
+function nextPage() {
+  if (reqOffset.value + reqLimit < reqData.value.total) {
+    reqOffset.value += reqLimit;
+    loadRequests(false);
+  }
+}
+
+function prevPage() {
+  if (reqOffset.value > 0) {
+    reqOffset.value = Math.max(0, reqOffset.value - reqLimit);
+    loadRequests(false);
+  }
+}
+
+onMounted(() => {
+  loadAnalytics("24h");
+  loadRequests(true);
+});
 </script>
 
 <template>
   <div>
-    <div class="grid g-4">
-      <div v-for="c in kpis" :key="c.k" class="kpi">
-        <div class="kpi-label">{{ c.k }}</div>
-        <div class="kpi-val">{{ c.v }}</div>
-        <div class="kpi-foot mono">{{ c.f }}</div>
+    <!-- Range Header & Percentile Strip -->
+    <div class="card">
+      <div class="card-h">
+        <h2>推理延迟与吞吐统计</h2>
+        <div class="btn-row">
+          <button
+            v-for="rng in ['1h', '6h', '24h', '7d']"
+            :key="rng"
+            class="btn sm"
+            :class="{ 'active-seg': range === rng }"
+            @click="loadAnalytics(rng)"
+          >
+            {{ rng }}
+          </button>
+          <button class="btn sm" :disabled="loadingAnalytics" @click="loadAnalytics(range)">刷新</button>
+        </div>
+      </div>
+
+      <div class="grid g-6">
+        <div class="gm">
+          <span>请求数 / 成功率</span>
+          <strong class="mono">{{ fmtNum(summary.requests) }} <small class="c-ok">{{ summary.success_rate_pct ?? "-" }}%</small></strong>
+        </div>
+        <div class="gm">
+          <span>TTFT P50 / P95</span>
+          <strong class="mono">{{ fmtMs(summary.p50_ttft_ms) }} / {{ fmtMs(summary.p95_ttft_ms) }}</strong>
+        </div>
+        <div class="gm">
+          <span>TTFT P99</span>
+          <strong class="mono">{{ fmtMs(summary.p99_ttft_ms) }}</strong>
+        </div>
+        <div class="gm">
+          <span>解码 P50 / P95</span>
+          <strong class="mono">{{ summary.p50_decode_tps ?? "-" }} / {{ summary.p95_decode_tps ?? "-" }} <small>t/s</small></strong>
+        </div>
+        <div class="gm">
+          <span>KV 前缀缓存命中</span>
+          <strong class="mono">{{ summary.prefix_hit_pct ?? 0 }}%</strong>
+        </div>
+        <div class="gm">
+          <span>思考 / 工具 / RAG</span>
+          <strong class="mono">{{ fmtNum(summary.reasoning_requests) }} / {{ fmtNum(summary.tool_call_requests) }} / {{ fmtNum(summary.rag_requests) }}</strong>
+        </div>
       </div>
     </div>
 
+    <!-- Trend + Real-time Speed -->
     <div class="grid g-2 sec-gap">
       <div class="card">
         <div class="card-h">
-          <h2>Strata 批槽与 Host KV 配额</h2>
-          <span class="badge" :class="llm.vision?.available ? 'ok' : 'warn'">
-            {{ llm.vision?.available ? "Vision 在线" : "Vision 离线" }}
+          <h2>{{ range }} 请求与错误趋势</h2>
+          <span class="mono muted" style="font-size:12px">总 Tokens {{ fmtNum(summary.total_tokens) }}</span>
+        </div>
+        <HourlyChart :hourly="analytics?.buckets || []" :height="180" />
+      </div>
+
+      <div class="card">
+        <div class="card-h"><h2>实时解码速度 & KV 占用（近 6 分钟）</h2></div>
+        <LineChart :series="series" :lines="perfLines" :height="180" :dual-axis="true" />
+      </div>
+    </div>
+
+    <!-- Histograms & Donuts -->
+    <div class="grid g-4 sec-gap">
+      <div class="card">
+        <div class="card-h"><h2>首字延迟分布 (TTFT)</h2></div>
+        <BarBreakdown :items="analytics?.ttft_hist || []" color="#1a7cf8" />
+      </div>
+      <div class="card">
+        <div class="card-h"><h2>解码速度分布 (tok/s)</h2></div>
+        <BarBreakdown :items="analytics?.decode_hist || []" color="#0e9f6e" />
+      </div>
+      <div class="card">
+        <div class="card-h"><h2>结束原因占比</h2></div>
+        <DonutChart :items="analytics?.by_finish || []" center-label="请求" />
+      </div>
+      <div class="card">
+        <div class="card-h"><h2>HTTP 状态码</h2></div>
+        <DonutChart :items="analytics?.by_status || []" center-label="状态" />
+      </div>
+    </div>
+
+    <!-- Live 8-Slot Matrix + Model Table -->
+    <div class="grid g-2 sec-gap">
+      <div class="card">
+        <div class="card-h">
+          <h2>实时并发槽</h2>
+          <span class="pill info">
+            KV {{ fmtNum(conc.kv_inflight_tokens) }} / {{ fmtNum(conc.kv_budget_tokens || 2880000) }} · 排队 {{ conc.kv_queued ?? 0 }}
           </span>
         </div>
-        <div class="muted mono">
-          KV {{ kvIn.toLocaleString() }} / {{ kvBud.toLocaleString() }} tok ({{ kvPct }}%) · 排队 {{ conc.kv_queued ?? 0 }} · 等锁 {{ conc.waiting ?? 0 }}
-        </div>
-        <div class="bar"><div class="bar-fill" :class="kvTone" :style="{ width: kvPct + '%' }"></div></div>
-
-        <div class="slot-grid" style="margin-top:10px">
-          <div v-for="s in conc.slots || []" :key="s.id" class="slot-tile" :class="{ busy: s.busy || s.is_processing }">
-            <div class="slot-top">
-              <span>Slot {{ s.id }}</span>
-              <span class="badge" :class="s.busy || s.is_processing ? 'ok' : ''">{{ s.busy || s.is_processing ? "运行中" : "空闲" }}</span>
-            </div>
-            <div class="slot-meta mono">{{ s.busy || s.is_processing ? `${s.elapsed_s ?? "-"}s` : "就绪" }}</div>
+        <div class="slots">
+          <div v-for="i in 8" :key="i" class="slot" :class="{ busy: slots[i - 1]?.busy }">
+            <b>#{{ i - 1 }}</b>
+            <small>{{ slots[i - 1]?.busy ? (slots[i - 1].elapsed_s ? `${slots[i - 1].elapsed_s.toFixed(1)}s` : "运行") : "空闲" }}</small>
           </div>
-        </div>
-
-        <div v-if="lt.predicted_per_second" class="muted mono" style="margin-top:12px;padding-top:10px;border-top:1px solid var(--st-line-soft)">
-          最近完成：Prefill {{ lt.prompt_n }} tok ({{ (lt.prompt_per_second || 0).toFixed(0) }} t/s) · Decode {{ lt.predicted_n }} tok ({{ (lt.predicted_per_second || 0).toFixed(1) }} t/s) · MTP {{ lt.draft_n_accepted }}/{{ lt.draft_n }}
         </div>
       </div>
 
       <div class="card">
-        <div class="card-h">
-          <h2>实时解码速度与活跃连接</h2>
-          <div class="chart-legend">
-            <span><i style="background:#7c3aed"></i>Decode t/s (左)</span>
-            <span><i style="background:#0891b2"></i>活跃连接 (右)</span>
-          </div>
+        <div class="card-h"><h2>按模型统计（{{ range }}）</h2></div>
+        <div style="overflow:auto;max-height:190px">
+          <table>
+            <thead>
+              <tr><th>模型</th><th>请求</th><th>Tokens</th><th>均值 TTFT</th><th>均值解码</th><th>错误</th></tr>
+            </thead>
+            <tbody>
+              <tr v-if="!(analytics?.by_model || []).length"><td colspan="6" class="muted">暂无数据</td></tr>
+              <tr v-for="m in analytics?.by_model || []" :key="m.label">
+                <td class="mono">{{ m.label }}</td>
+                <td class="mono">{{ fmtNum(m.count) }}</td>
+                <td class="mono">{{ fmtNum(m.tokens) }}</td>
+                <td class="mono">{{ fmtMs(m.avg_ttft_ms) }}</td>
+                <td class="mono">{{ m.avg_decode_tps ? m.avg_decode_tps + " t/s" : "-" }}</td>
+                <td><span class="pill" :class="m.errors ? 'err' : 'ok'">{{ m.errors }}</span></td>
+              </tr>
+            </tbody>
+          </table>
         </div>
-        <LineChart :series="series" :lines="tpLines" dual-axis />
+      </div>
+    </div>
 
-        <div style="margin-top:14px">
-          <div class="card-h" style="margin-bottom:8px"><h2>24h 模型分布</h2></div>
-          <div class="tbl-wrap">
-            <table>
-              <thead><tr><th>模型</th><th>请求数</th><th>Tokens</th><th>平均速度</th></tr></thead>
-              <tbody>
-                <tr v-for="m in models" :key="m.model">
-                  <td class="mono"><b>{{ m.model }}</b></td>
-                  <td class="mono">{{ m.requests }}</td>
-                  <td class="mono">{{ fmtNum(m.tokens) }}</td>
-                  <td class="mono">{{ m.avg_tok_s ? `${m.avg_tok_s} t/s` : "-" }}</td>
-                </tr>
-                <tr v-if="!models.length"><td colspan="4" class="muted">暂无数据</td></tr>
-              </tbody>
-            </table>
-          </div>
+    <!-- Full Searchable Request Explorer -->
+    <div class="card sec-gap">
+      <div class="card-h">
+        <h2>推理请求浏览器</h2>
+        <div class="btn-row">
+          <input
+            v-model="reqQ"
+            type="text"
+            placeholder="搜 ID / 会话 / 错误 / UA…"
+            style="width:190px"
+            @keydown.enter="loadRequests(true)"
+          />
+          <select v-model="reqModel" @change="loadRequests(true)">
+            <option value="">全部模型</option>
+            <option v-for="m in reqData.models || []" :key="m" :value="m">{{ m }}</option>
+          </select>
+          <label style="display:inline-flex;align-items:center;gap:4px;font-size:12px;cursor:pointer">
+            <input v-model="reqErrorsOnly" type="checkbox" @change="loadRequests(true)" /> 仅看异常
+          </label>
+          <button class="btn sm primary" :disabled="loadingReqs" @click="loadRequests(true)">查询</button>
+        </div>
+      </div>
+
+      <div style="overflow:auto">
+        <table>
+          <thead>
+            <tr>
+              <th>时间</th><th>模型</th><th>输入 → 输出</th><th>缓存</th><th>TTFT</th><th>总耗时</th><th>解码</th><th>结束</th><th>状态</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr v-if="!reqData.items?.length"><td colspan="9" class="muted">无匹配记录</td></tr>
+            <tr
+              v-for="r in reqData.items || []"
+              :key="r.id"
+              class="clickable"
+              @click="openRequestDrawer(r.id)"
+            >
+              <td class="mono">{{ String(r.iso || "").slice(5, 19) }}</td>
+              <td class="mono">{{ r.model || "-" }}</td>
+              <td class="mono">{{ fmtNum(r.prompt_tokens) }} → {{ fmtNum(r.completion_tokens) }}</td>
+              <td class="mono muted">{{ r.prompt_tokens ? Math.round(((r.cached_tokens || 0) * 100) / r.prompt_tokens) + "%" : "-" }}</td>
+              <td class="mono">{{ fmtMs(r.ttft_ms) }}</td>
+              <td class="mono">{{ fmtMs(r.total_ms) }}</td>
+              <td class="mono">{{ r.decode_tok_s ? r.decode_tok_s.toFixed(1) + " t/s" : "-" }}</td>
+              <td class="mono muted">{{ r.finish_reason || "-" }}</td>
+              <td>
+                <span class="pill" :class="r.http_status >= 400 || r.state === 'error' ? 'err' : 'ok'">
+                  {{ r.http_status ?? r.state }}
+                </span>
+              </td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+
+      <div class="btn-row" style="justify-content:space-between;margin-top:10px">
+        <span class="muted mono" style="font-size:12px">
+          共 {{ fmtNum(reqData.total) }} 条 · 第 {{ reqOffset + 1 }}–{{ Math.min(reqOffset + reqLimit, reqData.total) }} 条（点击任意行查看 54 字段详情）
+        </span>
+        <div class="btn-row">
+          <button class="btn sm" :disabled="reqOffset <= 0" @click="prevPage">上一页</button>
+          <button class="btn sm" :disabled="reqOffset + reqLimit >= reqData.total" @click="nextPage">下一页</button>
         </div>
       </div>
     </div>
   </div>
 </template>
-
-<style scoped>
-.slot-grid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 10px; }
-@media (max-width: 760px) { .slot-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
-.slot-tile { padding: 10px 12px; border-radius: 9px; border: 1px solid var(--st-line-soft); background: var(--st-bg); }
-.slot-tile.busy { border-color: rgba(14, 159, 110, .45); background: var(--ok-tint); }
-.slot-top { display: flex; justify-content: space-between; align-items: center; font-size: 12.5px; font-weight: 600; }
-.slot-meta { font-size: 11.5px; color: var(--st-ink-muted); margin-top: 4px; }
-</style>
