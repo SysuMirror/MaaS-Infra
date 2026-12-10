@@ -128,3 +128,16 @@ follow it whether a person or an agent writes the text. The short version:
   [docs/COMMUNITY_BENCHMARKS.md](docs/COMMUNITY_BENCHMARKS.md), compare against a same-day run of the build you are
   testing, and say what you did not test.
 - Open test requests and the hardware that is wanted are listed in [docs/TEST_REQUESTS.md](docs/TEST_REQUESTS.md).
+
+## 2026-12-10 Route B Hard-Fork Pruning & Modular `src/` Layout
+- **Top-level pruned** to 5 pure directories (`cmake/`, `include/`, `src/`, `tests/`, `third_party/`) + build files (`CMakeLists.txt`, `CMakePresets.json`, `AGENTS.md`, `README.md`, `LICENSE`). Build output lives out-of-tree at `../build/cuda-compile-q4lite/`.
+- **Modular `src/` (zero `*_test`/`*_bench`/`*_parity` inside engine source)**:
+  - `src/kv/` — Paged Host KV Pool (`kv_host_pool`), SharedKV & parallel direct copy (`kv_share`), `HybridPrefixTree`, `qsa_state`, `conversation_*` snapshots
+  - `src/models/` — Unified model plugin root (`plugin/`, `qwen4/`, `qwen35/`, future architectures)
+  - `src/speculative/` — `mtp`, `dflash2`, `ngram`, `spec`
+  - `src/core/` — Pure core runtime (17 files: `session`, `verify`, `expert_cache`, `weights`, `vmm`, `pinned`, `device`)
+  - `src/kernels/` — Pure CPU/CUDA kernels (`cpu/`, `cuda/`, `KernelRegistry`)
+  - `src/prefill/` — Chunked/fused prefill engine
+  - `src/program/` — `serve/engine/{ipc_emit,slot_manager,scheduler}` + CLI runtime
+  - `src/quant/`, `src/artifact/`, `src/plan/`, `src/platform/`, `src/vision/`
+- **Unified tests**: All 180+ unit/parity/bench sources consolidated under `tests/` (`tests/unit/{core,kernels,models,prefill,program,speculative,bench}/`).

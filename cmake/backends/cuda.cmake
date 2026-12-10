@@ -115,7 +115,7 @@ macro(strata_cuda_mmq)
     # build without llama.cpp's MMQ keeps them.  With MMQ they are compiled with strata_mmq's command line (strata_pf_own_mirror
     # below) and strata_mmq hands them on (PUBLIC): every target that links strata_mmq gets the same objects as before.
     add_library(strata_pf_own STATIC src/prefill/moe_fused.cu src/prefill/moe_fused_iq.cu src/prefill/moe_helpers.cu
-                src/prefill/moe_fused_iq_q36.cu)   # (the same kernels again for Qwen3.6's expert shape, for src/qwen35/q36_engine.cu)
+                src/prefill/moe_fused_iq_q36.cu)   # (the same kernels again for Qwen3.6's expert shape, for src/models/qwen35/q36_engine.cu)
     if(STRATA_EXPERIMENTAL_SM60 AND NOT STRATA_HIP_GFX906)
       # GP100 (sm_60): a resident layer's experts weight-stationary, one launch per product (moe_ws.hpp; opt-in at
       # run time, STRATA_MMQ_WS=1, and only where every visible GPU is cc 6.0)
@@ -311,10 +311,10 @@ endmacro()
 # the prompt kernels' tests: the fused experts' (linked to ${_strata_pf_tests_lib}) and, with MMQ, MMQ's own
 macro(strata_cuda_prompt_tests)
     if(STRATA_BUILD_TESTS AND NOT STRATA_MMQ)
-      # P4-SPLIT: the engine and Strata's prompt library hold none of llama.cpp's MMQ (names in the bytes, nm, cuobjdump; tools/check_no_mmq.py)
+      # P4-SPLIT: the engine and Strata's prompt library hold none of llama.cpp's MMQ (names in the bytes, nm, cuobjdump; cmake/scripts/check_no_mmq.py)
       find_package(Python3 QUIET COMPONENTS Interpreter)
       if(Python3_Interpreter_FOUND)
-        add_test(NAME no_mmq_symbols COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tools/check_no_mmq.py
+        add_test(NAME no_mmq_symbols COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/cmake/scripts/check_no_mmq.py
                  --cuobjdump ${CUDAToolkit_BIN_DIR}/cuobjdump${CMAKE_EXECUTABLE_SUFFIX} $<TARGET_FILE:strata> $<TARGET_FILE:strata_pf_own>)
         set_tests_properties(no_mmq_symbols PROPERTIES TIMEOUT 900)
       endif()
@@ -477,7 +477,7 @@ macro(strata_cuda_prompt_tests)
     endif()
     # the NVFP4 expert products (w4a8 / w4a4, STRATA_PREFILL_NVFP4) against a double-precision reference
     if(STRATA_MMQ AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64|i[3-6]86)$")   # its FP16 rounding helper is the x86 F16C intrinsics: not built on aarch64
-      add_executable(mmq_nvfp4_parity src/prefill/mmq_nvfp4_parity.cpp)
+      add_executable(mmq_nvfp4_parity tests/unit/prefill/mmq_nvfp4_parity.cpp)
       target_link_libraries(mmq_nvfp4_parity PRIVATE strata_mmq ggml-base CUDA::cudart)
       if(NOT MSVC)   # GCC/Clang need the target flag
         target_compile_options(mmq_nvfp4_parity PRIVATE $<$<COMPILE_LANGUAGE:CXX>:-mf16c>)
@@ -485,7 +485,7 @@ macro(strata_cuda_prompt_tests)
     endif()
     # the routed-expert products (MMQ) timed at the prompt path's shapes (16 experts a launch)
     if(STRATA_MMQ)
-    add_executable(mmq_expert_bench src/prefill/mmq_expert_bench.cpp)
+    add_executable(mmq_expert_bench tests/unit/prefill/mmq_expert_bench.cpp)
     target_link_libraries(mmq_expert_bench PRIVATE strata_mmq ggml-base CUDA::cudart)
     endif()
 endmacro()
@@ -501,7 +501,7 @@ if(STRATA_ENABLE_CUDA AND STRATA_BUILD_TESTS AND NOT STRATA_ENABLE_HIP AND NOT S
         list(APPEND _strata_spill_libs $<TARGET_FILE:${_t}>)
       endif()
     endforeach()
-    add_test(NAME cuda_spill_guard COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tools/check_cuda_spills.py
+    add_test(NAME cuda_spill_guard COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/cmake/scripts/check_cuda_spills.py
              --cuobjdump ${CUDAToolkit_BIN_DIR}/cuobjdump${CMAKE_EXECUTABLE_SUFFIX} ${_strata_spill_libs})
     set_tests_properties(cuda_spill_guard PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 600)
     if(NOT WIN32)   # its stand-in demanglers are sh scripts
