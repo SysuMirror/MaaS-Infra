@@ -62,6 +62,13 @@ if "/home/cloud" not in sys.path:
 from maas.tts import client as _maas_tts
 from infra.monitor.services import ServiceMonitor as _ServiceMonitor, parse_prom as _parse_prom, svc_root as _svc_root
 from apps.tools.web_tools import bing_rss_search as _bing_rss_search
+from apps.workspace.sandbox import (
+    DEFAULT_SANDBOX as _DEFAULT_SANDBOX,
+    SandboxManager as _SandboxManager,
+    gpu_pressure,
+    pid_alive as _pid_alive,
+    write_project_files as _write_project_files,
+)
 
 import ssecho_auth                      # 集市 OAuth 登录 + 会话 Cookie（同目录，见 ssecho_auth.py）
 import infer_store                      # 推理记录：元信息 + 全部内容留档（对象存储为主，本机做缓存）
@@ -4054,440 +4061,57 @@ def ws_search(uid: str, q: str, limit: int = 60) -> list:
     return out
 
 
-SANDBOX = {
-    "root": "/home/cloud/sandbox/run",
-    "envs": [
-        {"id": "python", "label": "Python（标准库）", "argv": ["/usr/bin/python3", "-I"], "ext": "py",
-         "note": "系统 Python 3.12，只有标准库"},
-        {"id": "ds", "label": "Python 数据科学", "argv": ["/home/cloud/sandbox/img/venv/bin/python", "-I"], "ext": "py",
-         "note": "numpy / pandas / matplotlib（共享同一个镜像 venv）"},
-        {"id": "node", "label": "Node.js", "argv": ["/usr/bin/node"], "ext": "js", "note": "node 18"},
-        {"id": "cpp", "label": "C++17（g++）", "argv": [], "ext": "cpp", "compile": True,
-         "note": "g++ -O2 -std=c++17；编译后直接运行"},
-        {"id": "lab", "label": "LLM Lab（PyTorch 2.6 / CUDA）", "argv": [], "ext": "py", "lab": True,
-         "note": "llm-lab 的 venv（torch 2.6+cu124），默认用 GPU2；可跑 main.py / pytest"},
-    ],
-}
+# [SSE 2026-12-10] 沙盒执行与后台任务已剥离至 /home/cloud/apps/workspace/sandbox.py；
+# 此处保留原符号薄委托，保证全量接口与既有调用方 100% 兼容。
+_SANDBOX_MGR = _SandboxManager(
+    get_lab_cfg=lambda: lab_cfg(),
+    get_ws_dir=lambda uid: ws_dir(uid),
+    resolve_ws_path=lambda uid, rel: ws_path(uid, rel),
+    sandbox_cfg=dict(_DEFAULT_SANDBOX),
+)
+SANDBOX = _SANDBOX_MGR.sandbox
+JOBS = _SANDBOX_MGR.jobs
+JOBS_LOCK = _SANDBOX_MGR.jobs_lock
+JOB_MAX_RUNNING = _SANDBOX_MGR.job_max_running
 
 
 def _sandbox_env(env_id: str) -> dict:
-    env = next((e for e in SANDBOX["envs"] if e["id"] == env_id), None)
-    if env is None:
-        raise ValueError(f"没有这个环境: {env_id}")
-    return env
+    return _SANDBOX_MGR.env_spec(env_id)
 
 
 def _env_argv(env: dict) -> list[str]:
-    if env.get("lab"):
-        return [lab_cfg()["python"]]
-    return list(env.get("argv") or [])
+    return _SANDBOX_MGR.env_argv(env)
 
 
 def _sandbox_limits(timeout_s: float, lab: bool = False):
-    import resource
-
-    def limits():
-        resource.setrlimit(resource.RLIMIT_CPU, (int(timeout_s) + 2, int(timeout_s) + 5))
-        # Lab 要装 PyTorch/数据，地址空间给大一点；普通代码仍然 6 GiB 封顶
-        mem = (24 if lab else 6) << 30
-        resource.setrlimit(resource.RLIMIT_AS, (mem, mem))
-        fsize = (512 if lab else 20) << 20
-        resource.setrlimit(resource.RLIMIT_FSIZE, (fsize, fsize))
-        resource.setrlimit(resource.RLIMIT_NOFILE, (1024 if lab else 256, 1024 if lab else 256))
-        # 注意：**不要**设 RLIMIT_NPROC —— 它按用户统计，本 Pod 里跑着推理服务，
-        # 用户已有成百上千个线程；设小会让子进程连自己的线程都建不出来
-        # （OpenBLAS/node 直接 pthread_create 失败），还会波及我们自己的进程。
-
-    return limits
+    return _SANDBOX_MGR.sandbox_limits(timeout_s, lab)
 
 
 def _sandbox_envvars(env: dict, work: Path) -> dict:
-    e = {"PATH": "/usr/local/bin:/usr/bin:/bin", "HOME": str(work if not env.get("lab") else Path("/home/cloud")),
-         "LANG": "C.UTF-8", "PYTHONIOENCODING": "utf-8", "MPLBACKEND": "Agg",
-         "OPENBLAS_NUM_THREADS": "4", "OMP_NUM_THREADS": "4", "MKL_NUM_THREADS": "4",
-         "NUMEXPR_NUM_THREADS": "4", "PYTHONUNBUFFERED": "1", "TOKENIZERS_PARALLELISM": "false"}
-    if env.get("lab"):
-        e["CUDA_VISIBLE_DEVICES"] = lab_cfg()["gpu"]
-        e["PYTORCH_CUDA_ALLOC_CONF"] = "expandable_segments:True"
-        e["HF_HOME"] = "/home/cloud/.cache/huggingface"
-    return e
-
-
-def gpu_pressure(gpu_id: str) -> tuple[bool, str]:
-    """看压力文件里**这张卡**的读数（不是全机均值）。信号过期按未知处理（放行，别误伤）。"""
-    try:
-        p = json.loads(Path("/shared/pressure/pressure.json").read_text())
-        if time.time() - float(p.get("ts") or 0) > 30:
-            return True, ""
-        idx = int(gpu_id)
-        for c in p.get("gpu_cards") or []:
-            if int(c.get("index", -1)) == idx:
-                mem, util = float(c.get("mem") or 0), float(c.get("util") or 0)
-                if mem >= 0.95 or util >= 0.98:
-                    return False, f"GPU{idx} 忙（显存 {mem:.0%} / 利用率 {util:.0%}）"
-                return True, ""
-    except Exception:
-        pass
-    return True, ""
-
-
-def _write_project_files(work: Path, files) -> list[str]:
-    """把 {相对路径: 内容} 写进工作目录。路径必须留在目录内。"""
-    written = []
-    if not isinstance(files, dict):
-        return written
-    if len(files) > 64:
-        raise ValueError("文件太多（上限 64 个）")
-    total = 0
-    for rel, content in files.items():
-        rel = str(rel or "").lstrip("/")
-        parts = [x for x in rel.split("/") if x not in ("", ".")]
-        if not rel or any(x == ".." or x.startswith(".") for x in parts):
-            raise ValueError(f"非法文件路径: {rel}")
-        text = str(content or "")
-        total += len(text)
-        if total > 4_000_000:
-            raise ValueError("文件总大小超过 4MB")
-        f = work.joinpath(*parts)
-        f.parent.mkdir(parents=True, exist_ok=True)
-        f.write_text(text, encoding="utf-8")
-        written.append(rel)
-    return written
+    return _SANDBOX_MGR.sandbox_envvars(env, work)
 
 
 def run_code(uid: str, env_id: str, code: str, timeout_s: float = 30.0, files=None,
              stdin: str = "", in_place: bool = False, cwd_rel: str | None = None,
              force: bool = False) -> dict:
-    """在受限子进程里跑一段代码 / 一个小项目，返回 stdout/stderr/产物。
-
-    **这不是安全沙箱**：和网关同用户、同 Pod，只做了资源与时间限制（CPU/内存/文件/进程数）
-    和工作目录隔离。它挡不住恶意代码，但挡得住死循环、内存爆炸和把磁盘写满。
-
-    `in_place=True` 时在用户工作空间的 `cwd_rel`（默认 llm-study-lab）里运行，能看到项目文件和
-    真实路径；否则在临时目录里跑，跑完把产物回拷到 `runs/<时间>/`。
-    """
-    import tempfile
-
-    env = _sandbox_env(env_id)
-    code = str(code or "")
-    if len(code) > 400_000:
-        raise ValueError("代码太长（上限 400KB）")
-    timeout_s = max(1.0, min(float(timeout_s or 30), 600.0 if env.get("lab") or in_place else 120.0))
-    if env.get("lab") and not force:
-        ok, why = gpu_pressure(lab_cfg()["gpu"])
-        if not ok:
-            raise ValueError(f"GPU 压力过高，暂不启动训练/推理：{why}。需要立即运行请传 force=true")
-
-    if in_place:
-        work = ws_path(uid, cwd_rel or lab_cfg()["dirname"])
-        if not work.is_dir():
-            raise ValueError("工作目录不存在")
-        _write_project_files(work, files or {})
-        run_file = work / ".agent-run.py"
-        if code.strip():
-            run_file.write_text(code, encoding="utf-8")
-        cleanup = [run_file] if code.strip() else []
-    else:
-        base = Path(SANDBOX["root"]) / re.sub(r"[^A-Za-z0-9_.-]", "_", uid)
-        base.mkdir(parents=True, exist_ok=True)
-        work = Path(tempfile.mkdtemp(prefix="run-", dir=str(base)))
-        cleanup = []
-        _write_project_files(work, files or {})
-        run_file = work / f"main.{env['ext']}"
-        if code.strip() or not files:
-            run_file.write_text(code, encoding="utf-8")
-
-    t0 = time.perf_counter()
-    timed_out = False
-    out = err = ""
-    rc = -1
-    try:
-        if env.get("compile"):      # C++：把项目里所有 .cpp/.cc 一起编，再跑
-            sources = sorted(str(p) for p in work.rglob("*") if p.suffix.lower() in (".cpp", ".cc", ".cxx", ".c"))
-            if not sources:
-                sources = [str(run_file)]
-            exe = work / "main.bin"
-            cc = subprocess.run(["/usr/bin/g++", "-O2", "-std=c++17", "-pthread", *sources, "-o", str(exe)],
-                                cwd=str(work), capture_output=True, text=True, errors="replace",
-                                env=_sandbox_envvars(env, work), timeout=min(timeout_s, 120))
-            if cc.returncode != 0:
-                out, err, rc = cc.stdout, cc.stderr, cc.returncode
-                raise _CompileFailed
-            argv = [str(exe)]
-        else:
-            argv = [*_env_argv(env)]
-            target = str(run_file) if (code.strip() or not files) else None
-            if target:
-                argv.append(target)
-            else:                    # 只给了 files：找项目入口
-                for name in ("main.py", "app.py", "index.js", "main.cpp"):
-                    if (work / name).exists():
-                        argv.append(str(work / name))
-                        break
-            if not target and len(argv) == len(_env_argv(env)):
-                raise ValueError("没有入口文件：请给 code，或 files 里放 main.py")
-        r = subprocess.run(argv, cwd=str(work), timeout=timeout_s, input=stdin or None,
-                           capture_output=True, text=True, errors="replace",
-                           env=_sandbox_envvars(env, work), preexec_fn=_sandbox_limits(timeout_s, bool(env.get("lab") or in_place)))
-        out, err, rc = r.stdout, r.stderr, r.returncode
-    except subprocess.TimeoutExpired as e:
-        timed_out = True
-        out = (e.stdout or b"").decode("utf-8", "replace") if isinstance(e.stdout, bytes) else (e.stdout or "")
-        err = (e.stderr or b"").decode("utf-8", "replace") if isinstance(e.stderr, bytes) else (e.stderr or "")
-        rc = -1
-    except _CompileFailed:
-        pass
-    finally:
-        for f in cleanup:
-            try:
-                f.unlink(missing_ok=True)
-            except OSError:
-                pass
-
-    produced = []
-    if not in_place:
-        try:
-            stamp = time.strftime("%Y%m%d-%H%M%S")
-            dest = ws_dir(uid) / "runs" / stamp
-            for f in sorted(work.rglob("*")):
-                if not f.is_file() or f.name in {run_file.name, "main.bin"}:
-                    continue
-                rel = f.relative_to(work).as_posix()
-                if any(part.startswith(".") for part in rel.split("/")):
-                    continue
-                target = dest / rel
-                target.parent.mkdir(parents=True, exist_ok=True)
-                shutil.copy2(f, target)
-                produced.append(f"runs/{stamp}/{rel}")
-        except Exception:  # noqa: BLE001 - 产物回拷失败不该把运行结果也搞丢
-            produced = []
-        finally:
-            shutil.rmtree(work, ignore_errors=True)
-
-    return {"env": env_id, "exit": rc, "timed_out": timed_out, "files": produced,
-            "cwd": str(work), "in_place": in_place,
-            "ms": round((time.perf_counter() - t0) * 1000),
-            "stdout": out[-64000:], "stderr": err[-32000:]}
-
-
-class _CompileFailed(Exception):
-    pass
-
-
-# ------------------------------------------------------------------ 后台任务（训练/长跑）
-#
-# 一次 HTTP 请求最多几十秒，而训练要几十分钟到几小时。后台任务把命令放进独立进程组，
-# 日志落盘，前端/agent 用 job_status 轮询增量日志；代理重启后仍能从 meta 文件看到历史。
-JOBS: dict[str, dict] = {}
-JOBS_LOCK = threading.Lock()
-JOB_MAX_RUNNING = 2
-
-
-def _jobs_root(uid: str) -> Path:
-    d = ws_dir(uid) / "runs" / "jobs"
-    d.mkdir(parents=True, exist_ok=True)
-    return d
-
-
-def _job_read_meta(uid: str, jid: str) -> dict | None:
-    p = _jobs_root(uid) / f"{jid}.json"
-    try:
-        return json.loads(p.read_text(encoding="utf-8"))
-    except Exception:
-        return None
-
-
-def _job_write_meta(uid: str, jid: str, meta: dict) -> None:
-    p = _jobs_root(uid) / f"{jid}.json"
-    try:
-        p.write_text(json.dumps(meta, ensure_ascii=False, indent=1), encoding="utf-8")
-    except OSError:
-        pass
-
-
-def _pid_alive(pid) -> bool:
-    try:
-        os.kill(int(pid), 0)
-        return True
-    except Exception:
-        return False
-
-
-def _job_argv(env: dict, args: list[str]) -> list[str]:
-    if not args:
-        raise ValueError("缺少命令")
-    head = args[0]
-    py = lab_cfg()["python"] if env.get("lab") else (_env_argv(env) or ["/usr/bin/python3"])[0]
-    if head in ("python", "python3"):
-        return [py, *args[1:]]
-    if head in ("pytest",):
-        return [py, "-m", "pytest", *args[1:]]
-    if head in ("pip",):
-        return [py, "-m", "pip", *args[1:]]
-    if head == "node":
-        return ["/usr/bin/node", *args[1:]]
-    if head in ("g++", "gcc"):
-        return ["/usr/bin/" + head, *args[1:]]
-    if head in ("bash", "sh"):
-        return ["/bin/bash", *args[1:]]
-    # 其余按「脚本 + 参数」处理：python 脚本用当前环境解释器
-    if head.endswith((".py", ".pyi")):
-        return [py, *args]
-    return args
+    return _SANDBOX_MGR.run_code(uid, env_id, code, timeout_s, files, stdin, in_place, cwd_rel, force)
 
 
 def job_start(uid: str, env_id: str, args, files=None, cwd_rel: str | None = None,
               timeout_s: float = 1800.0, force: bool = False) -> dict:
-    env = _sandbox_env(env_id)
-    if isinstance(args, str):
-        args = shlex.split(args)
-    args = [str(x) for x in (args or [])]
-    timeout_s = max(10.0, min(float(timeout_s or 1800), 21600.0))
-    if env.get("lab") and not force:
-        ok, why = gpu_pressure(lab_cfg()["gpu"])
-        if not ok:
-            raise ValueError(f"GPU 压力过高，暂不启动：{why}。需要立即运行请传 force=true")
-    with JOBS_LOCK:
-        running = [j for j in JOBS.values() if j.get("uid") == uid and j.get("status") == "running"]
-        if len(running) >= JOB_MAX_RUNNING:
-            raise ValueError(f"你已有 {len(running)} 个后台任务在跑（上限 {JOB_MAX_RUNNING}），先等它结束或停掉一个")
-    cwd = ws_path(uid, cwd_rel or lab_cfg()["dirname"])
-    if not cwd.is_dir():
-        raise ValueError("工作目录不存在")
-    _write_project_files(cwd, files or {})
-    jid = "j" + uuid.uuid4().hex[:10]
-    log = _jobs_root(uid) / f"{jid}.log"
-    argv = _job_argv(env, args)
-    meta = {"id": jid, "uid": uid, "env": env_id, "args": args, "argv": argv,
-            "cwd": str(cwd), "started": time.time(), "status": "running", "exit": None,
-            "log": str(log), "timeout_s": timeout_s}
-    lf = open(log, "ab", buffering=0)
-    try:
-        proc = subprocess.Popen(argv, cwd=str(cwd), stdout=lf, stderr=subprocess.STDOUT,
-                                stdin=subprocess.DEVNULL, env=_sandbox_envvars(env, cwd),
-                                preexec_fn=_sandbox_limits(timeout_s, bool(env.get("lab"))),
-                                start_new_session=True)
-    except Exception:
-        lf.close()
-        raise
-    meta["pid"] = proc.pid
-    with JOBS_LOCK:
-        JOBS[jid] = {**meta, "proc": proc, "logfh": lf}
-    _job_write_meta(uid, jid, meta)
-
-    def watch():
-        try:
-            rc = proc.wait(timeout=timeout_s)
-            status = "done" if rc == 0 else "failed"
-        except subprocess.TimeoutExpired:
-            try:
-                os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
-            except Exception:
-                pass
-            rc = proc.wait()
-            status = "timeout"
-        except Exception:
-            rc, status = -1, "failed"
-        finally:
-            try:
-                lf.close()
-            except Exception:
-                pass
-            with JOBS_LOCK:
-                cur = JOBS.get(jid)
-                if cur is not None:
-                    cur.update({"status": status, "exit": rc, "finished": time.time(), "proc": None})
-            m = _job_read_meta(uid, jid) or meta
-            m.update({"status": status, "exit": rc, "finished": time.time()})
-            _job_write_meta(uid, jid, m)
-
-    threading.Thread(target=watch, daemon=True).start()
-    return {"id": jid, "status": "running", "pid": proc.pid, "log": f"runs/jobs/{jid}.log"}
+    return _SANDBOX_MGR.job_start(uid, env_id, args, files, cwd_rel, timeout_s, force)
 
 
 def job_status(uid: str, jid: str, offset: int = 0, max_bytes: int = 200_000) -> dict:
-    with JOBS_LOCK:
-        j = JOBS.get(jid)
-        if j is not None and j.get("uid") != uid:
-            j = None
-    if j is None:
-        m = _job_read_meta(uid, jid)
-        if not m:
-            raise ValueError("没有这个任务")
-        # 代理重启后内存里的 proc 没了；如果进程也已经不在，别永远显示 running
-        if m.get("status") == "running" and m.get("pid") and not _pid_alive(m["pid"]):
-            m.update({"status": "lost", "finished": time.time()})
-            _job_write_meta(uid, jid, m)
-        j = m
-    p = Path(j.get("log") or "")
-    size = p.stat().st_size if p.exists() else 0
-    offset = max(0, min(int(offset or 0), size))
-    raw = b""
-    try:
-        with open(p, "rb") as f:
-            f.seek(offset)
-            raw = f.read(min(max_bytes, max(0, size - offset)))
-        log = raw.decode("utf-8", "replace")
-    except OSError:
-        log = ""
-    out = {k: j.get(k) for k in ("id", "status", "exit", "pid", "env", "args", "cwd",
-                                 "started", "finished", "timeout_s")}
-    out.update({"size": size, "offset": offset, "next_offset": offset + len(raw), "log": log})
-    return out
+    return _SANDBOX_MGR.job_status(uid, jid, offset, max_bytes)
 
 
 def job_stop(uid: str, jid: str) -> dict:
-    with JOBS_LOCK:
-        j = JOBS.get(jid)
-        if j is not None and j.get("uid") != uid:
-            j = None
-        proc = j.get("proc") if j else None
-    if j is None:
-        m = _job_read_meta(uid, jid)
-        if not m:
-            raise ValueError("没有这个任务")
-        pid = m.get("pid")
-        if pid and m.get("status") == "running":
-            try:
-                os.killpg(os.getpgid(int(pid)), signal.SIGTERM)
-            except Exception:
-                pass
-        return {"id": jid, "stopped": True}
-    if proc is not None and proc.poll() is None:
-        try:
-            os.killpg(os.getpgid(proc.pid), signal.SIGTERM)
-        except Exception:
-            try:
-                proc.terminate()
-            except Exception:
-                pass
-    return {"id": jid, "stopped": True}
+    return _SANDBOX_MGR.job_stop(uid, jid)
 
 
 def job_list(uid: str, limit: int = 30) -> list:
-    out = []
-    seen = set()
-    with JOBS_LOCK:
-        for j in JOBS.values():
-            if j.get("uid") == uid and j.get("status") == "running":
-                out.append({k: j.get(k) for k in ("id", "status", "exit", "pid", "env", "args",
-                                                  "started", "finished", "timeout_s")})
-                seen.add(j["id"])
-    for p in sorted(_jobs_root(uid).glob("j*.json"), key=lambda x: x.stat().st_mtime, reverse=True):
-        try:
-            m = json.loads(p.read_text(encoding="utf-8"))
-        except Exception:
-            continue
-        if m.get("id") in seen:
-            continue
-        if m.get("status") == "running" and m.get("pid") and not _pid_alive(m["pid"]):
-            m.update({"status": "lost", "finished": time.time()})
-            _job_write_meta(uid, m["id"], m)
-        out.append({k: m.get(k) for k in ("id", "status", "exit", "pid", "env", "args",
-                                          "started", "finished", "timeout_s")})
-        if len(out) >= limit:
-            break
-    return out
+    return _SANDBOX_MGR.job_list(uid, limit)
 
 
 # ------------------------------------------------------------------ 个人知识库（RAG）
