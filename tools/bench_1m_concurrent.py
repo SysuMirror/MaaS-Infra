@@ -33,8 +33,8 @@ import time
 import urllib.request
 from pathlib import Path
 
-PYTHON = "/home/cloud/Strata/.venv/bin/python"
-SERVER_PY = "/home/cloud/Strata/serve/server.py"
+PYTHON = "/home/cloud/maas/llm/runtime/.venv/bin/python"
+SERVER_PY = "/home/cloud/maas/llm/runtime/serve/server.py"
 API_KEY = Path("/home/cloud/logs/strata-api-key.txt").read_text().strip()
 # Calibrated empirically on Qwen4 BPE: 17,655 lines -> 437,143 tokens = 24.76 tok/line
 TOKENS_PER_LINE = 30.8
@@ -431,15 +431,15 @@ def main() -> int:
                 "lib_dirs": ["/usr/local/cuda/lib64"],
                 "args": [
                     "--serve",
-                    "--pack", "/home/cloud/Strata-data/models/Qwen4-35B-A3B/iq4nl-down/pack",
-                    "--native", "/home/cloud/Strata-data/models/Qwen4-35B-A3B/iq3/trunk40.gguf",
-                    "--native-dense-gguf", "/home/cloud/Strata-data/models/Qwen4-35B-A3B/iq3/trunk40.gguf",
+                    "--pack", "/home/cloud/data/strata/models/Qwen4-35B-A3B/iq4nl-down/pack",
+                    "--native", "/home/cloud/data/strata/models/Qwen4-35B-A3B/iq3/trunk40.gguf",
+                    "--native-dense-gguf", "/home/cloud/data/strata/models/Qwen4-35B-A3B/iq3/trunk40.gguf",
                     "--ple-gguf", "/shared/weights/qwen4-35b-a3b-GGUF/UD-IQ3_XXS/Qwen4-35B-A3B-UD-IQ3_XXS-00002-of-00002.gguf",
                     "--ple-io", "ram",
-                    "--expert-profile", "/home/cloud/Strata-data/models/Qwen4-35B-A3B/profile/profile10240.bin",
+                    "--expert-profile", "/home/cloud/data/strata/models/Qwen4-35B-A3B/profile/profile10240.bin",
                     "--expert-cache", "128",
                     "--pcie-frac", "0",
-                    "--mtp", "/home/cloud/Strata-data/models/Qwen4-35B-A3B/iq3/mtp-rt-q4",
+                    "--mtp", "/home/cloud/data/strata/models/Qwen4-35B-A3B/iq3/mtp-rt-q4",
                     "--spec", "4", "--spec-min-p", "0.5", "--batch-mtp", "--mtp-varlen",
                     "--batch", "4",
                     "--prefill", "4096",
@@ -470,7 +470,7 @@ def main() -> int:
                     "STRATA_IPC_BATCH_TOKENS": "1",
                 },
                 "log": log_path,
-                "tokenizer": "/home/cloud/Strata-data/models/Qwen4-35B-A3B/iq3/pack/tokenizer",
+                "tokenizer": "/home/cloud/data/strata/models/Qwen4-35B-A3B/iq3/pack/tokenizer",
                 "model_name": "qwen4-35b-iq3_xxs",
                 "api_key": API_KEY,
                 "auto_load": False,

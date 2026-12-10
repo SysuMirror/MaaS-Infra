@@ -9,7 +9,7 @@ import unittest
 from pathlib import Path
 
 ROOT = Path("/home/cloud")
-for p in (str(ROOT), str(ROOT / "Strata"), str(ROOT / "Strata" / "tools")):
+for p in (str(ROOT), str(ROOT / "maas" / "llm" / "runtime"), str(ROOT / "maas" / "llm" / "runtime" / "tools")):
     if p not in sys.path:
         sys.path.insert(0, p)
 

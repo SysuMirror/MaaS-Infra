@@ -24,7 +24,7 @@ BUCKET = os.environ.get("MINIO_BUCKET", "qwen-3.8-flash")
 c = Minio(ENDPOINT, access_key=AK, secret_key=SK, secure=False)
 
 BASE_SHARED = "/shared/weights/Qwen3.8-Flash-Next-GSQ-RCO-IQ3_XXS"
-BASE_MTP = "/home/cloud/Strata-data/mtp"
+BASE_MTP = "/home/cloud/data/strata/mtp"
 PREFIX = "Qwen3.8-Flash-Next-GSQ-RCO-IQ3_XXS"
 
 JOBS = []

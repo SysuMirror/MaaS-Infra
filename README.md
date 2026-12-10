@@ -12,7 +12,7 @@
 用户 / API 客户端 (OpenAI + Anthropic + Web #chat)
   ▼
 [统一入口网关 :8080]  rag-proxy/  (鉴权 · 限流 · 文档抽取 · 留档 · 路由分发)
-  ├─ /v1/*, /, /web/* ──► [MaaS-LLM :8093] Strata/serve/server.py
+  ├─ /v1/*, /, /web/* ──► [MaaS-LLM :8093] maas/llm/runtime/serve/server.py
   │                         └─ 不可变发布包 maas/llm/releases/current/ (strata + strata-vision)
   │                            GPU 0+1 双卡层切分 · Qwen4-35B-A3B · 1M Paged Host KV · MTP spec=4
   ├─ /face/*          ──► [MaaS-Vision :8095] face-service/ (InsightFace + 活体, GPU2/CPU)

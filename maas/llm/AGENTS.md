@@ -22,7 +22,7 @@
   - Pairs QSA KV prefix + GDN recurrent state checkpoint + MTP draft KV (guarded by `next_token` at boundary `P`) across 1..N GPU stages with O(1) LRU budget (`STRATA_HYBRID_PREFIX_MIB=2048`, `STRATA_HYBRID_PREFIX_MIN=256`).
   - Fixed Qwen4 `root_at` scan to skip short preamble turns (`Reasoning effort`) and enabled multi-stage `ConversationCache::borrows`.
 - **Modular Serve Adapter & Batched IPC (`maas/llm/adapters/strata_serve/`)**:
-  - Extracted `detok.py`, `protocol.py`, `security.py`, `env_helpers.py`, and `engine_ipc.py` out of `Strata/serve/server.py` (3,851 → 2,000 lines, -48.1%) with 100% re-export compatibility.
+  - Extracted `detok.py`, `protocol.py`, `security.py`, `env_helpers.py`, and `engine_ipc.py` out of `maas/llm/runtime/serve/server.py` (3,851 → 2,000 lines, -48.1%) with 100% re-export compatibility.
   - Added backward-compatible batched token IPC frames (`TB <slot> t1,t2,...` / `TT t1,t2,...`, opt-in `STRATA_IPC_BATCH_TOKENS=1`) via `serve/engine/ipc_emit.{hpp,cpp}`.
 - **ServeEngine & Live `KernelRegistry` (`libstrata_serve_runtime.a` / `libstrata_model_qwen4.a`)**:
   - Extracted `serve/engine/{ipc_emit,slot_manager,scheduler}.{hpp,cpp}` (`serve_engine_test`) and bound live compiled Qwen4 CUDA layer function pointers in `KernelRegistry` (`bound_fns=4`, verified by `strata --plugins`).

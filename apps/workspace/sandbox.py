@@ -17,11 +17,11 @@ from typing import Any, Callable
 
 
 DEFAULT_SANDBOX = {
-    "root": "/home/cloud/sandbox/run",
+    "root": "/home/cloud/apps/workspace/runtime/sandbox/run",
     "envs": [
         {"id": "python", "label": "Python（标准库）", "argv": ["/usr/bin/python3", "-I"], "ext": "py",
          "note": "系统 Python 3.12，只有标准库"},
-        {"id": "ds", "label": "Python 数据科学", "argv": ["/home/cloud/sandbox/img/venv/bin/python", "-I"], "ext": "py",
+        {"id": "ds", "label": "Python 数据科学", "argv": ["/home/cloud/apps/workspace/runtime/sandbox/img/venv/bin/python", "-I"], "ext": "py",
          "note": "numpy / pandas / matplotlib（共享同一个镜像 venv）"},
         {"id": "node", "label": "Node.js", "argv": ["/usr/bin/node"], "ext": "js", "note": "node 18"},
         {"id": "cpp", "label": "C++17（g++）", "argv": [], "ext": "cpp", "compile": True,

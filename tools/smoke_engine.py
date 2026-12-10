@@ -56,12 +56,12 @@ def main() -> int:
     cfg = {
         "exe": str(exe),
         "args": [
-            "--pack", "/home/cloud/Strata-data/models/Qwen4-35B-A3B/iq4nl-down/pack",
-            "--native", "/home/cloud/Strata-data/models/Qwen4-35B-A3B/iq3/trunk40.gguf",
-            "--native-dense-gguf", "/home/cloud/Strata-data/models/Qwen4-35B-A3B/iq3/trunk40.gguf",
+            "--pack", "/home/cloud/data/strata/models/Qwen4-35B-A3B/iq4nl-down/pack",
+            "--native", "/home/cloud/data/strata/models/Qwen4-35B-A3B/iq3/trunk40.gguf",
+            "--native-dense-gguf", "/home/cloud/data/strata/models/Qwen4-35B-A3B/iq3/trunk40.gguf",
             "--ple-gguf", "/shared/weights/qwen4-35b-a3b-GGUF/UD-IQ3_XXS/Qwen4-35B-A3B-UD-IQ3_XXS-00002-of-00002.gguf",
             "--ple-io", "ram",
-            "--expert-profile", "/home/cloud/Strata-data/models/Qwen4-35B-A3B/profile/profile10240.bin",
+            "--expert-profile", "/home/cloud/data/strata/models/Qwen4-35B-A3B/profile/profile10240.bin",
             "--expert-cache", "128",
             "--pcie-frac", "0",
             "--spec", "2",
@@ -74,7 +74,7 @@ def main() -> int:
             "--aux-cpus", "auto",
         ],
         "cwd": str(exe.parent),
-        "tokenizer": "/home/cloud/Strata-data/models/Qwen4-35B-A3B/iq3/pack/tokenizer",
+        "tokenizer": "/home/cloud/data/strata/models/Qwen4-35B-A3B/iq3/pack/tokenizer",
         "model_name": "qwen4-smoke",
         "log": str(eng_log),
         "lib_dirs": ["/usr/local/cuda/bin", "/usr/local/cuda/lib64"],
@@ -98,7 +98,7 @@ def main() -> int:
         lf = open(srv_log, "w", encoding="utf-8")
         t0 = time.time()
         proc = subprocess.Popen(
-            ["/home/cloud/Strata/.venv/bin/python", "/home/cloud/Strata/serve/server.py",
+            ["/home/cloud/maas/llm/runtime/.venv/bin/python", "/home/cloud/maas/llm/runtime/serve/server.py",
              "--engine", "strata", "--config", str(cfg_path), "--port", str(args.port), "--open"],
             stdout=lf, stderr=subprocess.STDOUT, start_new_session=True,
         )

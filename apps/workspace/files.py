@@ -52,9 +52,9 @@ class WorkspaceFiles:
     def lab_cfg(self) -> dict[str, Any]:
         lab = self._get_cfg().get("lab") or {}
         return {
-            "template": Path(lab.get("template") or "/home/cloud/llm-study-lab"),
+            "template": Path(lab.get("template") or "/home/cloud/apps/workspace/runtime/llm-study-lab"),
             "dirname": str(lab.get("dirname") or "llm-study-lab"),
-            "python": str(lab.get("python") or "/home/cloud/llm-lab/.venv/bin/python"),
+            "python": str(lab.get("python") or "/home/cloud/apps/workspace/runtime/llm-lab/.venv/bin/python"),
             "gpu": str(lab.get("gpu") or "2"),
             "enabled": bool(lab.get("enabled", True)),
         }

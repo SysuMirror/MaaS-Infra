@@ -16,17 +16,17 @@ import sys
 import time
 from pathlib import Path
 
-PYTHON = "/home/cloud/Strata/.venv/bin/python"
-CTEST = "/home/cloud/Strata/.venv/bin/ctest"
+PYTHON = "/home/cloud/maas/llm/runtime/.venv/bin/python"
+CTEST = "/home/cloud/maas/llm/runtime/.venv/bin/ctest"
 ENGINE_BUILD = Path("/home/cloud/maas/llm/engines/strata/dev/build/cuda-compile-q4lite")
 
 PYTHON_UNIT_TESTS = [
-    "/home/cloud/rag-proxy/test_doc_extract.py",
-    "/home/cloud/rag-proxy/test_infer_store.py",
-    "/home/cloud/rag-proxy/test_chunking.py",
-    "/home/cloud/rag-proxy/test_least_load.py",
-    "/home/cloud/rag-proxy/test_inflight.py",
-    "/home/cloud/rag-proxy/test_concurrency.py",
+    "/home/cloud/infra/gateway/runtime/test_doc_extract.py",
+    "/home/cloud/infra/gateway/runtime/test_infer_store.py",
+    "/home/cloud/infra/gateway/runtime/test_chunking.py",
+    "/home/cloud/infra/gateway/runtime/test_least_load.py",
+    "/home/cloud/infra/gateway/runtime/test_inflight.py",
+    "/home/cloud/infra/gateway/runtime/test_concurrency.py",
     "/home/cloud/maas/llm/backends/test_registry.py",
     "/home/cloud/maas/llm/test_router.py",
     "/home/cloud/maas/llm/adapters/strata_serve/test_strata_serve.py",

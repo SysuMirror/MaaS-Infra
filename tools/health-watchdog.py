@@ -293,7 +293,7 @@ def capture(tag: str, lane: dict | None, gw_pid: int | None, extra: str = "") ->
                 encoding="utf-8")
         py_spy = shutil.which("py-spy")
         if py_spy:
-            srv_pid = find_pid("Strata/serve/server.py")
+            srv_pid = find_pid("serve/server.py")
             if srv_pid:
                 (d / "server-pyspy.txt").write_text(
                     run([py_spy, "dump", "--pid", str(srv_pid)], timeout=20), encoding="utf-8")
@@ -406,7 +406,7 @@ def any_lane_starting() -> bool:
 
 def check_once(args, state: dict) -> list[str]:
     events = []
-    gw_pid = find_pid("rag-proxy/rag_proxy.py")
+    gw_pid = find_pid("rag_proxy.py")
     gw = proc_limits(gw_pid) if gw_pid else {"fds": -1, "fd_limit": -1, "threads": -1}
     status, body = http_status(GATEWAY_HEALTH_URL)
     starting = any_lane_starting()

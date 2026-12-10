@@ -188,3 +188,28 @@ rag-proxy/config-test-failover.json
 
 # Nested independent LLM engine git worktrees
 /maas/llm/engines/
+
+# --- 2026-12-10 根目录彻底收敛后新路径忽略规则 ---
+/data/
+/apps/workspace/runtime/
+/maas/llm/runtime/.venv/
+/maas/llm/runtime/serve/webapp/node_modules/
+/maas/vision/service/.venv/
+/maas/vision/service/.ort-gpu/
+/maas/vision/service/secrets/
+/maas/vision/service/data/
+/maas/vision/service/models-root/
+/maas/vision/service/logs/
+/maas/vision/service/testdata/
+/maas/vision/service/config.json
+/infra/gateway/runtime/.session-secret
+/infra/gateway/runtime/config.json
+/infra/gateway/runtime/test-logs-1008/
+/infra/gateway/runtime/*.out.log
+/infra/gateway/runtime/*.jsonl
+/infra/gateway/runtime/rag_proxy.py.bak*
+/infra/gateway/runtime/rag_proxy.py.pre-*
+/infra/gateway/runtime/config-test-failover.json
+/archive/tools-legacy-20261210/
+/archive/rag-proxy-logs-20261210/
+/archive/misc-20261210/
