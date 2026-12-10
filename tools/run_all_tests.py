@@ -35,6 +35,7 @@ PYTHON_UNIT_TESTS = [
     "/home/cloud/platform/rag/test_window_guard.py",
     "/home/cloud/platform/gateway/test_routes.py",
     "/home/cloud/platform/gateway/test_static_cache.py",
+    "/home/cloud/platform/console/test_console.py",
     "/home/cloud/apps/workspace/test_sandbox.py",
     "/home/cloud/apps/workspace/test_files.py",
     "/home/cloud/apps/tools/test_web_tools.py",

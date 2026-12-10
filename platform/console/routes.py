@@ -1,0 +1,243 @@
+"""HTTP route handler for /infra and /api/infra/* mounted inside rag_proxy.py."""
+from __future__ import annotations
+
+import json
+import urllib.parse
+from pathlib import Path
+from typing import Any, Callable
+
+from console.auth import ConsoleAuth
+from console.ops import ConsoleOps
+
+UI_HTML_PATH = Path(__file__).resolve().parent / "ui.html"
+
+_SINGLETON_AUTH: ConsoleAuth | None = None
+_SINGLETON_OPS: ConsoleOps | None = None
+
+
+def get_console_singletons() -> tuple[ConsoleAuth, ConsoleOps]:
+    global _SINGLETON_AUTH, _SINGLETON_OPS
+    if _SINGLETON_AUTH is None:
+        _SINGLETON_AUTH = ConsoleAuth()
+    if _SINGLETON_OPS is None:
+        _SINGLETON_OPS = ConsoleOps()
+    return _SINGLETON_AUTH, _SINGLETON_OPS
+
+
+def _send_bytes(handler, status: int, content_type: str, body: bytes, extra_headers: dict[str, str] | None = None):
+    handler.send_response(status)
+    handler.send_header("Content-Type", content_type)
+    handler.send_header("Content-Length", str(len(body)))
+    handler.send_header("Cache-Control", "no-store")
+    handler.send_header("X-Frame-Options", "DENY")
+    handler.send_header("X-Content-Type-Options", "nosniff")
+    for k, v in (extra_headers or {}).items():
+        handler.send_header(k, v)
+    handler.end_headers()
+    if getattr(handler, "command", "GET") != "HEAD":
+        handler.wfile.write(body)
+
+
+def _send_json(handler, status: int, obj: Any, extra_headers: dict[str, str] | None = None):
+    raw = json.dumps(obj, ensure_ascii=False).encode("utf-8")
+    _send_bytes(handler, status, "application/json; charset=utf-8", raw, extra_headers=extra_headers)
+
+
+def _read_json_body(handler, max_bytes: int = 1024 * 1024) -> dict[str, Any]:
+    cl = int(handler.headers.get("Content-Length") or 0)
+    if cl <= 0:
+        return {}
+    if cl > max_bytes:
+        raise ValueError("Request body too large")
+    raw = handler.rfile.read(cl)
+    if not raw:
+        return {}
+    obj = json.loads(raw.decode("utf-8"))
+    if not isinstance(obj, dict):
+        raise ValueError("JSON body must be an object")
+    return obj
+
+
+def _client_ip(handler) -> str:
+    xff = handler.headers.get("X-Forwarded-For") or ""
+    if xff:
+        return xff.split(",")[0].strip()
+    ca = getattr(handler, "client_address", None)
+    return ca[0] if ca else "unknown"
+
+
+def is_infra_path(path: str) -> bool:
+    p = path.split("?", 1)[0]
+    return p in ("/infra", "/infra/") or p.startswith("/api/infra/")
+
+
+def handle_infra_request(
+    handler,
+    method: str,
+    raw_path: str,
+    gw_snapshot_fn: Callable[[], dict[str, Any]] | None = None,
+    auth: ConsoleAuth | None = None,
+    ops: ConsoleOps | None = None,
+) -> bool:
+    """Handle /infra and /api/infra/*. Returns True if handled."""
+    parsed = urllib.parse.urlsplit(raw_path)
+    path = parsed.path
+    if not is_infra_path(path):
+        return False
+
+    if auth is None or ops is None:
+        a0, o0 = get_console_singletons()
+        auth = auth or a0
+        ops = ops or o0
+
+    # Serve HTML UI shell (auth checked client-side via /api/infra/me)
+    if path in ("/infra", "/infra/"):
+        if method not in ("GET", "HEAD"):
+            _send_json(handler, 405, {"ok": False, "error": "Method not allowed"})
+            return True
+        if not UI_HTML_PATH.exists():
+            _send_json(handler, 500, {"ok": False, "error": "ui.html missing"})
+            return True
+        _send_bytes(handler, 200, "text/html; charset=utf-8", UI_HTML_PATH.read_bytes())
+        return True
+
+    # Auth endpoints
+    if path == "/api/infra/me" and method == "GET":
+        ok, actor = auth.check_request(handler.headers)
+        _send_json(handler, 200, {"ok": True, "authenticated": ok, "actor": actor})
+        return True
+
+    if path == "/api/infra/login" and method == "POST":
+        ip = _client_ip(handler)
+        if not auth.check_rate_limit(ip):
+            _send_json(handler, 429, {"ok": False, "error": "Too many failed attempts; retry in 60s"})
+            return True
+        try:
+            body = _read_json_body(handler)
+        except Exception as e:
+            _send_json(handler, 400, {"ok": False, "error": str(e)})
+            return True
+        tok = body.get("token", "")
+        if not auth.verify_token(tok):
+            auth.record_fail(ip)
+            _send_json(handler, 401, {"ok": False, "error": "Invalid admin token"})
+            return True
+        auth.clear_fails(ip)
+        is_https = (handler.headers.get("X-Forwarded-Proto") or "").lower() == "https"
+        _send_json(
+            handler, 200,
+            {"ok": True, "authenticated": True, "actor": "admin-session"},
+            extra_headers={"Set-Cookie": auth.make_set_cookie_header(secure=is_https)},
+        )
+        return True
+
+    if path == "/api/infra/logout" and method == "POST":
+        _send_json(
+            handler, 200, {"ok": True},
+            extra_headers={"Set-Cookie": auth.make_clear_cookie_header()},
+        )
+        return True
+
+    # All remaining /api/infra/* routes require authentication
+    authed, actor = auth.check_request(handler.headers)
+    if not authed:
+        _send_json(handler, 401, {"ok": False, "error": "Admin authentication required"})
+        return True
+
+    qs = urllib.parse.parse_qs(parsed.query)
+    try:
+        if method == "GET":
+            if path == "/api/infra/overview":
+                snap = gw_snapshot_fn() if gw_snapshot_fn else {}
+                _send_json(handler, 200, {"ok": True, "data": ops.get_overview(snap)})
+                return True
+            if path == "/api/infra/releases":
+                _send_json(handler, 200, {"ok": True, "data": ops.list_releases()})
+                return True
+            if path == "/api/infra/config":
+                _send_json(handler, 200, {"ok": True, "data": ops.get_config()})
+                return True
+            if path == "/api/infra/logs":
+                source = (qs.get("source") or ["strata-llm"])[0]
+                lines = int((qs.get("lines") or ["200"])[0])
+                q = (qs.get("q") or [""])[0]
+                _send_json(handler, 200, {"ok": True, "data": ops.tail_log(source, lines=lines, query=q)})
+                return True
+            if path == "/api/infra/benchmarks":
+                _send_json(handler, 200, {"ok": True, "data": ops.list_benchmarks()})
+                return True
+            if path.startswith("/api/infra/benchmarks/"):
+                name = path[len("/api/infra/benchmarks/"):]
+                _send_json(handler, 200, {"ok": True, "data": ops.read_benchmark(name)})
+                return True
+            if path == "/api/infra/audit":
+                limit = int((qs.get("limit") or ["50"])[0])
+                _send_json(handler, 200, {"ok": True, "data": ops.list_audit(limit=limit)})
+                return True
+            if path == "/api/infra/jobs":
+                _send_json(handler, 200, {"ok": True, "data": ops.jobs.list_all(30)})
+                return True
+            if path.startswith("/api/infra/jobs/"):
+                jid = path[len("/api/infra/jobs/"):]
+                j = ops.jobs.get(jid)
+                if not j:
+                    _send_json(handler, 404, {"ok": False, "error": "Job not found"})
+                else:
+                    _send_json(handler, 200, {"ok": True, "data": j})
+                return True
+
+        elif method == "POST":
+            body = _read_json_body(handler)
+            if path == "/api/infra/gpu/llm":
+                gpus = body.get("gpus")
+                if not isinstance(gpus, list) or not gpus:
+                    raise ValueError("gpus must be a non-empty list of GPU indices")
+                res = ops.submit_gpu_llm([int(x) for x in gpus], bool(body.get("dry_run", False)), actor)
+                _send_json(handler, 200, {"ok": True, "data": res})
+                return True
+            if path == "/api/infra/gpu/face":
+                target = str(body.get("gpu", "")).strip()
+                res = ops.submit_gpu_face(target, bool(body.get("dry_run", False)), actor)
+                _send_json(handler, 200, {"ok": True, "data": res})
+                return True
+            if path == "/api/infra/gpu/release":
+                gpu_idx = int(body["gpu"])
+                ff = str(body.get("face_fallback", "cpu"))
+                lf = body.get("llm_fallback")
+                res = ops.submit_gpu_release(gpu_idx, ff, lf, bool(body.get("dry_run", False)), actor)
+                _send_json(handler, 200, {"ok": True, "data": res})
+                return True
+            if path == "/api/infra/service":
+                res = ops.submit_service_action(str(body.get("name", "")), str(body.get("action", "")), actor)
+                _send_json(handler, 200, {"ok": True, "data": res})
+                return True
+            if path == "/api/infra/llm/unload":
+                _send_json(handler, 200, {"ok": True, "data": ops.submit_llm_power("unload", actor)})
+                return True
+            if path == "/api/infra/llm/load":
+                _send_json(handler, 200, {"ok": True, "data": ops.submit_llm_power("load", actor)})
+                return True
+            if path == "/api/infra/release/switch":
+                res = ops.submit_release_switch(str(body.get("version", "")), bool(body.get("dry_run", False)), actor)
+                _send_json(handler, 200, {"ok": True, "data": res})
+                return True
+            if path == "/api/infra/config/env":
+                res = ops.update_llm_env(body.get("updates") or {}, bool(body.get("dry_run", True)), actor)
+                _send_json(handler, 200, {"ok": True, "data": res})
+                return True
+            if path == "/api/infra/diag":
+                res = ops.submit_diagnostic(str(body.get("kind", "")), actor)
+                _send_json(handler, 200, {"ok": True, "data": res})
+                return True
+
+        _send_json(handler, 404, {"ok": False, "error": f"Unknown /api/infra route: {method} {path}"})
+        return True
+    except FileNotFoundError as e:
+        _send_json(handler, 404, {"ok": False, "error": f"Not found: {e}"})
+        return True
+    except (ValueError, KeyError) as e:
+        _send_json(handler, 400, {"ok": False, "error": str(e)})
+        return True
+    except Exception as e:
+        _send_json(handler, 500, {"ok": False, "error": str(e)})
+        return True

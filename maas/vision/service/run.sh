@@ -17,7 +17,13 @@ export INSIGHTFACE_HOME="${INSIGHTFACE_HOME:-$PWD/models-root}"
 
 # GPU: borrow card 2 (cards 0/1 are saturated by the LLM inference lanes).
 # ORT GPU 1.23.2 + CUDA 12 wheels live in .ort-gpu; the CPU provider stays as fallback.
-export CUDA_VISIBLE_DEVICES="${FACE_GPU:-2}"
+[ -f /home/cloud/deploy/face-gpu.env ] && . /home/cloud/deploy/face-gpu.env
+if [ "${FACE_GPU:-2}" = "cpu" ] || [ "${FACE_GPU:-2}" = "CPU" ]; then
+  export CUDA_VISIBLE_DEVICES=""
+  export FACE_FORCE_CPU=1
+else
+  export CUDA_VISIBLE_DEVICES="${FACE_GPU:-2}"
+fi
 ORT_GPU_DIR="$PWD/.ort-gpu"
 if [ -d "$ORT_GPU_DIR" ]; then
   export PYTHONPATH="$ORT_GPU_DIR${PYTHONPATH:+:$PYTHONPATH}"

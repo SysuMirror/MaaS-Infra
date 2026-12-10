@@ -19,3 +19,10 @@
 - `platform/gateway/http_server.py` (`RagHTTPServer`): pre-warmed `ThreadPoolExecutor(max_workers=max_connections)` + `TCP_NODELAY` on every accepted socket (eliminates 40ms Nagle+Delayed-ACK stalls on keep-alive & SSE) while preserving `max_connections=256` fast-503 shedding.
 - `rag_proxy.py`: `1.0s` TTL micro-cache on upstream `/health` probe & `infer_store.status()`, and `0.15s` single-flight micro-cache on `GET /v1/status` (counters/sessions/connections remain real-time).
 - Verified ceiling (C3): control-plane & static Keep-Alive QPS `1,222–1,703 QPS` (`p50=5.5ms`), fresh-TCP under 8-slot LLM saturation `413–726 QPS` (up from `278 QPS`).
+
+## AI Infra 管理控制台与 GPU 调度（2026-12-10）
+- `platform/console/`（挂载于 `https://ai.ssemarket.cn/infra` 与 `/api/infra/*`）：
+  - 独立管理员 Token + HMAC-SHA256 HttpOnly Cookie 鉴权（密钥存 `/home/cloud/deploy/infra-admin-token.txt`，`0600`，严禁入库）；
+  - 与 `strata-llm` 完全解耦，绕过推理并发限流门，引擎重启/不可用期间管理台仍可秒开；
+  - 复用 `tools/gpu-ctl.py` 提供 GPU 拓扑查看、LLM/Face 灵活切卡、一键释放指定卡、Supervisord 启停、LLM Unload/Load、不可变版本切换、白名单 `STRATA_*` 调参、日志 tail/过滤、在线诊断探针与审计记录（`logs/infra-console-audit.jsonl`）；
+  - 单测：`platform/console/test_console.py`（已接入 `tools/run_all_tests.py`）。

@@ -213,3 +213,5 @@ rag-proxy/config-test-failover.json
 /archive/tools-legacy-20261210/
 /archive/rag-proxy-logs-20261210/
 /archive/misc-20261210/
+deploy/infra-admin-token.txt
+deploy/face-gpu.env

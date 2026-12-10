@@ -1,0 +1,624 @@
+"""Operations, telemetry, logs, config tuning, and async job runner for /infra console."""
+from __future__ import annotations
+
+import collections
+import importlib.util
+import json
+import os
+import re
+import shutil
+import subprocess
+import threading
+import time
+import urllib.error
+import urllib.request
+import uuid
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Callable
+
+HOME = Path("/home/cloud")
+GPU_CTL_PATH = HOME / "tools" / "gpu-ctl.py"
+RELEASES_DIR = HOME / "maas" / "llm" / "releases"
+LLM_PROFILE = HOME / "maas" / "llm" / "profiles" / "qwen4-iq3-2gpu.json"
+GW_CONFIG = HOME / "platform" / "gateway" / "runtime" / "config.json"
+LOGS_DIR = HOME / "logs"
+DEPLOY_LOGS_DIR = HOME / "deploy" / "logs"
+AUDIT_LOG = LOGS_DIR / "infra-console-audit.jsonl"
+
+LOG_SOURCES: dict[str, Path] = {
+    "strata-llm": HOME / "data" / "strata" / "models" / "Qwen4-35B-A3B" / "logs" / "qwen4-iq3-2gpu.log",
+    "rag-proxy-out": DEPLOY_LOGS_DIR / "rag-proxy.out.log",
+    "rag-proxy-err": DEPLOY_LOGS_DIR / "rag-proxy.err.log",
+    "face-service": DEPLOY_LOGS_DIR / "face-service.out.log",
+    "face-service-err": DEPLOY_LOGS_DIR / "face-service.err.log",
+    "health-watchdog": LOGS_DIR / "health-watchdog.log",
+    "supervisord": DEPLOY_LOGS_DIR / "supervisord.log",
+    "audit": AUDIT_LOG,
+}
+
+ALLOWED_SERVICES = {"strata-a", "face-service", "health-watchdog", "tts-tunnel", "rag-proxy"}
+ALLOWED_ENV_KEYS = {
+    "STRATA_KV_PAGED_COW": {"0", "1"},
+    "STRATA_PIPED_MTP": {"0", "1"},
+    "STRATA_SPLIT_OVERLAP": {"0", "1"},
+    "STRATA_PIPED_CONCURRENT": {"0", "1"},
+    "STRATA_BATCH_TRACE": {"0", "1"},
+    "STRATA_P4_TIMING": {"0", "1"},
+    "STRATA_KV_POOL_LAZY": {"0", "1"},
+    "STRATA_KV_POOL_RELEASE": {"0", "1"},
+    "STRATA_KV_FREE_IDLE": {"0", "1"},
+    "STRATA_HYBRID_PREFIX_MIB": None,  # numeric string
+}
+
+BENCH_NAME_RE = re.compile(r"^[A-Za-z0-9._-]+\.json$")
+
+
+def _now_iso() -> str:
+    return datetime.now(timezone.utc).astimezone().isoformat(timespec="seconds")
+
+
+def _load_gpu_ctl():
+    spec = importlib.util.spec_from_file_location("_sse_gpu_ctl", str(GPU_CTL_PATH))
+    if spec is None or spec.loader is None:
+        raise RuntimeError(f"Cannot load {GPU_CTL_PATH}")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def _read_cgroup_ram() -> dict[str, Any]:
+    """Read real container cgroup v2/v1 memory limit and usage."""
+    try:
+        cur_p = Path("/sys/fs/cgroup/memory.current")
+        max_p = Path("/sys/fs/cgroup/memory.max")
+        if cur_p.exists() and max_p.exists():
+            used = int(cur_p.read_text().strip())
+            raw_max = max_p.read_text().strip()
+            total = int(raw_max) if raw_max.isdigit() else None
+            if total and total > 0:
+                return {
+                    "used_gib": round(used / (1024**3), 2),
+                    "total_gib": round(total / (1024**3), 2),
+                    "pct": round(used * 100.0 / total, 1),
+                    "source": "cgroup-v2",
+                }
+    except Exception:
+        pass
+    try:
+        info = {}
+        for line in Path("/proc/meminfo").read_text().splitlines():
+            parts = line.split()
+            if len(parts) >= 2:
+                info[parts[0].rstrip(":")] = int(parts[1]) * 1024
+        tot = info.get("MemTotal", 0)
+        avail = info.get("MemAvailable", 0)
+        used = max(0, tot - avail)
+        if tot > 0:
+            return {
+                "used_gib": round(used / (1024**3), 2),
+                "total_gib": round(tot / (1024**3), 2),
+                "pct": round(used * 100.0 / tot, 1),
+                "source": "proc-meminfo",
+            }
+    except Exception:
+        pass
+    return {"used_gib": 0, "total_gib": 0, "pct": 0, "source": "unknown"}
+
+
+def _read_disk(path: Path) -> dict[str, Any]:
+    try:
+        du = shutil.disk_usage(path)
+        return {
+            "path": str(path),
+            "used_gib": round(du.used / (1024**3), 1),
+            "total_gib": round(du.total / (1024**3), 1),
+            "free_gib": round(du.free / (1024**3), 1),
+            "pct": round(du.used * 100.0 / max(1, du.total), 1),
+        }
+    except Exception:
+        return {"path": str(path), "used_gib": 0, "total_gib": 0, "free_gib": 0, "pct": 0}
+
+
+def _http_json(url: str, method: str = "GET", body: dict | None = None,
+               headers: dict[str, str] | None = None, timeout: float = 3.0) -> tuple[bool, int, Any]:
+    try:
+        hdrs = dict(headers or {})
+        data = None
+        if body is not None:
+            data = json.dumps(body).encode("utf-8")
+            hdrs.setdefault("Content-Type", "application/json")
+        req = urllib.request.Request(url, data=data, headers=hdrs, method=method)
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            raw = r.read().decode("utf-8", errors="replace")
+            try:
+                return True, r.status, json.loads(raw)
+            except Exception:
+                return True, r.status, {"raw": raw}
+    except urllib.error.HTTPError as e:
+        raw = e.read().decode("utf-8", errors="replace")[:500]
+        return False, e.code, {"error": raw}
+    except Exception as e:
+        return False, 0, {"error": str(e)}
+
+
+class JobManager:
+    def __init__(self, max_jobs: int = 40):
+        self._lock = threading.Lock()
+        self._mutate_lock = threading.Lock()
+        self._jobs: collections.OrderedDict[str, dict[str, Any]] = collections.OrderedDict()
+        self._max_jobs = max_jobs
+
+    def submit(self, kind: str, label: str, fn: Callable[[Callable[[str], None]], Any],
+               exclusive: bool = False) -> dict[str, Any]:
+        jid = f"job-{uuid.uuid4().hex[:10]}"
+        rec: dict[str, Any] = {
+            "id": jid,
+            "kind": kind,
+            "label": label,
+            "exclusive": exclusive,
+            "state": "running",
+            "created_at": _now_iso(),
+            "finished_at": None,
+            "duration_ms": None,
+            "logs": [],
+            "result": None,
+            "error": None,
+        }
+        with self._lock:
+            self._jobs[jid] = rec
+            while len(self._jobs) > self._max_jobs:
+                self._jobs.popitem(last=False)
+
+        def _append(msg: str):
+            line = f"[{datetime.now().strftime('%H:%M:%S')}] {msg}"
+            with self._lock:
+                rec["logs"].append(line)
+                if len(rec["logs"]) > 400:
+                    rec["logs"] = rec["logs"][-400:]
+
+        def _worker():
+            t0 = time.perf_counter()
+            acquired = False
+            try:
+                if exclusive:
+                    acquired = self._mutate_lock.acquire(blocking=False)
+                    if not acquired:
+                        raise RuntimeError("Another exclusive GPU/service/release operation is already running")
+                _append(f"Started: {label}")
+                res = fn(_append)
+                with self._lock:
+                    rec["result"] = res
+                    rec["state"] = "succeeded" if (not isinstance(res, dict) or res.get("ok", True)) else "failed"
+            except Exception as e:
+                _append(f"ERROR: {e}")
+                with self._lock:
+                    rec["error"] = str(e)
+                    rec["state"] = "failed"
+            finally:
+                if acquired:
+                    self._mutate_lock.release()
+                with self._lock:
+                    rec["finished_at"] = _now_iso()
+                    rec["duration_ms"] = round((time.perf_counter() - t0) * 1000, 1)
+
+        threading.Thread(target=_worker, name=f"infra-{jid}", daemon=True).start()
+        return self.get(jid)
+
+    def get(self, jid: str) -> dict[str, Any] | None:
+        with self._lock:
+            j = self._jobs.get(jid)
+            return dict(j, logs=list(j["logs"])) if j else None
+
+    def list_all(self, limit: int = 20) -> list[dict[str, Any]]:
+        with self._lock:
+            items = list(self._jobs.values())[-limit:]
+            return [dict(j, logs=list(j["logs"][-30:])) for j in reversed(items)]
+
+
+class ConsoleOps:
+    def __init__(self):
+        self.jobs = JobManager()
+        self._plugins_cache: tuple[float, dict[str, Any]] = (0.0, {})
+        self._gpu_ctl = None
+
+    def _ctl(self):
+        if self._gpu_ctl is None:
+            self._gpu_ctl = _load_gpu_ctl()
+        return self._gpu_ctl
+
+    def get_overview(self, gw_snapshot: dict[str, Any] | None = None) -> dict[str, Any]:
+        ctl = self._ctl()
+        gpu_status = ctl.get_full_status()
+
+        # Fetch live strata-llm /v1/status (non-fatal if LLM is down/restarting!)
+        llm_ok, _, llm_status = _http_json("http://127.0.0.1:8093/v1/status", timeout=1.5)
+        face_ok, _, face_health = _http_json("http://127.0.0.1:8095/face/health", timeout=1.5)
+
+        try:
+            load1, load5, load15 = os.getloadavg()
+        except Exception:
+            load1 = load5 = load15 = 0.0
+
+        return {
+            "ts": _now_iso(),
+            "host": {
+                "ram": _read_cgroup_ram(),
+                "cpu_count": os.cpu_count() or 0,
+                "loadavg": [round(load1, 2), round(load5, 2), round(load15, 2)],
+                "disks": [_read_disk(HOME), _read_disk(Path("/tmp"))],
+            },
+            "gpus": gpu_status["gpus"],
+            "services": gpu_status["services"],
+            "supervisor": gpu_status["supervisor"],
+            "llm_live": {"reachable": llm_ok, **(llm_status if isinstance(llm_status, dict) else {})},
+            "face_live": {"reachable": face_ok, **(face_health.get("data", {}) if isinstance(face_health, dict) else {})},
+            "gateway": gw_snapshot or {},
+            "active_jobs": [j for j in self.jobs.list_all(10) if j["state"] == "running"],
+        }
+
+    def list_releases(self) -> dict[str, Any]:
+        cur_link = RELEASES_DIR / "current"
+        current = os.path.basename(os.readlink(cur_link)) if cur_link.is_symlink() else ""
+        items = []
+        if RELEASES_DIR.is_dir():
+            for entry in sorted(RELEASES_DIR.iterdir(), key=lambda p: p.stat().st_mtime, reverse=True):
+                if entry.name == "current" or not entry.is_dir() or entry.name.startswith("."):
+                    continue
+                build = {}
+                bp = entry / "BUILD.json"
+                if bp.exists():
+                    try:
+                        build = json.loads(bp.read_text(encoding="utf-8"))
+                    except Exception:
+                        pass
+                items.append({
+                    "name": entry.name,
+                    "is_current": entry.name == current,
+                    "has_strata": (entry / "strata").exists(),
+                    "has_vision": (entry / "strata-vision").exists(),
+                    "has_build_json": bp.exists(),
+                    "build": build,
+                })
+        return {"current": current, "releases": items, "plugins": self.get_plugins()}
+
+    def get_plugins(self) -> dict[str, Any]:
+        now = time.time()
+        if now - self._plugins_cache[0] < 60.0 and self._plugins_cache[1]:
+            return self._plugins_cache[1]
+        exe = RELEASES_DIR / "current" / "strata"
+        if not exe.exists():
+            return {"ok": False, "raw": "strata binary not found"}
+        try:
+            p = subprocess.run([str(exe), "--plugins"], capture_output=True, text=True, timeout=5.0)
+            res = {"ok": p.returncode == 0, "raw": (p.stdout or p.stderr).strip()}
+        except Exception as e:
+            res = {"ok": False, "raw": str(e)}
+        self._plugins_cache = (now, res)
+        return res
+
+    def get_config(self) -> dict[str, Any]:
+        llm_cfg: dict[str, Any] = {}
+        if LLM_PROFILE.exists():
+            try:
+                raw = json.loads(LLM_PROFILE.read_text(encoding="utf-8"))
+                llm_cfg = {
+                    "model_name": raw.get("model_name"),
+                    "port": raw.get("port"),
+                    "gpu": raw.get("gpu"),
+                    "fit_max_tokens": raw.get("fit_max_tokens"),
+                    "vision": raw.get("vision"),
+                    "env": raw.get("env", {}),
+                    "args": raw.get("args", []),
+                }
+            except Exception as e:
+                llm_cfg = {"error": str(e)}
+
+        gw_cfg: dict[str, Any] = {}
+        if GW_CONFIG.exists():
+            try:
+                raw = json.loads(GW_CONFIG.read_text(encoding="utf-8"))
+                gw_cfg = {
+                    "listen": raw.get("listen"),
+                    "max_context": raw.get("max_context"),
+                    "rag_enabled": raw.get("rag_enabled"),
+                    "backends": [
+                        {k: v for k, v in b.items() if "key" not in k.lower() and "secret" not in k.lower()}
+                        for b in (raw.get("backends") or [])
+                    ],
+                    "rate_limit": raw.get("rate_limit"),
+                    "documents": raw.get("documents"),
+                }
+            except Exception as e:
+                gw_cfg = {"error": str(e)}
+
+        return {
+            "llm_profile_path": str(LLM_PROFILE),
+            "llm": llm_cfg,
+            "gateway": gw_cfg,
+            "editable_env_keys": {k: (sorted(v) if v else "number") for k, v in ALLOWED_ENV_KEYS.items()},
+        }
+
+    def update_llm_env(self, updates: dict[str, Any], dry_run: bool = True, actor: str = "admin") -> dict[str, Any]:
+        if not isinstance(updates, dict) or not updates:
+            raise ValueError("updates must be a non-empty object")
+        cfg = json.loads(LLM_PROFILE.read_text(encoding="utf-8"))
+        env = dict(cfg.get("env") or {})
+        diff = []
+        for k, v in updates.items():
+            if k not in ALLOWED_ENV_KEYS:
+                raise ValueError(f"Key '{k}' is not in editable whitelist")
+            sv = str(v).strip()
+            allowed = ALLOWED_ENV_KEYS[k]
+            if allowed is not None and sv not in allowed:
+                raise ValueError(f"Invalid value '{sv}' for {k}; allowed: {sorted(allowed)}")
+            if allowed is None and not sv.isdigit():
+                raise ValueError(f"Invalid numeric value '{sv}' for {k}")
+            old = env.get(k)
+            if old != sv:
+                diff.append({"key": k, "old": old, "new": sv})
+                env[k] = sv
+
+        if dry_run or not diff:
+            return {"ok": True, "dry_run": dry_run, "diff": diff}
+
+        ctl = self._ctl()
+        ctl.BACKUP_DIR.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(LLM_PROFILE, ctl.BACKUP_DIR / f"qwen4-iq3-2gpu.json.{int(time.time())}")
+        cfg["env"] = env
+        tmp = LLM_PROFILE.with_suffix(".json.tmp")
+        tmp.write_text(json.dumps(cfg, ensure_ascii=False, indent=1) + "\n", encoding="utf-8")
+        os.replace(tmp, LLM_PROFILE)
+        ctl.write_audit("config.env", {"diff": diff}, True, "saved (restart strata-a to apply)", actor=actor)
+        return {"ok": True, "dry_run": False, "diff": diff, "note": "Saved to profile. Restart strata-a to apply."}
+
+    def tail_log(self, source: str, lines: int = 200, query: str = "") -> dict[str, Any]:
+        if source not in LOG_SOURCES:
+            raise ValueError(f"Unknown log source '{source}'. Allowed: {sorted(LOG_SOURCES)}")
+        path = LOG_SOURCES[source]
+        lines = max(10, min(1000, int(lines)))
+        if not path.exists():
+            return {"source": source, "path": str(path), "exists": False, "lines": [], "size_bytes": 0}
+        sz = path.stat().st_size
+        read_bytes = min(sz, 512 * 1024)
+        with open(path, "rb") as f:
+            if sz > read_bytes:
+                f.seek(sz - read_bytes)
+            chunk = f.read(read_bytes).decode("utf-8", errors="replace")
+        all_lines = chunk.splitlines()
+        if sz > read_bytes and all_lines:
+            all_lines = all_lines[1:]
+        q = (query or "").strip().lower()
+        if q:
+            all_lines = [l for l in all_lines if q in l.lower()]
+        return {
+            "source": source,
+            "path": str(path),
+            "exists": True,
+            "size_bytes": sz,
+            "matched": len(all_lines),
+            "lines": all_lines[-lines:],
+        }
+
+    def list_benchmarks(self) -> list[dict[str, Any]]:
+        out = []
+        if LOGS_DIR.is_dir():
+            for p in sorted(LOGS_DIR.glob("*.json"), key=lambda x: x.stat().st_mtime, reverse=True):
+                if not any(p.name.startswith(pref) for pref in ("bench_", "ceiling-", "gold-", "p0-")):
+                    continue
+                st = p.stat()
+                out.append({
+                    "name": p.name,
+                    "size_kb": round(st.st_size / 1024, 1),
+                    "mtime": datetime.fromtimestamp(st.st_mtime, timezone.utc).astimezone().isoformat(timespec="seconds"),
+                })
+        return out[:30]
+
+    def read_benchmark(self, name: str) -> dict[str, Any]:
+        if not BENCH_NAME_RE.match(name):
+            raise ValueError("Invalid benchmark filename")
+        p = (LOGS_DIR / name).resolve()
+        if p.parent != LOGS_DIR.resolve() or not p.exists():
+            raise FileNotFoundError(name)
+        return {"name": name, "data": json.loads(p.read_text(encoding="utf-8"))}
+
+    def list_audit(self, limit: int = 50) -> list[dict[str, Any]]:
+        if not AUDIT_LOG.exists():
+            return []
+        rows = []
+        for line in AUDIT_LOG.read_text(encoding="utf-8", errors="replace").splitlines()[-limit:]:
+            try:
+                rows.append(json.loads(line))
+            except Exception:
+                pass
+        return list(reversed(rows))
+
+    # --- Async Job Triggers ---
+    def submit_gpu_llm(self, gpus: list[int], dry_run: bool, actor: str) -> dict[str, Any]:
+        ctl = self._ctl()
+        if dry_run:
+            return {"sync": True, "result": ctl.set_llm_gpus(gpus, dry_run=True, actor=actor)}
+        return self.jobs.submit(
+            "gpu_llm", f"Reassign strata-llm GPUs -> {gpus}",
+            lambda log: ctl.set_llm_gpus(gpus, dry_run=False, actor=actor, log_fn=log),
+            exclusive=True,
+        )
+
+    def submit_gpu_face(self, target: str, dry_run: bool, actor: str) -> dict[str, Any]:
+        ctl = self._ctl()
+        if dry_run:
+            return {"sync": True, "result": ctl.set_face_gpu(target, dry_run=True, actor=actor)}
+        return self.jobs.submit(
+            "gpu_face", f"Move face-service -> {target}",
+            lambda log: ctl.set_face_gpu(target, dry_run=False, actor=actor, log_fn=log),
+            exclusive=True,
+        )
+
+    def submit_gpu_release(self, gpu_idx: int, face_fallback: str, llm_fallback: list[int] | None,
+                           dry_run: bool, actor: str) -> dict[str, Any]:
+        ctl = self._ctl()
+        if dry_run:
+            return {"sync": True, "result": ctl.release_gpu(gpu_idx, face_fallback, llm_fallback, dry_run=True, actor=actor)}
+        return self.jobs.submit(
+            "gpu_release", f"Evacuate Pod services from GPU {gpu_idx}",
+            lambda log: ctl.release_gpu(gpu_idx, face_fallback, llm_fallback, dry_run=False, actor=actor, log_fn=log),
+            exclusive=True,
+        )
+
+    def submit_service_action(self, name: str, action: str, actor: str) -> dict[str, Any]:
+        if name not in ALLOWED_SERVICES:
+            raise ValueError(f"Service '{name}' not allowed. Allowed: {sorted(ALLOWED_SERVICES)}")
+        if action not in ("start", "stop", "restart"):
+            raise ValueError(f"Action '{action}' not allowed")
+        ctl = self._ctl()
+
+        def _run(log):
+            def _exec():
+                rc, out, err = ctl.sup_ctl(action, name, timeout=45.0)
+                log(f"supervisorctl {action} {name}: rc={rc} {out} {err}")
+                healthy = True
+                if action in ("start", "restart"):
+                    if name == "strata-a":
+                        healthy = ctl.wait_health(ctl.LLM_HEALTH_URL, timeout_s=120.0, log_fn=log)
+                    elif name == "face-service":
+                        healthy = ctl.wait_health(ctl.FACE_HEALTH_URL, timeout_s=25.0, log_fn=log)
+                return {"ok": rc == 0 and healthy, "rc": rc, "out": out, "err": err, "healthy": healthy}
+
+            if name == "strata-a" and action in ("stop", "restart"):
+                res = ctl._with_watchdog_paused(_exec, log_fn=log)
+            else:
+                res = _exec()
+            ctl.write_audit(f"service.{action}", {"service": name}, res["ok"], res.get("out", ""), actor=actor)
+            return res
+
+        return self.jobs.submit(f"service_{action}", f"{action} {name}", _run, exclusive=True)
+
+    def submit_llm_power(self, action: str, actor: str) -> dict[str, Any]:
+        if action not in ("unload", "load"):
+            raise ValueError("action must be unload or load")
+        ctl = self._ctl()
+
+        def _run(log):
+            key = ""
+            try:
+                key = json.loads(LLM_PROFILE.read_text(encoding="utf-8")).get("api_key", "")
+            except Exception:
+                pass
+            hdrs = {"Authorization": f"Bearer {key}"} if key else {}
+            url = f"http://127.0.0.1:8093/v1/models/{action}"
+            log(f"POST {url}")
+            ok, code, data = _http_json(url, method="POST", body={}, headers=hdrs, timeout=90.0)
+            log(f"HTTP {code}: {json.dumps(data, ensure_ascii=False)[:240]}")
+            ctl.write_audit(f"llm.{action}", {}, ok, f"http={code}", actor=actor)
+            return {"ok": ok, "http_code": code, "data": data}
+
+        return self.jobs.submit(f"llm_{action}", f"LLM {action}", _run, exclusive=True)
+
+    def submit_release_switch(self, version: str, dry_run: bool, actor: str) -> dict[str, Any]:
+        ctl = self._ctl()
+        if dry_run:
+            return {"sync": True, "result": ctl.switch_release(version, dry_run=True, actor=actor)}
+        return self.jobs.submit(
+            "release_switch", f"Switch LLM release -> {version}",
+            lambda log: ctl.switch_release(version, dry_run=False, actor=actor, log_fn=log),
+            exclusive=True,
+        )
+
+    def submit_diagnostic(self, kind: str, actor: str) -> dict[str, Any]:
+        if kind not in ("contract", "text_probe", "vision_probe"):
+            raise ValueError("Unknown diagnostic kind")
+        ctl = self._ctl()
+
+        def _run(log):
+            if kind == "contract":
+                py = str(HOME / "maas" / "llm" / "runtime" / ".venv" / "bin" / "python")
+                script = str(HOME / "tools" / "verify_contract.py")
+                p = subprocess.run([py, script], capture_output=True, text=True, timeout=60.0)
+                for line in (p.stdout + "\n" + p.stderr).splitlines():
+                    if line.strip():
+                        log(line)
+                ok = p.returncode == 0
+                ctl.write_audit("diag.contract", {}, ok, f"rc={p.returncode}", actor=actor)
+                return {"ok": ok, "rc": p.returncode}
+
+            api_key = (LOGS_DIR / "strata-api-key.txt").read_text(encoding="utf-8").strip()
+            hdrs = {"Authorization": f"Bearer {api_key}"}
+
+            if kind == "text_probe":
+                cases = [
+                    ("17*23=?", "391"),
+                    ("123+456=?", "579"),
+                    ("Reply ONLY with the word PONG.", "PONG"),
+                ]
+                results = []
+                for q, exp in cases:
+                    t0 = time.perf_counter()
+                    ok, code, data = _http_json(
+                        "http://127.0.0.1:8080/v1/chat/completions",
+                        method="POST",
+                        headers=hdrs,
+                        body={
+                            "model": "qwen3.8-flash",
+                            "messages": [{"role": "user", "content": q}],
+                            "max_tokens": 32,
+                            "temperature": 0.0,
+                            "chat_template_kwargs": {"enable_thinking": False},
+                            "stream": False,
+                        },
+                        timeout=30.0,
+                    )
+                    ms = round((time.perf_counter() - t0) * 1000, 1)
+                    ans = ""
+                    if ok and isinstance(data, dict):
+                        ans = (data.get("choices") or [{}])[0].get("message", {}).get("content", "")
+                    hit = ok and (exp.lower() in ans.lower())
+                    log(f"[{ 'PASS' if hit else 'FAIL' }] {q} -> {ms}ms ans={ans!r}")
+                    results.append({"prompt": q, "expected": exp, "ms": ms, "ok": hit, "answer": ans})
+                all_ok = all(r["ok"] for r in results)
+                ctl.write_audit("diag.text_probe", {}, all_ok, f"{sum(r['ok'] for r in results)}/{len(results)}", actor=actor)
+                return {"ok": all_ok, "cases": results}
+
+            # vision_probe: generate 512x512 synthetic test image and verify OCR + color
+            import base64, io
+            from PIL import Image, ImageDraw, ImageFont
+            im = Image.new("RGB", (512, 512), (35, 95, 220))
+            draw = ImageDraw.Draw(im)
+            draw.rectangle([100, 128, 412, 384], fill=(255, 255, 255), outline=(20, 20, 20), width=4)
+            font = ImageFont.load_default(size=128)
+            bb = draw.textbbox((0, 0), "42", font=font)
+            draw.text(((512 - (bb[2] - bb[0])) // 2 - bb[0], (512 - (bb[3] - bb[1])) // 2 - bb[1]), "42", fill=(15, 15, 15), font=font)
+            # unique pixel so we test real cold encode
+            im.putpixel((0, 0), (int(time.time()) % 255, 11, 22))
+            buf = io.BytesIO()
+            im.save(buf, format="JPEG", quality=85)
+            b64 = "data:image/jpeg;base64," + base64.b64encode(buf.getvalue()).decode("ascii")
+            t0 = time.perf_counter()
+            ok, code, data = _http_json(
+                "http://127.0.0.1:8080/v1/chat/completions",
+                method="POST",
+                headers=hdrs,
+                body={
+                    "model": "qwen3.8-flash",
+                    "messages": [{"role": "user", "content": [
+                        {"type": "image_url", "image_url": {"url": b64}},
+                        {"type": "text", "text": "What background color and number are shown? Reply in 1 short sentence."}
+                    ]}],
+                    "max_tokens": 48,
+                    "temperature": 0.0,
+                    "chat_template_kwargs": {"enable_thinking": False},
+                    "stream": False,
+                },
+                timeout=60.0,
+            )
+            ms = round((time.perf_counter() - t0) * 1000, 1)
+            ans = ""
+            ptok = None
+            if ok and isinstance(data, dict):
+                ans = (data.get("choices") or [{}])[0].get("message", {}).get("content", "")
+                ptok = (data.get("usage") or {}).get("prompt_tokens")
+            hit = ok and ("42" in ans) and ("blue" in ans.lower() or "蓝" in ans)
+            log(f"[{ 'PASS' if hit else 'FAIL' }] 512x512 cold image -> {ms}ms ptok={ptok} ans={ans!r}")
+            ctl.write_audit("diag.vision_probe", {}, hit, f"ms={ms}", actor=actor)
+            return {"ok": hit, "ms": ms, "prompt_tokens": ptok, "answer": ans}
+
+        return self.jobs.submit(f"diag_{kind}", f"Diagnostic: {kind}", _run, exclusive=False)
