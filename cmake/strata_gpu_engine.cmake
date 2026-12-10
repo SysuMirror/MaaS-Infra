@@ -284,13 +284,45 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
   # already links `strata_core` - putting `gdn_layer` in core would make the two mutually dependent.  A third
   # library is the honest shape of the dependency graph: core knows about devices and weights, kernels know
   # about arithmetic, and this one knows the ORDER the arithmetic happens in.
-  add_library(strata_engine STATIC src/core/layer.cpp src/core/kv_host_pool/kv_host_pool.cpp src/core/kv_share/kv_share.cpp src/core/qsa_state/qsa_state.cpp src/core/session.cpp src/core/expert_source.cpp src/core/remote_experts.cpp
+  # [SSE generic-engine 2026-12-10] Explicit 3-layer CMake target boundary:
+  #   Layer 1: strata_core_generic  (model-agnostic KV pool, APC prefix-share, QSA state, expert cache/source, conversation checkpoints, plugin/kernel registry)
+  #   Layer 2: strata_kernels       (quant + CUDA/CPU kernels)
+  #   Layer 3: strata_model_qwen4   (Qwen4-family layer graph, native dense/head, verify, MTP/DFlash2)
+  #   Umbrella: strata_engine (INTERFACE) preserves 100% link compatibility for all existing downstream targets/tests.
+  add_library(strata_core_generic STATIC
+    src/core/kv_host_pool/kv_host_pool.cpp
+    src/core/kv_share/kv_share.cpp
+    src/core/qsa_state/qsa_state.cpp
+    src/core/session.cpp
+    src/core/expert_source.cpp
+    src/core/remote_experts.cpp
     src/core/remote_expert_opt.cu
-    src/core/expert_cache.cpp src/core/native_head.cpp src/core/native_dense.cpp src/core/verify.cpp src/core/mtp.cpp src/core/dflash2.cpp
-    src/core/conversation_snapshot.cpp src/core/conversation_state.cpp src/core/conversation_memory.cpp src/core/peer_experts.cpp
-    src/core/arch_defaults.cpp src/core/nv_defaults.cpp src/core/vmm.cpp src/core/conversation_file.cpp src/core/model_plugin/builtin_plugins.cpp)
-  target_include_directories(strata_engine PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
-  target_link_libraries(strata_engine PUBLIC strata_core strata_kernels strata_kernels_cpu ${_strata_gpu_runtime_target})
+    src/core/expert_cache.cpp
+    src/core/conversation_snapshot.cpp
+    src/core/conversation_state.cpp
+    src/core/conversation_memory.cpp
+    src/core/conversation_file.cpp
+    src/core/peer_experts.cpp
+    src/core/arch_defaults.cpp
+    src/core/nv_defaults.cpp
+    src/core/vmm.cpp
+    src/core/model_plugin/builtin_plugins.cpp)
+  target_include_directories(strata_core_generic PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
+  target_link_libraries(strata_core_generic PUBLIC strata_core strata_kernels strata_kernels_cpu ${_strata_gpu_runtime_target})
+
+  add_library(strata_model_qwen4 STATIC
+    src/core/layer.cpp
+    src/core/native_head.cpp
+    src/core/native_dense.cpp
+    src/core/verify.cpp
+    src/core/mtp.cpp
+    src/core/dflash2.cpp)
+  target_include_directories(strata_model_qwen4 PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
+  target_link_libraries(strata_model_qwen4 PUBLIC strata_core_generic strata_core strata_kernels strata_kernels_cpu ${_strata_gpu_runtime_target})
+
+  add_library(strata_engine INTERFACE)
+  target_include_directories(strata_engine INTERFACE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+  target_link_libraries(strata_engine INTERFACE strata_model_qwen4 strata_core_generic)
   if(STRATA_BUILD_TESTS AND STRATA_ENABLE_CUDA AND NOT STRATA_HIP_GFX906)
     add_executable(host_graph_launch_test tests/core/host_graph_launch_test.cu)
     target_include_directories(host_graph_launch_test PRIVATE include)
@@ -507,23 +539,42 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
   target_include_directories(dflash2_attn_bench PRIVATE ${_strata_gpu_include_directories})
   target_link_libraries(dflash2_attn_bench PRIVATE strata_kernels ${_strata_gpu_runtime_target})
 
-  add_executable(strata src/program/generate.cpp src/program/conv_checkpoint/checkpoint.cpp
-    src/program/options/usage.cpp src/program/options/parse.cpp
-    src/program/serve_env/serve_env.cpp src/platform/kfdq_exit/kfdq_exit.cpp
-    src/program/expert_drive/expert_drive.cpp src/program/serve_telemetry/serve_telemetry.cpp
-    src/program/adapt_policy/adapt_policy.cpp src/program/residency_check/residency_check.cpp
-    src/program/job_thread/job_thread.cpp src/program/control_vectors/control_vectors.cpp
-    src/program/pcie_auto/pcie_auto.cpp src/program/nibble_cache/nibble_cache.cpp
-    src/program/preflight/hw_prime.cpp src/program/preflight/gated_draft.cpp src/program/preflight/fatal_exit.cpp
-    src/program/serve/startup/cli_parse.cpp src/program/serve/startup/gpu_benchmarks.cpp
-    src/program/serve/startup/resident_ram.cpp src/program/serve/startup/expert_tier_fill.cpp
-    src/program/serve/startup/split_sizing.cpp src/program/serve/startup/split_search.cpp
-    src/program/serve/runtime/pure_helpers.cpp src/program/serve/runtime/adaptive_tier.cpp
-    src/program/serve/runtime/elastic_kv.cpp src/program/serve/runtime/single_shot.cpp
+  # [SSE deep-decouple 2026-12-10] Extracted serve startup/runtime modules compiled as strata_serve_runtime
+  add_library(strata_serve_runtime STATIC
+    src/program/conv_checkpoint/checkpoint.cpp
+    src/program/options/usage.cpp
+    src/program/options/parse.cpp
+    src/program/serve_env/serve_env.cpp
+    src/platform/kfdq_exit/kfdq_exit.cpp
+    src/program/expert_drive/expert_drive.cpp
+    src/program/serve_telemetry/serve_telemetry.cpp
+    src/program/adapt_policy/adapt_policy.cpp
+    src/program/residency_check/residency_check.cpp
+    src/program/job_thread/job_thread.cpp
+    src/program/control_vectors/control_vectors.cpp
+    src/program/pcie_auto/pcie_auto.cpp
+    src/program/nibble_cache/nibble_cache.cpp
+    src/program/preflight/hw_prime.cpp
+    src/program/preflight/gated_draft.cpp
+    src/program/preflight/fatal_exit.cpp
+    src/program/serve/startup/cli_parse.cpp
+    src/program/serve/startup/gpu_benchmarks.cpp
+    src/program/serve/startup/resident_ram.cpp
+    src/program/serve/startup/expert_tier_fill.cpp
+    src/program/serve/startup/split_sizing.cpp
+    src/program/serve/startup/split_search.cpp
+    src/program/serve/runtime/pure_helpers.cpp
+    src/program/serve/runtime/adaptive_tier.cpp
+    src/program/serve/runtime/elastic_kv.cpp
+    src/program/serve/runtime/single_shot.cpp
     src/program/serve/runtime/vram_elastic.cpp)
+  target_include_directories(strata_serve_runtime PUBLIC ${_strata_gpu_include_directories})
+  target_link_libraries(strata_serve_runtime PUBLIC strata_engine strata_prefill strata_spec ${_strata_gpu_runtime_target})
+
+  add_executable(strata src/program/generate.cpp)
   strata_utf8_manifest(strata)
   target_include_directories(strata PRIVATE ${_strata_gpu_include_directories})
-  target_link_libraries(strata PRIVATE strata_engine strata_prefill strata_spec ${_strata_gpu_runtime_target})
+  target_link_libraries(strata PRIVATE strata_serve_runtime strata_engine strata_prefill strata_spec ${_strata_gpu_runtime_target})
   if(WIN32 AND STRATA_ENABLE_HIP)
     # 0.2.1.2: the ROCm math libraries live in <package>\rocm\bin, which is on PATH only when the launcher starts the engine; load them on first
     # use (main() adds that folder to the DLL search first) so `strata.exe --version` works from the package folder.  amdhip64_7.dll and the
