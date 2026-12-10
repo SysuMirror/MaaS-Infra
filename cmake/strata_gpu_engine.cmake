@@ -515,7 +515,7 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
     src/program/job_thread/job_thread.cpp src/program/control_vectors/control_vectors.cpp
     src/program/pcie_auto/pcie_auto.cpp src/program/nibble_cache/nibble_cache.cpp
     src/program/preflight/hw_prime.cpp src/program/preflight/gated_draft.cpp src/program/preflight/fatal_exit.cpp
-    src/program/serve/startup/cli_parse.cpp src/program/serve/startup/gpu_benchmarks.cpp
+    src/program/serve/startup/cli_parse.cpp src/program/serve/startup/gpu_benchmarks.cpp src/program/serve/startup/resident_ram.cpp
     src/program/serve/startup/split_sizing.cpp src/program/serve/startup/split_search.cpp
     src/program/serve/runtime/pure_helpers.cpp src/program/serve/runtime/adaptive_tier.cpp
     src/program/serve/runtime/elastic_kv.cpp src/program/serve/runtime/single_shot.cpp)
