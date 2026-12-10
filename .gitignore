@@ -185,3 +185,6 @@ rag-proxy/config-test-failover.json
 !/maas/llm/profiles/*.example.json
 # 2026-12-10 无损归档的旧实验/旧引擎/旧构建目录（不进主仓，可随时 mv 还原）
 /archive/legacy-20261210/
+
+# Nested independent LLM engine git worktrees
+/maas/llm/engines/

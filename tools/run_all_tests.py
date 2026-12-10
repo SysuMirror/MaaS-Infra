@@ -4,7 +4,7 @@
 Runs:
   1. All Python unit tests across rag-proxy/, maas/, infra/, apps/ (18 suites)
   2. Real multi-backend E2E test (live Strata + mock vLLM + face-service on shadow port)
-  3. C++ CTest unit suite + `strata --plugins` check in engine-decouple-dev
+  3. C++ CTest unit suite + `strata --plugins` check in maas/llm/engines/strata/dev
   4. Live gateway/engine/face API contract suite (verify_contract.py 20/20)
 """
 from __future__ import annotations
@@ -17,7 +17,7 @@ from pathlib import Path
 
 PYTHON = "/home/cloud/Strata/.venv/bin/python"
 CTEST = "/home/cloud/Strata/.venv/bin/ctest"
-ENGINE_BUILD = Path("/home/cloud/engine-decouple-dev/build/cuda-compile-q4lite")
+ENGINE_BUILD = Path("/home/cloud/maas/llm/engines/strata/dev/build/cuda-compile-q4lite")
 
 PYTHON_UNIT_TESTS = [
     "/home/cloud/rag-proxy/test_doc_extract.py",
