@@ -186,7 +186,7 @@ def handle_infra_request(
             _send_json(handler, 429, {"ok": False, "error": "Too many failed attempts; retry in 60s"})
             return True
         try:
-            body = _read_json_body(handler, max_bytes=12 * 1024 * 1024 if path == "/api/infra/playground" else 1024 * 1024)
+            body = _read_json_body(handler)
         except Exception as e:
             _send_json(handler, 400, {"ok": False, "error": str(e)})
             return True
@@ -396,11 +396,6 @@ def handle_infra_request(
                 res = ops.update_llm_env(body.get("updates") or {}, bool(body.get("dry_run", True)), actor)
                 _send_json(handler, 200, {"ok": True, "data": res})
                 return True
-            if path == "/api/infra/playground":
-                res = ops.run_playground(body, actor=actor)
-                _send_json(handler, 200, {"ok": bool(res.get("ok")), "data": res, "error": res.get("error")})
-                return True
-
             if path == "/api/infra/diag":
                 res = ops.submit_diagnostic(str(body.get("kind", "")), actor)
                 _send_json(handler, 200, {"ok": True, "data": res})

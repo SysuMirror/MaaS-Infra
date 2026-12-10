@@ -34,7 +34,6 @@ export const infraApi = {
     ),
   inferRequestDetail: (id) => request(`/api/infra/infer/requests/${encodeURIComponent(id)}`),
   routing: () => request("/api/infra/routing"),
-  playground: (payload) => request("/api/infra/playground", { method: "POST", body: JSON.stringify(payload) }),
   storage: (force = false) => request(`/api/infra/storage?force=${force ? "1" : "0"}`),
   releases: () => request("/api/infra/releases"),
   config: () => request("/api/infra/config"),

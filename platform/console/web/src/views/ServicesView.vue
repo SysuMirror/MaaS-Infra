@@ -61,6 +61,13 @@ async function doSwitchRel(version) {
   watchJob(r.data.id);
 }
 
+async function runDiag(kind) {
+  const r = await infraApi.runDiag(kind);
+  if (!r.ok) return showToast("失败: " + r.error);
+  watchJob(r.data.id);
+  showToast("已启动巡检任务");
+}
+
 onMounted(() => {
   loadReleases();
   loadRouting();
@@ -168,6 +175,20 @@ onMounted(() => {
               </tr>
             </tbody>
           </table>
+        </div>
+      </div>
+    </div>
+
+    <!-- One-Click Ops Diagnostics -->
+    <div class="card sec-gap">
+      <div class="card-h">
+        <h2>一键运维巡检</h2>
+        <div class="btn-row">
+          <button class="btn sm ok" @click="runDiag('text_probe')">文本 3 题探活</button>
+          <button class="btn sm" @click="runDiag('vision_probe')">512² 视觉探活</button>
+          <button class="btn sm" @click="runDiag('ecosystem_probe')">7 节点探活</button>
+          <button class="btn sm primary" @click="runDiag('contract')">20/20 契约门禁</button>
+          <button class="btn sm warn" @click="runDiag('quick_bench')">并发压测 (N=1/4)</button>
         </div>
       </div>
     </div>

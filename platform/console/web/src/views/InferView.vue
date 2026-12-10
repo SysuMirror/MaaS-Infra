@@ -18,6 +18,10 @@ const reqOffset = ref(0);
 const reqLimit = 30;
 const reqData = ref({ total: 0, items: [], models: [] });
 const loadingReqs = ref(false);
+const benchmarks = ref([]);
+const selectedBench = ref("");
+const benchPayload = ref(null);
+const showRawBench = ref(false);
 
 const series = computed(() => store.timeseries?.series || []);
 const conc = computed(() => store.overview?.llm_live?.concurrency || {});
@@ -66,9 +70,47 @@ function prevPage() {
   }
 }
 
+async function loadBenchmarks() {
+  const r = await infraApi.benchmarks();
+  if (r.ok) {
+    benchmarks.value = r.data || [];
+    if (benchmarks.value.length && !selectedBench.value) openBench(benchmarks.value[0].name);
+  }
+}
+
+async function openBench(name) {
+  selectedBench.value = name;
+  const r = await infraApi.readBenchmark(name);
+  if (r.ok) benchPayload.value = r.data?.data ?? r.data;
+}
+
+const benchChart = computed(() => {
+  const d = benchPayload.value;
+  if (!d || typeof d !== "object") return { items: [], unit: "", title: "" };
+  if (Array.isArray(d.stages)) {
+    return {
+      title: "并发总吞吐 (tok/s)",
+      unit: " tok/s",
+      items: d.stages.map((s) => ({ label: `N=${s.concurrency} (${s.avg_ms}ms)`, count: s.agg_tps || 0 })),
+    };
+  }
+  if (Array.isArray(d.V1_resolution_sweep)) {
+    return {
+      title: "分辨率冷启动首字延迟 (ms)",
+      unit: " ms",
+      items: d.V1_resolution_sweep.map((x) => ({
+        label: `${x.res || x.label} (${x.cold?.prompt_tokens ?? "-"} tok · 热缓存 ${Math.round(x.warm_cache?.ttft_ms ?? 0)}ms)`,
+        count: Math.round(x.cold?.ttft_ms ?? x.cold?.total_ms ?? 0),
+      })),
+    };
+  }
+  return { items: [], unit: "", title: "" };
+});
+
 onMounted(() => {
   loadAnalytics("24h");
   loadRequests(true);
+  loadBenchmarks();
 });
 </script>
 
@@ -261,6 +303,24 @@ onMounted(() => {
           <button class="btn sm" :disabled="reqOffset + reqLimit >= reqData.total" @click="nextPage">下一页</button>
         </div>
       </div>
+    </div>
+
+    <!-- Historical Benchmark Reports -->
+    <div v-if="benchmarks.length" class="card sec-gap">
+      <div class="card-h">
+        <h2>历史压测报告</h2>
+        <div class="btn-row">
+          <select :value="selectedBench" @change="openBench($event.target.value)">
+            <option v-for="b in benchmarks" :key="b.name" :value="b.name">{{ b.name }} ({{ b.size_kb }} KB)</option>
+          </select>
+          <button class="btn sm" @click="showRawBench = !showRawBench">{{ showRawBench ? "图表视图" : "原始 JSON" }}</button>
+        </div>
+      </div>
+      <template v-if="!showRawBench && benchChart.items.length">
+        <div class="muted" style="font-size:12px;margin-bottom:8px">{{ benchChart.title }}</div>
+        <BarBreakdown :items="benchChart.items" :unit="benchChart.unit" color="#7c6ae6" />
+      </template>
+      <pre v-else-if="benchPayload" class="logbox" style="max-height:320px">{{ JSON.stringify(benchPayload, null, 2) }}</pre>
     </div>
   </div>
 </template>

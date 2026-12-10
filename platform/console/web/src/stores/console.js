@@ -5,7 +5,6 @@ export const ROUTES = [
   { id: "overview", label: "总览" },
   { id: "gpu", label: "显卡" },
   { id: "infer", label: "推理" },
-  { id: "playground", label: "调试" },
   { id: "services", label: "服务" },
   { id: "governance", label: "治理" },
   { id: "logs", label: "日志" },

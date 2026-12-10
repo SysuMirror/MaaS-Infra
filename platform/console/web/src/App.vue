@@ -15,7 +15,6 @@ import LoginView from "./views/LoginView.vue";
 import OverviewView from "./views/OverviewView.vue";
 import GpuView from "./views/GpuView.vue";
 import InferView from "./views/InferView.vue";
-import PlaygroundView from "./views/PlaygroundView.vue";
 import ServicesView from "./views/ServicesView.vue";
 import GovernanceView from "./views/GovernanceView.vue";
 import LogsView from "./views/LogsView.vue";
@@ -30,7 +29,6 @@ const viewMap = {
   overview: OverviewView,
   gpu: GpuView,
   infer: InferView,
-  playground: PlaygroundView,
   services: ServicesView,
   governance: GovernanceView,
   logs: LogsView,
@@ -40,7 +38,6 @@ const iconPaths = {
   overview: "M3 13h8V3H3v10zm0 8h8v-6H3v6zm10 0h8V11h-8v10zm0-18v6h8V3h-8z",
   gpu: "M4 6h16v12H4V6zm3 3v6h10V9H7zm2 2h2v2H9v-2zm4 0h2v2h-2v-2z",
   infer: "M3 17l6-6 4 4 8-8v5h2V3h-9v2h5l-6 6-4-4-7 7 1 3z",
-  playground: "M8 5v14l11-7L8 5z",
   services: "M4 6h16v4H4V6zm0 8h16v4H4v-4zm2 1.5v1h2v-1H6zm0-8v1h2v-1H6z",
   governance: "M12 2L4 5v6.09c0 5.05 3.41 9.76 8 10.91 4.59-1.15 8-5.86 8-10.91V5l-8-3z",
   logs: "M4 5h16v2H4V5zm0 4h16v2H4V9zm0 4h12v2H4v-2zm0 4h9v2H4v-2z",

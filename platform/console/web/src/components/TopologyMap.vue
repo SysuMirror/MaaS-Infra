@@ -57,8 +57,8 @@ const nodes = computed(() => {
       <text x="281" y="134" text-anchor="middle" font-size="10" fill="var(--accent)">{{ nodes.d.governance?.maintenance_mode ? "维护模式" : "正常放行" }}</text>
     </g>
 
-    <!-- strata-a (clickable -> playground) -->
-    <g class="topo-node" @click="navigate('playground')">
+    <!-- strata-a (clickable -> infer) -->
+    <g class="topo-node" @click="navigate('infer')">
       <rect x="448" y="24" width="146" height="72" rx="10" fill="var(--surface)" :stroke="nodes.llmUp ? '#0e9f6e' : '#dc2626'" stroke-width="1.5" />
       <text x="521" y="46" text-anchor="middle" font-size="12" font-weight="600" fill="var(--text)">strata-a :8093</text>
       <text x="521" y="64" text-anchor="middle" font-size="10.5" fill="var(--text-muted)">槽 {{ nodes.busySlots }}/{{ nodes.llm.concurrency?.serving ?? 8 }} · {{ (nodes.llm.last_timings?.predicted_per_second || 0).toFixed(0) }} t/s</text>

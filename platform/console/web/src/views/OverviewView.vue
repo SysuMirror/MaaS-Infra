@@ -28,7 +28,6 @@ const iconPaths = {
   overview: "M3 13h8V3H3v10zm0 8h8v-6H3v6zm10 0h8V11h-8v10zm0-18v6h8V3h-8z",
   gpu: "M4 6h16v12H4V6zm3 3v6h10V9H7zm2 2h2v2H9v-2zm4 0h2v2h-2v-2z",
   infer: "M3 17l6-6 4 4 8-8v5h2V3h-9v2h5l-6 6-4-4-7 7 1 3z",
-  playground: "M8 5v14l11-7L8 5z",
   services: "M4 6h16v4H4V6zm0 8h16v4H4v-4zm2 1.5v1h2v-1H6zm0-8v1h2v-1H6z",
   governance: "M12 2L4 5v6.09c0 5.05 3.41 9.76 8 10.91 4.59-1.15 8-5.86 8-10.91V5l-8-3z",
   logs: "M4 5h16v2H4V5zm0 4h16v2H4V9zm0 4h12v2H4v-2zm0 4h9v2H4v-2z",
@@ -240,10 +239,10 @@ onMounted(async () => {
           </div>
         </article>
 
-        <!-- Floating Squircle Quick Action Icon Dock (just like lvyovo-wiki) -->
+        <!-- Floating Squircle Quick Action Icon Dock -->
         <div class="icon-dock">
-          <button class="dock-tile accent-tile" title="在线调试 Playground" @click="navigate('playground')">
-            <svg viewBox="0 0 24 24" width="20" height="20" fill="currentColor"><path d="M8 5v14l11-7L8 5z" /></svg>
+          <button class="dock-tile accent-tile" title="推理分析与请求浏览器" @click="navigate('infer')">
+            <svg viewBox="0 0 24 24" width="20" height="20" fill="currentColor"><path d="M3 17l6-6 4 4 8-8v5h2V3h-9v2h5l-6 6-4-4-7 7 1 3z" /></svg>
           </button>
           <button class="dock-tile" title="显卡与切卡调度" @click="navigate('gpu')">
             <svg viewBox="0 0 24 24" width="20" height="20" fill="currentColor"><path d="M4 6h16v12H4V6zm3 3v6h10V9H7z" /></svg>
@@ -290,8 +289,8 @@ onMounted(async () => {
       <!-- RIGHT COLUMN: CTA Row + Inset LCD Speed Bezel + Services Matrix + Gateway Capsule -->
       <div class="sp-col sp-col-right">
         <div class="cta-row">
-          <button class="btn primary" style="height:38px;padding:0 18px;border-radius:14px" @click="navigate('playground')">
-            在线调试
+          <button class="btn primary" style="height:38px;padding:0 18px;border-radius:14px" @click="navigate('services')">
+            服务与巡检
           </button>
           <span class="muted mono" style="font-size:12px">{{ nowDateStr }}</span>
         </div>
