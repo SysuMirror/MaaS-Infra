@@ -6,6 +6,7 @@
 #include "strata/kernels/qsa.hpp"
 #include <cuda_runtime.h>
 
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -45,7 +46,7 @@ struct PagedFixture {
         p = static_cast<T*>(raw);
     }
 
-    explicit PagedFixture(const ModelGeometry& geom) : g(geom) {
+    explicit PagedFixture(const ModelGeometry& geom, int64_t n_pages_in = 32) : g(geom) {
         const auto s = qsa_shapes(g);
         host_pool_init(s);
         const auto& hp = kv_host_pool();
@@ -53,7 +54,7 @@ struct PagedFixture {
 
         st.kv_mode = 1;
         st.kv_int8 = true;
-        st.n_pages = 32;
+        st.n_pages = n_pages_in;
         st.n_slots = 4;
         st.max_cells = st.n_pages * s.page_size;
         st.idx_pooled_rows = st.max_cells / s.idx_block + 4;
@@ -216,6 +217,27 @@ int main() {
         check(conversation_kv_save(img0, fa.st, g, 0, true, err, 0, nullptr), "zero-token save");
         check(img0.k.size() == 0 && img0.v.size() == 0 && img0.pooled.size() == 0, "zero-token buffers empty");
         (void) flatten(img0.k);
+    }
+
+    // 7. Large-scale multi-threaded qsa_kv_paged_direct_copy (nb=16384 >= 4096 -> 8 threads)
+    {
+        const int64_t big_pages = 16384;
+        const int64_t big_ctx = big_pages * ps;  // 65,536 tokens = 16,384 blocks (~66 MiB per layer)
+        PagedFixture ba(g, big_pages), bb(g, big_pages);
+        std::string err;
+        check(qsa_kv_paged_ensure(ba.st, g, 0, big_ctx - 1, nullptr), "big ensure src");
+        const int64_t sample_bs[] = {0, 1, 2047, 2048, 4095, 4096, 8191, 8192, 12287, 12288, 16382, 16383};
+        for (int64_t idx = 0; idx < (int64_t)(sizeof(sample_bs)/sizeof(sample_bs[0])); ++idx) {
+            ba.fill_block(sample_bs[idx], (uint8_t)(30 + idx));
+        }
+        const auto t0 = std::chrono::steady_clock::now();
+        check(conversation_kv_copy(ba.st, bb.st, g, big_ctx, true, err, false), "parallel direct copy 64K");
+        const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        for (int64_t idx = 0; idx < (int64_t)(sizeof(sample_bs)/sizeof(sample_bs[0])); ++idx) {
+            check(bb.block_matches_tag(sample_bs[idx], (uint8_t)(30 + idx)), "parallel direct copy stripe bit-exact");
+        }
+        std::printf("  [bench] parallel qsa_kv_paged_direct_copy(16384 blocks / 65.9 MiB): %.2f ms (%.2f GiB/s)\n",
+                    ms, (16384.0 * 4224.0 / (1024.0 * 1024.0 * 1024.0)) / std::max(ms / 1000.0, 1e-6));
     }
 
     // Both fixtures destroyed -> zero pool block leaks!
