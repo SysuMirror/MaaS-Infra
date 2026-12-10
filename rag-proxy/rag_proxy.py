@@ -63,6 +63,37 @@ from maas.llm.backends.registry import BackendRegistry as _BackendRegistry
 from maas.tts import client as _maas_tts
 from maas.vision import client as _maas_vision
 from infra.monitor.services import ServiceMonitor as _ServiceMonitor, parse_prom as _parse_prom, svc_root as _svc_root
+from infra.rag import chunking as _rag_chunking
+from infra.rag import context_engine as _rag_ctx
+from infra.rag import window_guard as _rag_wg
+from infra.rag.chunking import Chunk, Turn, Unit, _pack, classify, parse_turns, trim_at_line_tail
+from infra.rag.context_engine import (
+    _chunk_in_recent,
+    _lexical_top,
+    _query_terms,
+    _split_segments,
+    _stride_sample,
+    cosine_matrix,
+    render_block,
+    role_weight,
+    session_key,
+)
+from infra.rag.window_guard import (
+    _CJK_RE,
+    _CTX_WIN_RE,
+    _DIGIT_RE,
+    _IMAGE_TYPES,
+    _OVERFIT_RE,
+    _PROMPT_TOK_RE,
+    count_image_blocks,
+    http_json,
+    message_text,
+    overfit_info,
+    overfit_room,
+    patch_max_tokens,
+    qwen_thinking_sampling,
+    sha1,
+)
 from apps.tools import web_tools as _web_tools
 from apps.tools.web_tools import bing_rss_search as _bing_rss_search
 from apps.workspace.files import (
@@ -261,12 +292,8 @@ def dbg(*a):
 
 # ----------------------------------------------------------------------------- 工具
 
-def sha1(s: str) -> str:
-    return hashlib.sha1(s.encode("utf-8", "ignore")).hexdigest()
-
-
 def est_tokens(text: str) -> int:
-    return max(1, int(len(text) / CFG["chars_per_token"]))
+    return _rag_wg.est_tokens(text, CFG)
 
 
 def upstreams() -> list[str]:
@@ -688,603 +715,79 @@ def failover_upstream(dead: str) -> str | None:
     return (ready or cands or [None])[0]
 
 
-_CJK_RE = re.compile(r"[　-〿぀-ヿ㐀-䶿一-鿿豈-﫿＀-￯]")
-_DIGIT_RE = re.compile(r"[0-9]")
-_IMAGE_TYPES = ("image", "image_url")
+# [SSE 2026-12-10] 窗口守卫 / 结构分块 / 长上下文 RAG 引擎已剥离至 /home/cloud/infra/rag/；
+# 此处保留原符号薄委托，保证全量接口与既有单测 100% 兼容。
 
 
 def text_tokens_upper(text: str) -> int:
-    """一段文本的 token **上界**估算（对真引擎 count_tokens 标定过，见 README §5f）。
-
-    旧公式 len/1.5 不是上界：数字串实测 1.00 tok/char、单字重复的 CJK 也是 1.00，都被低估 1.5 倍；
-    反过来英文散文实测 0.19，旧公式又高估 3.5 倍。按字符分类取上界，才敢拿它决定"要不要问引擎"。"""
-    if not text:
-        return 0
-    n_cjk = len(_CJK_RE.findall(text))
-    n_dig = len(_DIGIT_RE.findall(text))
-    n_other = len(text) - n_cjk - n_dig
-    return 1 + int(n_cjk * CFG["tok_per_char_cjk"] + n_dig * CFG["tok_per_char_digit"]
-                   + n_other * CFG["tok_per_char_other"])
-
-
-def count_image_blocks(messages: list) -> int:
-    """消息里图片块的数量。引擎 prepare() 把一张图展开成 ~230–800 个 token，
-    而 /v1/messages/count_tokens 只数 1 个 pad —— 这块差额（实测 6 张 1024x768 = +4602）
-    以前谁都没算，是"网关以为装得下、引擎 400"的一条真实通路。"""
-    n = 0
-    for m in messages or []:
-        c = m.get("content")
-        if isinstance(c, list):
-            for b in c:
-                if isinstance(b, dict) and b.get("type") in _IMAGE_TYPES:
-                    n += 1
-        elif isinstance(c, dict) and c.get("type") in _IMAGE_TYPES:
-            n += 1
-    return n
+    return _rag_wg.text_tokens_upper(text, CFG)
 
 
 def image_allowance(messages: list) -> int:
-    return count_image_blocks(messages) * CFG["image_tokens"]
+    return _rag_wg.image_allowance(messages, CFG)
 
 
 def est_prompt_tokens(messages: list, extra_text: str = "", imgs: int | None = None) -> int:
-    """提示词 token 的上界估算（不叫引擎）：分类字符上界 + 每消息模板开销 + 图片展开。"""
-    n_img = image_allowance(messages) if imgs is None else imgs * CFG["image_tokens"]
-    t = sum(text_tokens_upper(message_text(m)) + CFG["msg_overhead_tokens"] for m in messages or [])
-    return t + text_tokens_upper(extra_text) + n_img
+    return _rag_wg.est_prompt_tokens(messages, CFG, extra_text=extra_text, imgs=imgs)
 
 
 def count_margin(prompt_tokens: int) -> int:
-    """计数与引擎最终渲染之间的残差：Anthropic/OpenAI 模板不同、缓存里的旧计数、图片展开的近似。"""
-    return CFG["clamp_margin_tokens"] + prompt_tokens // CFG["clamp_margin_div"]
+    return _rag_wg.count_margin(prompt_tokens, CFG)
 
 
 def lane_window(up: str | None = None) -> int:
-    """[SSE 2026-11-23] **这条道自己的**上下文窗口：引擎 /health 的静态 max_context 优先（未加载时也有值），
-    其次 /v1/status 的 context.max_positions，都拿不到才退回 CFG["max_context"]。
-
-    为什么不能再只用一个全局数：两条道可以是不同模型/不同窗口（Hy4-Flash 道 1M、qwen 道 256K 混跑，
-    或换引擎的过渡期）。全局取小 → 1M 道被网关自己在 256K 拦掉；全局取大 → 超窗请求被送到小窗道吃 400。
-    窗口是**道的属性**，只能问道自己。"""
-    with LANE_LOCK:
-        c = LANE_CACHE.get(up or "") or {}
-    w = (c.get("health") or {}).get("max_context") or (c.get("status") or {}).get("context", {}).get("max_positions")
-    try:
-        w = int(w)
-    except (TypeError, ValueError):
-        w = 0
-    return w if w > 0 else int(CFG["max_context"])
+    return _rag_wg.lane_window(up, CFG, LANE_CACHE, LANE_LOCK)
 
 
 def clamp_max_tokens(req: dict, prompt_tokens: int, window: int | None = None) -> tuple[dict, bool]:
-    """保证 提示词 + max_tokens + 边界 + 计数残差 ≤ 窗口：客户端要的输出超过剩余空间时压到余量。
-
-    引擎对超窗请求**直接 400、从不截断**，所以这里是"自动压缩"的最后一道闸。prompt_tokens 是本次
-    要发出去的提示词 token 数（精确计数或组装后的估算）。返回 (可能改过 max_tokens 的 req, 是否压过)。
-
-    2026-10-08：余量里必须再减 count_margin()。生产实测网关按"精确计数 219021"放行了
-    max_tokens 32000，引擎自己数到 231775 → 400（差 5.8%）。
-    2026-11-23：window 可由调用方按道给（lane_window(up)）；不给则沿用全局 CFG。"""
-    window, slack = int(window or CFG["max_context"]), CFG["ctx_slack"]
-    client_max = int(req.get("max_tokens") or req.get("max_completion_tokens") or 0)
-    if client_max <= 0:                       # 没写 max_tokens：用默认值，不算超
-        return req, False
-    room = max(1, window - slack - prompt_tokens - count_margin(prompt_tokens))
-    if client_max <= room:
-        return req, False
-    req = dict(req)
-    req["max_tokens"] = room
-    req.pop("max_completion_tokens", None)    # 只留一个口径，别让另一个字段绕过闸门
-    return req, True
+    return _rag_wg.clamp_max_tokens(req, prompt_tokens, CFG, window=window)
 
 
 def thinking_guard(req: dict) -> tuple[dict, bool]:
-    """客户端没表达过思考偏好时，给"答复"留一份预算：把思考上限压到 `max_tokens - 预留`。
-
-    引擎默认一直思考到答复，思考一路吃到 `max_tokens` 就是"想完了却没有答案"——引擎自己的诊断原文
-    （`serve/server.py` 的 #530）：`the reply reached max tokens while still thinking, so it has no
-    answer`。实测 2026-10-08：`strata-a` 173 次、`strata-b` 81 次；受害最重的是 `max_tokens` 小
-    的客户端（`strata-a` 上 2112 一档占 149 次、`strata-b` 上 512 一档占 49 次）。
-
-    引擎支持**按请求**给 `reasoning_budget_tokens`（#123）：到达预算时它把思考按模型自己的方式收尾
-    （`REASONING_WRAP_UP`：一句"想够了，给答案" + `</think>`）然后接着生成——**已经读进去的前缀不重读**，
-    所以代价只是"思考短一点"，不是"再来一遍 prefill"。
-
-    只管"没说话"的请求：客户端一旦自己给了 `thinking` / `output_config` / `reasoning_effort` /
-    `reasoning_budget_tokens`，一律不碰（那是它的选择，改它就是越权）。上限本身留不出答复空间的
-    （预算 < 64）也不补——补了没有余量收尾，结果一样。返回 (req 或改过的新 dict, 是否改过)。"""
-    if not CFG.get("thinking_budget_guard", True) or not isinstance(req, dict):
-        return req, False
-    # Respect an EXPLICIT client reasoning_budget_tokens; otherwise cap reasoning server-side EVEN IF the client
-    # set reasoning_effort / thinking / a large max_tokens. A benchmark agent harness that sends unlimited thinking
-    # otherwise runs 22K+ tokens -> 200-400s decode (MTP rejects drafts on long ctx) -> client timeout ("disappeared").
-    if req.get("reasoning_budget_tokens") is not None:
-        return req, False
-    cap = int(CFG.get("thinking_budget_max", 16384))
-    mt = int(req.get("max_tokens") or req.get("max_completion_tokens") or 0)
-    if mt > 0:
-        reserve = min(int(CFG.get("answer_reserve_tokens", 4096)),
-                      max(64, mt // int(CFG.get("answer_reserve_div", 3))))
-        budget = min(mt - reserve, cap)
-    else:
-        budget = cap
-    if budget < 64:
-        return req, False
-    out = dict(req)
-    out["reasoning_budget_tokens"] = budget
-    return out, True
-
-
-def qwen_thinking_sampling(req: dict) -> dict:
-    """[SSE] Qwen official thinking-mode sampling: temp 0.6 / top_p 0.95 / top_k 20 (NOT greedy). Greedy thinking
-    loops/runs away. Inject only when thinking is on and the client did not choose these itself."""
-    if not isinstance(req, dict):
-        return req
-    kw = req.get("chat_template_kwargs") or {}
-    if kw.get("enable_thinking") is False:
-        return req
-    if str(req.get("reasoning_effort") or "").strip().lower() == "none":
-        return req
-    out = dict(req)
-    if out.get("temperature") is None:
-        out["temperature"] = 0.6
-    if out.get("top_p") is None:
-        out["top_p"] = 0.95
-    if out.get("top_k") is None:
-        out["top_k"] = 20
-    return out
+    return _rag_wg.thinking_guard(req, CFG)
 
 
 def refit_thinking_budget(req: dict) -> dict:
-    """`max_tokens` 被压小之后，网关补的那个思考预算可能反而**比它、甚至比它大**（那等于没有预算：
-    思考照样能吃到上限）。按同一套规则重算一次——只能重算**网关自己补的**，客户端自带的绝不碰。
-    这条正好落在窗口守卫的高压区：23 万 token 的提示词会让 `max_tokens` 从 32000 被压到 ~26k，
-    不重算的话思考仍可能吃掉全部额度。"""
-    tb = int(req.get("reasoning_budget_tokens") or 0)
-    mt = int(req.get("max_tokens") or req.get("max_completion_tokens") or 0)
-    if not tb or not mt or tb < mt:
-        return req
-    reserve = min(int(CFG.get("answer_reserve_tokens", 4096)),
-                  max(64, mt // int(CFG.get("answer_reserve_div", 3))))
-    room = mt - reserve
-    out = dict(req)
-    if room >= 64:
-        out["reasoning_budget_tokens"] = room
-    else:
-        out.pop("reasoning_budget_tokens", None)
-    return out
-
-
-_OVERFIT_RE = re.compile(r"at most (\d+) here")
-
-
-def overfit_room(payload: bytes) -> int | None:
-    """引擎的超窗 400 里直接写了"这里最多还能给多少 max_tokens"（#545）。照这个数压一次，
-    比网关再猜一遍计数准——它是引擎自己数到的真实 prompt 长度。"""
-    try:
-        msg = json.loads(payload.decode("utf-8", "replace")).get("error", {}).get("message", "")
-    except Exception:
-        msg = payload.decode("utf-8", "replace")
-    if "exceeds the context" not in msg:
-        return None
-    m = _OVERFIT_RE.search(msg)
-    return int(m.group(1)) if m else None
-
-
-def patch_max_tokens(raw: bytes, room: int) -> bytes | None:
-    """把请求体里的 max_tokens 压到 room。当前值已经 ≤ room 时返回 None（说明不是输出长度的问题）。"""
-    try:
-        req = json.loads(raw.decode("utf-8"))
-    except Exception:
-        return None
-    if not isinstance(req, dict):
-        return None
-    room = max(1, room)
-    cur = int(req.get("max_tokens") or req.get("max_completion_tokens") or 0)
-    if 0 < cur <= room:
-        return None
-    req["max_tokens"] = room
-    req.pop("max_completion_tokens", None)
-    return json.dumps(req, ensure_ascii=False).encode("utf-8")
-
-
-_PROMPT_TOK_RE = re.compile(r"prompt \((\d+) tokens\)")
-_CTX_WIN_RE = re.compile(r"the context \((\d+)\)")
-
-
-def overfit_info(payload: bytes) -> dict | None:
-    """从引擎/serve 的超窗 400 里解析出结构化数字（实测 prompt、窗口、最多可给的输出）。
-    覆盖两种措辞：`prompt (N) + max tokens (M) exceeds the context (W) … at most X here`（#545）和
-    `prompt (N) leaves no room to answer in the context (W)`（fit_max_tokens 打开后、prompt 独占窗口时）。
-    不是超窗错误返回 None——别的 400（坏图片之类）绝不在这被当成窗口问题。"""
-    try:
-        msg = json.loads(payload.decode("utf-8", "replace")).get("error", {}).get("message", "")
-    except Exception:
-        msg = payload.decode("utf-8", "replace")
-    if "exceeds the context" not in msg and "leaves no room" not in msg:
-        return None
-    info: dict = {}
-    m = _PROMPT_TOK_RE.search(msg)
-    info["prompt"] = int(m.group(1)) if m else None
-    m = _CTX_WIN_RE.search(msg)
-    info["window"] = int(m.group(1)) if m else None
-    m = _OVERFIT_RE.search(msg)
-    info["room"] = int(m.group(1)) if m else None
-    return info
+    return _rag_wg.refit_thinking_budget(req, CFG)
 
 
 def overfit_error(info: dict) -> dict:
-    """把 serve 的内部文案（#545 那种写给运维看的句子）换成客户端能直接读的干净错误：
-    message 照 Anthropic 原生 `prompt is too long: N tokens > M maximum` 的口径，结构化字段带上
-    实测 prompt / 窗口 / 最大可用输出——中转、计费、客户端都别再解析英文句子。2026-10-19 书稿会话
-    把 #545 原文透传给了终端用户，这是要修的最后一步。"""
-    window = info.get("window") or CFG["max_context"]
-    prompt = info.get("prompt")
-    room = info.get("room")
-    if room is None and prompt is not None:
-        room = max(0, window - CFG["ctx_slack"] - prompt - count_margin(prompt))
-    avail = max(0, window - CFG["ctx_slack"])
-    if prompt is not None and prompt >= avail:
-        msg = f"prompt is too long: {prompt} tokens > {avail} maximum"
-    else:
-        msg = f"request does not fit: prompt {prompt} tokens plus desired output exceeds the {avail}-token window"
-    return {"type": "error", "error": {"type": "invalid_request_error", "message": msg,
-                                       "prompt_tokens": prompt, "max_context": window,
-                                       "max_output_tokens": max(0, room or 0),
-                                       "hint": "提示词本身已超窗，压 max_tokens 救不了；"
-                                               "请压缩对话（/compact）或开新会话后重试"}}
+    return _rag_wg.overfit_error(info, CFG)
 
 
 def log_ctx(req: dict, prompt_tokens: int, mode: str, extra: dict | None = None,
             was_total: int | None = None, clamped: bool = False, window: int | None = None):
-    """每请求一行窗口算术：窗口 = 提示词 + 输出预留 + 安全边界，一眼看出有没有临窗/压缩。
-    window 不给则用全局 CFG；按道守卫时传 lane_window(up)，日志里的窗口才与真正放行的一致。"""
-    window, slack = int(window or CFG["max_context"]), CFG["ctx_slack"]
-    client_max = int(req.get("max_tokens") or req.get("max_completion_tokens") or 0)
-    room = window - slack - prompt_tokens - count_margin(prompt_tokens)
-    note = ""
-    if clamped:
-        note = f" | ⚠ max_tokens 超余量已压到 {req.get('max_tokens')}"
-    elif client_max and client_max > room:
-        note = f" | ⚠ 客户端 max_tokens {client_max} > 余量 {room}（未压缩，应已被压缩）"
-    src = f"（原始 {was_total} tok）" if was_total and was_total != prompt_tokens else ""
-    tail = ""
-    if extra:
-        tail = (f" 最近窗口 {extra.get('recent_tokens')} + 检索块 {extra.get('memory_tokens')}"
-                + ("·块复用" if extra.get("reused_block") else ""))
-    tb = int(req.get("reasoning_budget_tokens") or 0)      # 网关补的或客户端自带的思考预算，都写出来
-    if tb:
-        tail += f" 思考预算 {tb}"
-    log(f"ctx[{mode}]: 窗口 {window} = 提示词 {prompt_tokens}{src} + max_tokens {req.get('max_tokens') or client_max or CFG['gen_reserve_default']}"
-        f" + 边界 {slack} + 计数残差 {count_margin(prompt_tokens)} | 余量 {room}{note}{tail}")
+    _rag_wg.log_ctx(req, prompt_tokens, mode, CFG, log, extra=extra,
+                    was_total=was_total, clamped=clamped, window=window)
 
 
-def http_json(url: str, payload: dict | None, timeout: float, headers: dict | None = None):
-    data = None if payload is None else json.dumps(payload, ensure_ascii=False).encode("utf-8")
-    req = urllib.request.Request(url, data=data, method="POST" if payload is not None else "GET")
-    req.add_header("Content-Type", "application/json")
-    for k, v in (headers or {}).items():
-        req.add_header(k, v)
-    with urllib.request.urlopen(req, timeout=timeout) as r:
-        return json.loads(r.read().decode("utf-8"))
-
-
-_COUNT_CACHE: dict[str, int] = {}
-_COUNT_LOCK = threading.Lock()
+_TOKEN_COUNTER = _rag_wg.TokenCounter(lambda: CFG, lambda: API_KEY, dbg_fn=dbg, http_json_fn=http_json)
+_COUNT_CACHE = _TOKEN_COUNTER.cache
+_COUNT_LOCK = _TOKEN_COUNTER.lock
 
 
 def count_tokens(messages: list, extra: dict | None = None, up: str | None = None,
                  dialect: str = "anthropic") -> int | None:
-    """精确计数（走本机 serve 的 /v1/{…}/count_tokens，不跑模型）；失败返回 None。
-
-    `extra` 必须带上**同请求里影响渲染的字段**（`tools`、Anthropic 的 `system`）。漏掉它们会严重
-    低估提示词——Claude Code 这类客户端的工具定义就有上万 token，曾导致"网关以为装得下、引擎 400 拒绝"。
-    `dialect="openai"` 数 `/v1/chat/completions` 格式的请求：中转把 Claude Code 的 Anthropic 请求转成
-    OpenAI 再进网关，两种方言的渲染不同，数错格式等于没数（2026-10-19 计数口径排查）。"""
-    body = {"model": "strata", "messages": messages}
-    for k in ("system", "tools"):
-        if extra and extra.get(k):
-            body[k] = extra[k]
-    key = sha1(dialect + json.dumps(body, ensure_ascii=False, sort_keys=True))
-    with _COUNT_LOCK:
-        if key in _COUNT_CACHE:
-            return _COUNT_CACHE[key]
-    path = ("/v1/chat/completions/count_tokens" if dialect == "openai"
-            else "/v1/messages/count_tokens")
-    try:
-        r = http_json(f"{up or CFG['upstream']}{path}", body,
-                      CFG["count_timeout_s"], {"x-api-key": API_KEY})
-        n = int(r.get("input_tokens", 0))
-    except Exception as e:
-        dbg("count_tokens failed:", e)
-        return None
-    with _COUNT_LOCK:
-        if len(_COUNT_CACHE) > 4096:
-            _COUNT_CACHE.clear()
-        _COUNT_CACHE[key] = n
-    return n
-
-
-# ----------------------------------------------------------------------------- 文本抽取与分块
-
-def message_text(msg: dict) -> str:
-    """从 OpenAI / Anthropic 两种消息形态里抽出纯文本（图片用占位符，工具块带标记）。"""
-    c = msg.get("content")
-    if isinstance(c, str):
-        return c
-    if not isinstance(c, list):
-        return ""
-    parts = []
-    for b in c:
-        if not isinstance(b, dict):
-            continue
-        t = b.get("type")
-        if t == "text" or t == "input_text":
-            parts.append(b.get("text", ""))
-        elif t in ("image_url", "image"):
-            parts.append("[image]")
-        elif t == "tool_use":
-            parts.append(f"[tool_use {b.get('name','')}] {json.dumps(b.get('input', {}), ensure_ascii=False)}")
-        elif t == "tool_result":
-            inner = b.get("content")
-            if isinstance(inner, list):
-                inner = " ".join(x.get("text", "") for x in inner if isinstance(x, dict))
-            parts.append(f"[tool_result] {inner if isinstance(inner, str) else ''}")
-        elif t == "thinking":
-            parts.append(b.get("thinking", ""))
-    if isinstance(msg.get("tool_calls"), list):     # OpenAI 助手工具调用
-        for tc in msg["tool_calls"]:
-            parts.append(f"[tool_call {tc.get('function', {}).get('name', '')}] "
-                         f"{tc.get('function', {}).get('arguments', '')}")
-    return "\n".join(p for p in parts if p)
-
-
-# ---- 结构解析：先把 messages 解析成"回合"，再谈分块 ------------------------------------
-#
-# 为什么不能按长度切：agent 会话的最小语义单位是一条**回合**——用户输入 → agent 工具调用 →
-# 工具返回 → agent 回答。按 768 token 硬切会把工具返回和产生它的工具调用劈成两块、把回合从中间
-# 截断，检索带回的就是没有出处的碎片（1M 精度报告 §2.6 "张冠李戴"的根因之一：句式雷同的碎片
-# 无法判断属于哪一轮，模型就把更近的相似事实搬过来）。所以顺序是：
-#   解析回合 → 回合内按结构合并成块（块不跨回合）→ 只有单条消息本身超预算才按自然边界再切。
-
-def classify(msg: dict) -> tuple[str, str]:
-    """把一条消息归入对话结构，返回 (kind, 工具名)。kind ∈ system/user/assistant/tool_call/tool_result。
-
-    注意 Anthropic 形态把工具返回放在 **user 消息**里（content 里是 tool_result 块）：这种消息是
-    "工具返回"，不是新的用户输入，不能在这里开新回合——否则每个工具返回都会被当成一轮新问题。"""
-    role = str(msg.get("role", "?"))
-    c = msg.get("content")
-    blocks = c if isinstance(c, list) else []
-    names: list[str] = []
-    has_tool_use = has_tool_result = False
-    for b in blocks:
-        if not isinstance(b, dict):
-            continue
-        t = b.get("type")
-        if t == "tool_use":
-            has_tool_use = True
-            names.append(str(b.get("name", "")))
-        elif t == "tool_result":
-            has_tool_result = True
-    if role in ("system", "developer"):
-        return "system", ""
-    if role in ("tool", "function"):
-        return "tool_result", ""
-    if role == "assistant":
-        if isinstance(msg.get("tool_calls"), list):
-            names += [str((tc.get("function") or {}).get("name", "")) for tc in msg["tool_calls"]
-                      if isinstance(tc, dict)]
-        if msg.get("tool_calls") or has_tool_use:
-            return "tool_call", ",".join(n for n in names if n)
-        return "assistant", ""
-    if role == "user":
-        return ("tool_result", "") if has_tool_result else ("user", "")
-    return role, ""
-
-
-class Unit:
-    """一个结构单元 = 一条消息（用户输入 / agent 回复 / 工具调用 / 工具返回）。"""
-    __slots__ = ("msg_idx", "turn", "kind", "role", "name", "text", "trimmed")
-
-    def __init__(self, msg_idx: int, turn: int, kind: str, role: str, name: str,
-                 text: str, trimmed: bool = False):
-        self.msg_idx, self.turn, self.kind, self.role = msg_idx, turn, kind, role
-        self.name, self.text, self.trimmed = name, text, trimmed
-
-
-class Turn:
-    """一条回合：一个用户输入 + 它引发的所有 agent 步骤（工具调用/工具返回/回答）。"""
-    __slots__ = ("idx", "units", "msg_from", "msg_to")
-
-    def __init__(self, idx: int, units: list[Unit], msg_from: int, msg_to: int):
-        self.idx, self.units, self.msg_from, self.msg_to = idx, units, msg_from, msg_to
-
-    def label(self) -> str:
-        """给模型看的结构说明，例如 `user → assistant(tool_call: vault_get) → tool_result → assistant`。"""
-        steps: list[str] = []
-        for u in self.units:
-            if u.kind == "tool_call":
-                steps.append(f"assistant(tool_call: {u.name})" if u.name else "assistant(tool_call)")
-            elif u.kind == "tool_result":
-                steps.append("tool_result")
-            else:
-                steps.append(u.kind)
-        out: list[str] = []
-        for s in steps:                       # 压缩连续同类（一次回合里多次工具往返）
-            if not out or out[-1] != s:
-                out.append(s)
-        return " → ".join(out)
-
-
-def parse_turns(messages: list) -> list[Turn]:
-    """把 messages 解析成回合；system 消息单独出去（不进检索、逐字保留在组装头部）。"""
-    turns: list[Turn] = []
-    cur: Turn | None = None
-    for i, m in enumerate(messages):
-        kind, name = classify(m)
-        if kind == "system":
-            continue
-        text = message_text(m).strip()
-        if not text:
-            continue
-        if kind == "user" or cur is None:            # 真正的用户输入才开新回合
-            cur = Turn(len(turns), [], i, i)
-            turns.append(cur)
-        cur.units.append(Unit(i, cur.idx, kind, str(m.get("role", "?")), name, text))
-        cur.msg_to = i
-    return [t for t in turns if t.units]
-
-
-# ---- 自然边界切分（只在单条消息本身超预算时用）----------------------------------------
-
-def _pack(pieces: list[str], target: int, overlap: int) -> list[str]:
-    """把**边界片段**装箱成 ≤target 字符的块。重叠只带整片段（整行/整句），不像旧版那样
-    从字符位置回退 128 字符——那会把一行日志、一个 JSON 从中间劈开。"""
-    out: list[str] = []
-    cur, cur_pieces = "", []
-    for p in pieces:
-        if not p:
-            continue
-        if cur and len(cur) + len(p) > target:
-            out.append(cur)
-            carry, acc = [], 0
-            for q in reversed(cur_pieces):
-                if acc + len(q) > overlap:
-                    break
-                carry.insert(0, q)
-                acc += len(q)
-            cur, cur_pieces = "".join(carry), carry
-        cur += p
-        cur_pieces.append(p)
-    if cur.strip():
-        out.append(cur)
-    return out
+    return _TOKEN_COUNTER.count_tokens(messages, extra=extra, up=up, dialect=dialect)
 
 
 def split_unit(text: str, target_tokens: int, overlap_tokens: int) -> list[str]:
-    """按自然边界切一条长内容，优先级：**行**（日志/代码/表格类工具输出）→ 段落 → 句子 → 硬切。
-
-    旧版是"768 token 字符窗口 + 128 字符重叠"，实测把 `…retry=2\\nline 27…` 切成下一块的
-    `y stage 1 reported…`。这里块边界一定落在行/段/句上；只有单行或单句本身就超预算才硬切。"""
-    target = max(400, int(target_tokens * CFG["chars_per_token"]))
-    overlap = max(0, int(overlap_tokens * CFG["chars_per_token"]))
-    if len(text) <= target:
-        return [text]
-    lines = text.split("\n")
-    if len(lines) >= 8 and max(len(l) for l in lines) <= target * 0.6:
-        parts = _pack([l + "\n" for l in lines], target, overlap)          # 行结构：整行装箱，绝不切行
-    else:
-        pieces: list[str] = []
-        for p in re.split(r"(\n\s*\n)", text):                             # 段落级
-            if not p:
-                continue
-            if len(p) > target:                                            # 段落本身超长 → 句子级
-                pieces.extend(re.split(r"(?<=[。！？!?.])\s", p))
-            else:
-                pieces.append(p)
-        parts = _pack(pieces, target, overlap)
-    final: list[str] = []
-    for c in parts:
-        while len(c) > target * 1.5:                                       # 兜底：单行/单句超预算
-            final.append(c[:target])
-            c = c[max(1, target - overlap):]
-        final.append(c)
-    return [c for c in final if c.strip()]
-
-
-def trim_at_line_tail(text: str, keep_chars: int) -> str:
-    """保留尾部，并把切口往前挪到行首（最近窗口里的巨型消息也别从行中间开始）。"""
-    if len(text) <= keep_chars:
-        return text
-    cut = len(text) - max(1, keep_chars)
-    nl = text.find("\n", cut)
-    if 0 <= nl < cut + 4096:
-        cut = nl + 1
-    return text[cut:]
-
-
-class Chunk:
-    """检索块：一个回合内相邻结构单元的合并，或一条超长消息按自然边界切出的一段。"""
-    __slots__ = ("idx", "turn", "turn_label", "msg_idx", "msg_from", "msg_to", "role", "kind",
-                 "text", "hash", "tokens", "part", "n_parts")
-
-    def __init__(self, idx: int, turn: int, turn_label: str, msg_from: int, msg_to: int,
-                 role: str, kind: str, text: str, part: int = 0, n_parts: int = 1):
-        self.idx, self.turn, self.turn_label = idx, turn, turn_label
-        self.msg_from, self.msg_to, self.msg_idx = msg_from, msg_to, msg_from
-        self.role, self.kind, self.text = role, kind, text
-        self.part, self.n_parts = part, n_parts
-        # 嵌入键 = 角色 + 文本内容（不含位置）：同一内容再发一次、或在别的会话里再出现一次，
-        # 哈希不变 → 直接复用已有向量。块边界只由**本条消息自己的结构**决定，不受邻居长度影响，
-        # 所以逐轮追加历史时旧块哈希恒定（旧版重叠是"回退 128 字符"，邻居一变边界就漂）。
-        self.hash = sha1(f"{role}\x00{text}")
-        self.tokens = est_tokens(text)
+    return _rag_chunking.split_unit(text, target_tokens, overlap_tokens, CFG)
 
 
 def chunk_turn(turn: Turn) -> list[Chunk]:
-    """把一个回合切成块：**一个结构单元 = 一块**（一条用户输入、一次工具调用、一次工具返回、
-    一段回答各成一块），块绝不跨回合；只有单条消息本身超预算才按自然边界再切成 part/n_parts。
-
-    为什么不在块里合并相邻单元（实测过，见 test_chunking.py §7 与 README §5e）：合并会让**进行中的
-    回合**每来一条消息就把最后一块重新切一遍——40 轮真实 agent 会话逐条到达要白做 100 次嵌入、
-    留下 100 个陈旧块（陈旧块还留在检索索引里当候选，等于自己给自己加噪声）。逐单元成块是唯一的
-    **零重嵌**策略：一条消息一旦到达就不再变，它的块边界与哈希从此恒定，向量直接复用。
-    回合的连贯性不靠"合并进同一块"来保证，而由 render_block 的回合标签 + expand_context 的
-    结构补全在组装时还原——切分负责稳定，渲染负责语序。"""
-    out: list[Chunk] = []
-    target = CFG["chunk_tokens"]
-    label = turn.label()
-    for u in turn.units:
-        if est_tokens(u.text) > target:                 # 单条超预算：按 行→段→句 再切
-            pieces = split_unit(u.text, target, CFG["chunk_overlap_tokens"])
-            for k, p in enumerate(pieces):
-                out.append(Chunk(len(out), turn.idx, label, u.msg_idx, u.msg_idx,
-                                 u.role, u.kind, p, k, len(pieces)))
-            continue
-        out.append(Chunk(len(out), turn.idx, label, u.msg_idx, u.msg_idx, u.role, u.kind, u.text))
-    return out
+    return _rag_chunking.chunk_turn(turn, CFG)
 
 
 def chunk_messages(messages: list) -> list[Chunk]:
-    if not CFG.get("structure_chunking", True):
-        return chunk_messages_legacy(messages)
-    chunks: list[Chunk] = []
-    for t in parse_turns(messages):
-        for c in chunk_turn(t):
-            c.idx = len(chunks)
-            chunks.append(c)
-    return chunks
+    return _rag_chunking.chunk_messages(messages, CFG)
 
 
 def chunk_messages_legacy(messages: list) -> list[Chunk]:
-    """旧的分块方式（按长度硬切），保留用于 A/B 对照与 `structure_chunking: false` 回退。"""
-    chunks: list[Chunk] = []
-    for i, m in enumerate(messages):
-        text = message_text(m).strip()
-        if not text:
-            continue
-        role = str(m.get("role", "?"))
-        if est_tokens(text) <= CFG["chunk_tokens"]:
-            c = Chunk(len(chunks), -1, "", i, i, role, role, text)
-            chunks.append(c)
-        else:
-            pieces = split_unit(text, CFG["chunk_tokens"], CFG["chunk_overlap_tokens"])
-            for k, p in enumerate(pieces):
-                chunks.append(Chunk(len(chunks), -1, "", i, i, role, role, p, k, len(pieces)))
-    return chunks
+    return _rag_chunking.chunk_messages_legacy(messages, CFG)
 
 
-# ----------------------------------------------------------------------------- 嵌入（后台，增量，内容哈希缓存）
-
-EMB_CACHE: dict[str, np.ndarray] = {}         # 内容哈希 -> 向量（“KV 形式”的预嵌入缓存）
-EMB_DIM = 0
-EMB_LOCK = threading.Lock()
-EMB_QUEUE: "queue.Queue[str]" = queue.Queue()
-EMB_SEEN: set[str] = set()                    # 已入队/已完成的哈希（防重复入队）
-
-# 在途推理请求上限（2026-11-30 事故 P0-2）。事故时 508 个在途请求 × 2 socket 把 fd 1024 打满，
-# accept 随即 EMFILE、入口全断。上限满时**快速 503**，不让线程/FD 无界增长。
-# 0 = 关闭（回滚旋钮）；默认由 config.json 的 "max_inflight" 设置。
+# 在途推理请求上限（2026-11-30 事故 P0-2）。0 = 关闭（回滚旋钮）；默认由 config.json 的 "max_inflight" 设置。
 INFLIGHT: threading.BoundedSemaphore | None = None
 # [SSE long-context admission] concurrent LONG-prompt cap (KV residency protection); 0 = off.
 LONG_SEM: threading.BoundedSemaphore | None = None
@@ -1292,871 +795,85 @@ LONG_CTX_TOKENS = 8192     # prompts above this est tokens count as "long"
 LONG_CTX_MAX = 2           # at most this many long prompts in flight at once
 
 
-def embed_texts(texts: list[str]) -> list[np.ndarray] | None:
-    try:
-        r = http_json(CFG["embed_url"], {"input": texts, "model": CFG["embed_model"]},
-                      CFG["embed_timeout_s"])
-        data = sorted(r["data"], key=lambda d: d["index"])
-        return [np.asarray(d["embedding"], dtype=np.float32) for d in data]
-    except Exception as e:
-        dbg("embed failed:", e)
-        return None
+class Session(_rag_ctx.Session):
+    def __init__(self, key: str):
+        super().__init__(key, engine=_RAG_CTX)
+
+
+_RAG_CTX = _rag_ctx.ContextEngine(
+    get_cfg=lambda: CFG,
+    counters=COUNTERS,
+    log_fn=log,
+    dbg_fn=dbg,
+    lane_window_fn=lambda up=None: lane_window(up),
+    count_tokens_fn=lambda *a, **kw: count_tokens(*a, **kw),
+    chunk_messages_fn=lambda msgs: chunk_messages(msgs),
+    build_memory_block_fn=lambda *a, **kw: build_memory_block(*a, **kw),
+    http_json_fn=http_json,
+    session_cls=Session,
+)
+EMB_CACHE = _RAG_CTX.emb_cache
+EMB_DIM = 0
+EMB_LOCK = _RAG_CTX.emb_lock
+EMB_QUEUE = _RAG_CTX.emb_queue
+EMB_SEEN = _RAG_CTX.emb_seen
+EMB_TEXTS = _RAG_CTX.emb_texts
+_RERANK_CACHE = _RAG_CTX.rerank_cache
+_RERANK_LOCK = _RAG_CTX.rerank_lock
+SESSIONS = _RAG_CTX.sessions
+SESSIONS_LOCK = _RAG_CTX.sessions_lock
+
+
+def embed_texts(texts: list[str]):
+    return _RAG_CTX.embed_texts(texts)
 
 
 def embedding_worker():
-    global EMB_DIM
-    backoff = 1.0
-    while True:
-        batch: list[tuple[str, str]] = []
-        try:
-            h = EMB_QUEUE.get(timeout=1.0)
-            batch.append((h, EMB_TEXTS.get(h, "")))
-            while len(batch) < CFG["embed_batch"]:
-                try:
-                    h2 = EMB_QUEUE.get_nowait()
-                    batch.append((h2, EMB_TEXTS.get(h2, "")))
-                except queue.Empty:
-                    break
-        except queue.Empty:
-            continue
-        batch = [(h, t) for h, t in batch if t]    # 文本已被并发请求取走的条目直接跳过，绝不拿空串去嵌入
-        if not batch:
-            continue
-        texts = [t for _, t in batch]
-        vecs = embed_texts(texts)
-        if vecs is None:
-            COUNTERS["embed_errors"] += 1
-            time.sleep(min(backoff, 30.0))
-            backoff = min(backoff * 2, 30.0)
-            for h, _ in batch:                     # 放回去重试
-                EMB_QUEUE.put(h)
-            continue
-        backoff = 1.0
-        with EMB_LOCK:
-            for (h, _), v in zip(batch, vecs):
-                EMB_CACHE[h] = v
-                EMB_DIM = len(v)
-        COUNTERS["embeds_done"] += len(batch)
-        for h, _ in batch:
-            EMB_TEXTS.pop(h, None)
-
-
-EMB_TEXTS: dict[str, str] = {}                 # 待嵌入的哈希 -> 文本
+    return _RAG_CTX.embedding_worker()
 
 
 def enqueue_embed(chunks: list[Chunk]):
-    global EMB_TEXTS
-    with EMB_LOCK:
-        for c in chunks:
-            if c.hash in EMB_CACHE or c.hash in EMB_SEEN:
-                continue
-            EMB_SEEN.add(c.hash)
-            EMB_TEXTS[c.hash] = c.text
-            EMB_QUEUE.put(c.hash)
-            COUNTERS["embeds_queued"] += 1
-
-
-# ----------------------------------------------------------------------------- 重排
-
-_RERANK_CACHE: dict[str, tuple[float, list[float]]] = {}
-_RERANK_LOCK = threading.Lock()
+    return _RAG_CTX.enqueue_embed(chunks)
 
 
 def rerank(query: str, docs: list[str]) -> list[float] | None:
-    key = sha1(query + "\x00" + "\x00".join(docs))
-    with _RERANK_LOCK:
-        hit = _RERANK_CACHE.get(key)
-        if hit and time.time() - hit[0] < CFG["rerank_cache_ttl_s"]:
-            COUNTERS["rerank_cache_hits"] += 1
-            return hit[1]
-    try:
-        r = http_json(CFG["rerank_url"], {"query": query, "documents": docs}, CFG["rerank_timeout_s"])
-        scores = [0.0] * len(docs)
-        for item in r.get("results", []):
-            i = int(item["index"])
-            if 0 <= i < len(docs):
-                scores[i] = float(item["relevance_score"])
-    except Exception as e:
-        dbg("rerank failed:", e)
-        return None
-    COUNTERS["rerank_calls"] += 1
-    with _RERANK_LOCK:
-        if len(_RERANK_CACHE) > 512:
-            _RERANK_CACHE.clear()
-        _RERANK_CACHE[key] = (time.time(), scores)
-    return scores
-
-
-# ----------------------------------------------------------------------------- 会话
-
-class Session:
-    def __init__(self, key: str):
-        self.key = key
-        # 会话级串行锁（2026-10-08）：一个会话键上的请求排队执行。历史守卫（比历史）、分块入库、
-        # 计数前缀缓存、组装块复用这几步共享同一份会话状态，**都不允许两个请求同时在飞**：
-        # 两个内容分叉、却都"与旧历史对得上"的并发请求会各自入库，随后互相检索到对方的内容——
-        # 那是唯一一条"串上下文"的路（见技术文档 §5.3 的 R1/R2/R4）。用一个会话本来就是顺序的，
-        # 排队不改变正常行为；锁在转发前释放，不占上游的长尾。
-        self.lock = threading.RLock()
-        self.created = self.updated = time.time()
-        self.chunks: list[Chunk] = []
-        self.hashes: set[str] = set()
-        self.vectors: dict[str, np.ndarray] = {}
-        self.stable_block: str | None = None       # 稳定的“检索块”（前缀缓存友好）
-        self.stable_chunks: list[Chunk] = []       # 同一批块（优先级序）：复核超预算时按整块砍
-        self.stable_detail: dict | None = None     # 建这批块时的检索明细（复用路径要报同一份）
-        self.stable_block_query = ""
-        self.stable_block_at = 0.0
-        self.assemblies = 0
-        # 精确计数的前缀复用：客户端逐轮追加时，上一次请求的 messages 是新请求的前缀，
-        # 只需精算新增那几轮（超长会话下整段计数是秒级开销）
-        self.count_hashes: list[str] = []
-        self.count_total = 0
-        self.hist_hashes: list[str] = []   # 最近一次请求的消息哈希序列（会话完整性守卫用）
-
-    def reset(self):
-        """同一会话键下的历史对不上（模板提示词撞 key 等）：清空检索状态，两段对话绝不互相污染。"""
-        self.chunks, self.hashes, self.vectors = [], set(), {}
-        self.stable_block, self.stable_block_query, self.stable_block_at = None, "", 0.0
-        self.stable_chunks = []
-        self.stable_detail = None
-        self.count_hashes, self.count_total = [], 0
-        self.hist_hashes = []
-        self.created = time.time()
-
-    def ingest(self, messages: list) -> list[Chunk]:
-        """把新出现的内容分块并排队嵌入；返回本次新增的块。"""
-        fresh = []
-        for c in chunk_messages(messages):
-            if c.hash in self.hashes:
-                continue
-            self.hashes.add(c.hash)
-            c.idx = len(self.chunks)
-            self.chunks.append(c)
-            fresh.append(c)
-        if fresh and (CFG.get("retrieve_mode") or "vector").lower() != "rerank":
-            enqueue_embed(fresh)
-        return fresh
-
-    def refresh_vectors(self):
-        with EMB_LOCK:
-            for c in self.chunks:
-                if c.hash not in self.vectors and c.hash in EMB_CACHE:
-                    self.vectors[c.hash] = EMB_CACHE[c.hash]
-
-
-SESSIONS: dict[str, Session] = {}
-SESSIONS_LOCK = threading.Lock()
+    return _RAG_CTX.rerank(query, docs)
 
 
 def get_session(key: str) -> Session:
-    now = time.time()
-    with SESSIONS_LOCK:
-        if len(SESSIONS) >= CFG["max_sessions"] or (SESSIONS and not SESSIONS.get(key)):
-            # 淘汰：TTL 过期 + 最久未用
-            for k in [k for k, s in SESSIONS.items() if now - s.updated > CFG["session_ttl_s"]]:
-                SESSIONS.pop(k, None)
-            while len(SESSIONS) >= CFG["max_sessions"]:
-                oldest = min(SESSIONS, key=lambda k: SESSIONS[k].updated)
-                SESSIONS.pop(oldest, None)
-        s = SESSIONS.get(key)
-        if s is None:
-            s = Session(key)
-            SESSIONS[key] = s
-        s.updated = now
-        return s
-
-
-def session_key(headers, body: dict) -> str:
-    h = headers.get("X-Strata-Session") or headers.get("x-strata-session")
-    if h:
-        return "hdr:" + h.strip()[:128]
-    msgs = body.get("messages") or []
-    system = body.get("system") or ""
-    if isinstance(system, list):
-        system = " ".join(b.get("text", "") for b in system if isinstance(b, dict))
-    first_user = ""
-    for m in msgs:
-        if m.get("role") == "user":
-            first_user = message_text(m)
-            break
-    return "auto:" + sha1(str(system) + "\x00" + first_user)[:16]
-
-
-# ----------------------------------------------------------------------------- 检索与组装
-
-def cosine_matrix(sess: Session, query_vec: np.ndarray) -> list[tuple[Chunk, float]]:
-    out = []
-    qn = np.linalg.norm(query_vec) + 1e-9
-    for c in sess.chunks:
-        v = sess.vectors.get(c.hash)
-        if v is None:
-            continue
-        out.append((c, float(np.dot(v, query_vec) / (np.linalg.norm(v) * qn + 1e-9))))
-    return out
+    return _RAG_CTX.get_session(key)
 
 
 def query_text(messages: list) -> str:
-    """查询 = 最后一条用户消息（找不到就退化为最后一条消息）。
-
-    巨型消息（用户一次性粘贴超长文档）**不能整条当查询**：嵌入模型只吃 8192 token，
-    整条送等于拿开头一截噪声做检索（还会把嵌入队列打爆→检索块为空）。超预算时取
-    **头+尾**：头里常有"请阅读以下文档"之类的指令，尾里是真正的问题。"""
-    for m in reversed(messages):
-        if m.get("role") == "user":
-            return bound_query(message_text(m))
-    return bound_query(message_text(messages[-1])) if messages else ""
+    return _rag_ctx.query_text(messages, CFG)
 
 
 def bound_query(text: str) -> str:
-    limit = int(CFG.get("query_max_tokens", 2048))
-    if est_tokens(text) <= limit:
-        return text
-    keep = int(limit * CFG["chars_per_token"])
-    return text[: keep // 4] + "\n...\n" + text[-(keep * 3 // 4):]   # 头 1/4 + 尾 3/4：问题通常在末尾
+    return _rag_ctx.bound_query(text, CFG)
 
 
-def recent_window(messages: list, turns: list[Turn], budget_tokens: int) -> tuple[list, set[int], set[int], int, dict[int, str]]:
-    """从后往前按**整回合**收集逐字保留的消息，返回 (消息, 保留的回合号, 保留的消息序号, token 数)。
-
-    回合对齐是关键：旧版按单条消息从后往前装，窗口可能停在回合中间——模型看到一个孤零零的工具
-    返回，不知道它由哪个工具调用产生、回答的是哪个问题（语序失真的另一半来源）。这里窗口边界永远
-    落在回合边界上：要么整回合在窗口里，要么整回合交给检索。
-
-    最后一个回合本身就超预算时（一次性灌入的巨型回合）：先从头部**整单元整单元地**丢，只剩一条
-    还装不下时才在那条消息内部按行截尾；被剪掉的部分仍在会话分块里，可由检索块按相关性召回
-    （否则组装完全失效：检索拿不到候选，请求原样超窗被引擎 400 拒绝）。"""
-    def cost_of(units: list[Unit]) -> int:
-        return sum(est_tokens(u.text) + 8 for u in units)
-
-    picked: list[Unit] = []
-    turns_kept: set[int] = set()
-    msgs_kept: set[int] = set()
-    total = 0
-    for t in reversed(turns):
-        units = t.units
-        cost = cost_of(units)
-        if picked and total + cost > budget_tokens:
-            break                                   # 窗口边界落在回合边界上
-        if cost > budget_tokens:                    # 单回合就超预算（只可能是最后那条回合）
-            units = list(t.units)
-            # **先保住回合骨架**：按从小到大装箱，短单元（用户问题、工具调用、回答）整条留下，
-            # 装不下的超长单元按行截尾、分剩余预算。旧版是从头部整条丢——结果常常把用户问题丢了、
-            # 只留一坨巨型工具输出，模型完全不知道那坨输出是回答哪个问题的（语序失真）。
-            room = budget_tokens
-            keep: set[int] = set()
-            for k in sorted(range(len(units)), key=lambda k: est_tokens(units[k].text)):
-                c = est_tokens(units[k].text) + 8
-                if c <= room:
-                    room -= c
-                    keep.add(k)
-            for k in sorted(range(len(units)), key=lambda k: est_tokens(units[k].text)):
-                if k in keep or room <= 512:
-                    continue
-                u = units[k]
-                txt = trim_at_line_tail(u.text, max(1024, int(room * CFG["chars_per_token"])))
-                if est_tokens(txt) + 8 <= room:
-                    units[k] = Unit(u.msg_idx, u.turn, u.kind, u.role, u.name, txt, trimmed=True)
-                    room -= est_tokens(txt) + 8
-                    keep.add(k)
-            if not keep:                            # 极端：连一条都装不下，保底留最后一条的尾巴
-                u = units[-1]
-                txt = trim_at_line_tail(u.text, max(512, int(budget_tokens * CFG["chars_per_token"])))
-                units = [Unit(u.msg_idx, u.turn, u.kind, u.role, u.name, txt, trimmed=True)]
-            else:
-                units = [u for k, u in enumerate(units) if k in keep]
-        turns_kept.add(t.idx)
-        picked.extend(units)
-        total += cost_of(units)
-    picked.reverse()
-    # [SSE 2026-12-02] A huge message the window had to trim: only its kept text is "recent".
-    # Its head chunks stay retrievable — this is what the docstring above promises and what the
-    # turn-level exclusion used to break (a single pasted document is one turn: the whole turn
-    # left the retrieval pool, memory_tokens=0, and the model answered from the tail alone).
-    trimmed_kept: dict[int, str] = {}
-    for u in picked:
-        if getattr(u, "trimmed", False):
-            prev = trimmed_kept.get(u.msg_idx)
-            trimmed_kept[u.msg_idx] = (prev + "\n" + u.text) if prev else u.text
-    msgs_kept = {u.msg_idx for u in picked}
-    out = [dict(messages[u.msg_idx], content=u.text) if u.trimmed else messages[u.msg_idx]
-           for u in picked]
-    return out, turns_kept, msgs_kept, total, trimmed_kept
-
-
-def role_weight(role: str) -> float:
-    return {"user": 1.0, "assistant": 0.8, "tool": 0.4, "system": 0.5}.get(role, 0.5)
-
-
-
-def render_block(chosen: list[Chunk]) -> str:
-    """按**原始先后顺序**渲染检索块，每换一条回合打一行结构标签。
-
-    块顺序 = 回合顺序（不是分数顺序），模型读到的仍是事情发生的次序；结构标签
-    （`user → assistant(tool_call: vault_get) → tool_result`）让每个片段带上出处——这正是
-    §2.6 "张冠李戴"的对症处理：片段可归属，模型就不容易把相似事实从别的回合搬过来。"""
-    if not chosen:
-        return ""
-    parts = ["[Earlier conversation excerpts retrieved for the current question]"]
-    last_turn = None
-    for c in sorted(chosen, key=lambda x: (x.turn, x.idx, x.part)):
-        if c.turn != last_turn:
-            parts.append(f"--- turn {c.turn} · {c.turn_label} ---" if c.turn_label
-                         else f"--- turn {c.turn} ---")
-            last_turn = c.turn
-        tag = f" part {c.part + 1}/{c.n_parts}" if c.n_parts > 1 else ""
-        parts.append(f"[{c.role}{tag}]\n{c.text}")
-    return "\n\n".join(parts)
+def recent_window(messages: list, turns: list[Turn], budget_tokens: int):
+    return _rag_ctx.recent_window(messages, turns, budget_tokens, CFG)
 
 
 def expand_context(chosen: list[Chunk], sess: Session, budget_tokens: int, used: int) -> list[Chunk]:
-    """结构补全：选中的块若属于某条回合，把它**同一消息的其余分段**、**紧邻的分段**、以及
-    **回合锚点**（回合首块，通常是那条用户问题）在预算内带上——否则模型看到的仍是无头无尾的碎片
-    （工具返回没有产生它的工具调用，回答没有它回答的问题）。"""
-    ratio = float(CFG.get("context_expand_ratio", 0.25))
-    expand_budget = min(int(budget_tokens * ratio), budget_tokens - used)
-    if expand_budget <= 0:
-        return []
-    by_turn: dict[int, list[Chunk]] = {}
-    for c in sess.chunks:
-        by_turn.setdefault(c.turn, []).append(c)
-    have = {c.idx for c in chosen}
-    added: list[Chunk] = []
-    spent = 0
-    for c in list(chosen):
-        siblings = by_turn.get(c.turn) or []
-        if len(siblings) < 2:
-            continue
-        # 首选**整条回合补齐**：一条 agent 回合通常只有一两千 token，补齐它等于把"这段对话"完整
-        # 带回（工具返回带上产生它的工具调用、回答带上它回答的那个问题），次序原样。
-        whole = [s for s in siblings if s.idx not in have]
-        cost = sum(est_tokens(s.text) + 24 for s in whole)
-        if cost and spent + cost <= expand_budget:
-            chosen.extend(whole)
-            have.update(s.idx for s in whole)
-            added.extend(whole)
-            spent += cost
-            continue
-        # 预算不够整条补齐：退而补**同消息的其余分段**、**紧邻分段**、**回合锚点**（回合首块，
-        # 通常是那条用户问题）——至少让每个片段有出处。
-        anchor = siblings[0]
-        for s in siblings:
-            if s.idx in have:
-                continue
-            same_msg = s.msg_idx == c.msg_idx
-            near = abs(s.idx - c.idx) <= 1
-            is_anchor = s is anchor
-            if not (same_msg or near or is_anchor):
-                continue
-            t = est_tokens(s.text) + 24
-            if spent + t > expand_budget:
-                continue
-            chosen.append(s)
-            have.add(s.idx)
-            added.append(s)
-            spent += t
-    return added
-
-
-def _stride_sample(items: list, k: int) -> list:
-    """沿时间轴等距抽样到 k 个（保持原顺序）。
-
-    候选多于上限时用它压量：等距抽样保证整条历史都被覆盖，
-    不会像"只取最近 N 块"那样系统性丢掉早期事实。
-    """
-    n = len(items)
-    if n <= k or k <= 0:
-        return items
-    step = n / float(k)
-    return [items[int(i * step)] for i in range(k)]
-
-
-def _query_terms(query: str) -> list[str]:
-    """查询词项：拉丁词/数字 + CJK 二元组（CJK 无空格，二元组是最省事的近似分词）。"""
-    q = (query or "").lower()
-    terms = re.findall(r"[a-z0-9_\-]{2,}", q)
-    for run in re.findall(r"[\u4e00-\u9fff]+", q):
-        if len(run) == 1:
-            terms.append(run)
-        for i in range(len(run) - 1):
-            terms.append(run[i:i + 2])
-    seen, out = set(), []
-    for t in terms:
-        if t not in seen:
-            seen.add(t)
-            out.append(t)
-    return out[:32]
-
-
-def _lexical_top(chunks: list, query: str, k: int) -> list:
-    """词面召回：词项出现次数 / 长度归一。只用于把候选池缩小，不用于最终排序。"""
-    terms = _query_terms(query)
-    if not terms or k <= 0:
-        return []
-    scored = []
-    for c in chunks:
-        low = c.text.lower()
-        hits = 0
-        for t in terms:
-            hits += low.count(t)
-        if hits:
-            scored.append((c, hits / (1.0 + len(low) / 400.0)))
-    if not scored:
-        return []
-    scored.sort(key=lambda x: -x[1])
-    return [c for c, _ in scored[:k]]
-
-
-def _split_segments(text: str, max_chars: int) -> list[str]:
-    """按 行 → 句 → 硬切 把块切成小片段（重排粒度）。
-
-    实测依据：同一段事实，1300 字的块重排分 0.0002，缩到 28 字的片段 0.9945。
-    """
-    out: list[str] = []
-    for line in text.split("\n"):
-        line = line.strip()
-        if not line:
-            continue
-        if len(line) <= max_chars:
-            out.append(line)
-            continue
-        cur = ""
-        for part in re.split(r"(?<=[。！？!?;；.])", line):
-            if not part:
-                continue
-            if len(cur) + len(part) <= max_chars:
-                cur += part
-                continue
-            if cur:
-                out.append(cur)
-                cur = ""
-            while len(part) > max_chars:
-                out.append(part[:max_chars])
-                part = part[max_chars:]
-            cur = part
-        if cur:
-            out.append(cur)
-    return out[:24]
-
-
-def _chunk_in_recent(c: Chunk, recent_turns: set[int], recent_msg_idx: set[int],
-                     trimmed_kept: dict[int, str] | None) -> bool:
-    """True when the chunk is already in the literal recent window (not a retrieval candidate).
-
-    [SSE 2026-12-02] A message the window had to trim (a pasted document is one turn) keeps only its
-    tail literally; its head chunks must stay retrievable.  Containment is exact: split_unit's pieces
-    are substrings of the message text, so `c.text in kept` selects exactly the kept pieces.
-    """
-    if trimmed_kept and c.msg_idx in trimmed_kept:
-        return c.text in trimmed_kept[c.msg_idx]
-    # A message the window dropped entirely (an oversized turn keeps its short units) is not
-    # literally present: msg_idx is what tells "kept whole / trimmed / dropped" apart.  For the
-    # normal turn-aligned window every message of a kept turn is in recent_msg_idx, so this is
-    # exactly the old turn-level exclusion where the turn is whole.
-    return c.msg_idx in recent_msg_idx
+    return _rag_ctx.expand_context(chosen, sess, budget_tokens, used, CFG)
 
 
 def build_memory_block_rerank(sess: Session, query: str, budget_tokens: int,
                               recent_turns: set[int], recent_msg_idx: set[int],
                               trimmed_kept: dict[int, str] | None = None):
-    """无嵌入依赖的检索块构建（`retrieve_mode=rerank`）。
-
-    1. 排除已进最近窗口的回合；
-    2. 词面粗召回 topN（快、对逐字事实准）；召不回就用等距抽样兜底；
-    3. 候选块切成小片段逐段重排，块分 = 最高片段分；
-    4. 「重排分 + 时近 + 角色」排序 → 每回合限块（替代需要向量的 MMR）→ 贪心填预算 → 结构补全。
-    返回值与原 build_memory_block 一致： (块文本, token 数, 耗时, 块列表, 明细)。
-    """
-    t0 = time.time()
-    pool = [c for c in sess.chunks
-            if not _chunk_in_recent(c, recent_turns, recent_msg_idx, trimmed_kept)]
-    if not pool:
-        return "", 0, 0.0, [], {}
-
-    topn = int(CFG.get("lexical_top_n", 300))
-    cands = _lexical_top(pool, query, topn)
-    prefilter = "lexical"
-    if len(cands) < topn:
-        # 词面命中的块排前面（逐字事实优先），其余按时间轴等距补齐，保证整条历史都有机会被看到。
-        seen = {id(c) for c in cands}
-        for c in _stride_sample(pool, topn * 3):
-            if len(cands) >= topn:
-                break
-            if id(c) not in seen:
-                seen.add(id(c))
-                cands.append(c)
-        prefilter = "lexical+stride" if len(cands) > 0 else "stride"
-
-    seg_chars = int(CFG.get("rerank_segment_chars", 200))
-    segs, owners = [], []
-    for c in cands:
-        for s in _split_segments(c.text, seg_chars):
-            segs.append(s)
-            owners.append(c)
-    if not segs:
-        return "", 0, 0.0, [], {}
-    cap = int(CFG.get("rerank_max_segments", 1600))
-    if len(segs) > cap:
-        keep = _stride_sample(list(range(len(segs))), cap)
-        segs = [segs[i] for i in keep]
-        owners = [owners[i] for i in keep]
-
-    scores = rerank(query, segs)
-    if scores is None:
-        COUNTERS["degraded"] += 1
-        dbg("rerank unavailable - degrading to recent window only")
-        return "", 0, 0.0, [], {}
-    best: dict[int, float] = {}
-    for c, s in zip(owners, scores):
-        k = id(c)
-        if s > best.get(k, -1.0):
-            best[k] = s
-
-    n = len(sess.chunks)
-    scored = []
-    for c in cands:
-        r = best.get(id(c))
-        if r is None:
-            continue
-        recency = float(np.exp(-(n - c.idx) / max(32.0, n * 0.5)))
-        s = (CFG["score_w_rerank"] * r + CFG["score_w_recency"] * recency
-             + CFG["score_w_role"] * role_weight(c.role))
-        scored.append((c, s, None, r))
-    scored.sort(key=lambda x: -x[1])
-
-    per_turn_max = int(CFG.get("per_turn_max", 4))
-    per_turn: dict[int, int] = {}
-    picked = []
-    for item in scored:
-        turn = item[0].turn
-        if per_turn.get(turn, 0) >= per_turn_max:
-            continue
-        per_turn[turn] = per_turn.get(turn, 0) + 1
-        picked.append(item)
-
-    chosen, used = [], 0
-    for c, s, cos, r in picked:
-        t = est_tokens(c.text) + 24
-        if used + t > budget_tokens:
-            continue
-        chosen.append(c)
-        used += t
-    if not chosen:
-        return "", 0, 0.0, [], {}
-    added = expand_context(chosen, sess, budget_tokens, used)
-    used += sum(est_tokens(c.text) + 24 for c in added)
-
-    smap = {id(c): (s, cos, r) for c, s, cos, r in picked}
-    chunks = []
-    for c in list(chosen) + list(added):
-        s, cos, r = smap.get(id(c), (None, None, None))
-        chunks.append({"idx": c.idx, "turn": c.turn, "turn_label": c.turn_label, "role": c.role,
-                       "kind": c.kind, "chars": len(c.text), "tokens": c.tokens,
-                       "part": c.part, "n_parts": c.n_parts, "expanded": id(c) not in smap,
-                       "score": round(s, 4) if s is not None else None,
-                       "cos": None,
-                       "rerank": round(r, 4) if r is not None else None})
-    detail = {"chunks": chunks, "candidates": len(cands), "pool": len(pool), "reranked": True,
-              "mode": "rerank", "prefilter": prefilter, "segments": len(segs)}
-    log(f"rerank-retrieve: pool={len(pool)} prefilter={prefilter}->{len(cands)} "
-        f"segments={len(segs)} picked={len(chosen)} +expand {len(added)} in {time.time() - t0:.2f}s")
-    return render_block(chosen), used, time.time() - t0, chosen, detail
+    return _RAG_CTX.build_memory_block_rerank(sess, query, budget_tokens, recent_turns, recent_msg_idx, trimmed_kept)
 
 
 def build_memory_block(sess: Session, messages: list, query: str, budget_tokens: int,
                        recent_turns: set[int], recent_msg_idx: set[int],
-                       trimmed_kept: dict[int, str] | None = None) -> tuple[str, int, float, list[Chunk]]:
-    """检索 + 重排 + MMR + 结构补全 + 贪心填充，产出“更早历史”的检索块。
-    返回 (块文本, token 数, 耗时, 按优先级排序的块列表)——最后这项让"预算不够时砍块"
-    砍的是**最低优先级的整块**，而不是像旧版那样把块文本按 0.7 比例从中间截一刀。"""
-    if (CFG.get("retrieve_mode") or "vector").lower() == "rerank":
-        return build_memory_block_rerank(sess, query, budget_tokens,
-                                         recent_turns, recent_msg_idx, trimmed_kept)
-    t0 = time.time()
-    sess.refresh_vectors()
-    if EMB_DIM == 0:
-        return "", 0, 0.0, [], {}          # 第 5 项是"检索明细"：没有就是空 dict（不是空 list）
-    # 查询向量先入队：和本会话的块嵌入一起排队，等待期间它先算完
-    qh = sha1("Q\x00" + query)
-    # 入队必须在 EMB_LOCK 内、并与 EMB_SEEN 去重（2026-10-08）：两个并发同查询请求原本会各入队一次，
-    # 第二次出队时 EMB_TEXTS 里的文本已被前一次 pop 掉 → 拿空串去嵌入，并把结果覆盖进 EMB_CACHE[qh]，
-    # 之后这个查询向量就一直是错的（检索质量下降）。见技术文档 §5.3 的 R3。
-    with EMB_LOCK:
-        qv = EMB_CACHE.get(qh)
-        if qv is None and qh not in EMB_SEEN:
-            EMB_SEEN.add(qh)
-            EMB_TEXTS[qh] = query
-            EMB_QUEUE.put(qh)
-    # 预处理等待：会话的块可能刚入队（一次性灌入整段历史），向量没算完检索就是空的。
-    # 等到本会话的块**全部**嵌入完成（有界 `embed_wait_s`）——TTFT 付一次预处理代价，
-    # 好过静默退化成"完全没有检索块"。嵌入服务异常（长时间没有进度）时提前放弃，行为同旧版。
-    wait_s = float(CFG.get("embed_wait_s", 120))
-    waited0 = time.time()
-    last_missing, last_progress = None, time.time()
-    while sess.chunks:
-        sess.refresh_vectors()
-        missing = sum(1 for c in sess.chunks if c.hash not in sess.vectors)
-        with EMB_LOCK:
-            qv = qv if qv is not None else EMB_CACHE.get(qh)
-        if missing == 0 and qv is not None:
-            break
-        if missing != last_missing:
-            last_missing, last_progress = missing, time.time()
-        if time.time() - waited0 >= wait_s or time.time() - last_progress >= 15.0:
-            break
-        time.sleep(0.2)
-    dt = time.time() - waited0
-    if dt >= 2.0:
-        log(f"embed wait: {len(sess.chunks) - (last_missing or 0)}/{len(sess.chunks)} blocks in {dt:.1f}s")
-    if not sess.vectors:
-        return "", 0, 0.0, [], {}          # 第 5 项是"检索明细"：没有就是空 dict（不是空 list）
-    if qv is None:                              # 极端情况：块好了查询还没好（有界等待）
-        deadline = time.time() + 10.0
-        while qv is None and time.time() < deadline:
-            time.sleep(0.1)
-            with EMB_LOCK:
-                qv = EMB_CACHE.get(qh)
-        if qv is None:
-            dbg("query embedding not ready - degrading")
-            return "", 0, 0.0, [], {}          # 第 5 项是"检索明细"：没有就是空 dict（不是空 list）
-    # 排除"已经在最近窗口里逐字保留"的内容：按**回合**排除（旧版按消息排除，回合被窗口从中间
-    # 劈开时会把同一回合的另外半截又检索一遍——重复内容既费预算又诱导模型答两遍）。
-    # 旧分块（structure_chunking=false）的块没有回合号（turn=-1），退回按消息序号排除。
-    cands = [(c, s) for c, s in cosine_matrix(sess, qv)
-             if not _chunk_in_recent(c, recent_turns, recent_msg_idx, trimmed_kept)]
-    if not cands:
-        return "", 0, 0.0, [], {}          # 第 5 项是"检索明细"：没有就是空 dict（不是空 list）
-    cands.sort(key=lambda x: -x[1])
-    cands = cands[: CFG["retrieve_candidates"]]
-    top = cands[: CFG["rerank_candidates"]]
-    rr = rerank(query, [c.text for c, _ in top])
-    rerank_live = rr is not None
-    if rr is None:
-        # 重排器不可用 → 没有重排分（这里保持原行为：置 0 而不是拿余弦顶替）。
-        # ⚠ 这会让总分退化成"最近优先"：早期事实即使余弦明显更高（实测 0.73 vs 0.43）也选不上。
-        # 这是**行为选择**，不是记录功能的一部分，所以没有擅自改；现象与判定办法写在
-        # ~/docs/services/rag-config-testing.md §7，记录页的「检索回来的块」能直接看出来。
-        rr = [0.0] * len(top)
-    n = len(sess.chunks)
-    scored = []
-    for (c, cos), r in zip(top, rr):
-        recency = float(np.exp(-(n - c.idx) / max(32.0, n * 0.5)))
-        s = CFG["score_w_rerank"] * r + CFG["score_w_recency"] * recency + CFG["score_w_role"] * role_weight(c.role)
-        scored.append((c, s, cos, r))
-    scored.sort(key=lambda x: -x[1])
-    # MMR：贪心选，λ*相关分 - (1-λ)*与已选的最高相似度（用 chunk 自己的向量，防同一话题刷屏）
-    lam = float(CFG["mmr_lambda"])
-    picked: list[tuple[Chunk, float, float, float]] = []
-    used_tokens = 0
-    while scored and len(picked) < 512:   # 块上限：252K 窗口可容 ~460 块（768 tok/块），64 块只用到预算的 1/4
-        best, best_v = None, -1e9
-        for cand in scored:
-            c, s, cos, r = cand
-            sim_max = 0.0
-            for c2, *_ in picked:
-                v1, v2 = sess.vectors.get(c.hash), sess.vectors.get(c2.hash)
-                if v1 is None or v2 is None:
-                    continue
-                sim_max = max(sim_max, float(np.dot(v1, v2) / (np.linalg.norm(v1) * np.linalg.norm(v2) + 1e-9)))
-            v = lam * s - (1 - lam) * sim_max
-            if v > best_v:
-                best, best_v = cand, v
-        picked.append(best)
-        scored.remove(best)
-        used_tokens += est_tokens(best[0].text) + 24
-        if used_tokens >= budget_tokens:
-            break
-    # 贪心填满预算（chosen 保持**优先级顺序**，渲染时才按原始次序排——砍块要砍优先级最低的）
-    chosen, used = [], 0
-    for c, s, cos, r in sorted([p for p in picked], key=lambda x: -x[1]):
-        t = est_tokens(c.text) + 24
-        if used + t > budget_tokens:
-            continue
-        chosen.append(c)
-        used += t
-    if not chosen:
-        return "", 0, 0.0, [], {}          # 第 5 项是"检索明细"：没有就是空 dict（不是空 list）
-    added = expand_context(chosen, sess, budget_tokens, used)
-    used += sum(est_tokens(c.text) + 24 for c in added)
-    if added:
-        dbg(f"context expand: +{len(added)} sibling/anchor blocks ({used} tok)")
-    # 每块一行的"检索结果明细"（**只给元信息**：哪一段历史、多长、各阶段分数；正文不在这里）。
-    # 用途：出了事要能回答"这次到底把哪些历史喂进去了、为什么是这几块"。
-    smap = {id(c): (s, cos, r) for c, s, cos, r in picked}
-    chunks = []
-    for c in list(chosen) + list(added):
-        s, cos, r = smap.get(id(c), (None, None, None))
-        chunks.append({"idx": c.idx, "turn": c.turn, "turn_label": c.turn_label, "role": c.role,
-                       "kind": c.kind, "chars": len(c.text), "tokens": c.tokens,
-                       "part": c.part, "n_parts": c.n_parts, "expanded": id(c) not in smap,
-                       "score": round(s, 4) if s is not None else None,
-                       "cos": round(cos, 4) if cos is not None else None,
-                       "rerank": round(r, 4) if r is not None else None})
-    detail = {"chunks": chunks, "candidates": len(top), "pool": len(sess.chunks),
-              "reranked": bool(rerank_live and any(rr))}
-    return render_block(chosen), used, time.time() - t0, chosen, detail
+                       trimmed_kept: dict[int, str] | None = None):
+    return _RAG_CTX.build_memory_block(sess, messages, query, budget_tokens, recent_turns, recent_msg_idx, trimmed_kept)
 
 
 def assemble(sess: Session, body: dict, messages: list, total_tokens: int, up: str | None = None) -> tuple[dict, dict]:
-    """超窗时的 RAG 组装。返回 (新的请求体, 组装信息)。"""
-    gen_reserve = body.get("max_tokens") or CFG["gen_reserve_default"]
-    gen_reserve = min(int(gen_reserve), CFG["gen_reserve_max"])
-    budget = lane_window(up) - CFG["ctx_slack"] - gen_reserve   # [SSE 2026-11-23] 按道取窗口（1M 道与 256K 道混跑）
-
-    # 1) 解析对话结构（回合）→ 最近逐字窗口（回合对齐）
-    turns = parse_turns(messages)
-    recent, recent_turns, recent_msg_idx, recent_tokens, trimmed_kept = recent_window(
-        messages, turns, CFG["recent_window_tokens"])
-
-    # 2) 固定头部：**系统提示词逐字保留，绝不进检索、绝不丢**——两种形态都要顾到：
-    #    Anthropic 形态在 body["system"]，OpenAI 形态是 messages 里 role=system 的消息（旧版会把
-    #    后者直接丢掉：recent_window 跳过 system，而组装只补 body["system"]）。
-    system_msgs = [m for m in messages if classify(m)[0] == "system"]
-    system = body.get("system")
-    head_tokens = (est_tokens(str(system or ""))
-                   + sum(est_tokens(message_text(m)) + 8 for m in system_msgs)
-                   + est_tokens(json.dumps(body.get("tools") or [], ensure_ascii=False)))
-    memory_budget = max(0, budget - head_tokens - recent_tokens - CFG["memory_min_tokens"])
-
-    q = query_text(messages)
-    info = {"budget": budget, "recent_tokens": recent_tokens, "memory_budget": memory_budget,
-            "memory_tokens": 0, "retrieve_ms": 0.0, "reused_block": False,
-            "turns_total": len(turns), "turns_recent": len(recent_turns),
-            "trimmed_recent_msgs": len(trimmed_kept),
-            # 检索那边用的**查询串**本身：记录里只留长度 + 指纹（正文属于用户输入，不留在这儿），
-            # 指纹用来判断"两次组装是不是同一个问题"。
-            "query_chars": len(q or ""), "query_sha": sha1(q or "")[:12],
-            "candidates": None, "pool": None, "reranked": None, "chosen_detail": None,
-            "need_compact": None, "block_cov": None}
-
-    # 3) 检索块：TTL 内且未压缩就复用（前缀缓存友好）
-    fresh = (sess.stable_block and sess.stable_block_at
-             and time.time() - sess.stable_block_at < CFG["assembly_ttl_s"])
-    need_compact = memory_budget <= 0   # 最近窗口已吃满预算：必须重建（compaction）
-    # 覆盖度判据：TTL 判定只看时间与窗口，**不看块对当前问题还有没有用**——提问阶段于是拿到灌入
-    # 阶段为别的查询建好的旧块（实测同一份语料 TTL=3h 时召回从 6/6 掉到 0/6）。
-    # 判据用**重排器**问一句："这个块里有没有真能回答当前问题的内容？"分数最高那块都答不上 → 重建。
-    # 为什么不用嵌入余弦：句式相同的事实块它分不开（实测 0.70 vs 0.48，块里塞满填充后差距更小，
-    # 于是"全历史更好 vs 块内最好"几乎永远不超阈值——实测 23 次组装只触发 1 次重建，召回 2/6）；
-    # 重排器是交叉编码器，同一组文档实测 0.80 vs 0.0004。
-    # 代价：每次超窗请求多一次重排调用（块内优先级最高的 ≤128 块、每块截 600 字符），
-    # 换来的是"同话题追问照旧复用（前缀缓存不动），只有真漏了才付重建的钱"。
-    chosen: list[Chunk] = list(sess.stable_chunks)
-    if fresh and not need_compact and CFG.get("block_drift_rebuild") and chosen:
-        docs = [c.text[: int(CFG.get("block_check_chars", 600))]
-                for c in chosen[: int(CFG.get("block_check_docs", 128))]]
-        sc = rerank(q, docs) if docs else None
-        if sc:
-            best = max(sc)
-            info["block_cov"] = round(best, 3)
-            if best < float(CFG.get("block_relevance_min", 0.30)):
-                fresh = False
-                COUNTERS["block_rebuilds"] += 1
-                dbg(f"block rebuild: best relevance in block = {best:.4f}")
-    info["need_compact"] = need_compact
-    if fresh and not need_compact and est_tokens(sess.stable_block) <= memory_budget:
-        block, bt = sess.stable_block, est_tokens(sess.stable_block)
-        chosen = list(sess.stable_chunks)
-        info["reused_block"] = True
-        info["chosen_detail"] = sess.stable_detail       # 复用这一次，明细沿用建块那次的
-        COUNTERS["assembly_reused"] += 1
-    else:
-        block, bt, ms, chosen, det = build_memory_block(sess, messages, q, memory_budget,
-                                                       recent_turns, recent_msg_idx, trimmed_kept)
-        info["retrieve_ms"] = ms
-        info["chosen_detail"] = det
-        if det:
-            info["candidates"], info["pool"], info["reranked"] = det["candidates"], det["pool"], det["reranked"]
-        if block:
-            sess.stable_block, sess.stable_block_query, sess.stable_block_at = block, q, time.time()
-            sess.stable_chunks = list(chosen)
-            sess.stable_detail = det                       # 复用路径要能报出同一份明细
-        COUNTERS["assembly_rebuilt"] += 1
-    info["memory_tokens"] = bt
-    info["memory_blocks"] = len(chosen)
-    info["block_chars"] = len(block or "")
-    sess.assemblies += 1
-
-    # 4) 组装 messages：系统提示词 + 检索块 + 最近窗口（顺序即语义顺序）
-    def build(blk: str) -> list:
-        ms = list(system_msgs)                      # ① 系统提示词永远在最前
-        if blk:
-            ms.append({"role": "user", "content": blk})
-            ms.append({"role": "assistant", "content": "(noted - using those earlier excerpts as reference)"})
-        return ms + list(recent)
-
-    new_messages = build(block)
-    # 精确复核（估算可能有偏差）：超了就砍检索块——**按优先级砍整块**（chosen 是优先级序，砍尾部），
-    # 不再像旧版那样把块文本按 0.7 比例从中间截一刀（那会把一个块、一行日志截断在半截上）。
-    # 计数超时/不可用时退化为**上界估算**（见 est_prompt_tokens 的标定），宁可多砍也不让请求超窗被引擎
-    # 400 拒（引擎从不截断超窗请求）。计数必须带上 tools/system（它们也进提示词）与图片展开。
-    extra = {"system": body.get("system"), "tools": body.get("tools")}
-    extra_text = str(body.get("system") or "") + json.dumps(body.get("tools") or [], ensure_ascii=False)
-
-    def fit_count(msgs: list) -> tuple[int, bool]:
-        """-> (这条组装结果进引擎会占多少 token, 数字是否来自引擎计数)。"""
-        n = count_tokens(msgs, extra, up)
-        if n is None:
-            return est_prompt_tokens(msgs, extra_text), False
-        return n + image_allowance(msgs), True
-
-    for _ in range(4):
-        exact, _ = fit_count(new_messages)
-        if exact + count_margin(exact) <= budget:
-            break
-        if chosen:
-            keep_n = max(1, int(len(chosen) * 0.7))
-            dropped = len(chosen) - keep_n
-            chosen = chosen[:keep_n]
-            block = render_block(chosen)
-            bt = sum(c.tokens + 24 for c in chosen)
-            info["shrunk"] = f"-{dropped} blocks"
-            new_messages = build(block)
-        else:
-            break
-    else:
-        block, bt, chosen = "", 0, []
-        new_messages = build("")
-        info["shrunk"] = "block dropped"
-    # 5) 最后一道保险：丢块之后仍超预算（估算偏差 / 计数不可用 / 图片展开）时继续砍，**必须收敛到装得下**：
-    #    先把最长的非 system 消息从头部砍（砍掉的头部内容仍在会话分块里，检索还能带回），
-    #    没有可砍的大消息了就丢最近窗口里最旧的整条消息。引擎对超窗请求直接 400、从不截断，
-    #    所以这里绝不能"砍不动就作罢"——那正是把 400 交回客户端的那条路。
-    head_n = len(system_msgs) + (2 if block else 0)
-    for _ in range(64):
-        n, _ = fit_count(new_messages)
-        if n + count_margin(n) <= budget:
-            break
-        i = max(range(len(new_messages)), key=lambda k: len(message_text(new_messages[k]))
-                if new_messages[k].get("role") != "system" else -1, default=-1)
-        if i >= 0 and len(message_text(new_messages[i])) >= 4096:
-            keep = max(2048, int(len(message_text(new_messages[i])) * 0.6))
-            new_messages = list(new_messages)
-            new_messages[i] = dict(new_messages[i], content=trim_at_line_tail(message_text(new_messages[i]), keep))
-            info["shrunk"] = True
-            continue
-        dropped = None
-        for k in range(head_n, len(new_messages)):          # 丢最近窗口里最旧的一条
-            if new_messages[k].get("role") != "system":
-                dropped = k
-                break
-        if dropped is None:
-            dbg("assemble: 砍无可砍仍超预算，交给窗口守卫压 max_tokens")
-            break
-        new_messages = new_messages[:dropped] + new_messages[dropped + 1:]
-        info["shrunk"] = True
-        info["recent_dropped"] = info.get("recent_dropped", 0) + 1
-    info["memory_tokens"] = bt
-    info["memory_blocks"] = len(chosen)
-    # 组装结果按**引擎口径**落账：精确计数 + 图片展开；计数不可用时用**上界**估算。
-    # 拿不准的数字一律往大算——它直接决定 clamp_max_tokens 给客户端留多少 max_tokens，
-    # 往小算就会放行一个引擎必然 400 的请求（生产实测：网关记 219,021、引擎数到 231,775 → 400）。
-    final, final_exact = fit_count(new_messages)
-    info["final_tokens"] = final
-    info["final_exact"] = final_exact
-    new_body = dict(body)
-    new_body["messages"] = new_messages
-    return new_body, info
+    return _RAG_CTX.assemble(sess, body, messages, total_tokens, up=up)
 
 
 # ----------------------------------------------------------------------------- HTTP 服务
@@ -4153,7 +2870,7 @@ def health() -> dict:
             "model_routes": reg.all_model_routes(),
             "backends": reg.summary(),
             "infer_store": infer_store.status(),
-            "sessions": sess_info, "embed_cache": emb, "embed_dim": EMB_DIM,
+            "sessions": sess_info, "embed_cache": emb, "embed_dim": _RAG_CTX.emb_dim,
             "embed_queue": EMB_QUEUE.qsize(), "counters": dict(COUNTERS),
             "config": {k: CFG[k] for k in ("rag_enabled", "max_context", "recent_window_tokens", "chunk_tokens",
                                            "assembly_ttl_s", "score_w_rerank",
