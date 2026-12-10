@@ -80,8 +80,8 @@ def main() -> int:
     if not args.skip_cpp:
         print("\n=== 3. C++ Engine Tests & CLI Introspection ===")
         if not run_step(
-            "ctest (13 C++ engine unit tests)",
-            [CTEST, "--test-dir", str(ENGINE_BUILD), "-R", "^(ple_residency_test|auto_cache_test|prefix_share_test|plugin_kernel_registry_test|cli_parse_plugin_test|qwen35_sampling_test|message_boundary_test|reply_branch_test|split_ring_test|conv_cache_test|adapt_decay_test|draft_kv_plan_test|batch_groups_test)$", "--output-on-failure"],
+            "ctest (14 C++ engine unit tests)",
+            [CTEST, "--test-dir", str(ENGINE_BUILD), "-R", "^(ple_residency_test|auto_cache_test|prefix_share_test|plugin_kernel_registry_test|kv_host_pool_lru_test|cli_parse_plugin_test|qwen35_sampling_test|message_boundary_test|reply_branch_test|split_ring_test|conv_cache_test|adapt_decay_test|draft_kv_plan_test|batch_groups_test)$", "--output-on-failure"],
         ):
             ok = False
         if not run_step("strata --plugins", [str(ENGINE_BUILD / "strata"), "--plugins"]):
