@@ -37,7 +37,7 @@
 - **历史归档目录**：`/home/cloud/archive/legacy-20261210/`（含完整恢复清单 `ARCHIVE-MANIFEST.md`；`book/` 已迁至 `docs/book/`）
 - **推理适配壳与前端**：`/home/cloud/maas/llm/runtime/serve/`（`server.py` + `web/` + `webapp/`）与 `/home/cloud/maas/llm/runtime/.venv/`；注意 `/home/cloud/maas/llm/runtime/` 内的 `build/`、`engine/`、`src/` 属历史旧引擎遗迹，**不是现产引擎源码**。
 - **引擎独立 Git 仓库（双 Worktree）**：
-  - 生产冻结基线：`/home/cloud/maas/llm/engines/strata/baseline/`（tag `prod-20261209-e393e3b` @ `e393e3bbf`）——**只读基线，禁止原地开发编译！**
+  - 引擎源码仓库：`/home/cloud/maas/llm/engines/strata/dev/`（独立完整 Git 仓库，含基线 tag `prod-20261209-e393e3b` @ `e393e3bbf`，out-of-tree 构建目录 `engines/strata/build/`；旧 `baseline/` 已归档至 `/home/cloud/archive/strata-baseline-20261210/`）
   - 解耦/新特性开发：`/home/cloud/maas/llm/engines/strata/dev/`（分支 `feat/layer-split-concurrent-admit`，独立 `git worktree`）。
 - **容易误删的运行期强依赖**：
   - `/home/cloud/apps/workspace/runtime/sandbox/`（`rag_proxy.py` 在线代码沙盒硬依赖 `sandbox/run` 与 `sandbox/img/venv/bin/python`）
