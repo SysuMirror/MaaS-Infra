@@ -3,6 +3,8 @@ import { computed, onMounted, reactive, ref, watch } from "vue";
 import { infraApi } from "../api/client";
 import { confirmAction, refreshOverview, showToast, store } from "../stores/console";
 import DonutChart from "../components/DonutChart.vue";
+import GlassInput from "../components/ui/GlassInput.vue";
+import GlassSelect from "../components/ui/GlassSelect.vue";
 
 const storage = ref(null);
 const config = ref(null);
@@ -25,29 +27,31 @@ const thresh = reactive({});
 const envVals = reactive({});
 
 const threshMeta = [
-  { key: "gpu_temp_warn_c", label: "GPU 温度告警 (°C)" },
-  { key: "gpu_temp_crit_c", label: "GPU 温度严重 (°C)" },
-  { key: "gpu_vram_warn_pct", label: "显存告警 (%)" },
-  { key: "gpu_vram_crit_pct", label: "显存严重 (%)" },
-  { key: "kv_warn_pct", label: "KV 缓存告警 (%)" },
-  { key: "ram_warn_pct", label: "内存告警 (%)" },
-  { key: "ram_crit_pct", label: "内存严重 (%)" },
-  { key: "fd_warn_pct", label: "FD 句柄告警 (%)" },
-  { key: "conn_warn_pct", label: "网关连接告警 (%)" },
+  { key: "gpu_temp_warn_c", label: "GPU 温度告警", unit: "°C" },
+  { key: "gpu_temp_crit_c", label: "GPU 温度严重", unit: "°C" },
+  { key: "gpu_vram_warn_pct", label: "显存告警", unit: "%" },
+  { key: "gpu_vram_crit_pct", label: "显存严重", unit: "%" },
+  { key: "kv_warn_pct", label: "KV 缓存告警", unit: "%" },
+  { key: "ram_warn_pct", label: "内存告警", unit: "%" },
+  { key: "ram_crit_pct", label: "内存严重", unit: "%" },
+  { key: "fd_warn_pct", label: "FD 句柄告警", unit: "%" },
+  { key: "conn_warn_pct", label: "网关连接告警", unit: "%" },
 ];
 
 const editableEnvEntries = computed(() => {
   const m = config.value?.editable_env_keys || {};
   return Object.entries(m).map(([key, allowed]) => ({
     key,
-    options: Array.isArray(allowed) ? allowed : null,
+    options: Array.isArray(allowed)
+      ? [{ value: "", label: "(未设置)" }, ...allowed.map((opt) => ({ value: String(opt), label: String(opt) }))]
+      : null,
   }));
 });
 
 const storageDonut = computed(() =>
   (storage.value?.directories || []).map((d) => ({
     label: d.desc || d.label || d.key,
-    count: Math.round((d.size_mb ?? d.mb ?? 0) / 1024 * 10) / 10,
+    count: Math.round(((d.size_mb ?? d.mb ?? 0) / 1024) * 10) / 10,
   }))
 );
 
@@ -174,13 +178,13 @@ onMounted(loadAll);
             {{ gov.maintenance_mode ? "维护中 (503)" : "正常放行" }}
           </span>
         </div>
-        <div class="grid g-3" style="margin-bottom:10px">
-          <div class="field"><label>全局并发上限</label><input v-model.number="gov.max_inflight" type="number" /></div>
-          <div class="field"><label>单客户并发上限</label><input v-model.number="gov.max_inflight_per_client" type="number" /></div>
-          <div class="field"><label>长文本并发</label><input v-model.number="gov.long_ctx_max" type="number" /></div>
-          <div class="field"><label>长文本排队上限</label><input v-model.number="gov.long_ctx_max_queue" type="number" /></div>
-          <div class="field"><label>排队超时 (s)</label><input v-model.number="gov.long_ctx_max_wait_s" type="number" /></div>
-          <div class="field"><label>维护提示语</label><input v-model="gov.maintenance_message" type="text" /></div>
+        <div class="grid g-3" style="margin-bottom:14px">
+          <div class="field"><label>全局并发上限</label><GlassInput v-model="gov.max_inflight" type="number" mono suffix="路" /></div>
+          <div class="field"><label>单客户并发上限</label><GlassInput v-model="gov.max_inflight_per_client" type="number" mono suffix="路" /></div>
+          <div class="field"><label>长文本并发</label><GlassInput v-model="gov.long_ctx_max" type="number" mono suffix="路" /></div>
+          <div class="field"><label>长文本排队上限</label><GlassInput v-model="gov.long_ctx_max_queue" type="number" mono suffix="个" /></div>
+          <div class="field"><label>排队超时</label><GlassInput v-model="gov.long_ctx_max_wait_s" type="number" mono suffix="s" /></div>
+          <div class="field"><label>维护提示语</label><GlassInput v-model="gov.maintenance_message" placeholder="可选提示文案…" /></div>
         </div>
         <div class="btn-row">
           <button class="btn primary" @click="saveGov">热更新参数</button>
@@ -197,7 +201,7 @@ onMounted(loadAll);
             {{ homeDisk.used_gib ?? "-" }} / {{ homeDisk.total_gib ?? "-" }} GiB ({{ homeDisk.pct ?? 0 }}%)
           </span>
         </div>
-        <div style="margin-bottom:12px">
+        <div style="margin-bottom:14px">
           <DonutChart
             :items="storageDonut"
             center-label="目录 GB"
@@ -217,10 +221,10 @@ onMounted(loadAll);
     <div class="grid g-2 sec-gap">
       <div class="card">
         <div class="card-h"><h2>告警阈值配置</h2></div>
-        <div class="grid g-3" style="margin-bottom:12px">
+        <div class="grid g-3" style="margin-bottom:14px">
           <div v-for="m in threshMeta" :key="m.key" class="field">
             <label>{{ m.label }}</label>
-            <input v-model.number="thresh[m.key]" type="number" />
+            <GlassInput v-model="thresh[m.key]" type="number" mono :suffix="m.unit" />
           </div>
         </div>
         <button class="btn primary" @click="saveThresh">保存阈值</button>
@@ -231,14 +235,16 @@ onMounted(loadAll);
           <h2>引擎环境变量（白名单）</h2>
           <span class="pill">{{ editableEnvEntries.length }} 项可调</span>
         </div>
-        <div class="grid g-2" style="margin-bottom:10px;max-height:260px;overflow:auto;padding-right:4px">
+        <div class="grid g-2" style="margin-bottom:14px;max-height:265px;overflow:auto;padding-right:4px">
           <div v-for="item in editableEnvEntries" :key="item.key" class="field">
             <label class="mono" style="font-size:11px">{{ item.key }}</label>
-            <select v-if="item.options" v-model="envVals[item.key]" class="mono">
-              <option value="">(未设置)</option>
-              <option v-for="opt in item.options" :key="opt" :value="opt">{{ opt }}</option>
-            </select>
-            <input v-else v-model="envVals[item.key]" type="text" class="mono" />
+            <GlassSelect
+              v-if="item.options"
+              v-model="envVals[item.key]"
+              mono
+              :options="item.options"
+            />
+            <GlassInput v-else v-model="envVals[item.key]" mono placeholder="(未设置)" />
           </div>
         </div>
         <div class="btn-row">
@@ -255,9 +261,9 @@ onMounted(loadAll);
         <h2>管理员 SSO 白名单</h2>
         <span class="pill ok">{{ admins.length }} 位管理员</span>
       </div>
-      <div class="form-row" style="margin-bottom:12px">
-        <input v-model="newAdminSub" type="text" placeholder="主站用户 ID (sub)" style="width:180px" />
-        <input v-model="newAdminName" type="text" placeholder="备注姓名" style="width:180px" />
+      <div class="form-row" style="margin-bottom:14px">
+        <GlassInput v-model="newAdminSub" width="200px" mono placeholder="主站用户 ID (sub)" />
+        <GlassInput v-model="newAdminName" width="200px" placeholder="备注姓名" @enter="addAdmin" />
         <button class="btn primary" @click="addAdmin">添加</button>
       </div>
       <div class="table-wrap">

@@ -2,19 +2,29 @@
 import { computed, nextTick, onMounted, onUnmounted, ref, watch } from "vue";
 import { infraApi } from "../api/client";
 import { store } from "../stores/console";
+import GlassSelect from "../components/ui/GlassSelect.vue";
+import GlassInput from "../components/ui/GlassInput.vue";
+import GlassSwitch from "../components/ui/GlassSwitch.vue";
 
-const sources = [
-  { id: "strata-llm", label: "strata-llm (主引擎日志)" },
-  { id: "strata-server-out", label: "strata-server stdout" },
-  { id: "strata-server-err", label: "strata-server stderr" },
-  { id: "rag-proxy-out", label: "rag-proxy stdout" },
-  { id: "rag-proxy-err", label: "rag-proxy stderr" },
-  { id: "face-service", label: "face-service stdout" },
-  { id: "face-service-err", label: "face-service stderr" },
-  { id: "health-watchdog", label: "health-watchdog" },
-  { id: "tts-tunnel-err", label: "tts-tunnel stderr" },
-  { id: "supervisord", label: "supervisord" },
-  { id: "audit", label: "控制台审计日志" },
+const sourceOptions = [
+  { value: "strata-llm", label: "strata-llm (主引擎日志)" },
+  { value: "strata-server-out", label: "strata-server stdout" },
+  { value: "strata-server-err", label: "strata-server stderr" },
+  { value: "rag-proxy-out", label: "rag-proxy stdout" },
+  { value: "rag-proxy-err", label: "rag-proxy stderr" },
+  { value: "face-service", label: "face-service stdout" },
+  { value: "face-service-err", label: "face-service stderr" },
+  { value: "health-watchdog", label: "health-watchdog" },
+  { value: "tts-tunnel-err", label: "tts-tunnel stderr" },
+  { value: "supervisord", label: "supervisord" },
+  { value: "audit", label: "控制台审计日志" },
+];
+
+const lineOptions = [
+  { value: 100, label: "100 行" },
+  { value: 200, label: "200 行" },
+  { value: 500, label: "500 行" },
+  { value: 1000, label: "1000 行" },
 ];
 
 const source = ref("strata-llm");
@@ -83,7 +93,7 @@ watch(autoFollow, (on) => {
 watch(
   () => store.logTargetSource,
   (target) => {
-    if (target && sources.some((s) => s.id === target)) {
+    if (target && sourceOptions.some((s) => s.value === target)) {
       source.value = target;
       store.logTargetSource = "";
       loadLog();
@@ -93,7 +103,7 @@ watch(
 );
 
 onMounted(() => {
-  if (store.logTargetSource && sources.some((s) => s.id === store.logTargetSource)) {
+  if (store.logTargetSource && sourceOptions.some((s) => s.value === store.logTargetSource)) {
     source.value = store.logTargetSource;
     store.logTargetSource = "";
   }
@@ -112,20 +122,20 @@ onUnmounted(() => {
       <div class="card-h">
         <h2>实时日志查看</h2>
         <div class="btn-row">
-          <select v-model="source" @change="loadLog">
-            <option v-for="s in sources" :key="s.id" :value="s.id">{{ s.label }}</option>
-          </select>
-          <select v-model.number="lines" @change="loadLog">
-            <option :value="100">100 行</option>
-            <option :value="200">200 行</option>
-            <option :value="500">500 行</option>
-            <option :value="1000">1000 行</option>
-          </select>
-          <input v-model="query" type="text" placeholder="关键词过滤…" style="width:160px" @keydown.enter="loadLog" />
+          <GlassSelect v-model="source" size="sm" min-width="195px" :options="sourceOptions" @change="loadLog" />
+          <GlassSelect v-model="lines" size="sm" min-width="88px" :options="lineOptions" @change="loadLog" />
+          <GlassInput
+            v-model="query"
+            size="sm"
+            search
+            clearable
+            width="180px"
+            placeholder="关键词过滤…"
+            @enter="loadLog"
+            @clear="loadLog"
+          />
           <button class="btn sm primary" @click="loadLog">刷新</button>
-          <button class="btn sm" :class="{ 'active-seg': autoFollow }" @click="autoFollow = !autoFollow">
-            {{ autoFollow ? "跟随中 (3s)" : "自动跟随" }}
-          </button>
+          <GlassSwitch v-model="autoFollow" label="自动跟随" />
           <a class="btn sm" :href="downloadUrl" target="_blank">下载</a>
         </div>
       </div>
@@ -139,11 +149,11 @@ onUnmounted(() => {
       <div class="card-h">
         <h2>操作审计记录</h2>
         <div class="btn-row">
-          <input v-model="auditFilter" type="text" placeholder="筛选动作 / 操作人…" style="width:170px" />
+          <GlassInput v-model="auditFilter" size="sm" search clearable width="200px" placeholder="筛选动作 / 操作人…" />
           <button class="btn sm" @click="loadAudit">刷新</button>
         </div>
       </div>
-      <div style="overflow:auto;max-height:320px">
+      <div class="table-wrap" style="max-height:320px">
         <table>
           <thead>
             <tr><th>时间</th><th>操作人</th><th>动作</th><th>状态</th><th>详情</th></tr>

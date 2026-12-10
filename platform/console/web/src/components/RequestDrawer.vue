@@ -15,6 +15,7 @@ const hasRag = computed(() => d.value.mode && d.value.mode !== "no_rag");
 </script>
 
 <template>
+  <Transition name="drawer-spring">
   <div v-if="dr.open" class="drawer-mask" @click.self="closeRequestDrawer">
     <aside class="drawer-panel">
       <div class="drawer-head">
@@ -103,4 +104,5 @@ const hasRag = computed(() => d.value.mode && d.value.mode !== "no_rag");
       </div>
     </aside>
   </div>
+  </Transition>
 </template>

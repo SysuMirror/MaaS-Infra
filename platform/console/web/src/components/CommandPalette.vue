@@ -79,6 +79,7 @@ onUnmounted(() => window.removeEventListener("keydown", onKey));
 </script>
 
 <template>
+  <Transition name="modal-spring">
   <div v-if="store.cmdOpen" class="modal-mask" @click.self="store.cmdOpen = false">
     <div class="cmd-box">
       <input
@@ -104,4 +105,5 @@ onUnmounted(() => window.removeEventListener("keydown", onKey));
       </div>
     </div>
   </div>
+  </Transition>
 </template>

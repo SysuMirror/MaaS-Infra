@@ -4,6 +4,14 @@ import { infraApi } from "../api/client";
 import { confirmAction, showToast, store, watchJob } from "../stores/console";
 import GpuCard from "../components/GpuCard.vue";
 import LineChart from "../components/LineChart.vue";
+import GlassSegmented from "../components/ui/GlassSegmented.vue";
+
+const faceDeviceOptions = [
+  { value: "cpu", label: "CPU" },
+  { value: "0", label: "GPU 0" },
+  { value: "1", label: "GPU 1" },
+  { value: "2", label: "GPU 2" },
+];
 
 const gpus = computed(() => store.overview?.gpus || []);
 const sparkCard = computed(() => (store.overview?.cluster?.spark?.cards || [])[0] || null);
@@ -212,16 +220,13 @@ async function release(idx) {
           <h2>人脸设备 & 一键释放</h2>
           <span class="pill">人脸 {{ (store.overview?.services?.face?.target || "cpu").toUpperCase() }}</span>
         </div>
-        <div class="btn-row" style="margin-bottom:12px">
-          <button
-            v-for="t in ['cpu', '0', '1', '2']"
-            :key="t"
-            class="btn sm"
-            :class="{ primary: store.overview?.services?.face?.target === t }"
-            @click="applyFace(t)"
-          >
-            {{ t === "cpu" ? "CPU" : `GPU ${t}` }}
-          </button>
+        <div style="margin-bottom:14px">
+          <GlassSegmented
+            size="md"
+            :model-value="store.overview?.services?.face?.target || 'cpu'"
+            :options="faceDeviceOptions"
+            @change="applyFace"
+          />
         </div>
         <div class="btn-row">
           <button class="btn danger sm" @click="release(0)">释放 GPU 0</button>

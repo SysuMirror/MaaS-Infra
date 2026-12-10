@@ -1,34 +1,31 @@
 <script setup>
-import { computed, ref } from "vue";
+import { ref } from "vue";
 import { infraApi } from "../api/client";
-import { bootAuth, showToast, store } from "../stores/console";
+import { bootAuth, store } from "../stores/console";
+import GlassInput from "../components/ui/GlassInput.vue";
+import GlassSwitch from "../components/ui/GlassSwitch.vue";
 
 const token = ref("");
 const bindSso = ref(true);
-const busy = ref(false);
-const err = ref("");
+const errMsg = ref("");
+const submitting = ref(false);
 
-const sso = computed(() => store.me?.sso_user || null);
-
-async function submit() {
-  err.value = "";
-  if (!token.value.trim()) {
-    err.value = "请输入 Admin Token";
+async function onSubmit() {
+  const t = token.value.trim();
+  if (!t) {
+    errMsg.value = "请输入管理员 Token";
     return;
   }
-  busy.value = true;
-  try {
-    const r = await infraApi.login(token.value.trim(), !!sso.value && bindSso.value);
-    if (!r.ok) {
-      err.value = r.error || "Token 无效";
-      return;
-    }
-    token.value = "";
-    await bootAuth();
-    if (r.bound_sso) showToast("已绑定当前集市账号，下次免密直进");
-  } finally {
-    busy.value = false;
+  submitting.value = true;
+  errMsg.value = "";
+  const r = await infraApi.login(t, !!(store.me?.sso_user && bindSso.value));
+  submitting.value = false;
+  if (!r.ok) {
+    errMsg.value = r.error || "验证失败";
+    return;
   }
+  token.value = "";
+  await bootAuth();
 }
 </script>
 
@@ -37,52 +34,49 @@ async function submit() {
     <div class="login-card">
       <div class="login-logo">
         <img :src="'/web/logo.svg'" alt="" @error="$event.target.style.display = 'none'" />
-        <span>SysuMirror Infra</span>
-      </div>
-      <h1>管理员登录</h1>
-
-      <div v-if="!sso" style="margin-bottom:16px">
-        <a class="btn btn-primary" style="width:100%;height:38px" href="/auth/login?next=/infra">使用软工集市账号登录</a>
-        <div class="divider"><span>或使用 Admin Token</span></div>
+        <span>SysuMirror · Infra 控制台</span>
       </div>
 
-      <div v-else class="sso-box">
-        <img v-if="sso.avatar" :src="sso.avatar" alt="" class="avatar" />
-        <div>
-          <div style="font-weight:600;font-size:13.5px">{{ sso.name || `用户 ${sso.id}` }}</div>
-          <div class="muted mono">ID: {{ sso.id }}</div>
+      <div class="sso-box">
+        <template v-if="store.me?.sso_user">
+          <div>
+            已登录主站账号：<strong>{{ store.me.sso_user.name }}</strong>
+            <span class="mono muted">(ID: {{ store.me.sso_user.id }})</span>
+          </div>
+          <div class="muted" style="margin-top:4px">
+            尚未在管理员白名单中。输入一次管理员 Token 即可永久绑定免密登录。
+          </div>
+        </template>
+        <template v-else>
+          <div style="margin-bottom:10px">使用主站统一账号登录（白名单管理员自动免密）：</div>
+          <a class="btn primary" href="/auth/login?next=/infra" style="width:100%;height:36px">
+            使用 ssemarket.cn 账号登录
+          </a>
+        </template>
+      </div>
+
+      <form @submit.prevent="onSubmit">
+        <div class="field" style="margin-bottom:12px">
+          <label>管理员 Token（首次绑定或应急登录）</label>
+          <GlassInput
+            v-model="token"
+            type="password"
+            mono
+            placeholder="输入 admin token"
+            @enter="onSubmit"
+          />
         </div>
-        <span class="badge warn" style="margin-left:auto">待绑定</span>
-      </div>
 
-      <form @submit.prevent="submit">
-        <div class="field">
-          <label for="tokenInput">Admin Token</label>
-          <input id="tokenInput" v-model="token" type="password" placeholder="sse_infra_..." autocomplete="current-password" />
+        <div v-if="store.me?.sso_user" style="margin-bottom:14px">
+          <GlassSwitch v-model="bindSso" label="绑定当前主站账号为管理员（后续免密）" />
         </div>
-        <label v-if="sso" class="bind-row">
-          <input v-model="bindSso" type="checkbox" />
-          <span>绑定当前软工集市账号为管理员</span>
-        </label>
-        <button type="submit" class="btn btn-primary" style="width:100%;height:38px" :disabled="busy">登录</button>
-        <div class="err-text">{{ err }}</div>
+
+        <button class="btn primary" type="submit" :disabled="submitting" style="width:100%;height:36px">
+          {{ submitting ? "验证中…" : store.me?.sso_user ? "验证并绑定" : "Token 登录" }}
+        </button>
+
+        <div v-if="errMsg" style="color:var(--err-text);font-size:12px;margin-top:8px">{{ errMsg }}</div>
       </form>
     </div>
   </div>
 </template>
-
-<style scoped>
-.login-wrap { min-height: 100vh; display: flex; align-items: center; justify-content: center; padding: 24px; }
-.login-card { width: 100%; max-width: 392px; background: var(--st-surface); border: 1px solid var(--st-line); border-radius: 16px; padding: 28px; box-shadow: var(--st-sh-pop); }
-.login-logo { display: flex; align-items: center; gap: 10px; margin-bottom: 16px; }
-.login-logo img { width: 26px; height: 26px; }
-.login-logo span { font-weight: 700; font-size: 15.5px; }
-h1 { margin: 0 0 14px; font-size: 18px; font-weight: 700; }
-.divider { display: flex; align-items: center; gap: 10px; margin: 14px 0 10px; color: var(--st-ink-muted); font-size: 12px; }
-.divider::before, .divider::after { content: ""; flex: 1; height: 1px; background: var(--st-line-soft); }
-.sso-box { display: flex; align-items: center; gap: 10px; margin-bottom: 14px; padding: 12px; border-radius: 10px; background: var(--st-bg); border: 1px solid var(--st-line); }
-.avatar { width: 32px; height: 32px; border-radius: 50%; object-fit: cover; }
-.bind-row { display: flex; align-items: center; gap: 8px; font-size: 12.5px; color: var(--st-ink-soft); margin-bottom: 12px; cursor: pointer; }
-.bind-row input { accent-color: var(--st-accent); }
-.err-text { min-height: 18px; margin-top: 8px; font-size: 12px; color: var(--st-danger-text); }
-</style>

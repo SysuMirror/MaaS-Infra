@@ -22,6 +22,14 @@ import ConfirmModal from "./components/ConfirmModal.vue";
 import JobDrawer from "./components/JobDrawer.vue";
 import RequestDrawer from "./components/RequestDrawer.vue";
 import CommandPalette from "./components/CommandPalette.vue";
+import GlassSelect from "./components/ui/GlassSelect.vue";
+
+const refreshOptions = [
+  { value: 3000, label: "3s 刷新" },
+  { value: 5000, label: "5s 刷新" },
+  { value: 15000, label: "15s 刷新" },
+  { value: 0, label: "已暂停" },
+];
 
 const mobileMenuOpen = ref(false);
 
@@ -63,8 +71,8 @@ const actorLabel = computed(() => {
   return me.sso_user?.name || me.actor || "";
 });
 
-function onIntervalChange(e) {
-  setRefreshInterval(Number(e.target.value));
+function onIntervalChange(val) {
+  setRefreshInterval(Number(val));
 }
 
 async function onManualRefresh() {
@@ -115,12 +123,14 @@ onMounted(() => {
             <span class="dot" :class="statusInfo.cls"></span>
             <span>{{ statusInfo.text }}</span>
           </div>
-          <select class="btn sm desktop-only" :value="store.refreshMs" @change="onIntervalChange" title="自动刷新间隔">
-            <option :value="3000">3s</option>
-            <option :value="5000">5s</option>
-            <option :value="15000">15s</option>
-            <option :value="0">暂停</option>
-          </select>
+          <GlassSelect
+            class="desktop-only"
+            size="sm"
+            min-width="88px"
+            :model-value="store.refreshMs"
+            :options="refreshOptions"
+            @change="onIntervalChange"
+          />
           <button class="btn sm" @click="onManualRefresh">刷新</button>
           <button class="btn sm desktop-only" @click="toggleTheme">{{ store.theme === "dark" ? "浅色" : "深色" }}</button>
           <a class="btn sm desktop-only" href="/#chat">主站</a>
@@ -136,12 +146,13 @@ onMounted(() => {
         <div v-if="actorLabel" class="mm-user">当前账号：<strong>{{ actorLabel }}</strong></div>
         <div class="mm-row">
           <span>刷新频率</span>
-          <select class="btn sm" :value="store.refreshMs" @change="onIntervalChange">
-            <option :value="3000">3s</option>
-            <option :value="5000">5s</option>
-            <option :value="15000">15s</option>
-            <option :value="0">暂停</option>
-          </select>
+          <GlassSelect
+            size="sm"
+            min-width="96px"
+            :model-value="store.refreshMs"
+            :options="refreshOptions"
+            @change="onIntervalChange"
+          />
         </div>
         <div class="mm-actions">
           <button class="btn sm" @click="toggleTheme(); mobileMenuOpen = false">
@@ -155,7 +166,9 @@ onMounted(() => {
     </div>
 
     <main class="shell" :class="{ 'hub-mode': isHub }">
-      <component :is="activeComponent" />
+      <Transition name="view-spring" mode="out-in">
+        <component :is="activeComponent" :key="store.route" />
+      </Transition>
     </main>
 
     <!-- Mobile floating frosted bottom tab bar -->
@@ -178,6 +191,8 @@ onMounted(() => {
     <JobDrawer />
     <RequestDrawer />
     <CommandPalette />
-    <div v-if="store.toastMsg" class="toast">{{ store.toastMsg }}</div>
+    <Transition name="toast-spring">
+      <div v-if="store.toastMsg" class="toast">{{ store.toastMsg }}</div>
+    </Transition>
   </div>
 </template>

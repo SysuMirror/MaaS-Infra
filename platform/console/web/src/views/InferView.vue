@@ -6,6 +6,17 @@ import LineChart from "../components/LineChart.vue";
 import HourlyChart from "../components/HourlyChart.vue";
 import BarBreakdown from "../components/BarBreakdown.vue";
 import DonutChart from "../components/DonutChart.vue";
+import GlassSelect from "../components/ui/GlassSelect.vue";
+import GlassInput from "../components/ui/GlassInput.vue";
+import GlassSwitch from "../components/ui/GlassSwitch.vue";
+import GlassSegmented from "../components/ui/GlassSegmented.vue";
+
+const rangeOptions = [
+  { value: "1h", label: "1h" },
+  { value: "6h", label: "6h" },
+  { value: "24h", label: "24h" },
+  { value: "7d", label: "7d" },
+];
 
 const range = ref("24h");
 const analytics = ref(null);
@@ -27,6 +38,15 @@ const series = computed(() => store.timeseries?.series || []);
 const conc = computed(() => store.overview?.llm_live?.concurrency || {});
 const slots = computed(() => conc.value.slots || []);
 const summary = computed(() => analytics.value?.summary || {});
+
+const modelOptions = computed(() => [
+  { value: "", label: "全部模型" },
+  ...(reqData.value.models || []).map((m) => ({ value: m, label: m })),
+]);
+
+const benchOptions = computed(() =>
+  (benchmarks.value || []).map((b) => ({ value: b.name, label: `${b.name} (${b.size_kb} KB)` }))
+);
 
 const perfLines = [
   { label: "解码 t/s", get: (p) => p.decode_tok_s || 0, color: "#7c3aed", fill: "rgba(124,58,237,.10)", unit: " t/s" },
@@ -121,15 +141,7 @@ onMounted(() => {
       <div class="card-h">
         <h2>推理延迟与吞吐统计</h2>
         <div class="btn-row">
-          <button
-            v-for="rng in ['1h', '6h', '24h', '7d']"
-            :key="rng"
-            class="btn sm"
-            :class="{ 'active-seg': range === rng }"
-            @click="loadAnalytics(rng)"
-          >
-            {{ rng }}
-          </button>
+          <GlassSegmented :model-value="range" :options="rangeOptions" @change="loadAnalytics" />
           <button class="btn sm" :disabled="loadingAnalytics" @click="loadAnalytics(range)">刷新</button>
         </div>
       </div>
@@ -243,20 +255,24 @@ onMounted(() => {
       <div class="card-h">
         <h2>推理请求浏览器</h2>
         <div class="btn-row">
-          <input
+          <GlassInput
             v-model="reqQ"
-            type="text"
+            size="sm"
+            search
+            clearable
+            width="210px"
             placeholder="搜 ID / 会话 / 错误 / UA…"
-            style="width:190px"
-            @keydown.enter="loadRequests(true)"
+            @enter="loadRequests(true)"
+            @clear="loadRequests(true)"
           />
-          <select v-model="reqModel" @change="loadRequests(true)">
-            <option value="">全部模型</option>
-            <option v-for="m in reqData.models || []" :key="m" :value="m">{{ m }}</option>
-          </select>
-          <label style="display:inline-flex;align-items:center;gap:4px;font-size:12px;cursor:pointer">
-            <input v-model="reqErrorsOnly" type="checkbox" @change="loadRequests(true)" /> 仅看异常
-          </label>
+          <GlassSelect
+            v-model="reqModel"
+            size="sm"
+            min-width="148px"
+            :options="modelOptions"
+            @change="loadRequests(true)"
+          />
+          <GlassSwitch v-model="reqErrorsOnly" danger label="仅看异常" @change="loadRequests(true)" />
           <button class="btn sm primary" :disabled="loadingReqs" @click="loadRequests(true)">查询</button>
         </div>
       </div>
@@ -310,9 +326,14 @@ onMounted(() => {
       <div class="card-h">
         <h2>历史压测报告</h2>
         <div class="btn-row">
-          <select :value="selectedBench" @change="openBench($event.target.value)">
-            <option v-for="b in benchmarks" :key="b.name" :value="b.name">{{ b.name }} ({{ b.size_kb }} KB)</option>
-          </select>
+          <GlassSelect
+            size="sm"
+            mono
+            min-width="240px"
+            :model-value="selectedBench"
+            :options="benchOptions"
+            @change="openBench"
+          />
           <button class="btn sm" @click="showRawBench = !showRawBench">{{ showRawBench ? "图表视图" : "原始 JSON" }}</button>
         </div>
       </div>
