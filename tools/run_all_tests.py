@@ -18,7 +18,7 @@ from pathlib import Path
 
 PYTHON = "/home/cloud/maas/llm/runtime/.venv/bin/python"
 CTEST = "/home/cloud/maas/llm/runtime/.venv/bin/ctest"
-ENGINE_BUILD = Path("/home/cloud/maas/llm/engines/strata/dev/build/cuda-compile-q4lite")
+ENGINE_BUILD = Path("/home/cloud/maas/llm/engines/strata/build/cuda-compile-q4lite")
 
 PYTHON_UNIT_TESTS = [
     "/home/cloud/infra/gateway/runtime/test_doc_extract.py",

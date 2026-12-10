@@ -44,3 +44,8 @@
   - `650.3K` + decode probe + 3 conc: **10,303.8 tok/s** prefill (TTFT `63.11s`), Needle **PASS**, concurrent decode **26.6 tok/s** (1,406 rows decoded concurrently), 3/3 conc **PASS**, `+14.34 GiB` RAM reclaimed.
   - `981.7K (~1M)` + decode probe + 3 conc: **8,354.8 tok/s** prefill (TTFT `117.50s`), Needle **PASS** (at 490K depth), concurrent decode **254.8 tok/s**, 3/3 conc **PASS**, `+19.91 GiB` RAM reclaimed.
   - **Oversubscribed `2× 981.7K` + `2× short` + live user traffic (all 8 slots active)**: `max_kv_queued=1` triggered cleanly (`inflight=986,677 / 2,880,000`), short requests bypassed in `9.1–9.9s`, BOTH 981.7K requests **PASS** distinct Needles with zero cross-slot contamination, **0 `host pool exhausted`**, **0 crashes**, **0 watchdog restarts**.
+
+## 2026-12-10 引擎仓库方案 B 彻底瘦身与模块化重组 (`ae301267f`)
+- **顶层裁剪**：`maas/llm/engines/strata/dev` 移除 5,200+ 上游非 CUDA/冗余文件（`metal/`、`sycl/`、`apps/`、`bench/`、`serve/`、`docs/`、`*.bat`、`setup.py` 等），仅保留 `cmake/`、`include/`、`src/`、`tests/`、`third_party/` 5 个核心目录；编译目录外置到 `maas/llm/engines/strata/build/cuda-compile-q4lite/`。
+- **`src/` 纯生产代码分层（零 `*_test`/`*_bench`/`*_parity` 混排）**：按 `kv/`、`models/{plugin,qwen4,qwen35}/`、`speculative/`、`core/`、`kernels/`、`prefill/`、`program/`、`quant/`、`artifact/`、`plan/`、`platform/`、`vision/` 分层；全部 180+ 单元/对拍/微基准测试统一迁入 `tests/unit/`。
+- **双卡惰性 KV 池并发竞态修复 (`fb7e89a98`, Release `qwen4-fb7e89a98`)**：高并发断流压测中发现 `STRATA_KV_POOL_RELEASE=1` 在释放锁后未重检 `chunk_used[c]==0` 且仅同步单卡，会导致跨卡 DMA 与 `cudaHostUnregister+madvise` 竞态并引发短请求 850ms 抖动；已修复为全卡 `sync_all_cuda_devices()` + 锁内重检 `chunk_used[c]==0` + 最低 8 个 chunk（~132 MiB，`STRATA_KV_POOL_WARM_CHUNKS=8`）常驻温区，压测后 100% 精度无损且短请求零抖动。

@@ -42,6 +42,7 @@ import queue
 import re
 import shlex
 import shutil
+import select
 import signal
 import socket
 import subprocess
@@ -291,6 +292,8 @@ COUNTERS = {
     "window_guard_rejects": 0,
     "documents_parsed": 0, "documents_chars": 0, "documents_truncated": 0,
     "documents_images": 0, "documents_errors": 0,
+    "client_disconnects": 0, "body_413_rejects": 0,
+    "rate_limited_429": 0, "inflight_503_rejects": 0, "long_queue_rejects": 0,
 }
 
 
@@ -499,10 +502,30 @@ def chunk_messages_legacy(messages: list) -> list[Chunk]:
 
 # 在途推理请求上限（2026-11-30 事故 P0-2）。0 = 关闭（回滚旋钮）；默认由 config.json 的 "max_inflight" 设置。
 INFLIGHT: threading.BoundedSemaphore | None = None
+# [SSE 2026-12-10] 单客户端在途并发公平限制（防单脚本/单账号打满全部槽位饿死其他用户）；0 = 关闭
+MAX_INFLIGHT_PER_CLIENT = 0
+_CLIENT_INFLIGHT_LOCK = threading.Lock()
+_CLIENT_INFLIGHT: dict[str, int] = {}
 # [SSE long-context admission] concurrent LONG-prompt cap (KV residency protection); 0 = off.
 LONG_SEM: threading.BoundedSemaphore | None = None
 LONG_CTX_TOKENS = 8192     # prompts above this est tokens count as "long"
 LONG_CTX_MAX = 2           # at most this many long prompts in flight at once
+LONG_CTX_MAX_QUEUE = 8     # max waiters queued on LONG_SEM before fast-503
+LONG_CTX_MAX_WAIT_S = 90.0 # max seconds a long request may wait on LONG_SEM
+_LONG_Q_LOCK = threading.Lock()
+_LONG_QUEUED = 0
+_GW_SERVER = None
+
+
+class _BodyTooLarge(Exception):
+    def __init__(self, size: int, limit: int):
+        super().__init__(f"request body {size} bytes exceeds limit {limit} bytes")
+        self.size = size
+        self.limit = limit
+
+
+class _BadContentLength(Exception):
+    pass
 
 
 class Session(_rag_ctx.Session):
@@ -628,8 +651,36 @@ class Handler(BaseHTTPRequestHandler):
         BaseHTTPRequestHandler.handle_error(self, request, client_address)
 
     # ---- helpers
-    def _read_body(self) -> bytes:
-        n = int(self.headers.get("Content-Length") or 0)
+    def _client_gone(self) -> bool:
+        """Non-blocking peek to detect if client closed TCP socket while queued."""
+        sock = getattr(self, "connection", None)
+        if sock is None:
+            return False
+        try:
+            r, _, _ = select.select([sock], [], [], 0)
+            if not r:
+                return False
+            peek = sock.recv(1, socket.MSG_PEEK)
+            return len(peek) == 0
+        except OSError:
+            return True
+
+    def _read_body(self, max_bytes: int | None = None) -> bytes:
+        raw_cl = self.headers.get("Content-Length")
+        if raw_cl is None or not str(raw_cl).strip():
+            return b""
+        try:
+            n = int(str(raw_cl).strip())
+        except ValueError as e:
+            raise _BadContentLength(f"invalid Content-Length: {raw_cl!r}") from e
+        if n < 0:
+            raise _BadContentLength(f"negative Content-Length: {n}")
+        limit = max_bytes
+        if limit is None:
+            mb = float(CFG.get("max_body_mb") or 32)
+            limit = int(mb * 1024 * 1024) if mb > 0 else 0
+        if limit and n > limit:
+            raise _BodyTooLarge(n, limit)
         return self.rfile.read(n) if n else b""
 
     def _send_json(self, code: int, obj: dict, headers: dict | None = None):
@@ -757,8 +808,38 @@ class Handler(BaseHTTPRequestHandler):
             except Exception:
                 est = 0
             if est > LONG_CTX_TOKENS:
-                LONG_SEM.acquire()
+                global _LONG_QUEUED
+                acquired = LONG_SEM.acquire(blocking=False)
+                if not acquired:
+                    with _LONG_Q_LOCK:
+                        if LONG_CTX_MAX_QUEUE > 0 and _LONG_QUEUED >= LONG_CTX_MAX_QUEUE:
+                            COUNTERS["long_queue_rejects"] += 1
+                            self._send_json(503, {"error": {"type": "overloaded_long_context",
+                                                            "message": "长上下文队列已满，请稍后重试"}},
+                                            headers={"Retry-After": "10", "Connection": "close"})
+                            return
+                        _LONG_QUEUED += 1
+                    try:
+                        deadline = time.monotonic() + float(LONG_CTX_MAX_WAIT_S)
+                        while not acquired:
+                            if self._client_gone():
+                                COUNTERS["client_disconnects"] += 1
+                                return
+                            rem = deadline - time.monotonic()
+                            if rem <= 0:
+                                COUNTERS["long_queue_rejects"] += 1
+                                self._send_json(503, {"error": {"type": "long_context_timeout",
+                                                                "message": "长上下文排队超时，请稍后重试"}},
+                                                headers={"Retry-After": "15", "Connection": "close"})
+                                return
+                            acquired = LONG_SEM.acquire(timeout=min(0.5, rem))
+                    finally:
+                        with _LONG_Q_LOCK:
+                            _LONG_QUEUED = max(0, _LONG_QUEUED - 1)
                 try:
+                    if self._client_gone():
+                        COUNTERS["client_disconnects"] += 1
+                        return
                     return self._proxy_inner(method, path, body, extra_headers, stream_back, new_body, up,
                                              fitted, model, entry, failover)
                 finally:
@@ -948,12 +1029,27 @@ class Handler(BaseHTTPRequestHandler):
             exc = e
             COUNTERS["upstream_errors"] += 1
             log("upstream error:", repr(e))
-            self._send_json(502, {"error": {"message": f"rag proxy: upstream failed: {e!r}"}})
+            if not sent:
+                try:
+                    self._send_json(502, {"error": {"message": f"rag proxy: upstream failed: {e!r}"}},
+                                    headers={"Connection": "close"})
+                except (BrokenPipeError, ConnectionResetError):
+                    pass
+        except (BrokenPipeError, ConnectionResetError) as e:
+            # [SSE 2026-12-10] 客户端主动断流是正常取消，绝不计为 upstream_errors、绝不写 502、绝不触发降级重跑！
+            exc = e
+            COUNTERS["client_disconnects"] += 1
+            dbg("client disconnected mid-stream:", repr(e))
         except Exception as e:
             exc = e
             COUNTERS["upstream_errors"] += 1
             log("upstream error:", repr(e))
-            self._send_json(502, {"error": {"message": f"rag proxy: upstream failed: {e!r}"}})
+            if not sent:
+                try:
+                    self._send_json(502, {"error": {"message": f"rag proxy: upstream failed: {e!r}"}},
+                                    headers={"Connection": "close"})
+                except (BrokenPipeError, ConnectionResetError):
+                    pass
         finally:
             # 并发监控：把条目结掉（客户端断开 vs 上游出错分开记）。重试路径已结过 → 幂等跳过。
             if entry is not None:
@@ -1071,21 +1167,74 @@ class Handler(BaseHTTPRequestHandler):
     def _tool_get(self, path: str):
         _gw_hub.handle_tool_get(self, path, _GW_DEPS)
 
-    # ---- 在途上限（2026-11-30 事故 P0-2）
+    # ---- 在途上限 + 单客户端公平限流（2026-11-30 P0-2 + 2026-12-10 稳定性加固）
+    def _client_key(self) -> str:
+        sess_fn = getattr(self, "_session", None)
+        if callable(sess_fn):
+            try:
+                claims = sess_fn()
+                if isinstance(claims, dict) and claims.get("sub"):
+                    return f"u:{claims['sub']}"
+            except Exception:
+                pass
+        hdrs = getattr(self, "headers", None)
+        if hdrs is not None:
+            key = hdrs.get("x-api-key") or hdrs.get("Authorization") or ""
+            if key:
+                return "k:" + hashlib.sha256(str(key).encode()).hexdigest()[:12]
+            xff = hdrs.get("X-Forwarded-For")
+            if xff:
+                return "ip:" + str(xff).split(",")[0].strip()
+        addr = getattr(self, "client_address", None)
+        if isinstance(addr, tuple) and addr:
+            return f"ip:{addr[0]}"
+        return "anon"
+
     def _enter_inflight(self) -> bool:
-        """占用一个在途名额；满了就直接 503（React 前端/脚本会重试），不排线程、不占 FD。"""
+        """占用全局与单客户端在途名额；超限分别快速返回 503 / 429（带 Retry-After）。"""
         gate = INFLIGHT
-        if gate is None:
-            return True
-        if gate.acquire(blocking=False):
+        per_cap = int(MAX_INFLIGHT_PER_CLIENT or 0)
+        ckey = None
+        if per_cap > 0:
+            ckey = Handler._client_key(self)
+            with _CLIENT_INFLIGHT_LOCK:
+                cur = _CLIENT_INFLIGHT.get(ckey, 0)
+                if cur >= per_cap:
+                    COUNTERS["rate_limited_429"] += 1
+                    self._send_json(429, {"error": {"type": "rate_limit_exceeded",
+                                                    "message": f"单客户端并发请求已达上限（{per_cap}），请稍后重试"}},
+                                    headers={"Retry-After": "3", "Connection": "close"})
+                    return False
+                _CLIENT_INFLIGHT[ckey] = cur + 1
+            self._client_inflight_key = ckey
+        if gate is not None:
+            if not gate.acquire(blocking=False):
+                if ckey is not None:
+                    with _CLIENT_INFLIGHT_LOCK:
+                        rem = _CLIENT_INFLIGHT.get(ckey, 1) - 1
+                        if rem <= 0:
+                            _CLIENT_INFLIGHT.pop(ckey, None)
+                        else:
+                            _CLIENT_INFLIGHT[ckey] = rem
+                    self._client_inflight_key = None
+                COUNTERS["inflight_503_rejects"] += 1
+                self._send_json(503, {"error": {"type": "overloaded",
+                                                "message": "网关繁忙：在途请求已达上限，请稍后重试"}},
+                                headers={"Retry-After": "5"})
+                return False
             self._inflight_held = True
-            return True
-        self._send_json(503, {"error": {"type": "overloaded",
-                                        "message": "网关繁忙：在途请求已达上限，请稍后重试"}},
-                        headers={"Retry-After": "5"})
-        return False
+        return True
 
     def _leave_inflight(self):
+        ckey = getattr(self, "_client_inflight_key", None)
+        if ckey is not None:
+            self._client_inflight_key = None
+            with _CLIENT_INFLIGHT_LOCK:
+                rem = _CLIENT_INFLIGHT.get(ckey, 1) - 1
+                if rem <= 0:
+                    _CLIENT_INFLIGHT.pop(ckey, None)
+                else:
+                    _CLIENT_INFLIGHT[ckey] = rem
         if getattr(self, "_inflight_held", False):
             self._inflight_held = False
             gate = INFLIGHT
@@ -1149,6 +1298,10 @@ class Handler(BaseHTTPRequestHandler):
             now = int(time.time())
             self._send_json(200, {"object": "list", "data": backend_registry().list_models(now)})
             return
+        gpath = self.path.split("?")[0]
+        if gpath in ("/", "/v1/status", "/slots", "/props", "/monitor") or gpath.startswith(("/web/", "/fonts/")):
+            self._proxy("GET", self.path, None, up=pick_upstream(self.headers.get("X-Strata-Session") or self.path))
+            return
         if not self._enter_inflight():
             return
         try:
@@ -1191,7 +1344,19 @@ class Handler(BaseHTTPRequestHandler):
         if path.startswith(("/tool/", "/workspace")):
             self._hub_route("POST")
             return
-        body = self._read_body()
+        try:
+            body = self._read_body()
+        except _BadContentLength as e:
+            self.close_connection = True
+            self._send_json(400, {"error": {"type": "invalid_request_error", "message": str(e)}},
+                            headers={"Connection": "close"})
+            return
+        except _BodyTooLarge as e:
+            COUNTERS["body_413_rejects"] += 1
+            self.close_connection = True
+            self._send_json(413, {"error": {"type": "payload_too_large", "message": str(e)}},
+                            headers={"Connection": "close"})
+            return
         if path == "/chats":
             claims = self._session()
             if claims is None:
@@ -1224,6 +1389,8 @@ class Handler(BaseHTTPRequestHandler):
             self._rec = infer_store.begin(path, body, self.headers)
             try:
                 self._rag_request(path, body)
+            except (BrokenPipeError, ConnectionResetError):
+                COUNTERS["client_disconnects"] += 1
             except Exception as e:                 # RAG 自身出错 -> 透传，但**不是原样**：先按上界估算压 max_tokens
                 log("rag path failed, passing through:", repr(e))
                 COUNTERS["degraded"] += 1
@@ -1959,6 +2126,7 @@ def health() -> dict:
             "infer_store": infer_store.status(),
             "sessions": sess_info, "embed_cache": emb, "embed_dim": _RAG_CTX.emb_dim,
             "embed_queue": EMB_QUEUE.qsize(), "counters": dict(COUNTERS),
+            "connections": _GW_SERVER.stats() if _GW_SERVER is not None else None,
             "config": {k: CFG[k] for k in ("rag_enabled", "max_context", "recent_window_tokens", "chunk_tokens",
                                            "assembly_ttl_s", "score_w_rerank",
                                            "structure_chunking", "context_expand_ratio",
@@ -2075,11 +2243,15 @@ def main():
     limit = int(CFG.get("max_inflight") or 0)
     INFLIGHT = threading.BoundedSemaphore(limit) if limit > 0 else None
     log(f"max_inflight={limit if limit > 0 else 'off'}")
-    global LONG_SEM, LONG_CTX_TOKENS, LONG_CTX_MAX
+    global MAX_INFLIGHT_PER_CLIENT, LONG_SEM, LONG_CTX_TOKENS, LONG_CTX_MAX, LONG_CTX_MAX_QUEUE, LONG_CTX_MAX_WAIT_S
+    MAX_INFLIGHT_PER_CLIENT = int(CFG.get("max_inflight_per_client") or 0)
     LONG_CTX_TOKENS = int(CFG.get("long_ctx_tokens") or 8192)
     LONG_CTX_MAX = int(CFG.get("long_ctx_max") or 2)
+    LONG_CTX_MAX_QUEUE = int(CFG.get("long_ctx_max_queue") or 8)
+    LONG_CTX_MAX_WAIT_S = float(CFG.get("long_ctx_max_wait_s") or 90.0)
     LONG_SEM = threading.BoundedSemaphore(LONG_CTX_MAX) if LONG_CTX_MAX > 0 else None
-    log(f"long_ctx admission: >{LONG_CTX_TOKENS} tok capped at {LONG_CTX_MAX if LONG_CTX_MAX > 0 else 'off'}")
+    log(f"admission: max_inflight={limit or 'off'} per_client={MAX_INFLIGHT_PER_CLIENT or 'off'} "
+        f"long_ctx=>{LONG_CTX_TOKENS}tok cap={LONG_CTX_MAX or 'off'} q={LONG_CTX_MAX_QUEUE} wait={LONG_CTX_MAX_WAIT_S:.0f}s")
     OAUTH = ssecho_auth.build(CFG, Path(a.config).parent)
     if OAUTH.cfg.configured():
         log(f"oauth: app_id={OAUTH.cfg.app_id} redirect={OAUTH.cfg.redirect_uri}")
@@ -2090,7 +2262,10 @@ def main():
     threading.Thread(target=lane_poller, daemon=True).start()
     threading.Thread(target=svc_poller, daemon=True).start()   # 外部服务监控（face/邻居/Spark）   # 并发监控：后台轮询各通道引擎状态
     infer_store.init(CFG)                                       # 推理记录：元信息 + 内容留档（后台写盘/上传）
-    srv = RagHTTPServer((CFG["listen_host"], CFG["listen_port"]), Handler, log_fn=log)
+    global _GW_SERVER
+    max_conns = int(CFG.get("max_connections") or 256)
+    srv = RagHTTPServer((CFG["listen_host"], CFG["listen_port"]), Handler, log_fn=log, max_connections=max_conns)
+    _GW_SERVER = srv
     # 客户端连接超时（防 keep-alive 线程/FD 泄漏）；配 0 或负数 = 关闭（回滚旋钮）
     tmo = float(CFG.get("client_timeout_s") or 0)
     Handler.timeout = tmo if tmo > 0 else None
