@@ -2,15 +2,27 @@
 from __future__ import annotations
 
 import json
+import re
+import secrets
 import urllib.parse
+from http.cookies import SimpleCookie
 from pathlib import Path
 from typing import Any, Callable
 
 from console.auth import ConsoleAuth
 from console.ops import ConsoleOps
 
-def _proxy_agent(handler, method: str, subpath: str, query: str = "") -> None:
-    """Stream-proxy authenticated /api/infra/agent/* requests to Pi Ops Agent (:18096)."""
+def _proxy_agent(
+    handler,
+    method: str,
+    subpath: str,
+    query: str = "",
+    *,
+    role: str = "guest",
+    owner: str = "guest:anon",
+    extra_set_cookie: str | None = None,
+) -> None:
+    """Stream-proxy /api/infra/agent/* requests to Pi Ops Agent (:18096) with trusted RBAC headers."""
     import http.client
 
     target_path = "/" + subpath.lstrip("/")
@@ -28,7 +40,11 @@ def _proxy_agent(handler, method: str, subpath: str, query: str = "") -> None:
     conn = http.client.HTTPConnection("127.0.0.1", 18096, timeout=600)
     headers_sent = False
     try:
-        hdrs = {"Content-Type": handler.headers.get("Content-Type") or "application/json"}
+        hdrs = {
+            "Content-Type": handler.headers.get("Content-Type") or "application/json",
+            "X-Infra-Role": "admin" if role == "admin" else "guest",
+            "X-Infra-Owner": "admin" if role == "admin" else str(owner or "guest:anon")[:80],
+        }
         if body:
             hdrs["Content-Length"] = str(len(body))
         conn.request(method, target_path, body=body if body else None, headers=hdrs)
@@ -46,6 +62,8 @@ def _proxy_agent(handler, method: str, subpath: str, query: str = "") -> None:
             handler.send_header("X-Accel-Buffering", "no")
             handler.send_header("X-Frame-Options", "DENY")
             handler.send_header("X-Content-Type-Options", "nosniff")
+            if extra_set_cookie:
+                handler.send_header("Set-Cookie", extra_set_cookie)
             handler.end_headers()
             headers_sent = True
             while True:
@@ -65,6 +83,8 @@ def _proxy_agent(handler, method: str, subpath: str, query: str = "") -> None:
             handler.send_header("Cache-Control", "no-store")
             handler.send_header("X-Frame-Options", "DENY")
             handler.send_header("X-Content-Type-Options", "nosniff")
+            if extra_set_cookie:
+                handler.send_header("Set-Cookie", extra_set_cookie)
             handler.end_headers()
             headers_sent = True
             try:
@@ -249,6 +269,58 @@ def _mask_upstream_url(url: str) -> str:
     return "受管推理节点"
 
 
+_GUEST_COOKIE_NAME = "infra_guest_sid"
+_GUEST_COOKIE_RE = re.compile(r"^[a-f0-9]{24}$")
+
+
+def _resolve_guest_owner(handler, oauth_claims: dict[str, Any] | None) -> tuple[str, str | None]:
+    """Return isolated (owner_key, optional_set_cookie_header) for non-admin Agent visitors."""
+    if oauth_claims and isinstance(oauth_claims, dict) and oauth_claims.get("sub"):
+        sub = re.sub(r"[^a-zA-Z0-9_.-]", "", str(oauth_claims.get("sub")))[:48]
+        if sub:
+            return f"sso:{sub}", None
+    raw_cookie = handler.headers.get("Cookie") or ""
+    if raw_cookie:
+        c = SimpleCookie()
+        try:
+            c.load(raw_cookie)
+            m = c.get(_GUEST_COOKIE_NAME)
+            if m and _GUEST_COOKIE_RE.match(m.value):
+                return f"guest:{m.value}", None
+        except Exception:
+            pass
+    sid = secrets.token_hex(12)
+    is_https = (handler.headers.get("X-Forwarded-Proto") or "").lower() == "https"
+    parts = [
+        f"{_GUEST_COOKIE_NAME}={sid}",
+        "Path=/api/infra/agent",
+        "HttpOnly",
+        "SameSite=Lax",
+        "Max-Age=604800",
+    ]
+    if is_https:
+        parts.append("Secure")
+    return f"guest:{sid}", "; ".join(parts)
+
+
+def _sanitize_storage_public(d: dict) -> dict:
+    """Strip raw server filesystem paths from storage telemetry for public/guest callers."""
+    out = dict(d)
+    if isinstance(out.get("dirs"), list):
+        out["dirs"] = [
+            {k: v for k, v in item.items() if k != "path"}
+            for item in out["dirs"]
+            if isinstance(item, dict)
+        ]
+    if isinstance(out.get("disks"), list):
+        out["disks"] = [
+            {k: v for k, v in item.items() if k != "device"}
+            for item in out["disks"]
+            if isinstance(item, dict)
+        ]
+    return out
+
+
 def _sanitize_routing_public(d: dict) -> dict:
     out = dict(d)
     if isinstance(out.get("model_routes"), dict):
@@ -401,16 +473,28 @@ def handle_infra_request(
         )
         return True
 
-    # Tiered RBAC gate: guests/users may access sanitized public read-only showcase GETs;
-    # all sensitive GETs (logs/config/admins/audit/jobs/request-detail/agent) and ALL mutations require Admin.
+    # Tiered RBAC gate:
+    # - /api/infra/agent/* is available to both Admin (full 13-tool SRE mode) and Guest (strict 6-tool sanitized read-only
+    #   mode with per-visitor session isolation), EXCEPT /confirm which is strictly Admin-only.
+    # - Other endpoints: guests may access sanitized public read-only showcase GETs; sensitive GETs & all mutations require Admin.
     is_admin, actor = auth.check_request(handler.headers, oauth_claims=oauth_claims)
-    if not is_admin and not _is_public_readonly_get(method, path):
-        _send_json(handler, 403, {"ok": False, "error": "Admin permission required"})
-        return True
-
     if path == "/api/infra/agent" or path.startswith("/api/infra/agent/"):
         sub = path[len("/api/infra/agent"):] or "/health"
-        _proxy_agent(handler, method, sub, query=parsed.query)
+        if not is_admin and re.match(r"^/sessions/[a-zA-Z0-9_-]+/confirm$", sub):
+            _send_json(handler, 403, {"ok": False, "error": "Admin permission required"})
+            return True
+        if is_admin:
+            _proxy_agent(handler, method, sub, query=parsed.query, role="admin", owner="admin")
+        else:
+            guest_owner, set_ck = _resolve_guest_owner(handler, oauth_claims)
+            _proxy_agent(
+                handler, method, sub, query=parsed.query,
+                role="guest", owner=guest_owner, extra_set_cookie=set_ck,
+            )
+        return True
+
+    if not is_admin and not _is_public_readonly_get(method, path):
+        _send_json(handler, 403, {"ok": False, "error": "Admin permission required"})
         return True
 
     qs = urllib.parse.parse_qs(parsed.query)
@@ -463,7 +547,10 @@ def handle_infra_request(
                 return True
             if path == "/api/infra/storage":
                 force = is_admin and ((qs.get("force") or ["0"])[0] == "1")
-                _send_json(handler, 200, {"ok": True, "data": ops.get_storage(force=force)})
+                st_data = ops.get_storage(force=force)
+                if not is_admin:
+                    st_data = _sanitize_storage_public(st_data)
+                _send_json(handler, 200, {"ok": True, "data": st_data})
                 return True
             if path == "/api/infra/releases":
                 _send_json(handler, 200, {"ok": True, "data": ops.list_releases()})

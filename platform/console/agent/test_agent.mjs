@@ -3,7 +3,8 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { SessionStore, buildTranscriptItems, sanitizeContextMessages } from "./session_store.mjs";
+import { SessionStore, buildTranscriptItems, computeContextBreakdown, sanitizeContextMessages } from "./session_store.mjs";
+import { GUEST_ALLOWED_TOOLS } from "./config.mjs";
 import { createOpsTools, describeConfirmation, requiresConfirmation } from "./tools.mjs";
 
 const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "infra-agent-test-"));
@@ -124,9 +125,68 @@ try {
   assert.equal(loaded.title, "测试会话");
   assert.equal(loaded.thinking, false);
 
+  // 7. Queue (followUp) & Steer enqueue, promote, remove, clear
+  const q1 = store2.enqueue(loaded, { mode: "followup", parts: [{ type: "text", text: "第一步排队" }], ts: 1001 });
+  const q2 = store2.enqueue(loaded, { mode: "followup", parts: [{ type: "text", text: "第二步排队" }], ts: 1002 });
+  assert.equal(store2.publicQueueView(loaded).length, 2);
+  assert.equal(loaded.agent.hasQueuedMessages(), true);
+  assert.equal(store2.promoteQueued(loaded, q2.id), true);
+  assert.equal(store2.publicQueueView(loaded)[0].id, q2.id);
+  assert.equal(store2.publicQueueView(loaded)[0].mode, "steer");
+  assert.equal(store2.removeQueued(loaded, q1.id), true);
+  assert.equal(store2.publicQueueView(loaded).length, 1);
+  store2.clearQueued(loaded);
+  assert.equal(store2.publicQueueView(loaded).length, 0);
+  assert.equal(loaded.agent.hasQueuedMessages(), false);
+
+  // 8. Context breakdown calculation across all 4 buckets
+  const bd = computeContextBreakdown(multiTurn);
+  assert.ok(bd.contextTokens > 0);
+  assert.ok(bd.breakdown.system > 0);
+  assert.ok(bd.breakdown.user > 0);
+  assert.ok(bd.breakdown.tools > 0);
+  assert.ok(bd.breakdown.assistant > 0);
+  assert.equal(bd.breakdown.system + bd.breakdown.user + bd.breakdown.tools + bd.breakdown.assistant, bd.contextTokens);
+
+  // 9. Guest tool whitelist: ONLY 6 public read-only tools, zero mutating/log/file/cmd/probe tools
+  const guestTools = createOpsTools("guest");
+  const guestNames = guestTools.map((t) => t.name);
+  assert.equal(guestTools.length, GUEST_ALLOWED_TOOLS.size);
+  for (const n of guestNames) {
+    assert.ok(GUEST_ALLOWED_TOOLS.has(n), `Unexpected guest tool: ${n}`);
+  }
+  for (const forbidden of ["read_log", "read_project_file", "run_readonly_cmd", "run_diagnostic_probe", "manage_service", "manage_gpu", "cleanup_storage"]) {
+    assert.ok(!guestNames.includes(forbidden), `Guest must NOT have tool: ${forbidden}`);
+  }
+
+  // 10. Strict cross-role & cross-owner session isolation
+  const adminScope = { role: "admin", owner: "admin" };
+  const guestA = { role: "guest", owner: "guest:aaa111" };
+  const guestB = { role: "guest", owner: "guest:bbb222" };
+  const rAdm = store2.create(null, { role: "admin", owner: "admin", title: "管理员机密排查" });
+  store2.save(rAdm);
+  const rGA = store2.create(null, { role: "guest", owner: "guest:aaa111", title: "游客A体验" });
+  store2.save(rGA);
+  assert.equal(store2.getForScope(rAdm.id, adminScope).status, 200);
+  assert.equal(store2.getForScope(rAdm.id, guestA).status, 403);
+  assert.equal(store2.getForScope(rGA.id, guestA).status, 200);
+  assert.equal(store2.getForScope(rGA.id, guestB).status, 403);
+  assert.equal(store2.getForScope(rGA.id, adminScope).status, 403);
+  assert.ok(!store2.list(guestA).some((s) => s.id === rAdm.id));
+  assert.ok(store2.list(guestA).some((s) => s.id === rGA.id));
+  assert.equal(store2.list(guestB).length, 0);
+
+  // 11. Guest context breakdown uses smaller 6-tool base & guest session carries role="guest"
+  const gTr = store2.formatTranscript(rGA);
+  assert.equal(gTr.role, "guest");
+  const bdGuest = computeContextBreakdown(multiTurn, null, "guest");
+  assert.ok(bdGuest.breakdown.system < bd.breakdown.system);
+
+  store2.remove(rAdm.id);
+  store2.remove(rGA.id);
   store2.remove(rec.id);
   assert.equal(store2.get(rec.id), null);
-  console.log("[PASS] infra-agent unit & safety tests passed (6/6)");
+  console.log("[PASS] infra-agent unit & safety tests passed (11/11)");
 } finally {
   fs.rmSync(tmpDir, { recursive: true, force: true });
 }

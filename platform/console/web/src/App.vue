@@ -211,7 +211,7 @@ onMounted(() => {
 
     <ConfirmModal />
     <JobDrawer v-if="store.isAdmin" />
-    <OpsAgentDock v-if="store.isAdmin" />
+    <OpsAgentDock />
     <RequestDrawer v-if="store.isAdmin" />
     <CommandPalette />
     <Transition name="modal-spring">
