@@ -1,9 +1,10 @@
 /**
  * SysuMirror AI Infra SRE Ops Agent HTTP + SSE Sidecar.
  * Mounted behind rag_proxy /api/infra/agent/* (protected by ConsoleAuth).
+ * Features: SSE keepalive heartbeat, live reconnect stream (/events), steer broadcast, HITL confirm.
  */
 import http from "node:http";
-import { AGENT_HOST, AGENT_PORT, MODEL_ID } from "./config.mjs";
+import { AGENT_HOST, AGENT_PORT, MODEL_ID, SSE_HEARTBEAT_MS } from "./config.mjs";
 import { SessionStore } from "./session_store.mjs";
 
 const store = new SessionStore();
@@ -28,6 +29,36 @@ async function readJson(req) {
   }
   if (!chunks.length) return {};
   return JSON.parse(Buffer.concat(chunks).toString("utf-8"));
+}
+
+function attachSse(req, res, rec) {
+  res.writeHead(200, {
+    "Content-Type": "text/event-stream; charset=utf-8",
+    "Cache-Control": "no-cache, no-store",
+    Connection: "keep-alive",
+    "X-Accel-Buffering": "no",
+  });
+  res.flushHeaders?.();
+  rec.sseClients.add(res);
+  const hb = setInterval(() => {
+    try {
+      res.write(`: ping ${Date.now()}\n\n`);
+    } catch {
+      cleanup();
+    }
+  }, SSE_HEARTBEAT_MS);
+  hb.unref?.();
+
+  let cleaned = false;
+  const cleanup = () => {
+    if (cleaned) return;
+    cleaned = true;
+    clearInterval(hb);
+    rec.sseClients.delete(res);
+  };
+  req.on("close", cleanup);
+  res.on("close", cleanup);
+  return cleanup;
 }
 
 const server = http.createServer(async (req, res) => {
@@ -56,7 +87,7 @@ const server = http.createServer(async (req, res) => {
       return sendJson(res, 200, { ok: true, data: store.formatTranscript(rec) });
     }
 
-    const mSess = p.match(/^\/sessions\/([a-zA-Z0-9_-]+)(?:\/(chat|abort|steer|confirm))?$/);
+    const mSess = p.match(/^\/sessions\/([a-zA-Z0-9_-]+)(?:\/(chat|events|abort|steer|confirm))?$/);
     if (mSess) {
       const sid = mSess[1];
       const action = mSess[2] || "";
@@ -72,9 +103,33 @@ const server = http.createServer(async (req, res) => {
         return sendJson(res, 200, { ok: true });
       }
 
+      // Live SSE reconnect endpoint for an active session
+      if (action === "events" && method === "GET") {
+        const rec = store.get(sid);
+        if (!rec) return sendJson(res, 404, { ok: false, error: "Session not found" });
+        const cleanup = attachSse(req, res, rec);
+        res.write(`event: snapshot\ndata: ${JSON.stringify(store.formatTranscript(rec))}\n\n`);
+        if (!rec.agent.state.isStreaming) {
+          res.write(`event: done\ndata: ${JSON.stringify({ ok: true })}\n\n`);
+          cleanup();
+          res.end();
+          return;
+        }
+        try {
+          await rec.agent.waitForIdle();
+        } finally {
+          cleanup();
+          try { res.end(); } catch {}
+        }
+        return;
+      }
+
       if (action === "abort" && method === "POST") {
         const rec = store.get(sid);
         if (!rec) return sendJson(res, 404, { ok: false, error: "Session not found" });
+        for (const entry of rec.pendingConfirms.values()) {
+          try { entry.resolve(false); } catch {}
+        }
         rec.agent.abort();
         return sendJson(res, 200, { ok: true });
       }
@@ -95,7 +150,9 @@ const server = http.createServer(async (req, res) => {
         const body = await readJson(req);
         const msg = String(body.message || "").trim();
         if (!msg) return sendJson(res, 400, { ok: false, error: "Empty message" });
-        rec.agent.steer({ role: "user", content: msg, timestamp: Date.now() });
+        const ts = Date.now();
+        rec.agent.steer({ role: "user", content: msg, timestamp: ts });
+        rec.broadcast("steer_injected", { text: msg, ts });
         return sendJson(res, 200, { ok: true });
       }
 
@@ -110,31 +167,34 @@ const server = http.createServer(async (req, res) => {
           rec.agent.state.thinkingLevel = body.thinking ? "low" : "off";
         }
         if (rec.title === "新运维会话" && msg.length > 0) {
-          rec.title = msg.slice(0, 22) + (msg.length > 22 ? "…" : "");
+          rec.title = msg.slice(0, 24) + (msg.length > 24 ? "…" : "");
         }
 
-        res.writeHead(200, {
-          "Content-Type": "text/event-stream; charset=utf-8",
-          "Cache-Control": "no-cache, no-store",
-          Connection: "keep-alive",
-          "X-Accel-Buffering": "no",
-        });
-        res.write(`event: session\ndata: ${JSON.stringify({ id: rec.id, title: rec.title })}\n\n`);
+        // Optional lightweight page context hint (not persisted as visible user clutter)
+        const pageCtx = body.page_route ? String(body.page_route).trim() : "";
+        const promptText = pageCtx && /当前页|这个页面|这里|本页/.test(msg)
+          ? `[当前控制台页面: ${pageCtx}]\n${msg}`
+          : msg;
 
-        rec.sseClients.add(res);
-        req.on("close", () => rec.sseClients.delete(res));
+        const cleanup = attachSse(req, res, rec);
+        res.write(`event: session\ndata: ${JSON.stringify({ id: rec.id, title: rec.title })}\n\n`);
 
         try {
           if (rec.agent.state.isStreaming) {
-            rec.agent.steer({ role: "user", content: msg, timestamp: Date.now() });
+            const ts = Date.now();
+            rec.agent.steer({ role: "user", content: promptText, timestamp: ts });
+            rec.broadcast("steer_injected", { text: msg, ts });
             await rec.agent.waitForIdle();
           } else {
-            await rec.agent.prompt(msg);
+            await rec.agent.prompt(promptText);
           }
         } catch (err) {
-          rec.broadcast("error", { message: String(err?.message || err) });
+          const em = String(err?.message || err);
+          if (!/abort/i.test(em)) {
+            rec.broadcast("error", { message: em });
+          }
         } finally {
-          rec.sseClients.delete(res);
+          cleanup();
           try { res.end(); } catch {}
         }
         return;

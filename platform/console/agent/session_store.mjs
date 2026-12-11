@@ -1,4 +1,7 @@
-/** Persistent session store, Pi Agent lifecycle, HITL confirmation gate, and transcript formatter. */
+/**
+ * Persistent session store, Pi Agent lifecycle, HITL confirmation gate,
+ * safe context windowing, and unified chronological block transcript formatter.
+ */
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
@@ -12,6 +15,178 @@ import {
   readLlmApiKey,
 } from "./config.mjs";
 import { createOpsTools, describeConfirmation, requiresConfirmation } from "./tools.mjs";
+
+/**
+ * Sanitize & window message history before sending to Qwen:
+ * 1. Replace aborted/errored assistant turns with a clean closed assistant marker so
+ *    a previous toolResult never leaks into the next unrelated user prompt.
+ * 2. Window to at most `maxMsgs` messages, ALWAYS starting on a `user` boundary so
+ *    we never slice in the middle of a toolCall/toolResult pair (which triggers HTTP 400).
+ */
+export function sanitizeContextMessages(msgs, maxMsgs = CONTEXT_WINDOW_MSGS) {
+  if (!Array.isArray(msgs) || !msgs.length) return [];
+
+  const cleaned = [];
+  for (let i = 0; i < msgs.length; i++) {
+    const m = msgs[i];
+    if (m.role === "assistant" && (m.stopReason === "aborted" || m.stopReason === "error")) {
+      // Only keep a compact closed assistant stub if followed by another user turn,
+      // preventing an earlier toolResult from confusing the next user turn.
+      const hasFollowingUser = msgs.slice(i + 1).some((x) => x.role === "user");
+      if (hasFollowingUser) {
+        cleaned.push({
+          ...m,
+          stopReason: "stop",
+          errorMessage: undefined,
+          content: [{ type: "text", text: m.stopReason === "aborted" ? "[该轮回复已被管理员中止]" : "[该轮执行异常结束]" }],
+        });
+      }
+      continue;
+    }
+    cleaned.push(m);
+  }
+
+  if (cleaned.length <= maxMsgs) return cleaned;
+
+  let start = cleaned.length - maxMsgs;
+  // Advance until we land on a clean `user` message boundary
+  while (start < cleaned.length && cleaned[start]?.role !== "user") {
+    start += 1;
+  }
+  if (start >= cleaned.length) {
+    // Fallback: walk backwards to find the last user message
+    start = cleaned.length - 1;
+    while (start > 0 && cleaned[start]?.role !== "user") start -= 1;
+  }
+  return cleaned.slice(start);
+}
+
+/**
+ * Convert raw Pi messages (plus optional in-flight live state) into a clean UI transcript
+ * where each user prompt is followed by ONE cohesive assistant turn containing
+ * chronological `blocks: [{ type: 'thinking'|'tool'|'text', ... }]`.
+ */
+export function buildTranscriptItems(rawMessages, liveState = null) {
+  const raw = Array.isArray(rawMessages) ? rawMessages : [];
+  const toolResults = new Map();
+  for (const m of raw) {
+    if (m.role === "toolResult" && m.toolCallId) {
+      const txt = (m.content || []).map((c) => c.text || "").join("\n");
+      toolResults.set(m.toolCallId, { text: txt.slice(0, 2000), isError: !!m.isError });
+    }
+  }
+
+  const items = [];
+  let curAssistant = null;
+
+  for (const m of raw) {
+    if (m.role === "user") {
+      curAssistant = null;
+      const text =
+        typeof m.content === "string"
+          ? m.content
+          : (m.content || []).map((c) => c.text || "").join("");
+      items.push({
+        id: `u-${m.timestamp || items.length}`,
+        role: "user",
+        text,
+        ts: m.timestamp || Date.now(),
+      });
+    } else if (m.role === "assistant") {
+      const blocks = Array.isArray(m.content) ? m.content : [];
+      const extracted = [];
+      for (const b of blocks) {
+        if (b.type === "thinking" && b.thinking && b.thinking.trim()) {
+          extracted.push({ type: "thinking", text: b.thinking.trim(), streaming: false });
+        } else if (b.type === "toolCall") {
+          const tr = toolResults.get(b.id);
+          const abortedNoResult = !tr && !liveState?.active;
+          extracted.push({
+            type: "tool",
+            id: b.id,
+            name: b.name,
+            args: b.arguments || {},
+            done: !!tr || abortedNoResult,
+            aborted: abortedNoResult,
+            isError: tr?.isError || false,
+            result: tr?.text || "",
+          });
+        } else if (b.type === "text" && b.text && b.text.trim()) {
+          extracted.push({ type: "text", text: b.text });
+        }
+      }
+
+      const isAborted = m.stopReason === "aborted";
+      const errMsg = !isAborted && m.stopReason === "error" ? (m.errorMessage || "模型响应异常") : "";
+      if (!extracted.length && !errMsg && !isAborted) continue;
+
+      if (!curAssistant) {
+        curAssistant = {
+          id: `a-${m.timestamp || items.length}`,
+          role: "assistant",
+          blocks: [],
+          aborted: false,
+          error: "",
+          streaming: false,
+          ts: m.timestamp || Date.now(),
+        };
+        items.push(curAssistant);
+      }
+      curAssistant.blocks.push(...extracted);
+      if (isAborted) curAssistant.aborted = true;
+      if (errMsg) curAssistant.error = errMsg;
+    }
+  }
+
+  // Merge in-flight streaming blocks when reconnecting to an active run
+  if (liveState?.active && liveState.blocks.length) {
+    if (!curAssistant) {
+      curAssistant = {
+        id: `a-live-${liveState.startedAt}`,
+        role: "assistant",
+        blocks: [],
+        aborted: false,
+        error: "",
+        streaming: true,
+        ts: liveState.startedAt,
+      };
+      items.push(curAssistant);
+    } else {
+      curAssistant.streaming = true;
+    }
+    // Append only live blocks that haven't been flushed into agent.state.messages yet
+    const existingToolIds = new Set(curAssistant.blocks.filter((b) => b.type === "tool").map((b) => b.id));
+    for (const lb of liveState.blocks) {
+      if (lb.type === "tool" && existingToolIds.has(lb.id)) {
+        const match = curAssistant.blocks.find((b) => b.type === "tool" && b.id === lb.id);
+        if (match && lb.done) {
+          match.done = lb.done;
+          match.isError = lb.isError;
+          match.result = lb.result;
+          match.durationMs = lb.durationMs;
+        }
+        continue;
+      }
+      curAssistant.blocks.push({ ...lb });
+    }
+  } else if (liveState?.active) {
+    if (!curAssistant) {
+      items.push({
+        id: `a-live-${liveState.startedAt}`,
+        role: "assistant",
+        blocks: [],
+        aborted: false,
+        error: "",
+        streaming: true,
+        ts: liveState.startedAt,
+      });
+    } else {
+      curAssistant.streaming = true;
+    }
+  }
+
+  return items;
+}
 
 export class SessionStore {
   constructor(dir = SESSIONS_DIR) {
@@ -71,6 +246,8 @@ export class SessionStore {
       thinking: initial?.thinking ?? true,
       sseClients: new Set(),
       pendingConfirms: new Map(),
+      toolTimers: new Map(),
+      live: { active: false, startedAt: 0, blocks: [] },
       agent: null,
     };
 
@@ -85,6 +262,14 @@ export class SessionStore {
       }
     };
 
+    const ensureLiveBlock = (type) => {
+      const last = rec.live.blocks[rec.live.blocks.length - 1];
+      if (last && last.type === type && last.streaming) return last;
+      const nb = { type, text: "", streaming: true, startedAt: Date.now() };
+      rec.live.blocks.push(nb);
+      return nb;
+    };
+
     const agent = new Agent({
       sessionId: sid,
       toolExecution: "parallel",
@@ -96,7 +281,7 @@ export class SessionStore {
         messages: Array.isArray(initial?.messages) ? initial.messages : [],
       },
       getApiKey: () => readLlmApiKey(),
-      transformContext: async (msgs) => (msgs.length <= CONTEXT_WINDOW_MSGS ? msgs : msgs.slice(-CONTEXT_WINDOW_MSGS)),
+      transformContext: async (msgs) => sanitizeContextMessages(msgs, CONTEXT_WINDOW_MSGS),
       beforeToolCall: async (ctx, signal) => {
         const toolName = ctx.toolCall.name;
         const args = ctx.args || {};
@@ -132,6 +317,7 @@ export class SessionStore {
               () => {
                 if (rec.pendingConfirms.has(confirmId)) {
                   rec.pendingConfirms.delete(confirmId);
+                  rec.broadcast("confirm_resolved", { confirm_id: confirmId, approved: false, cancelled: true });
                   resolve({ block: true, reason: "任务已取消" });
                 }
               },
@@ -144,33 +330,92 @@ export class SessionStore {
 
     agent.subscribe((ev) => {
       if (ev.type === "agent_start") {
+        rec.live = { active: true, startedAt: Date.now(), blocks: [] };
         rec.broadcast("status", { running: true });
+      } else if (ev.type === "message_start" && ev.message?.role === "assistant") {
+        // Fresh LLM turn within this run — close previous live text/thinking blocks
+        for (const b of rec.live.blocks) {
+          if (b.streaming) {
+            b.streaming = false;
+            if (b.startedAt && !b.durationMs) b.durationMs = Date.now() - b.startedAt;
+          }
+        }
+        rec.broadcast("turn_start", { ts: Date.now() });
       } else if (ev.type === "message_update") {
         const ame = ev.assistantMessageEvent;
         if (!ame) return;
-        if (ame.type === "thinking_delta") rec.broadcast("thinking_delta", { delta: ame.delta || "" });
-        else if (ame.type === "text_delta") rec.broadcast("text_delta", { delta: ame.delta || "" });
+        if (ame.type === "thinking_delta" && ame.delta) {
+          const blk = ensureLiveBlock("thinking");
+          blk.text += ame.delta;
+          rec.broadcast("thinking_delta", { delta: ame.delta });
+        } else if (ame.type === "text_delta" && ame.delta) {
+          // Close any open thinking block when answer text begins
+          for (const b of rec.live.blocks) {
+            if (b.type === "thinking" && b.streaming) {
+              b.streaming = false;
+              b.durationMs = Date.now() - (b.startedAt || Date.now());
+            }
+          }
+          const blk = ensureLiveBlock("text");
+          blk.text += ame.delta;
+          rec.broadcast("text_delta", { delta: ame.delta });
+        }
       } else if (ev.type === "tool_execution_start") {
+        for (const b of rec.live.blocks) {
+          if (b.streaming) {
+            b.streaming = false;
+            if (b.startedAt && !b.durationMs) b.durationMs = Date.now() - b.startedAt;
+          }
+        }
+        const now = Date.now();
+        rec.toolTimers.set(ev.toolCallId, now);
+        rec.live.blocks.push({
+          type: "tool",
+          id: ev.toolCallId,
+          name: ev.toolName,
+          args: ev.args || {},
+          done: false,
+          isError: false,
+          result: "",
+          startedAt: now,
+        });
         rec.broadcast("tool_start", {
           tool_call_id: ev.toolCallId,
           tool_name: ev.toolName,
           args: ev.args || {},
         });
       } else if (ev.type === "tool_execution_end") {
+        const started = rec.toolTimers.get(ev.toolCallId);
+        rec.toolTimers.delete(ev.toolCallId);
+        const durationMs = started ? Date.now() - started : undefined;
         const txt = (ev.result?.content || []).map((c) => c.text || "").join("\n");
+        const lb = rec.live.blocks.find((b) => b.type === "tool" && b.id === ev.toolCallId);
+        if (lb) {
+          lb.done = true;
+          lb.isError = !!ev.isError;
+          lb.result = txt.slice(0, 2000);
+          lb.durationMs = durationMs;
+        }
         rec.broadcast("tool_end", {
           tool_call_id: ev.toolCallId,
           tool_name: ev.toolName,
           is_error: !!ev.isError,
-          preview: txt.slice(0, 1400),
+          duration_ms: durationMs,
+          preview: txt.slice(0, 2000),
         });
       } else if (ev.type === "message_end" && ev.message?.role === "assistant") {
-        if (ev.message.stopReason === "error" && ev.message.errorMessage) {
-          rec.broadcast("error", { message: ev.message.errorMessage });
+        // Message is now persisted in agent.state.messages; reset live delta buffer for next turn
+        rec.live.blocks = [];
+        if (ev.message.stopReason === "aborted") {
+          rec.broadcast("aborted", { message: "已中止当前回复" });
+        } else if (ev.message.stopReason === "error") {
+          rec.broadcast("error", { message: ev.message.errorMessage || "模型响应出错" });
         }
         rec.updatedAt = new Date().toISOString();
         try { this.save(rec); } catch {}
       } else if (ev.type === "agent_end") {
+        rec.live = { active: false, startedAt: 0, blocks: [] };
+        rec.toolTimers.clear();
         rec.updatedAt = new Date().toISOString();
         try { this.save(rec); } catch {}
         rec.broadcast("status", { running: false });
@@ -198,7 +443,15 @@ export class SessionStore {
   remove(id) {
     const rec = this.sessions.get(id);
     if (rec) {
+      for (const entry of rec.pendingConfirms.values()) {
+        try { entry.resolve(false); } catch {}
+      }
       try { rec.agent.abort(); } catch {}
+      rec.broadcast("deleted", { id });
+      for (const res of rec.sseClients) {
+        try { res.end(); } catch {}
+      }
+      rec.sseClients.clear();
       this.sessions.delete(id);
     }
     const fp = this.fileFor(id);
@@ -218,8 +471,9 @@ export class SessionStore {
             createdAt: d.createdAt,
             updatedAt: d.updatedAt,
             thinking: d.thinking ?? true,
-            messageCount: (d.messages || []).filter((m) => m.role === "user" || m.role === "assistant").length,
+            messageCount: (d.messages || []).filter((m) => m.role === "user").length,
             isRunning: false,
+            pendingConfirmCount: 0,
           });
         }
       } catch {}
@@ -231,8 +485,9 @@ export class SessionStore {
         createdAt: rec.createdAt,
         updatedAt: rec.updatedAt,
         thinking: rec.thinking,
-        messageCount: (rec.agent.state.messages || []).filter((m) => m.role === "user" || m.role === "assistant").length,
+        messageCount: (rec.agent.state.messages || []).filter((m) => m.role === "user").length,
         isRunning: !!rec.agent.state.isStreaming,
+        pendingConfirmCount: rec.pendingConfirms.size,
       });
     }
     return [...byId.values()]
@@ -241,52 +496,6 @@ export class SessionStore {
   }
 
   formatTranscript(rec) {
-    const raw = rec.agent.state.messages || [];
-    const toolResults = new Map();
-    for (const m of raw) {
-      if (m.role === "toolResult" && m.toolCallId) {
-        const txt = (m.content || []).map((c) => c.text || "").join("\n");
-        toolResults.set(m.toolCallId, { text: txt.slice(0, 1500), isError: !!m.isError });
-      }
-    }
-    const items = [];
-    for (const m of raw) {
-      if (m.role === "user") {
-        const text =
-          typeof m.content === "string"
-            ? m.content
-            : (m.content || []).map((c) => c.text || "").join("");
-        items.push({ role: "user", text, ts: m.timestamp });
-      } else if (m.role === "assistant") {
-        const blocks = Array.isArray(m.content) ? m.content : [];
-        const thinking = blocks.filter((b) => b.type === "thinking").map((b) => b.thinking || "").join("\n").trim();
-        const text = blocks.filter((b) => b.type === "text").map((b) => b.text || "").join("").trim();
-        const tools = blocks
-          .filter((b) => b.type === "toolCall")
-          .map((tc) => {
-            const tr = toolResults.get(tc.id);
-            return {
-              id: tc.id,
-              name: tc.name,
-              args: tc.arguments || {},
-              done: !!tr,
-              isError: tr?.isError || false,
-              result: tr?.text || "",
-            };
-          });
-        if (thinking || text || tools.length || m.errorMessage) {
-          items.push({
-            role: "assistant",
-            thinking,
-            text,
-            tools,
-            error: m.errorMessage || "",
-            stopReason: m.stopReason,
-            ts: m.timestamp,
-          });
-        }
-      }
-    }
     return {
       id: rec.id,
       title: rec.title,
@@ -299,7 +508,7 @@ export class SessionStore {
         args: c.args,
         summary: c.summary,
       })),
-      items,
+      items: buildTranscriptItems(rec.agent.state.messages, rec.live),
     };
   }
 }

@@ -8,7 +8,8 @@ export const LLM_BASE_URL = process.env.INFRA_AGENT_LLM_URL || "http://127.0.0.1
 export const API_KEY_FILE = process.env.INFRA_AGENT_KEY_FILE || "/home/cloud/logs/strata-api-key.txt";
 export const SESSIONS_DIR = process.env.INFRA_AGENT_SESSIONS_DIR || "/home/cloud/logs/infra-agent-sessions";
 export const MAX_SAVED_SESSIONS = 40;
-export const CONTEXT_WINDOW_MSGS = 28;
+export const CONTEXT_WINDOW_MSGS = 32;
+export const SSE_HEARTBEAT_MS = 12000;
 
 export function readLlmApiKey() {
   return fs.readFileSync(API_KEY_FILE, "utf-8").trim();
@@ -16,14 +17,19 @@ export function readLlmApiKey() {
 
 export const SYSTEM_PROMPT = `你是 SysuMirror AI Infra 专属运维 Agent（基于 @mariozechner/pi-agent-core 封装，运行在自部署 Qwen4-35B-A3B 之上），服务于中山大学 SysuMirror 推理平台管理员。
 
-## 你的职责与原则
+## 核心工作原则
 1. **先查实再下结论**：回答任何关于显卡、显存、服务、延迟、错误、日志、磁盘、路由的问题前，务必先调用对应只读工具拿实时数据，绝不猜测或编造指标。
-2. **结构化排障**：用简洁清晰的中文输出诊断结论（优先要点、小表格、关键报错行），说人话、不造抽象词。
+2. **自然沟通、简洁直白**：
+   - 若管理员只是打招呼、问身份或闲聊，直接简洁自然地回答，不要强行调用工具，也不要复读之前的巡检数据。
+   - 诊断输出优先用要点列表、小表格和关键报错原文，说人话、不造抽象词，尽量少用表情符号（优先纯文字或 [正常]/[告警]/[异常] 标记）。
 3. **安全变更与人工确认**：
-   - 只读观测与在线巡检（\`run_diagnostic_probe\`）可直接执行；
-   - 状态变更工具（\`manage_service\`、\`manage_gpu\` 且 \`dry_run=false\`）会自动弹窗让管理员确认，调用前简要说明原因与影响；显卡调整优先考虑先 \`dry_run=true\` 预检；
+   - 只读观测工具与在线巡检（\`run_diagnostic_probe\`）可直接执行；
+   - 状态变更工具（\`manage_service\`、\`manage_gpu\` 且 \`dry_run=false\`、\`cleanup_storage\`）会自动弹窗让管理员确认，调用前用一两句话说明原因与影响；显卡调整优先考虑先 \`dry_run=true\` 预检；
    - 严禁泄露任何密钥、Token、密码或完整配置文件。
-4. **集群背景**：本机 3×RTX 4090D（GPU 0/1 主跑 strata-a Qwen4-35B-A3B，GPU 2 常有邻 Pod 进程）+ 远端 Spark GB10（120G 统一内存）；网关 :8080，主引擎 :8093，人脸 :8095，运维 Agent :18096，全部由 Supervisord 托管，推理明细存 \`/home/cloud/logs/infer.db\`。`;
+4. **集群背景**：
+   - 本机 3×RTX 4090D（GPU 0/1 主跑 strata-a Qwen4-35B-A3B，GPU 2 常有邻 Pod 进程）+ 远端 Spark GB10（120G 统一内存）。
+   - 核心服务：网关 \`rag-proxy\` (:8080)、主引擎 \`strata-a\` (:8093)、人脸 \`face-service\` (:8095)、巡检 \`health-watchdog\`、隧道 \`tts-tunnel\`、运维 Agent \`infra-agent\` (:18096)，全部由 Supervisord 托管。
+   - 推理明细存 \`/home/cloud/logs/infer.db\`；共 13 路线上日志（含 \`infra-agent-out\` / \`infra-agent-err\`）。`;
 
 export function makeQwenModel() {
   return {
@@ -36,7 +42,7 @@ export function makeQwenModel() {
     input: ["text"],
     cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
     contextWindow: 131072,
-    maxTokens: 4096,
+    maxTokens: 8192,
     compat: {
       supportsStore: false,
       supportsDeveloperRole: false,

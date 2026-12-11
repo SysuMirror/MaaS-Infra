@@ -25,7 +25,8 @@ def _proxy_agent(handler, method: str, subpath: str, query: str = "") -> None:
         if cl > 0:
             body = handler.rfile.read(cl)
 
-    conn = http.client.HTTPConnection("127.0.0.1", 18096, timeout=180)
+    conn = http.client.HTTPConnection("127.0.0.1", 18096, timeout=600)
+    headers_sent = False
     try:
         hdrs = {"Content-Type": handler.headers.get("Content-Type") or "application/json"}
         if body:
@@ -35,20 +36,18 @@ def _proxy_agent(handler, method: str, subpath: str, query: str = "") -> None:
         ctype = resp.getheader("Content-Type") or "application/json; charset=utf-8"
         is_sse = "text/event-stream" in ctype.lower()
 
-        handler.send_response(resp.status)
-        handler.send_header("Content-Type", ctype)
-        handler.send_header("Cache-Control", "no-cache, no-store")
-        handler.send_header("X-Frame-Options", "DENY")
-        handler.send_header("X-Content-Type-Options", "nosniff")
         if is_sse:
+            # HTTP/1.1 SSE without Transfer-Encoding: chunked MUST close cleanly at EOF
+            handler.close_connection = True
+            handler.send_response(resp.status)
+            handler.send_header("Content-Type", ctype)
+            handler.send_header("Cache-Control", "no-cache, no-store")
+            handler.send_header("Connection", "close")
             handler.send_header("X-Accel-Buffering", "no")
-        else:
-            cl_out = resp.getheader("Content-Length")
-            if cl_out:
-                handler.send_header("Content-Length", cl_out)
-        handler.end_headers()
-
-        if is_sse:
+            handler.send_header("X-Frame-Options", "DENY")
+            handler.send_header("X-Content-Type-Options", "nosniff")
+            handler.end_headers()
+            headers_sent = True
             while True:
                 chunk = resp.read1(4096) if hasattr(resp, "read1") else resp.read(1024)
                 if not chunk:
@@ -56,19 +55,29 @@ def _proxy_agent(handler, method: str, subpath: str, query: str = "") -> None:
                 try:
                     handler.wfile.write(chunk)
                     handler.wfile.flush()
-                except (BrokenPipeError, ConnectionResetError):
+                except (BrokenPipeError, ConnectionResetError, OSError):
                     break
         else:
             raw = resp.read()
+            handler.send_response(resp.status)
+            handler.send_header("Content-Type", ctype)
+            handler.send_header("Content-Length", str(len(raw)))
+            handler.send_header("Cache-Control", "no-store")
+            handler.send_header("X-Frame-Options", "DENY")
+            handler.send_header("X-Content-Type-Options", "nosniff")
+            handler.end_headers()
+            headers_sent = True
             try:
                 handler.wfile.write(raw)
-            except (BrokenPipeError, ConnectionResetError):
+                handler.wfile.flush()
+            except (BrokenPipeError, ConnectionResetError, OSError):
                 pass
     except Exception as e:
-        try:
-            _send_json(handler, 502, {"ok": False, "error": f"Ops Agent unreachable: {e}"})
-        except Exception:
-            pass
+        if not headers_sent:
+            try:
+                _send_json(handler, 502, {"ok": False, "error": f"Ops Agent unreachable: {e}"})
+            except Exception:
+                pass
     finally:
         try:
             conn.close()

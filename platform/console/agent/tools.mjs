@@ -1,6 +1,7 @@
 /**
  * Real AI Infra SRE toolset for SysuMirror Pi Ops Agent.
  * Read-only tools auto-execute; mutating tools are gated via pi-agent-core `beforeToolCall`.
+ * Every tool respects AbortSignal so clicking "停止" cancels immediately.
  */
 import { execFile } from "node:child_process";
 import fs from "node:fs";
@@ -17,10 +18,33 @@ function readAdminToken() {
   return fs.readFileSync(TOKEN_PATH, "utf-8").trim();
 }
 
-async function infraFetch(apiPath, opts = {}) {
+function combineSignals(userSignal, timeoutMs = 20000) {
+  const tSig = AbortSignal.timeout(timeoutMs);
+  if (!userSignal) return tSig;
+  if (typeof AbortSignal.any === "function") return AbortSignal.any([userSignal, tSig]);
+  return userSignal;
+}
+
+function sleepAbortable(ms, signal) {
+  return new Promise((resolve, reject) => {
+    if (signal?.aborted) return reject(new Error("已中止"));
+    const timer = setTimeout(() => {
+      signal?.removeEventListener("abort", onAbort);
+      resolve();
+    }, ms);
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(new Error("已中止"));
+    };
+    signal?.addEventListener("abort", onAbort, { once: true });
+  });
+}
+
+async function infraFetch(apiPath, opts = {}, signal = null, timeoutMs = 20000) {
   const tok = readAdminToken();
   const res = await fetch(`${INFRA_BASE}${apiPath}`, {
     ...opts,
+    signal: combineSignals(signal, timeoutMs),
     headers: {
       Authorization: `Bearer ${tok}`,
       "Content-Type": "application/json",
@@ -41,6 +65,23 @@ function textResult(obj, maxChars = 12000) {
   return { content: [{ type: "text", text: s }], details: typeof obj === "object" ? obj : undefined };
 }
 
+async function waitJob(jid, maxSeconds, signal) {
+  for (let i = 0; i < maxSeconds; i++) {
+    await sleepAbortable(1000, signal);
+    const jr = await infraFetch(`/api/infra/jobs/${encodeURIComponent(jid)}`, {}, signal, 10000);
+    if (jr.ok && jr.data && jr.data.state !== "running") {
+      return {
+        job_id: jid,
+        state: jr.data.state,
+        duration_ms: jr.data.duration_ms,
+        result: jr.data.result,
+        logs: (jr.data.logs || []).slice(-30),
+      };
+    }
+  }
+  return { job_id: jid, state: "running", note: "任务仍在后台运行，可在右下角任务中心查看" };
+}
+
 /** Tools that mutate cluster state and require explicit human approval in UI. */
 export const MUTATING_TOOLS = new Set(["manage_service", "manage_gpu", "cleanup_storage"]);
 
@@ -48,6 +89,12 @@ export function requiresConfirmation(toolName, args) {
   if (toolName === "manage_gpu" && args?.dry_run === true) return false;
   return MUTATING_TOOLS.has(toolName);
 }
+
+const CLEANUP_LABELS = {
+  vision_tmp: "视觉临时图片缓存 (/tmp/strata-vision*)",
+  empty_tmp_dirs: "陈旧空临时目录 (/tmp/tmp*)",
+  infer_cache: "已归档的本地推理分段缓存",
+};
 
 export function describeConfirmation(toolName, args) {
   if (toolName === "manage_service") {
@@ -59,7 +106,7 @@ export function describeConfirmation(toolName, args) {
     if (args.operation === "release") return `释放 GPU ${args.gpu}（迁走本 Pod 上该卡的所有服务）`;
   }
   if (toolName === "cleanup_storage") {
-    return `清理存储目标: ${args.target}`;
+    return `清理存储目标: ${CLEANUP_LABELS[args.target] || args.target}`;
   }
   return `执行变更工具 ${toolName}`;
 }
@@ -69,10 +116,10 @@ export function createOpsTools() {
     {
       name: "get_cluster_overview",
       label: "集群总览",
-      description: "获取 SysuMirror 集群实时总览：3 张本地 RTX 4090D + 远端 Spark GB10 显存/温度/算力、LLM 解码速度/MTP/8 并发槽/KV 占用、主机 CPU/内存/FD、网关连接、Supervisord 进程状态与当前告警。",
+      description: "获取 SysuMirror 集群实时总览：3 张本地 RTX 4090D + 远端 Spark GB10 显存/温度/算力、LLM 解码速度/MTP/并发槽/KV 占用、主机 CPU/内存/FD、网关连接、Supervisord 进程状态与当前告警。",
       parameters: Type.Object({}),
-      async execute() {
-        const r = await infraFetch("/api/infra/overview");
+      async execute(_id, _params, signal) {
+        const r = await infraFetch("/api/infra/overview", {}, signal);
         if (!r.ok) throw new Error(r.error || `HTTP ${r.status}`);
         const d = r.data || {};
         return textResult({
@@ -120,8 +167,8 @@ export function createOpsTools() {
       label: "显卡与进程详情",
       description: "获取每张本地 GPU 的显存分段构成（权重/KV/Prefill）、时钟频率、风扇、PCIe 带宽以及精确的计算进程列表（区分本 Pod 与邻 Pod/宿主机进程）。",
       parameters: Type.Object({}),
-      async execute() {
-        const r = await infraFetch("/api/infra/overview");
+      async execute(_id, _params, signal) {
+        const r = await infraFetch("/api/infra/overview", {}, signal);
         if (!r.ok) throw new Error(r.error || `HTTP ${r.status}`);
         const gpus = (r.data?.gpus || []).map((g) => ({
           index: g.index,
@@ -153,9 +200,9 @@ export function createOpsTools() {
       parameters: Type.Object({
         range: Type.Optional(Type.Union([Type.Literal("1h"), Type.Literal("6h"), Type.Literal("24h"), Type.Literal("7d")], { description: "统计时间窗口，默认 24h" })),
       }),
-      async execute(_id, params) {
+      async execute(_id, params, signal) {
         const rng = params.range || "24h";
-        const r = await infraFetch(`/api/infra/infer/analytics?range=${encodeURIComponent(rng)}`);
+        const r = await infraFetch(`/api/infra/infer/analytics?range=${encodeURIComponent(rng)}`, {}, signal);
         if (!r.ok) throw new Error(r.error || `HTTP ${r.status}`);
         const d = r.data || {};
         return textResult({
@@ -173,17 +220,17 @@ export function createOpsTools() {
     {
       name: "search_infer_requests",
       label: "检索推理记录",
-      description: "在 57 万条 infer.db 推理记录中检索特定请求、错误请求或查看单个请求 ID 的全部 54 个字段详情。",
+      description: "在 infer.db 历史推理记录中检索特定请求、错误请求或查看单个请求 ID 的全部字段详情。",
       parameters: Type.Object({
-        request_id: Type.Optional(Type.String({ description: "若提供，直接查该请求 ID 的完整 54 字段明细" })),
+        request_id: Type.Optional(Type.String({ description: "若提供，直接查该请求 ID 的完整字段明细" })),
         q: Type.Optional(Type.String({ description: "关键词（匹配 ID/会话/模型/错误/UA）" })),
         model: Type.Optional(Type.String({ description: "按模型过滤" })),
         errors_only: Type.Optional(Type.Boolean({ description: "是否仅返回异常/错误请求" })),
         limit: Type.Optional(Type.Number({ description: "返回条数，默认 15，最大 40" })),
       }),
-      async execute(_id, params) {
+      async execute(_id, params, signal) {
         if (params.request_id) {
-          const r = await infraFetch(`/api/infra/infer/requests/${encodeURIComponent(params.request_id)}`);
+          const r = await infraFetch(`/api/infra/infer/requests/${encodeURIComponent(params.request_id)}`, {}, signal);
           if (!r.ok) throw new Error(r.error || `HTTP ${r.status}`);
           return textResult(r.data);
         }
@@ -194,7 +241,7 @@ export function createOpsTools() {
           limit: String(Math.min(40, Math.max(1, params.limit || 15))),
           offset: "0",
         });
-        const r = await infraFetch(`/api/infra/infer/requests?${qs.toString()}`);
+        const r = await infraFetch(`/api/infra/infer/requests?${qs.toString()}`, {}, signal);
         if (!r.ok) throw new Error(r.error || `HTTP ${r.status}`);
         return textResult(r.data);
       },
@@ -203,10 +250,10 @@ export function createOpsTools() {
     {
       name: "get_routing_health",
       label: "路由与节点探测",
-      description: "实时探测网关模型路由表与 6 个下游/跨节点服务（strata-a、face、embed、rerank、tts、spark）的在线状态与延迟。",
+      description: "实时探测网关模型路由表与下游/跨节点服务（strata-a、face、embed、rerank、tts、spark）的在线状态与延迟。",
       parameters: Type.Object({}),
-      async execute() {
-        const r = await infraFetch("/api/infra/routing");
+      async execute(_id, _params, signal) {
+        const r = await infraFetch("/api/infra/routing", {}, signal);
         if (!r.ok) throw new Error(r.error || `HTTP ${r.status}`);
         return textResult(r.data);
       },
@@ -215,19 +262,19 @@ export function createOpsTools() {
     {
       name: "read_log",
       label: "读取实时日志",
-      description: "读取并筛选线上 11 路真实日志源中的尾部内容。source 可选: strata-llm, strata-server-out, strata-server-err, rag-proxy-out, rag-proxy-err, face-service, face-service-err, health-watchdog, tts-tunnel-err, supervisord, audit。",
+      description: "读取并筛选线上 13 路真实日志源中的尾部内容。source 可选: strata-llm, strata-server-out, strata-server-err, rag-proxy-out, rag-proxy-err, face-service, face-service-err, health-watchdog, tts-tunnel-err, infra-agent-out, infra-agent-err, supervisord, audit。",
       parameters: Type.Object({
         source: Type.String({ description: "日志源名称" }),
         lines: Type.Optional(Type.Number({ description: "读取行数，默认 80，最大 300" })),
         q: Type.Optional(Type.String({ description: "关键词过滤" })),
       }),
-      async execute(_id, params) {
+      async execute(_id, params, signal) {
         const qs = new URLSearchParams({
           source: params.source || "strata-llm",
           lines: String(Math.min(300, Math.max(10, params.lines || 80))),
           q: params.q || "",
         });
-        const r = await infraFetch(`/api/infra/logs?${qs.toString()}`);
+        const r = await infraFetch(`/api/infra/logs?${qs.toString()}`, {}, signal);
         if (!r.ok) throw new Error(r.error || `HTTP ${r.status}`);
         const d = r.data || {};
         return textResult({
@@ -244,8 +291,8 @@ export function createOpsTools() {
       label: "磁盘存储状态",
       description: "查询主机磁盘、/tmp、视觉临时目录及各核心目录（archive/data/logs/workspaces）占用情况。",
       parameters: Type.Object({}),
-      async execute() {
-        const r = await infraFetch("/api/infra/storage?force=0");
+      async execute(_id, _params, signal) {
+        const r = await infraFetch("/api/infra/storage?force=0", {}, signal);
         if (!r.ok) throw new Error(r.error || `HTTP ${r.status}`);
         return textResult(r.data);
       },
@@ -298,7 +345,7 @@ export function createOpsTools() {
           Type.Literal("git_log"),
         ]),
       }),
-      async execute(_id, params) {
+      async execute(_id, params, signal) {
         const cmds = {
           nvidia_smi: ["nvidia-smi"],
           supervisor_status: ["/home/cloud/.local/bin/supervisorctl", "-c", "/home/cloud/deploy/supervisord.conf", "status"],
@@ -313,10 +360,15 @@ export function createOpsTools() {
         const spec = cmds[params.preset];
         if (!spec) throw new Error(`未知诊断预设: ${params.preset}`);
         try {
-          const { stdout, stderr } = await execFileAsync(spec[0], spec.slice(1), { timeout: 10000, maxBuffer: 512 * 1024 });
+          const { stdout, stderr } = await execFileAsync(spec[0], spec.slice(1), {
+            timeout: 10000,
+            maxBuffer: 512 * 1024,
+            signal,
+          });
           const out = (stdout || "") + (stderr ? `\n[stderr]\n${stderr}` : "");
           return textResult(out.split("\n").slice(0, 80).join("\n"));
         } catch (err) {
+          if (signal?.aborted) throw new Error("已中止");
           // supervisorctl status exits 3 when any program is FATAL/STOPPED — stdout is still valid!
           const out = (err.stdout || "") + (err.stderr || "");
           if (out.trim()) return textResult(out.split("\n").slice(0, 80).join("\n"));
@@ -327,7 +379,7 @@ export function createOpsTools() {
 
     {
       name: "run_diagnostic_probe",
-      label: "触发在线巡检",
+      label: "在线巡检",
       description: "触发只读在线巡检任务并等待完成返回结果：text_probe（文本3题探活）、vision_probe（512²视觉探活）、ecosystem_probe（7节点全生态探活）、contract（20/20接口契约门禁）。",
       parameters: Type.Object({
         kind: Type.Union([
@@ -341,54 +393,30 @@ export function createOpsTools() {
         const r = await infraFetch("/api/infra/diag", {
           method: "POST",
           body: JSON.stringify({ kind: params.kind }),
-        });
+        }, signal);
         if (!r.ok || !r.data?.id) throw new Error(r.error || "启动巡检失败");
-        const jid = r.data.id;
-        // Poll up to 45s
-        for (let i = 0; i < 45; i++) {
-          if (signal?.aborted) throw new Error("已中止");
-          await new Promise((res) => setTimeout(res, 1000));
-          const jr = await infraFetch(`/api/infra/jobs/${encodeURIComponent(jid)}`);
-          if (jr.ok && jr.data && jr.data.state !== "running") {
-            return textResult({
-              job_id: jid,
-              state: jr.data.state,
-              duration_ms: jr.data.duration_ms,
-              result: jr.data.result,
-              logs: (jr.data.logs || []).slice(-30),
-            });
-          }
-        }
-        return textResult({ job_id: jid, state: "running", note: "任务仍在后台运行，可在右下角任务中心查看" });
+        return textResult(await waitJob(r.data.id, 60, signal));
       },
     },
 
     {
       name: "manage_service",
       label: "服务启停控制",
-      description: "对 Supervisord 托管的服务执行 start / stop / restart（高危变更，调用时会自动弹窗请求管理员批准）。禁止停止 rag-proxy 本身以免管理台断连。",
+      description: "对 Supervisord 托管的服务执行 start / stop / restart（高危变更，调用时会自动弹窗请求管理员批准）。禁止停止 rag-proxy 或 infra-agent 本身以免控制台断连。",
       parameters: Type.Object({
         name: Type.String({ description: "服务名，如 strata-a, face-service, health-watchdog, tts-tunnel" }),
         action: Type.Union([Type.Literal("start"), Type.Literal("stop"), Type.Literal("restart")]),
       }),
-      async execute(_id, params) {
-        if (params.name === "rag-proxy" && params.action === "stop") {
-          throw new Error("禁止通过运维 Agent 停止 rag-proxy（会导致控制台断连）");
+      async execute(_id, params, signal) {
+        if ((params.name === "rag-proxy" || params.name === "infra-agent") && params.action === "stop") {
+          throw new Error(`禁止通过运维 Agent 停止 ${params.name}（会导致控制台或 Agent 自身断连）`);
         }
         const r = await infraFetch("/api/infra/service", {
           method: "POST",
           body: JSON.stringify({ name: params.name, action: params.action }),
-        });
+        }, signal);
         if (!r.ok || !r.data?.id) throw new Error(r.error || "操作提交失败");
-        const jid = r.data.id;
-        for (let i = 0; i < 20; i++) {
-          await new Promise((res) => setTimeout(res, 1000));
-          const jr = await infraFetch(`/api/infra/jobs/${encodeURIComponent(jid)}`);
-          if (jr.ok && jr.data && jr.data.state !== "running") {
-            return textResult({ job_id: jid, state: jr.data.state, logs: jr.data.logs || [] });
-          }
-        }
-        return textResult({ job_id: jid, state: "running" });
+        return textResult(await waitJob(r.data.id, 25, signal));
       },
     },
 
@@ -403,7 +431,7 @@ export function createOpsTools() {
         gpu: Type.Optional(Type.Number({ description: "operation=release 时要释放的 GPU 索引" })),
         dry_run: Type.Optional(Type.Boolean({ description: "是否仅预检不执行，默认 true" })),
       }),
-      async execute(_id, params) {
+      async execute(_id, params, signal) {
         const dry = params.dry_run !== false;
         let apiPath = "/api/infra/gpu/llm";
         let body = { dry_run: dry };
@@ -417,19 +445,31 @@ export function createOpsTools() {
           apiPath = "/api/infra/gpu/release";
           body = { gpu: Number(params.gpu ?? 2), face_fallback: "cpu", dry_run: dry };
         }
-        const r = await infraFetch(apiPath, { method: "POST", body: JSON.stringify(body) });
+        const r = await infraFetch(apiPath, { method: "POST", body: JSON.stringify(body) }, signal);
         if (!r.ok) throw new Error(r.error || "GPU 调度失败");
-        if (dry) return textResult(r.data);
-        const jid = r.data?.id;
-        if (!jid) return textResult(r.data);
-        for (let i = 0; i < 30; i++) {
-          await new Promise((res) => setTimeout(res, 1000));
-          const jr = await infraFetch(`/api/infra/jobs/${encodeURIComponent(jid)}`);
-          if (jr.ok && jr.data && jr.data.state !== "running") {
-            return textResult({ job_id: jid, state: jr.data.state, logs: jr.data.logs || [] });
-          }
-        }
-        return textResult({ job_id: jid, state: "running" });
+        if (dry || !r.data?.id) return textResult(r.data);
+        return textResult(await waitJob(r.data.id, 35, signal));
+      },
+    },
+
+    {
+      name: "cleanup_storage",
+      label: "清理临时存储",
+      description: "清理线上临时存储释放磁盘空间（变更操作，调用时会自动弹窗请求管理员批准）。target 可选: vision_tmp（视觉临时图）、empty_tmp_dirs（空临时目录）、infer_cache（已归档推理分段缓存）。",
+      parameters: Type.Object({
+        target: Type.Union([
+          Type.Literal("vision_tmp"),
+          Type.Literal("empty_tmp_dirs"),
+          Type.Literal("infer_cache"),
+        ]),
+      }),
+      async execute(_id, params, signal) {
+        const r = await infraFetch("/api/infra/governance/cleanup", {
+          method: "POST",
+          body: JSON.stringify({ target: params.target }),
+        }, signal);
+        if (!r.ok) throw new Error(r.error || "存储清理失败");
+        return textResult(r.data);
       },
     },
   ];
