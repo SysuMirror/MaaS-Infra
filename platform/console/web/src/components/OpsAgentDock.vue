@@ -13,6 +13,24 @@ const items = ref([]);
 const pendingConfirms = ref([]);
 const inputText = ref("");
 const thinkingOn = ref(true);
+const thinkingLevel = ref("low"); // off | low | medium | high
+const queuedItems = ref([]);
+const showContextPop = ref(false);
+const compacting = ref(false);
+
+const THINK_CYCLE = [
+  { id: "off", label: "思考: 关" },
+  { id: "low", label: "思考: 低" },
+  { id: "medium", label: "思考: 中" },
+  { id: "high", label: "思考: 高" },
+];
+const thinkLabel = computed(() => THINK_CYCLE.find((x) => x.id === thinkingLevel.value)?.label || "思考: 低");
+function cycleThinkingLevel() {
+  const idx = THINK_CYCLE.findIndex((x) => x.id === thinkingLevel.value);
+  const next = THINK_CYCLE[(idx + 1) % THINK_CYCLE.length];
+  thinkingLevel.value = next.id;
+  thinkingOn.value = next.id !== "off";
+}
 const streaming = ref(false);
 const wide = ref(false);
 const showSessions = ref(false);
@@ -26,9 +44,29 @@ const sessionMetrics = ref({
   contextTokens: 0,
   contextWindow: 131072,
   contextPct: 0,
+  remainingTokens: 131072,
   inputTokens: 0,
   cacheReadTokens: 0,
+  cacheHitPct: null,
   outputTokens: 0,
+  messageCount: 0,
+  activeMessageCount: 0,
+  windowLimit: 32,
+  windowTrimmed: false,
+  breakdown: { system: 0, user: 0, tools: 0, assistant: 0 },
+});
+
+const contextBuckets = computed(() => {
+  const m = sessionMetrics.value;
+  const bd = m.breakdown || { system: 0, user: 0, tools: 0, assistant: 0 };
+  const win = Math.max(1, m.contextWindow || 131072);
+  const pct = (v) => Number(((v * 100) / win).toFixed(2));
+  return [
+    { key: "system", label: store.isAdmin ? "系统提示与 13 工具定义" : "系统提示与 6 只读工具", tokens: bd.system || 0, pct: pct(bd.system || 0), color: "#64748b" },
+    { key: "user", label: "用户输入与附件", tokens: bd.user || 0, pct: pct(bd.user || 0), color: "#1ea896" },
+    { key: "tools", label: "工具调用与返回数据", tokens: bd.tools || 0, pct: pct(bd.tools || 0), color: "#d98a2b" },
+    { key: "assistant", label: "思考过程与助手回复", tokens: bd.assistant || 0, pct: pct(bd.assistant || 0), color: "#7c6ae6" },
+  ];
 });
 
 function fmtTokCompact(n) {
@@ -71,6 +109,9 @@ const SLASH_COMMANDS = [
   { cmd: "/errors", label: "/errors", desc: "排查近期异常请求与核心错误日志", icon: "terminal", prompt: "排查近期异常推理请求，并扫描 strata-llm 和 rag-proxy-err 关键报错" },
   { cmd: "/probe", label: "/probe", desc: "触发 20/20 接口契约门禁巡检", icon: "shield", prompt: "运行一次 contract（20/20 接口契约门禁）在线巡检并汇报结果" },
   { cmd: "/disk", label: "/disk", desc: "检查主盘、/tmp 与视觉缓存占用情况", icon: "drive", prompt: "检查主机磁盘、/tmp 和视觉缓存占用情况，评估是否需要清理" },
+  { cmd: "/context", label: "/context", desc: "查看当前上下文 Token 占用构成与缓存命中", icon: "chart", action: "context" },
+  { cmd: "/compact", label: "/compact", desc: "压缩历史对话释放上下文空间", icon: "shrink", action: "compact" },
+  { cmd: "/export", label: "/export", desc: "导出当前排障记录为 Markdown 文件", icon: "file", action: "export" },
   { cmd: "/new", label: "/new", desc: "新建空白运维会话", icon: "plus", action: "new" },
 ];
 
@@ -78,10 +119,12 @@ const slashOpen = ref(false);
 const slashQuery = ref("");
 const slashIdx = ref(0);
 
+const ADMIN_ONLY_SLASHES = new Set(["/errors", "/probe"]);
 const filteredSlashes = computed(() => {
+  const pool = store.isAdmin ? SLASH_COMMANDS : SLASH_COMMANDS.filter((c) => !ADMIN_ONLY_SLASHES.has(c.cmd));
   const kw = slashQuery.value.trim().toLowerCase();
-  if (!kw) return SLASH_COMMANDS;
-  return SLASH_COMMANDS.filter((c) => c.cmd.includes(kw) || c.desc.toLowerCase().includes(kw));
+  if (!kw) return pool;
+  return pool.filter((c) => c.cmd.includes(kw) || c.desc.toLowerCase().includes(kw));
 });
 
 function closeSlash() {
@@ -98,6 +141,18 @@ function selectSlash(item) {
     startNewDraft();
     return;
   }
+  if (item.action === "context") {
+    showContextPop.value = true;
+    return;
+  }
+  if (item.action === "compact") {
+    runCompact();
+    return;
+  }
+  if (item.action === "export") {
+    exportSessionMarkdown();
+    return;
+  }
   if (item.prompt) sendPrompt(item.prompt);
 }
 
@@ -107,10 +162,14 @@ const ctxRingDash = computed(() => {
   return `${((pct / 100) * circ).toFixed(2)} ${circ.toFixed(2)}`;
 });
 
+const ADMIN_ONLY_MENTION_GROUPS = new Set(["日志", "巡检"]);
 const filteredMentions = computed(() => {
+  const pool = store.isAdmin
+    ? MENTION_ITEMS
+    : MENTION_ITEMS.filter((m) => !ADMIN_ONLY_MENTION_GROUPS.has(m.group) && m.id !== "tool-errs");
   const kw = mentionQuery.value.trim().toLowerCase();
-  if (!kw) return MENTION_ITEMS;
-  return MENTION_ITEMS.filter(
+  if (!kw) return pool;
+  return pool.filter(
     (m) =>
       m.label.toLowerCase().includes(kw) ||
       m.desc.toLowerCase().includes(kw) ||
@@ -419,7 +478,15 @@ const routePrompts = {
   ],
 };
 
-const quickPrompts = computed(() => routePrompts[store.route] || routePrompts.overview);
+const guestQuickPrompts = [
+  "看看当前集群 GPU 显存、温度与在线状态",
+  "分析近 24h 推理速度、TTFT 延迟与 KV 缓存命中率",
+  "检查各模型路由与下游推理节点的在线延迟",
+  "介绍一下 SysuMirror Strata 引擎的推理加速架构",
+];
+const quickPrompts = computed(() =>
+  store.isAdmin ? (routePrompts[store.route] || routePrompts.overview) : guestQuickPrompts
+);
 
 const currentTitle = computed(() => {
   if (!currentId.value) return "Pi 运维 Agent";
@@ -612,7 +679,9 @@ async function consumeSseStream(res, sid) {
     if (evt === "snapshot") {
       items.value = hydrateItems(data.items);
       pendingConfirms.value = data.pendingConfirms || [];
-      thinkingOn.value = data.thinking ?? thinkingOn.value;
+      thinkingLevel.value = data.thinkingLevel || (data.thinking === false ? "off" : "low");
+      thinkingOn.value = thinkingLevel.value !== "off";
+      queuedItems.value = data.queuedItems || [];
       streaming.value = !!data.isRunning;
       if (data.metrics) sessionMetrics.value = { ...sessionMetrics.value, ...data.metrics };
       scheduleScroll(true);
@@ -621,6 +690,41 @@ async function consumeSseStream(res, sid) {
 
     if (evt === "metrics") {
       sessionMetrics.value = { ...sessionMetrics.value, ...data };
+      return;
+    }
+
+    if (evt === "queue_update") {
+      queuedItems.value = Array.isArray(data.items) ? data.items : [];
+      return;
+    }
+
+    if (evt === "queued_started") {
+      const prev = items.value[items.value.length - 1];
+      if (prev && prev.role === "assistant") {
+        closeOpenBlocks(prev);
+        prev.streaming = false;
+      }
+      items.value.push({
+        id: `u-q-${data.ts || Date.now()}`,
+        role: "user",
+        text: data.text || "",
+        mentions: data.mentions || [],
+        files: data.files || [],
+        images: data.images || [],
+        _steer: data.mode === "steer",
+        _queued: data.mode === "followup",
+        ts: data.ts || Date.now(),
+      });
+      items.value.push({
+        id: `a-q-${Date.now()}`,
+        role: "assistant",
+        blocks: [],
+        aborted: false,
+        error: "",
+        streaming: true,
+        ts: Date.now(),
+      });
+      scheduleScroll();
       return;
     }
 
@@ -858,7 +962,10 @@ async function openSession(sid) {
   if (r.ok && r.data) {
     items.value = hydrateItems(r.data.items);
     pendingConfirms.value = r.data.pendingConfirms || [];
-    thinkingOn.value = r.data.thinking ?? true;
+    thinkingLevel.value = r.data.thinkingLevel || (r.data.thinking === false ? "off" : "low");
+    thinkingOn.value = thinkingLevel.value !== "off";
+    queuedItems.value = r.data.queuedItems || [];
+    showContextPop.value = false;
     streaming.value = !!r.data.isRunning;
     sessionMetrics.value = r.data.metrics || { tps: null, live: false, contextTokens: 0, contextWindow: 131072, contextPct: 0, inputTokens: 0, cacheReadTokens: 0, outputTokens: 0 };
     await nextTick();
@@ -876,7 +983,10 @@ function startNewDraft() {
   items.value = [];
   pendingConfirms.value = [];
   pendingMentions.value = [];
+  queuedItems.value = [];
+  showContextPop.value = false;
   closeMention();
+  closeSlash();
   sessionMetrics.value = { tps: null, live: false, contextTokens: 0, contextWindow: 131072, contextPct: 0, inputTokens: 0, cacheReadTokens: 0, outputTokens: 0 };
   streaming.value = false;
   showSessions.value = false;
@@ -926,7 +1036,89 @@ function retryLast(idx) {
   }
 }
 
-async function sendPrompt(customText = null) {
+async function promoteQueueItem(qid) {
+  if (!currentId.value) return;
+  const r = await infraApi.agentPromoteQueue(currentId.value, qid);
+  if (r.ok && Array.isArray(r.data)) {
+    queuedItems.value = r.data;
+    showToast("已提升为立即插话");
+  }
+}
+
+async function removeQueueItem(qid) {
+  if (!currentId.value) return;
+  const r = await infraApi.agentRemoveQueue(currentId.value, qid);
+  if (r.ok && Array.isArray(r.data)) queuedItems.value = r.data;
+}
+
+async function clearQueueAll() {
+  if (!currentId.value) return;
+  const r = await infraApi.agentClearQueue(currentId.value);
+  if (r.ok) queuedItems.value = [];
+}
+
+async function runCompact() {
+  if (!currentId.value) return showToast("当前暂无可压缩的会话");
+  if (streaming.value) return showToast("请等待本轮生成完成后再压缩");
+  if (compacting.value) return;
+  compacting.value = true;
+  try {
+    const r = await infraApi.agentCompact(currentId.value);
+    if (!r.ok || !r.data) {
+      showToast(r.error || "压缩失败");
+      return;
+    }
+    const tr = r.data.transcript;
+    if (tr) {
+      items.value = hydrateItems(tr.items);
+      if (tr.metrics) sessionMetrics.value = { ...sessionMetrics.value, ...tr.metrics };
+    }
+    showToast(`上下文已压缩：${fmtTokCompact(r.data.beforeTokens)} → ${fmtTokCompact(r.data.afterTokens)}（释放 ${r.data.savedPct}%）`);
+  } finally {
+    compacting.value = false;
+  }
+}
+
+async function renameSessionPrompt(s) {
+  const next = window.prompt("重命名运维会话：", s.title || "");
+  if (!next || !next.trim() || next.trim() === s.title) return;
+  const r = await infraApi.agentRename(s.id, next.trim());
+  if (r.ok) {
+    s.title = r.data?.title || next.trim();
+    showToast("已重命名");
+  } else {
+    showToast(r.error || "重命名失败");
+  }
+}
+
+function exportSessionMarkdown() {
+  if (!items.value.length) return showToast("当前会话暂无内容可导出");
+  const lines = [`# ${currentTitle.value}`, "", `导出时间: ${new Date().toLocaleString("zh-CN")}`, ""];
+  for (const m of items.value) {
+    if (m.role === "user") {
+      lines.push(store.isAdmin ? "## 管理员" : "## 访客", "", m.text || "(附件)", "");
+    } else {
+      lines.push(`## 运维Agent`, "");
+      for (const b of m.blocks || []) {
+        if (b.type === "tool") {
+          lines.push(`- 调用工具 \`${b.name}\` (${b.isError ? "失败" : "完成"})`);
+        } else if (b.type === "text" && b.text) {
+          lines.push("", b.text, "");
+        }
+      }
+    }
+  }
+  const blob = new Blob([lines.join("\n")], { type: "text/markdown;charset=utf-8" });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = `ops-agent-${(currentId.value || "session").slice(0, 16)}.md`;
+  a.click();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+  showToast("已导出 Markdown 排障记录");
+}
+
+async function sendPrompt(customText = null, queueMode = "followup") {
   const text = String(customText ?? inputText.value).trim();
   const atts = customText === null ? [...pendingAttachments.value] : [];
   const ments = customText === null ? [...pendingMentions.value] : [];
@@ -951,11 +1143,15 @@ async function sendPrompt(customText = null) {
       : { type: "file", name: a.name, size: a.size, text: a.text }
   );
 
-  // If currently streaming in this session, steer mid-run!
+  // While streaming: Queue (followUp by default) or immediate Steer (Alt/Meta+Enter or Steer button)
   if (streaming.value && currentId.value) {
     const sid = currentId.value;
-    const r = await infraApi.agentSteer(sid, wireMessage, payloadAtts);
-    if (!r.ok) showToast(r.error || "追加指令失败");
+    const r = await infraApi.agentQueue(sid, wireMessage, queueMode, payloadAtts);
+    if (!r.ok) {
+      showToast(r.error || "加入队列失败");
+    } else if (Array.isArray(r.queuedItems)) {
+      queuedItems.value = r.queuedItems;
+    }
     return;
   }
 
@@ -968,7 +1164,8 @@ async function sendPrompt(customText = null) {
   if (!sid) {
     const cr = await infraApi.agentCreateSession({
       title: draftTitle.slice(0, 24) + (draftTitle.length > 24 ? "…" : ""),
-      thinking: thinkingOn.value,
+      thinking: thinkingLevel.value !== "off",
+      thinkingLevel: thinkingLevel.value,
     });
     if (!cr.ok || !cr.data) return showToast("创建 Agent 会话失败");
     sid = cr.data.id;
@@ -1022,7 +1219,8 @@ async function sendPrompt(customText = null) {
       body: JSON.stringify({
         message: wireMessage,
         attachments: payloadAtts,
-        thinking: thinkingOn.value,
+        thinking: thinkingLevel.value !== "off",
+        thinkingLevel: thinkingLevel.value,
         page_route: store.route,
       }),
     });
@@ -1147,7 +1345,8 @@ function onInputKey(e) {
   }
   if (e.key === "Enter" && !e.shiftKey && !e.isComposing) {
     e.preventDefault();
-    sendPrompt();
+    const wantSteer = streaming.value && (e.altKey || e.metaKey || e.ctrlKey);
+    sendPrompt(null, wantSteer ? "steer" : "followup");
   }
 }
 
@@ -1159,12 +1358,24 @@ function onKeyGlobal(e) {
   }
   if (e.key === "Escape") {
     if (lightboxSrc.value) { lightboxSrc.value = ""; return; }
+    if (showContextPop.value) { showContextPop.value = false; return; }
     if (store.agentOpen) {
       if (showSessions.value) showSessions.value = false;
       else toggleAgentCenter(false);
     }
   }
 }
+
+watch(
+  () => store.isAdmin,
+  async () => {
+    startNewDraft();
+    sessions.value = [];
+    if (store.agentOpen) {
+      await loadSessions();
+    }
+  }
+);
 
 watch(
   () => store.agentOpen,
@@ -1241,6 +1452,7 @@ onUnmounted(() => {
               <span>运行中</span>
             </span>
             <span v-else class="ap-model-pill">Qwen4</span>
+            <span v-if="!store.isAdmin" class="ap-role-pill" title="公开只读体验模式：仅可查公开脱敏指标，无写入权限">只读</span>
           </div>
           <div class="btn-row">
             <button
@@ -1291,6 +1503,7 @@ onUnmounted(() => {
                   <span v-if="s.isRunning" style="color:var(--accent);font-weight:600"> · 运行中</span>
                 </div>
               </div>
+              <button class="btn icon-btn sm-ico" title="重命名" aria-label="重命名" @click.stop="renameSessionPrompt(s)"><Icon name="wrench" :size="12" /></button>
               <button class="btn icon-btn sm-ico danger" title="删除会话" aria-label="删除会话" @click.stop="removeSession(s.id)"><Icon name="trash" :size="13" /></button>
             </div>
           </div>
@@ -1310,7 +1523,9 @@ onUnmounted(() => {
             </div>
             <h3>SysuMirror 运维助手</h3>
             <p class="muted">
-              直连自部署多模态 Qwen4，支持粘贴截图 / 拖入日志排查，实时读取集群指标与 13 路日志，高危变更弹窗确认。
+              {{ store.isAdmin
+                ? "直连自部署多模态 Qwen4，支持截图与附件分析，实时读取集群指标与 13 路日志，高危变更弹窗确认。"
+                : "直连自部署多模态 Qwen4（访客只读模式），可实时查询脱敏集群指标、GPU 状态与推理性能。" }}
             </p>
             <div class="ap-quick">
               <button
@@ -1575,6 +1790,94 @@ onUnmounted(() => {
             @change="onFilePicked"
           />
 
+          <!-- Interactive Context Occupancy Breakdown Popover -->
+          <Transition name="pop-spring">
+            <div v-if="showContextPop" class="ap-ctx-pop" role="dialog" aria-label="上下文占用构成">
+              <div class="ap-mp-head">
+                <span>上下文占用构成</span>
+                <span class="mono">{{ sessionMetrics.contextPct || 0 }}% · {{ fmtTokCompact(sessionMetrics.contextTokens) }} / {{ fmtTokCompact(sessionMetrics.contextWindow) }}</span>
+              </div>
+              <div class="ap-ctx-pop-body">
+                <!-- Segmented Token Bar -->
+                <div class="ap-ctx-segbar">
+                  <i
+                    v-for="bk in contextBuckets"
+                    :key="bk.key"
+                    :style="{ width: Math.max(bk.tokens > 0 ? 1.5 : 0, bk.pct) + '%', background: bk.color }"
+                    :title="`${bk.label}: ${fmtTokCompact(bk.tokens)} (${bk.pct}%)`"
+                  ></i>
+                </div>
+                <div class="ap-ctx-rows">
+                  <div v-for="bk in contextBuckets" :key="bk.key" class="ap-ctx-row">
+                    <span class="ap-ctx-dot" :style="{ background: bk.color }"></span>
+                    <span class="ap-ctx-lbl">{{ bk.label }}</span>
+                    <span class="mono ap-ctx-val">{{ fmtTokCompact(bk.tokens) }}</span>
+                    <span class="mono muted ap-ctx-pct">{{ bk.pct.toFixed(1) }}%</span>
+                  </div>
+                  <div class="ap-ctx-row muted">
+                    <span class="ap-ctx-dot" style="background:var(--border-strong)"></span>
+                    <span class="ap-ctx-lbl">剩余可用空间</span>
+                    <span class="mono ap-ctx-val">{{ fmtTokCompact(sessionMetrics.remainingTokens) }}</span>
+                    <span class="mono ap-ctx-pct">{{ (100 - (sessionMetrics.contextPct || 0)).toFixed(1) }}%</span>
+                  </div>
+                </div>
+                <div class="ap-ctx-meta mono">
+                  <span>
+                    KV 缓存命中:
+                    <strong>{{ sessionMetrics.cacheHitPct != null ? `${sessionMetrics.cacheHitPct}% (${fmtTokCompact(sessionMetrics.cacheReadTokens)})` : "-" }}</strong>
+                  </span>
+                  <span>
+                    滑窗: {{ sessionMetrics.activeMessageCount || 0 }}/{{ sessionMetrics.windowLimit || 32 }} 条
+                  </span>
+                </div>
+                <div class="ap-ctx-foot">
+                  <button
+                    type="button"
+                    class="btn sm"
+                    :disabled="!items.length"
+                    @click="exportSessionMarkdown"
+                  >
+                    <Icon name="file" :size="12" />
+                    <span>导出 MD</span>
+                  </button>
+                  <button
+                    type="button"
+                    class="btn sm primary"
+                    :disabled="streaming || compacting || items.length < 3"
+                    @click="runCompact"
+                  >
+                    <Icon :name="compacting ? 'loader' : 'shrink'" :size="12" :class="{ 'ico-spin': compacting }" />
+                    <span>{{ compacting ? "压缩中…" : "压缩上下文 (/compact)" }}</span>
+                  </button>
+                </div>
+              </div>
+            </div>
+          </Transition>
+
+          <!-- Codex Queue & Steer Pending Strip -->
+          <Transition name="pop-spring">
+            <div v-if="queuedItems.length" class="ap-queue-tray">
+              <div class="ap-qt-head">
+                <span class="mono">待执行队列 ({{ queuedItems.length }})</span>
+                <button type="button" class="ap-qt-clear" @click="clearQueueAll">清空</button>
+              </div>
+              <div v-for="q in queuedItems" :key="q.id" class="ap-qt-row">
+                <span class="ap-qt-badge" :class="q.mode">{{ q.mode === "steer" ? "插话" : "排队" }}</span>
+                <span class="ap-qt-txt">{{ q.text || "(附件)" }}</span>
+                <button
+                  v-if="q.mode === 'followup'"
+                  type="button"
+                  class="ap-qt-act"
+                  title="提升为立即插话纠偏 (Steer)"
+                  @click="promoteQueueItem(q.id)"
+                >
+                  插话
+                </button>
+                <button type="button" class="ap-qt-del" title="撤回" @click="removeQueueItem(q.id)">×</button>
+              </div>
+            </div>
+          </Transition>
+
           <div class="ap-composer" :class="{ focused: mentionOpen || slashOpen }">
             <!-- Inline Context Chips & Attachments -->
             <div v-if="pendingMentions.length || pendingAttachments.length" class="ap-att-tray">
@@ -1602,7 +1905,7 @@ onUnmounted(() => {
               v-model="inputText"
               rows="2"
               class="ap-textarea-flat"
-              :placeholder="streaming ? '输入追加指令纠偏，或按停止…' : 'Ask anything… 输入 / 指令、@ 引用资源，或粘贴截图'"
+              :placeholder="streaming ? '输入消息：Enter 排队，Alt+Enter 立即插话纠偏…' : 'Ask anything… 输入 / 指令、@ 引用资源，或粘贴截图'"
               @input="onComposerInput"
               @keydown="onInputKey"
               @paste="onPaste"
@@ -1633,18 +1936,36 @@ onUnmounted(() => {
                 <button
                   type="button"
                   class="ap-codex-opt"
-                  :class="{ on: thinkingOn }"
-                  :title="thinkingOn ? '点击关闭深度思考' : '点击开启深度思考'"
-                  @click="thinkingOn = !thinkingOn"
+                  :class="{ on: thinkingLevel !== 'off' }"
+                  title="点击切换思考强度：关 / 低 / 中 / 高"
+                  @click="cycleThinkingLevel"
                 >
                   <Icon name="brain" :size="13" />
-                  <span>{{ thinkingOn ? "深度思考" : "快速回答" }}</span>
+                  <span>{{ thinkLabel }}</span>
                 </button>
               </div>
 
               <div class="ap-cb-right">
+                <template v-if="streaming && (inputText.trim() || pendingAttachments.length || pendingMentions.length)">
+                  <button
+                    type="button"
+                    class="ap-stream-act"
+                    title="立即插话纠偏 (Alt+Enter)"
+                    @click="sendPrompt(null, 'steer')"
+                  >
+                    插话
+                  </button>
+                  <button
+                    type="button"
+                    class="ap-stream-act pri"
+                    title="加入排队等待本轮完成后执行 (Enter)"
+                    @click="sendPrompt(null, 'followup')"
+                  >
+                    排队
+                  </button>
+                </template>
                 <button
-                  v-if="streaming && !inputText.trim() && !pendingAttachments.length && !pendingMentions.length"
+                  v-else-if="streaming"
                   type="button"
                   class="ap-codex-send stop"
                   title="停止生成"
@@ -1658,9 +1979,9 @@ onUnmounted(() => {
                   type="button"
                   class="ap-codex-send"
                   :disabled="!inputText.trim() && !pendingAttachments.length && !pendingMentions.length"
-                  :title="streaming ? '追加指令 (Enter)' : '发送 (Enter)'"
+                  title="发送 (Enter)"
                   aria-label="发送"
-                  @click="sendPrompt()"
+                  @click="sendPrompt(null, 'followup')"
                 >
                   <Icon name="arrow-up" :size="16" />
                 </button>
@@ -1671,12 +1992,15 @@ onUnmounted(() => {
           <!-- Iconic Codex Under-Composer Status Strip -->
           <div class="ap-underbar mono">
             <div class="ap-ub-left">
-              <span class="ap-ub-item">
-                <Icon name="shield" :size="11" />
-                <span>高危操作需审批</span>
-              </span>
-              <span class="ap-ub-sep">·</span>
-              <span class="ap-ub-item">/ 指令 · @ 引用</span>
+              <button
+                v-if="!store.isAdmin"
+                type="button"
+                class="ap-ub-readonly"
+                title="点击登录管理员账号解锁完整运维工具"
+                @click="store.loginModalOpen = true"
+              >
+                只读模式 · 登录解锁运维
+              </button>
             </div>
             <div
               class="ap-ub-right"
@@ -1687,7 +2011,13 @@ onUnmounted(() => {
               <span v-if="sessionMetrics.tps" class="ap-ub-tps" :class="{ live: streaming }">
                 {{ sessionMetrics.tps.toFixed(0) }} t/s
               </span>
-              <span class="ap-ub-ctx">
+              <button
+                type="button"
+                class="ap-ub-ctx clickable-ctx"
+                :class="{ active: showContextPop }"
+                title="点击查看上下文占用构成与一键压缩"
+                @click="showContextPop = !showContextPop"
+              >
                 <svg class="ap-ctx-ring" viewBox="0 0 14 14" width="13" height="13" aria-hidden="true">
                   <circle cx="7" cy="7" r="5.2" fill="none" stroke="currentColor" stroke-opacity="0.18" stroke-width="1.8" />
                   <circle
@@ -1700,7 +2030,7 @@ onUnmounted(() => {
                   />
                 </svg>
                 <span>{{ sessionMetrics.contextTokens > 0 ? `${fmtTokCompact(sessionMetrics.contextTokens)}/${fmtTokCompact(sessionMetrics.contextWindow)}` : "0/131K" }}</span>
-              </span>
+              </button>
             </div>
           </div>
         </footer>

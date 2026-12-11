@@ -141,7 +141,6 @@ class TestConsoleRoutesAndSafety(unittest.TestCase):
                 "/api/infra/audit",
                 "/api/infra/jobs",
                 "/api/infra/infer/requests/req-123",
-                "/api/infra/agent/sessions",
             ):
                 h_blk = _MockHandler("GET")
                 handle_infra_request(h_blk, "GET", admin_only_get, oauth_session_fn=lambda: sso_claims, auth=auth, ops=ops)
@@ -152,7 +151,7 @@ class TestConsoleRoutesAndSafety(unittest.TestCase):
                 "/api/infra/gpu/llm",
                 "/api/infra/governance/cleanup",
                 "/api/infra/diag",
-                "/api/infra/agent/sessions",
+                "/api/infra/agent/sessions/ops-1/confirm",
             ):
                 h_mut = _MockHandler("POST", body=b"{}")
                 handle_infra_request(h_mut, "POST", admin_only_post, oauth_session_fn=lambda: sso_claims, auth=auth, ops=ops)
@@ -216,6 +215,39 @@ class TestConsoleRoutesAndSafety(unittest.TestCase):
                                  body=json.dumps({"updates": {"LD_PRELOAD": "/tmp/evil.so"}, "dry_run": True}).encode())
             handle_infra_request(h_env, "POST", "/api/infra/config/env", auth=auth, ops=ops)
             self.assertEqual(h_env.status, 400)
+
+
+    def test_guest_agent_proxy_scope(self):
+        from unittest import mock
+        import console.routes as rmod
+        with tempfile.TemporaryDirectory() as td:
+            auth = ConsoleAuth(token_file=Path(td) / "tok.txt", admins_file=Path(td) / "admins.json", env_token="tok-xyz")
+            ops = ConsoleOps()
+            captured = {}
+            def fake_proxy(handler, method, sub, query="", *, role="guest", owner="guest:anon", extra_set_cookie=None):
+                captured.update(role=role, owner=owner, sub=sub, cookie=extra_set_cookie)
+                rmod._send_json(handler, 200, {"ok": True, "role": role, "owner": owner})
+
+            with mock.patch.object(rmod, "_proxy_agent", side_effect=fake_proxy):
+                h1 = _MockHandler("GET")
+                handle_infra_request(h1, "GET", "/api/infra/agent/sessions", oauth_session_fn=lambda: None, auth=auth, ops=ops)
+                self.assertEqual(h1.status, 200)
+                self.assertEqual(captured["role"], "guest")
+                self.assertTrue(captured["owner"].startswith("guest:"))
+                self.assertIn("infra_guest_sid=", captured["cookie"] or "")
+
+                h2 = _MockHandler("GET")
+                handle_infra_request(h2, "GET", "/api/infra/agent/sessions", oauth_session_fn=lambda: {"sub": "561", "name": "visitor"}, auth=auth, ops=ops)
+                self.assertEqual(h2.status, 200)
+                self.assertEqual(captured["role"], "guest")
+                self.assertEqual(captured["owner"], "sso:561")
+                self.assertIsNone(captured["cookie"])
+
+                h3 = _MockHandler("GET", headers={"Authorization": "Bearer tok-xyz"})
+                handle_infra_request(h3, "GET", "/api/infra/agent/sessions", oauth_session_fn=lambda: None, auth=auth, ops=ops)
+                self.assertEqual(h3.status, 200)
+                self.assertEqual(captured["role"], "admin")
+                self.assertEqual(captured["owner"], "admin")
 
 
 if __name__ == "__main__":

@@ -8,8 +8,20 @@ export const LLM_BASE_URL = process.env.INFRA_AGENT_LLM_URL || "http://127.0.0.1
 export const API_KEY_FILE = process.env.INFRA_AGENT_KEY_FILE || "/home/cloud/logs/strata-api-key.txt";
 export const SESSIONS_DIR = process.env.INFRA_AGENT_SESSIONS_DIR || "/home/cloud/logs/infra-agent-sessions";
 export const MAX_SAVED_SESSIONS = 40;
+export const MAX_GUEST_SESSIONS_PER_OWNER = 10;
+export const MAX_GUEST_SESSIONS_TOTAL = 60;
 export const CONTEXT_WINDOW_MSGS = 32;
 export const SSE_HEARTBEAT_MS = 12000;
+
+/** Strict whitelist of read-only, public-sanitized tools available to guest/non-admin users. */
+export const GUEST_ALLOWED_TOOLS = new Set([
+  "get_cluster_overview",
+  "get_gpu_detail",
+  "get_infer_analytics",
+  "search_infer_requests",
+  "get_routing_health",
+  "get_storage_status",
+]);
 
 export function readLlmApiKey() {
   return fs.readFileSync(API_KEY_FILE, "utf-8").trim();
@@ -30,6 +42,17 @@ export const SYSTEM_PROMPT = `你是 SysuMirror AI Infra 专属运维 Agent（�
    - 本机 3×RTX 4090D（GPU 0/1 主跑 strata-a Qwen4-35B-A3B，GPU 2 常有邻 Pod 进程）+ 远端 Spark GB10（120G 统一内存）。
    - 核心服务：网关 \`rag-proxy\` (:8080)、主引擎 \`strata-a\` (:8093)、人脸 \`face-service\` (:8095)、巡检 \`health-watchdog\`、隧道 \`tts-tunnel\`、运维 Agent \`infra-agent\` (:18096)，全部由 Supervisord 托管。
    - 推理明细存 \`/home/cloud/logs/infer.db\`；共 13 路线上日志（含 \`infra-agent-out\` / \`infra-agent-err\`）。`;
+
+export const SYSTEM_PROMPT_GUEST = `你是 SysuMirror AI Infra 平台的运维助手（当前运行在**公开只读访客模式**，基于 @mariozechner/pi-agent-core 与自部署 Qwen4-35B-A3B）。
+
+## 核心工作原则
+1. **先查实再下结论**：回答关于显卡状态、推理延迟、吞吐速度、KV 缓存命中率、模型路由在线情况或存储概览的问题前，先调用公开只读工具获取实时脱敏数据，不要编造数字。
+2. **简洁直白**：如果访客只是打招呼、了解平台架构或闲聊，自然简短回答，不要强行调工具；展示数据时用清晰的要点列表或小表格。
+3. **严格遵守只读与脱敏边界**：
+   - 当前为访客只读模式，你仅拥有公开脱敏指标的只读查询权限；
+   - 如果访客要求查看系统日志、源代码/配置文件、单个用户请求明细、内部 IP/端口、密钥/管理员列表，或要求重启服务、切卡、清理存储、触发压测/巡检任务，请礼貌说明「该操作属于管理员权限，请点击左下角登录管理员账号后使用」，绝不编造或尝试绕过。
+4. **平台简介**：
+   - 中山大学 SysuMirror AI Infra 推理平台，基于自研 Strata 推理引擎（支持 MTP 投机解码、KV Prefix Cache、多模态视觉推理与动态并发排队），部署于 3×RTX 4090D 与远端 Spark GB10 节点。`;
 
 export function makeQwenModel() {
   return {

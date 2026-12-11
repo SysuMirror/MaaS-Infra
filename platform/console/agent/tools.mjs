@@ -1,6 +1,9 @@
 /**
  * Real AI Infra SRE toolset for SysuMirror Pi Ops Agent.
- * Read-only tools auto-execute; mutating tools are gated via pi-agent-core `beforeToolCall`.
+ * Dual-role RBAC:
+ * - admin: all 13 tools (read-only + logs/files/cmds/probes + HITL-confirmed mutations).
+ * - guest: ONLY 6 public-sanitized read-only tools fetched WITHOUT admin credentials
+ *          so every response passes through gateway public sanitizers (zero PII/URLs/logs/PIDs).
  * Every tool respects AbortSignal so clicking "停止" cancels immediately.
  */
 import { execFile } from "node:child_process";
@@ -40,16 +43,18 @@ function sleepAbortable(ms, signal) {
   });
 }
 
-async function infraFetch(apiPath, opts = {}, signal = null, timeoutMs = 20000) {
-  const tok = readAdminToken();
+async function infraFetch(apiPath, opts = {}, signal = null, timeoutMs = 20000, role = "admin") {
+  const headers = {
+    "Content-Type": "application/json",
+    ...(opts.headers || {}),
+  };
+  if (role === "admin") {
+    headers.Authorization = `Bearer ${readAdminToken()}`;
+  }
   const res = await fetch(`${INFRA_BASE}${apiPath}`, {
     ...opts,
     signal: combineSignals(signal, timeoutMs),
-    headers: {
-      Authorization: `Bearer ${tok}`,
-      "Content-Type": "application/json",
-      ...(opts.headers || {}),
-    },
+    headers,
   });
   const text = await res.text();
   try {
@@ -68,7 +73,7 @@ function textResult(obj, maxChars = 12000) {
 async function waitJob(jid, maxSeconds, signal) {
   for (let i = 0; i < maxSeconds; i++) {
     await sleepAbortable(1000, signal);
-    const jr = await infraFetch(`/api/infra/jobs/${encodeURIComponent(jid)}`, {}, signal, 10000);
+    const jr = await infraFetch(`/api/infra/jobs/${encodeURIComponent(jid)}`, {}, signal, 10000, "admin");
     if (jr.ok && jr.data && jr.data.state !== "running") {
       return {
         job_id: jid,
@@ -111,17 +116,34 @@ export function describeConfirmation(toolName, args) {
   return `执行变更工具 ${toolName}`;
 }
 
-export function createOpsTools() {
-  return [
+export function createOpsTools(role = "admin") {
+  const isAdmin = role === "admin";
+  const fetchRole = isAdmin ? "admin" : "guest";
+
+  const publicReadOnlyTools = [
     {
       name: "get_cluster_overview",
       label: "集群总览",
-      description: "获取 SysuMirror 集群实时总览：3 张本地 RTX 4090D + 远端 Spark GB10 显存/温度/算力、LLM 解码速度/MTP/并发槽/KV 占用、主机 CPU/内存/FD、网关连接、Supervisord 进程状态与当前告警。",
+      description: isAdmin
+        ? "获取 SysuMirror 集群实时总览：3 张本地 RTX 4090D + 远端 Spark GB10 显存/温度/算力、LLM 解码速度/MTP/并发槽/KV 占用、主机 CPU/内存/FD、网关连接、Supervisord 进程状态与当前告警。"
+        : "获取 SysuMirror 集群公开实时总览（已脱敏）：本地 3×RTX 4090D + 远端 Spark GB10 显存/温度/利用率、LLM 解码速度/MTP/并发槽/KV 占用、主机负载、服务在线状态与公开告警。",
       parameters: Type.Object({}),
       async execute(_id, _params, signal) {
-        const r = await infraFetch("/api/infra/overview", {}, signal);
+        const r = await infraFetch("/api/infra/overview", {}, signal, 20000, fetchRole);
         if (!r.ok) throw new Error(r.error || `HTTP ${r.status}`);
         const d = r.data || {};
+        const supSummary = isAdmin
+          ? d.supervisor
+          : Array.isArray(d.supervisor)
+            ? d.supervisor.map((s) => ({ name: s?.name, state: s?.state, uptime: s?.uptime }))
+            : d.supervisor && typeof d.supervisor === "object"
+              ? Object.fromEntries(
+                  Object.entries(d.supervisor).map(([k, v]) => [
+                    k,
+                    v && typeof v === "object" ? { state: v.state, uptime: v.uptime } : v,
+                  ])
+                )
+              : [];
         return textResult({
           ts: d.ts,
           alerts: d.alert_summary?.alerts || [],
@@ -156,7 +178,7 @@ export function createOpsTools() {
             process_count: (g.processes || []).length,
           })),
           spark: d.cluster?.spark?.cards || [],
-          supervisor: d.supervisor,
+          supervisor: supSummary,
           services: d.services,
         });
       },
@@ -165,10 +187,12 @@ export function createOpsTools() {
     {
       name: "get_gpu_detail",
       label: "显卡与进程详情",
-      description: "获取每张本地 GPU 的显存分段构成（权重/KV/Prefill）、时钟频率、风扇、PCIe 带宽以及精确的计算进程列表（区分本 Pod 与邻 Pod/宿主机进程）。",
+      description: isAdmin
+        ? "获取每张本地 GPU 的显存分段构成（权重/KV/Prefill）、时钟频率、风扇、PCIe 带宽以及精确的计算进程列表（区分本 Pod 与邻 Pod/宿主机进程）。"
+        : "获取每张本地 GPU 与 Spark 节点的显存分段构成（权重/KV/Prefill）、温度、功耗、时钟频率、PCIe 带宽与脱敏后的任务归属概览。",
       parameters: Type.Object({}),
       async execute(_id, _params, signal) {
-        const r = await infraFetch("/api/infra/overview", {}, signal);
+        const r = await infraFetch("/api/infra/overview", {}, signal, 20000, fetchRole);
         if (!r.ok) throw new Error(r.error || `HTTP ${r.status}`);
         const gpus = (r.data?.gpus || []).map((g) => ({
           index: g.index,
@@ -187,22 +211,33 @@ export function createOpsTools() {
           pcie_gen: g.pcie_gen,
           pcie_width: g.pcie_width,
           vram_segments: g.vram_segments || [],
-          processes: g.processes || [],
+          processes: isAdmin
+            ? g.processes || []
+            : (g.processes || []).map((p) => ({
+                name: p.scope === "local" ? p.name : "neighbor-workload",
+                scope: p.scope || "local",
+                mem_mib: p.mem_mib || 0,
+              })),
         }));
-        return textResult({ gpus, spark: r.data?.cluster?.spark || {}, llm_gpus: r.data?.services?.llm?.gpus, face_target: r.data?.services?.face?.target });
+        return textResult({
+          gpus,
+          spark: r.data?.cluster?.spark || {},
+          llm_gpus: r.data?.services?.llm?.gpus,
+          face_target: r.data?.services?.face?.target,
+        });
       },
     },
 
     {
       name: "get_infer_analytics",
       label: "推理统计分析",
-      description: "查询 infer.db 历史推理性能统计：总请求数、成功率、TTFT P50/P90/P95/P99、解码速度 P50/P95、KV 缓存命中率、按模型/状态码/结束原因拆分。",
+      description: "查询平台历史推理性能统计：总请求数、成功率、TTFT P50/P90/P95/P99、解码速度 P50/P95、KV 缓存命中率、按模型/状态码/结束原因拆分。",
       parameters: Type.Object({
         range: Type.Optional(Type.Union([Type.Literal("1h"), Type.Literal("6h"), Type.Literal("24h"), Type.Literal("7d")], { description: "统计时间窗口，默认 24h" })),
       }),
       async execute(_id, params, signal) {
         const rng = params.range || "24h";
-        const r = await infraFetch(`/api/infra/infer/analytics?range=${encodeURIComponent(rng)}`, {}, signal);
+        const r = await infraFetch(`/api/infra/infer/analytics?range=${encodeURIComponent(rng)}`, {}, signal, 20000, fetchRole);
         if (!r.ok) throw new Error(r.error || `HTTP ${r.status}`);
         const d = r.data || {};
         return textResult({
@@ -220,28 +255,39 @@ export function createOpsTools() {
     {
       name: "search_infer_requests",
       label: "检索推理记录",
-      description: "在 infer.db 历史推理记录中检索特定请求、错误请求或查看单个请求 ID 的全部字段详情。",
-      parameters: Type.Object({
-        request_id: Type.Optional(Type.String({ description: "若提供，直接查该请求 ID 的完整字段明细" })),
-        q: Type.Optional(Type.String({ description: "关键词（匹配 ID/会话/模型/错误/UA）" })),
-        model: Type.Optional(Type.String({ description: "按模型过滤" })),
-        errors_only: Type.Optional(Type.Boolean({ description: "是否仅返回异常/错误请求" })),
-        limit: Type.Optional(Type.Number({ description: "返回条数，默认 15，最大 40" })),
-      }),
+      description: isAdmin
+        ? "在 infer.db 历史推理记录中检索特定请求、错误请求或查看单个请求 ID 的全部字段详情。"
+        : "查看近期已脱敏的推理性能流水（仅含时间、模型、状态码、TTFT、解码速度与 Token 数，不含用户身份或请求正文）。",
+      parameters: isAdmin
+        ? Type.Object({
+            request_id: Type.Optional(Type.String({ description: "若提供，直接查该请求 ID 的完整字段明细" })),
+            q: Type.Optional(Type.String({ description: "关键词（匹配 ID/会话/模型/错误/UA）" })),
+            model: Type.Optional(Type.String({ description: "按模型过滤" })),
+            errors_only: Type.Optional(Type.Boolean({ description: "是否仅返回异常/错误请求" })),
+            limit: Type.Optional(Type.Number({ description: "返回条数，默认 15，最大 40" })),
+          })
+        : Type.Object({
+            model: Type.Optional(Type.String({ description: "按模型过滤" })),
+            errors_only: Type.Optional(Type.Boolean({ description: "是否仅返回异常状态统计" })),
+            limit: Type.Optional(Type.Number({ description: "返回条数，默认 15，最大 30" })),
+          }),
       async execute(_id, params, signal) {
-        if (params.request_id) {
-          const r = await infraFetch(`/api/infra/infer/requests/${encodeURIComponent(params.request_id)}`, {}, signal);
+        if (isAdmin && params.request_id) {
+          const r = await infraFetch(`/api/infra/infer/requests/${encodeURIComponent(params.request_id)}`, {}, signal, 20000, "admin");
           if (!r.ok) throw new Error(r.error || `HTTP ${r.status}`);
           return textResult(r.data);
         }
+        if (!isAdmin && params.request_id) {
+          throw new Error("访客只读模式不支持查看单个请求的明细详情");
+        }
         const qs = new URLSearchParams({
-          q: params.q || "",
+          q: isAdmin ? params.q || "" : "",
           model: params.model || "",
           errors_only: params.errors_only ? "1" : "0",
-          limit: String(Math.min(40, Math.max(1, params.limit || 15))),
+          limit: String(Math.min(isAdmin ? 40 : 30, Math.max(1, params.limit || 15))),
           offset: "0",
         });
-        const r = await infraFetch(`/api/infra/infer/requests?${qs.toString()}`, {}, signal);
+        const r = await infraFetch(`/api/infra/infer/requests?${qs.toString()}`, {}, signal, 20000, fetchRole);
         if (!r.ok) throw new Error(r.error || `HTTP ${r.status}`);
         return textResult(r.data);
       },
@@ -250,15 +296,35 @@ export function createOpsTools() {
     {
       name: "get_routing_health",
       label: "路由与节点探测",
-      description: "实时探测网关模型路由表与下游/跨节点服务（strata-a、face、embed、rerank、tts、spark）的在线状态与延迟。",
+      description: "实时探测网关模型路由表与下游推理节点的在线状态与延迟（访客模式下已自动隐藏内部地址）。",
       parameters: Type.Object({}),
       async execute(_id, _params, signal) {
-        const r = await infraFetch("/api/infra/routing", {}, signal);
+        const r = await infraFetch("/api/infra/routing", {}, signal, 20000, fetchRole);
         if (!r.ok) throw new Error(r.error || `HTTP ${r.status}`);
         return textResult(r.data);
       },
     },
 
+    {
+      name: "get_storage_status",
+      label: "磁盘存储状态",
+      description: isAdmin
+        ? "查询主机磁盘、/tmp、视觉临时目录及各核心目录（archive/data/logs/workspaces）占用情况。"
+        : "查询平台整体磁盘与缓存空间占用汇总（已隐藏服务器内部路径）。",
+      parameters: Type.Object({}),
+      async execute(_id, _params, signal) {
+        const r = await infraFetch("/api/infra/storage?force=0", {}, signal, 20000, fetchRole);
+        if (!r.ok) throw new Error(r.error || `HTTP ${r.status}`);
+        return textResult(r.data);
+      },
+    },
+  ];
+
+  if (!isAdmin) {
+    return publicReadOnlyTools;
+  }
+
+  const adminOnlyTools = [
     {
       name: "read_log",
       label: "读取实时日志",
@@ -274,7 +340,7 @@ export function createOpsTools() {
           lines: String(Math.min(300, Math.max(10, params.lines || 80))),
           q: params.q || "",
         });
-        const r = await infraFetch(`/api/infra/logs?${qs.toString()}`, {}, signal);
+        const r = await infraFetch(`/api/infra/logs?${qs.toString()}`, {}, signal, 20000, "admin");
         if (!r.ok) throw new Error(r.error || `HTTP ${r.status}`);
         const d = r.data || {};
         return textResult({
@@ -283,18 +349,6 @@ export function createOpsTools() {
           returned: (d.lines || []).length,
           lines: (d.lines || []).join("\n"),
         });
-      },
-    },
-
-    {
-      name: "get_storage_status",
-      label: "磁盘存储状态",
-      description: "查询主机磁盘、/tmp、视觉临时目录及各核心目录（archive/data/logs/workspaces）占用情况。",
-      parameters: Type.Object({}),
-      async execute(_id, _params, signal) {
-        const r = await infraFetch("/api/infra/storage?force=0", {}, signal);
-        if (!r.ok) throw new Error(r.error || `HTTP ${r.status}`);
-        return textResult(r.data);
       },
     },
 
@@ -369,7 +423,6 @@ export function createOpsTools() {
           return textResult(out.split("\n").slice(0, 80).join("\n"));
         } catch (err) {
           if (signal?.aborted) throw new Error("已中止");
-          // supervisorctl status exits 3 when any program is FATAL/STOPPED — stdout is still valid!
           const out = (err.stdout || "") + (err.stderr || "");
           if (out.trim()) return textResult(out.split("\n").slice(0, 80).join("\n"));
           throw err;
@@ -393,7 +446,7 @@ export function createOpsTools() {
         const r = await infraFetch("/api/infra/diag", {
           method: "POST",
           body: JSON.stringify({ kind: params.kind }),
-        }, signal);
+        }, signal, 20000, "admin");
         if (!r.ok || !r.data?.id) throw new Error(r.error || "启动巡检失败");
         return textResult(await waitJob(r.data.id, 60, signal));
       },
@@ -414,7 +467,7 @@ export function createOpsTools() {
         const r = await infraFetch("/api/infra/service", {
           method: "POST",
           body: JSON.stringify({ name: params.name, action: params.action }),
-        }, signal);
+        }, signal, 20000, "admin");
         if (!r.ok || !r.data?.id) throw new Error(r.error || "操作提交失败");
         return textResult(await waitJob(r.data.id, 25, signal));
       },
@@ -445,7 +498,7 @@ export function createOpsTools() {
           apiPath = "/api/infra/gpu/release";
           body = { gpu: Number(params.gpu ?? 2), face_fallback: "cpu", dry_run: dry };
         }
-        const r = await infraFetch(apiPath, { method: "POST", body: JSON.stringify(body) }, signal);
+        const r = await infraFetch(apiPath, { method: "POST", body: JSON.stringify(body) }, signal, 20000, "admin");
         if (!r.ok) throw new Error(r.error || "GPU 调度失败");
         if (dry || !r.data?.id) return textResult(r.data);
         return textResult(await waitJob(r.data.id, 35, signal));
@@ -467,10 +520,12 @@ export function createOpsTools() {
         const r = await infraFetch("/api/infra/governance/cleanup", {
           method: "POST",
           body: JSON.stringify({ target: params.target }),
-        }, signal);
+        }, signal, 20000, "admin");
         if (!r.ok) throw new Error(r.error || "存储清理失败");
         return textResult(r.data);
       },
     },
   ];
+
+  return [...publicReadOnlyTools, ...adminOnlyTools];
 }

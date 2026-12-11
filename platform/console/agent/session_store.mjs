@@ -1,6 +1,7 @@
 /**
  * Persistent session store, Pi Agent lifecycle, HITL confirmation gate,
- * safe context windowing, and unified chronological block transcript formatter.
+ * Queue (followUp) & Steer orchestration, Context Occupancy Breakdown,
+ * /compact summarization, and unified chronological block transcript formatter.
  */
 import crypto from "node:crypto";
 import fs from "node:fs";
@@ -8,41 +9,130 @@ import path from "node:path";
 import { Agent } from "@mariozechner/pi-agent-core";
 import {
   CONTEXT_WINDOW_MSGS,
+  GUEST_ALLOWED_TOOLS,
+  LLM_BASE_URL,
+  MAX_GUEST_SESSIONS_TOTAL,
   MAX_SAVED_SESSIONS,
+  MODEL_ID,
   SESSIONS_DIR,
   SYSTEM_PROMPT,
+  SYSTEM_PROMPT_GUEST,
   makeQwenModel,
   readLlmApiKey,
 } from "./config.mjs";
 import { createOpsTools, describeConfirmation, requiresConfirmation } from "./tools.mjs";
 
-const CONTEXT_WINDOW_TOKENS = 131072;
+export const CONTEXT_WINDOW_TOKENS = 131072;
 
-function computeTranscriptMetrics(rawMessages, lastMetrics = null) {
+// Rough hybrid CJK/ASCII token estimator (~1.8 chars/token for mixed Chinese + JSON/code)
+function estimateStrTokens(s) {
+  if (!s) return 0;
+  const str = String(s);
+  let cjk = 0;
+  for (let i = 0; i < str.length; i++) {
+    if (str.charCodeAt(i) > 0x2e7f) cjk += 1;
+  }
+  const ascii = str.length - cjk;
+  return Math.ceil(cjk * 0.72 + ascii * 0.28);
+}
+
+function staticPromptToolsTokens(role = "admin") {
+  const prompt = role === "guest" ? SYSTEM_PROMPT_GUEST : SYSTEM_PROMPT;
+  const tools = createOpsTools(role);
+  const schemaText = JSON.stringify(
+    tools.map((t) => ({ name: t.name, description: t.description, parameters: t.parameters }))
+  );
+  return estimateStrTokens(prompt) + estimateStrTokens(schemaText);
+}
+
+const STATIC_SYSTEM_TOOLS_TOKENS = {
+  admin: staticPromptToolsTokens("admin"),
+  guest: staticPromptToolsTokens("guest"),
+};
+
+/**
+ * Compute detailed context occupancy breakdown across 4 real buckets + KV prefix cache stats.
+ * Reconciles with exact server-reported `usage` whenever available.
+ */
+export function computeContextBreakdown(rawMessages, lastMetrics = null, role = "admin") {
+  const msgs = Array.isArray(rawMessages) ? rawMessages : [];
+  const activeMsgs = sanitizeContextMessages(msgs, CONTEXT_WINDOW_MSGS);
+
+  let estUser = 0;
+  let estTools = 0;
+  let estAssistant = 0;
   let latestUsage = null;
-  if (Array.isArray(rawMessages)) {
-    for (let i = rawMessages.length - 1; i >= 0; i--) {
-      const m = rawMessages[i];
-      if (m?.role === "assistant" && m.usage && ((m.usage.input || 0) + (m.usage.cacheRead || 0) + (m.usage.output || 0) > 0)) {
+
+  for (const m of activeMsgs) {
+    if (m.role === "user") {
+      if (typeof m.content === "string") {
+        estUser += estimateStrTokens(m.content) + 4;
+      } else if (Array.isArray(m.content)) {
+        for (const b of m.content) {
+          if (b.type === "text") estUser += estimateStrTokens(b.text);
+          else if (b.type === "image") estUser += 768;
+        }
+        estUser += 4;
+      }
+    } else if (m.role === "toolResult") {
+      const txt = (m.content || []).map((c) => c.text || "").join("\n");
+      estTools += estimateStrTokens(txt) + 8;
+    } else if (m.role === "assistant") {
+      if (m.usage && (m.usage.input || 0) + (m.usage.cacheRead || 0) + (m.usage.output || 0) > 0) {
         latestUsage = m.usage;
-        break;
+      }
+      const blocks = Array.isArray(m.content) ? m.content : [];
+      for (const b of blocks) {
+        if (b.type === "thinking") estAssistant += estimateStrTokens(b.thinking);
+        else if (b.type === "text") estAssistant += estimateStrTokens(b.text);
+        else if (b.type === "toolCall") estTools += estimateStrTokens(b.name + JSON.stringify(b.arguments || {})) + 12;
       }
     }
   }
+
+  const staticBase = role === "guest" ? STATIC_SYSTEM_TOOLS_TOKENS.guest : STATIC_SYSTEM_TOOLS_TOKENS.admin;
+  const estSystem = msgs.length > 0 ? staticBase : 0;
+  const estTotal = estSystem + estUser + estTools + estAssistant;
+
   const inputTokens = latestUsage?.input || 0;
   const cacheReadTokens = latestUsage?.cacheRead || 0;
   const outputTokens = latestUsage?.output || 0;
-  const contextTokens = inputTokens + cacheReadTokens + outputTokens;
+  const exactTotal = inputTokens + cacheReadTokens + outputTokens;
+
+  // Use exact server token count when available, and proportionally scale category buckets
+  const contextTokens = exactTotal > 0 ? exactTotal : estTotal;
+  const scale = exactTotal > 0 && estTotal > 0 ? exactTotal / estTotal : 1;
+
+  const systemTokens = Math.round(estSystem * scale);
+  const userTokens = Math.round(estUser * scale);
+  const toolTokens = Math.round(estTools * scale);
+  const assistantTokens = Math.max(0, contextTokens - systemTokens - userTokens - toolTokens);
+
   const contextPct = Math.min(100, Number(((contextTokens * 100) / CONTEXT_WINDOW_TOKENS).toFixed(1)));
+  const promptTotal = inputTokens + cacheReadTokens;
+  const cacheHitPct = promptTotal > 0 ? Math.round((cacheReadTokens * 100) / promptTotal) : null;
+
   return {
     tps: lastMetrics?.tps ?? null,
     live: !!lastMetrics?.live,
-    contextTokens: contextTokens || lastMetrics?.contextTokens || 0,
+    contextTokens,
     contextWindow: CONTEXT_WINDOW_TOKENS,
-    contextPct: contextTokens ? contextPct : (lastMetrics?.contextPct || 0),
+    contextPct,
+    remainingTokens: Math.max(0, CONTEXT_WINDOW_TOKENS - contextTokens),
     inputTokens,
     cacheReadTokens,
+    cacheHitPct,
     outputTokens: outputTokens || lastMetrics?.outputTokens || 0,
+    messageCount: msgs.length,
+    activeMessageCount: activeMsgs.length,
+    windowLimit: CONTEXT_WINDOW_MSGS,
+    windowTrimmed: msgs.length > activeMsgs.length,
+    breakdown: {
+      system: systemTokens,
+      user: userTokens,
+      tools: toolTokens,
+      assistant: assistantTokens,
+    },
   };
 }
 
@@ -60,8 +150,6 @@ export function sanitizeContextMessages(msgs, maxMsgs = CONTEXT_WINDOW_MSGS) {
   for (let i = 0; i < msgs.length; i++) {
     const m = msgs[i];
     if (m.role === "assistant" && (m.stopReason === "aborted" || m.stopReason === "error")) {
-      // Only keep a compact closed assistant stub if followed by another user turn,
-      // preventing an earlier toolResult from confusing the next user turn.
       const hasFollowingUser = msgs.slice(i + 1).some((x) => x.role === "user");
       if (hasFollowingUser) {
         cleaned.push({
@@ -79,16 +167,40 @@ export function sanitizeContextMessages(msgs, maxMsgs = CONTEXT_WINDOW_MSGS) {
   if (cleaned.length <= maxMsgs) return cleaned;
 
   let start = cleaned.length - maxMsgs;
-  // Advance until we land on a clean `user` message boundary
   while (start < cleaned.length && cleaned[start]?.role !== "user") {
     start += 1;
   }
   if (start >= cleaned.length) {
-    // Fallback: walk backwards to find the last user message
     start = cleaned.length - 1;
     while (start > 0 && cleaned[start]?.role !== "user") start -= 1;
   }
   return cleaned.slice(start);
+}
+
+export function extractUserBubbleMeta(content) {
+  const blocks = Array.isArray(content) ? content : [];
+  const rawText =
+    typeof content === "string"
+      ? content
+      : blocks.filter((c) => c.type === "text").map((c) => c.text || "").join("\n");
+  const images = blocks
+    .filter((c) => c.type === "image" && c.data)
+    .map((c) => ({ mimeType: c.mimeType || "image/png", data: c.data }));
+  const files = [];
+  const mentions = [];
+  let visibleText = rawText.replace(/\n*\[附件文件:\s*([^\]]+)\]\n```[\s\S]*?```/g, (_, fname) => {
+    files.push({ name: fname.trim() });
+    return "";
+  });
+  visibleText = visibleText.replace(/^\[引用对象:\s*([^\]]+)\]\n?/m, (_, mlist) => {
+    for (const token of mlist.split(/[，,]\s*/)) {
+      const t = token.trim();
+      if (t) mentions.push(t);
+    }
+    return "";
+  });
+  visibleText = visibleText.replace(/^\[当前控制台页面:\s*[^\]]+\]\n?/, "").trim();
+  return { text: visibleText, images, files, mentions };
 }
 
 /**
@@ -112,36 +224,14 @@ export function buildTranscriptItems(rawMessages, liveState = null) {
   for (const m of raw) {
     if (m.role === "user") {
       curAssistant = null;
-      const blocks = Array.isArray(m.content) ? m.content : [];
-      const rawText =
-        typeof m.content === "string"
-          ? m.content
-          : blocks.filter((c) => c.type === "text").map((c) => c.text || "").join("\n");
-      const images = blocks
-        .filter((c) => c.type === "image" && c.data)
-        .map((c) => ({ mimeType: c.mimeType || "image/png", data: c.data }));
-      // Extract clean file attachment headers & @mention hints so user bubbles stay tidy
-      const files = [];
-      const mentions = [];
-      let visibleText = rawText.replace(/\n*\[附件文件:\s*([^\]]+)\]\n```[\s\S]*?```/g, (_, fname) => {
-        files.push({ name: fname.trim() });
-        return "";
-      });
-      visibleText = visibleText.replace(/^\[引用对象:\s*([^\]]+)\]\n?/m, (_, mlist) => {
-        for (const token of mlist.split(/[，,]\s*/)) {
-          const t = token.trim();
-          if (t) mentions.push(t);
-        }
-        return "";
-      });
-      visibleText = visibleText.replace(/^\[当前控制台页面:\s*[^\]]+\]\n?/, "").trim();
+      const meta = extractUserBubbleMeta(m.content);
       items.push({
         id: `u-${m.timestamp || items.length}`,
         role: "user",
-        text: visibleText,
-        images,
-        files,
-        mentions,
+        text: meta.text,
+        images: meta.images,
+        files: meta.files,
+        mentions: meta.mentions,
         ts: m.timestamp || Date.now(),
       });
     } else if (m.role === "assistant") {
@@ -190,7 +280,6 @@ export function buildTranscriptItems(rawMessages, liveState = null) {
     }
   }
 
-  // Merge in-flight streaming blocks when reconnecting to an active run
   if (liveState?.active && liveState.blocks.length) {
     if (!curAssistant) {
       curAssistant = {
@@ -206,7 +295,6 @@ export function buildTranscriptItems(rawMessages, liveState = null) {
     } else {
       curAssistant.streaming = true;
     }
-    // Append only live blocks that haven't been flushed into agent.state.messages yet
     const existingToolIds = new Set(curAssistant.blocks.filter((b) => b.type === "tool").map((b) => b.id));
     for (const lb of liveState.blocks) {
       if (lb.type === "tool" && existingToolIds.has(lb.id)) {
@@ -240,6 +328,14 @@ export function buildTranscriptItems(rawMessages, liveState = null) {
   return items;
 }
 
+const VALID_THINK_LEVELS = new Set(["off", "low", "medium", "high"]);
+
+export function normalizeThinkingLevel(level, boolFallback = true) {
+  if (typeof level === "string" && VALID_THINK_LEVELS.has(level)) return level;
+  if (typeof level === "boolean") return level ? "low" : "off";
+  return boolFallback ? "low" : "off";
+}
+
 export class SessionStore {
   constructor(dir = SESSIONS_DIR) {
     this.dir = dir;
@@ -255,10 +351,13 @@ export class SessionStore {
   save(rec) {
     const payload = {
       id: rec.id,
+      role: rec.role || "admin",
+      owner: rec.owner || "admin",
       title: rec.title,
       createdAt: rec.createdAt,
       updatedAt: rec.updatedAt,
-      thinking: rec.thinking,
+      thinking: rec.thinkingLevel !== "off",
+      thinkingLevel: rec.thinkingLevel,
       messages: rec.agent.state.messages,
     };
     const fp = this.fileFor(rec.id);
@@ -270,15 +369,18 @@ export class SessionStore {
 
   pruneOld() {
     try {
-      const files = fs
-        .readdirSync(this.dir)
-        .filter((f) => f.endsWith(".json"))
-        .map((f) => {
-          const fp = path.join(this.dir, f);
-          return { f, fp, mtime: fs.statSync(fp).mtimeMs };
-        })
-        .sort((a, b) => b.mtime - a.mtime);
-      for (const old of files.slice(MAX_SAVED_SESSIONS)) {
+      const adminFiles = [];
+      const guestFiles = [];
+      for (const f of fs.readdirSync(this.dir)) {
+        if (!f.endsWith(".json")) continue;
+        const fp = path.join(this.dir, f);
+        const mtime = fs.statSync(fp).mtimeMs;
+        if (f.startsWith("guest-")) guestFiles.push({ f, fp, mtime });
+        else adminFiles.push({ f, fp, mtime });
+      }
+      adminFiles.sort((a, b) => b.mtime - a.mtime);
+      guestFiles.sort((a, b) => b.mtime - a.mtime);
+      for (const old of [...adminFiles.slice(MAX_SAVED_SESSIONS), ...guestFiles.slice(MAX_GUEST_SESSIONS_TOTAL)]) {
         const sid = old.f.slice(0, -5);
         if (!this.sessions.get(sid)?.agent?.state?.isStreaming) {
           fs.unlinkSync(old.fp);
@@ -288,16 +390,91 @@ export class SessionStore {
     } catch {}
   }
 
+  publicQueueView(rec) {
+    return (rec.queuedItems || []).map((q) => ({
+      id: q.id,
+      mode: q.mode,
+      text: q.visibleText,
+      mentions: q.mentions || [],
+      fileCount: (q.files || []).length,
+      imageCount: q.imageCount || 0,
+      ts: q.ts,
+    }));
+  }
+
+  syncQueues(rec) {
+    rec.agent.clearAllQueues();
+    for (const q of rec.queuedItems) {
+      const msg = { role: "user", content: q.parts, timestamp: q.ts };
+      if (q.mode === "steer") rec.agent.steer(msg);
+      else rec.agent.followUp(msg);
+    }
+    rec.broadcast("queue_update", { items: this.publicQueueView(rec) });
+  }
+
+  enqueue(rec, { mode = "followup", parts, ts = Date.now() }) {
+    const safeMode = mode === "steer" ? "steer" : "followup";
+    const meta = extractUserBubbleMeta(parts);
+    const entry = {
+      id: `q-${crypto.randomBytes(3).toString("hex")}`,
+      mode: safeMode,
+      parts,
+      visibleText: meta.text,
+      mentions: meta.mentions,
+      files: meta.files,
+      imageCount: meta.images.length,
+      images: meta.images,
+      ts,
+    };
+    rec.queuedItems.push(entry);
+    this.syncQueues(rec);
+    return entry;
+  }
+
+  promoteQueued(rec, qid) {
+    const idx = rec.queuedItems.findIndex((q) => q.id === qid);
+    if (idx < 0) return false;
+    rec.queuedItems[idx].mode = "steer";
+    // Move promoted steer item ahead of followup items
+    const [item] = rec.queuedItems.splice(idx, 1);
+    const firstFollowIdx = rec.queuedItems.findIndex((q) => q.mode === "followup");
+    if (firstFollowIdx < 0) rec.queuedItems.push(item);
+    else rec.queuedItems.splice(firstFollowIdx, 0, item);
+    this.syncQueues(rec);
+    return true;
+  }
+
+  removeQueued(rec, qid) {
+    const before = rec.queuedItems.length;
+    rec.queuedItems = rec.queuedItems.filter((q) => q.id !== qid);
+    if (rec.queuedItems.length === before) return false;
+    this.syncQueues(rec);
+    return true;
+  }
+
+  clearQueued(rec) {
+    rec.queuedItems = [];
+    this.syncQueues(rec);
+  }
+
   create(id = null, initial = null) {
-    const sid = id || `ops-${Date.now().toString(36)}-${crypto.randomBytes(3).toString("hex")}`;
+    const role = initial?.role === "guest" ? "guest" : "admin";
+    const owner = role === "admin" ? "admin" : String(initial?.owner || "guest:anon").slice(0, 80);
+    const prefix = role === "guest" ? "guest" : "ops";
+    const sid = id || `${prefix}-${Date.now().toString(36)}-${crypto.randomBytes(3).toString("hex")}`;
+    const thinkingLevel = normalizeThinkingLevel(initial?.thinkingLevel ?? initial?.thinking, true);
     const rec = {
       id: sid,
-      title: initial?.title || "新运维会话",
+      role,
+      owner,
+      title: initial?.title || (role === "guest" ? "访客只读会话" : "新运维会话"),
       createdAt: initial?.createdAt || new Date().toISOString(),
       updatedAt: initial?.updatedAt || new Date().toISOString(),
-      thinking: initial?.thinking ?? true,
+      thinking: thinkingLevel !== "off",
+      thinkingLevel,
       sseClients: new Set(),
       pendingConfirms: new Map(),
+      queuedItems: [],
       toolTimers: new Map(),
       live: { active: false, startedAt: 0, blocks: [] },
       turnTiming: { startAt: 0, firstTokAt: 0, deltaChars: 0, lastEmitAt: 0 },
@@ -327,11 +504,13 @@ export class SessionStore {
     const agent = new Agent({
       sessionId: sid,
       toolExecution: "parallel",
+      steeringMode: "one-at-a-time",
+      followUpMode: "one-at-a-time",
       initialState: {
-        systemPrompt: SYSTEM_PROMPT,
+        systemPrompt: role === "guest" ? SYSTEM_PROMPT_GUEST : SYSTEM_PROMPT,
         model: makeQwenModel(),
-        thinkingLevel: rec.thinking ? "low" : "off",
-        tools: createOpsTools(),
+        thinkingLevel,
+        tools: createOpsTools(role),
         messages: Array.isArray(initial?.messages) ? initial.messages : [],
       },
       getApiKey: () => readLlmApiKey(),
@@ -339,6 +518,13 @@ export class SessionStore {
       beforeToolCall: async (ctx, signal) => {
         const toolName = ctx.toolCall.name;
         const args = ctx.args || {};
+        // Defense-in-depth RBAC lock: guest sessions can NEVER run any non-whitelist tool
+        if (rec.role !== "admin" && !GUEST_ALLOWED_TOOLS.has(toolName)) {
+          return {
+            block: true,
+            reason: "当前为访客只读模式，仅允许查询公开脱敏指标；该操作需要管理员权限。",
+          };
+        }
         if (!requiresConfirmation(toolName, args)) return undefined;
 
         const confirmId = `cfm-${crypto.randomBytes(4).toString("hex")}`;
@@ -386,8 +572,23 @@ export class SessionStore {
       if (ev.type === "agent_start") {
         rec.live = { active: true, startedAt: Date.now(), blocks: [] };
         rec.broadcast("status", { running: true });
+      } else if (ev.type === "message_start" && ev.message?.role === "user") {
+        // Check if this user message came from our Queue (followUp) or Steer queue
+        const qIdx = rec.queuedItems.findIndex((q) => q.ts === ev.message.timestamp);
+        if (qIdx >= 0) {
+          const [consumed] = rec.queuedItems.splice(qIdx, 1);
+          rec.broadcast("queue_update", { items: this.publicQueueView(rec) });
+          rec.broadcast("queued_started", {
+            id: consumed.id,
+            mode: consumed.mode,
+            text: consumed.visibleText,
+            mentions: consumed.mentions,
+            files: consumed.files,
+            images: consumed.images,
+            ts: consumed.ts,
+          });
+        }
       } else if (ev.type === "message_start" && ev.message?.role === "assistant") {
-        // Fresh LLM turn within this run — close previous live text/thinking blocks
         for (const b of rec.live.blocks) {
           if (b.streaming) {
             b.streaming = false;
@@ -406,17 +607,14 @@ export class SessionStore {
           if (now - rec.turnTiming.lastEmitAt >= 260) {
             rec.turnTiming.lastEmitAt = now;
             const elapsedSec = Math.max(0.25, (now - rec.turnTiming.firstTokAt) / 1000);
-            // Approximate CJK/English hybrid tokens (~1.6 chars/token) during live stream
             const estOut = Math.max(1, Math.round(rec.turnTiming.deltaChars / 1.6));
             const estTps = Number((estOut / elapsedSec).toFixed(1));
-            const base = computeTranscriptMetrics(rec.agent.state.messages, rec.lastMetrics);
+            const base = computeContextBreakdown(rec.agent.state.messages, rec.lastMetrics, rec.role);
             rec.lastMetrics = {
               ...base,
               tps: estTps,
               live: true,
               outputTokens: estOut,
-              contextTokens: Math.max(base.contextTokens, estOut),
-              contextPct: Math.min(100, Number(((Math.max(base.contextTokens, estOut) * 100) / CONTEXT_WINDOW_TOKENS).toFixed(1))),
             };
             rec.broadcast("metrics", rec.lastMetrics);
           }
@@ -427,7 +625,6 @@ export class SessionStore {
           rec.broadcast("thinking_delta", { delta: ame.delta });
           trackLiveSpeed(ame.delta);
         } else if (ame.type === "text_delta" && ame.delta) {
-          // Close any open thinking block when answer text begins
           for (const b of rec.live.blocks) {
             if (b.type === "thinking" && b.streaming) {
               b.streaming = false;
@@ -483,13 +680,12 @@ export class SessionStore {
           preview: txt.slice(0, 16000),
         });
       } else if (ev.type === "message_end" && ev.message?.role === "assistant") {
-        // Message is now persisted in agent.state.messages; reset live delta buffer for next turn
         rec.live.blocks = [];
         const usage = ev.message.usage || {};
         const outTok = usage.output || 0;
         const elapsedSec = Math.max(0.08, (Date.now() - (rec.turnTiming.firstTokAt || rec.turnTiming.startAt || Date.now())) / 1000);
         const exactTps = outTok > 0 ? Number((outTok / elapsedSec).toFixed(1)) : (rec.lastMetrics?.tps ?? null);
-        const m = computeTranscriptMetrics([...(rec.agent.state.messages || []), ev.message], { tps: exactTps, live: false });
+        const m = computeContextBreakdown([...(rec.agent.state.messages || []), ev.message], { tps: exactTps, live: false }, rec.role);
         rec.lastMetrics = m;
         rec.broadcast("metrics", m);
         if (ev.message.stopReason === "aborted") {
@@ -502,6 +698,10 @@ export class SessionStore {
       } else if (ev.type === "agent_end") {
         rec.live = { active: false, startedAt: 0, blocks: [] };
         rec.toolTimers.clear();
+        if (rec.queuedItems.length && !rec.agent.hasQueuedMessages()) {
+          rec.queuedItems = [];
+          rec.broadcast("queue_update", { items: [] });
+        }
         rec.updatedAt = new Date().toISOString();
         try { this.save(rec); } catch {}
         rec.broadcast("status", { running: false });
@@ -512,6 +712,120 @@ export class SessionStore {
     rec.agent = agent;
     this.sessions.set(sid, rec);
     return rec;
+  }
+
+  /** Summarize older turns with Qwen4 to free context tokens while preserving recent turns. */
+  async compact(rec) {
+    if (rec.agent.state.isStreaming) {
+      throw new Error("当前会话正在运行中，请等本轮结束或中止后再压缩上下文");
+    }
+    const msgs = rec.agent.state.messages || [];
+    const userIndices = [];
+    for (let i = 0; i < msgs.length; i++) {
+      if (msgs[i].role === "user") userIndices.push(i);
+    }
+    if (userIndices.length < 2) {
+      throw new Error("当前对话轮数较少，无需压缩");
+    }
+
+    const beforeMetrics = computeContextBreakdown(msgs, rec.lastMetrics, rec.role);
+    // Keep the most recent user turn intact; summarize everything before it
+    const splitIdx = userIndices[userIndices.length - 1];
+    const older = msgs.slice(0, splitIdx);
+    const tail = msgs.slice(splitIdx);
+
+    const digestLines = [];
+    for (const m of older) {
+      if (m.role === "user") {
+        const meta = extractUserBubbleMeta(m.content);
+        digestLines.push(`[用户] ${meta.text.slice(0, 600)}`);
+      } else if (m.role === "assistant") {
+        const txt = (m.content || []).filter((b) => b.type === "text").map((b) => b.text).join("\n").trim();
+        const tcs = (m.content || []).filter((b) => b.type === "toolCall").map((b) => `${b.name}(${JSON.stringify(b.arguments || {})})`);
+        if (tcs.length) digestLines.push(`[工具调用] ${tcs.join(", ")}`);
+        if (txt) digestLines.push(`[助手] ${txt.slice(0, 1200)}`);
+      } else if (m.role === "toolResult") {
+        const txt = (m.content || []).map((c) => c.text || "").join("\n").slice(0, 400);
+        digestLines.push(`[工具返回 ${m.toolName || ""}] ${txt}`);
+      }
+    }
+
+    const rawDigest = digestLines.join("\n").slice(0, 28000);
+    const apiKey = readLlmApiKey();
+    const res = await fetch(`${LLM_BASE_URL}/chat/completions`, {
+      method: "POST",
+      signal: AbortSignal.timeout(45000),
+      headers: {
+        Authorization: `Bearer ${apiKey}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        model: MODEL_ID,
+        max_tokens: 1024,
+        temperature: 0.2,
+        chat_template_kwargs: { enable_thinking: false },
+        messages: [
+          {
+            role: "system",
+            content:
+              "你是运维会话上下文压缩器。请将历史排障记录提炼为简洁、高密度的中文结构化检查点（保留关键指标数值、GPU/服务/节点名、已确认结论、已执行或被拒操作、待处理项），不要编造，控制在 400 字以内。",
+          },
+          { role: "user", content: rawDigest },
+        ],
+      }),
+    });
+    if (!res.ok) throw new Error(`摘要模型返回 HTTP ${res.status}`);
+    const data = await res.json();
+    const summary = String(data?.choices?.[0]?.message?.content || "").trim();
+    if (!summary) throw new Error("摘要生成为空");
+
+    const now = Date.now();
+    // Strip stale pre-compaction usage on preserved tail assistant messages so
+    // post-compaction context breakdown reflects the actually compacted history
+    // immediately (until the next LLM turn provides fresh server usage).
+    const cleanTail = tail.map((m) =>
+      m.role === "assistant"
+        ? {
+            ...m,
+            usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
+          }
+        : m
+    );
+    const compacted = [
+      {
+        role: "user",
+        content: [{ type: "text", text: "【已压缩历史上下文摘要】" }],
+        timestamp: now - 2,
+      },
+      {
+        role: "assistant",
+        content: [{ type: "text", text: `**历史排障上下文摘要**\n\n${summary}` }],
+        api: "openai-completions",
+        provider: "sysumirror-qwen",
+        model: MODEL_ID,
+        usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
+        stopReason: "stop",
+        timestamp: now - 1,
+      },
+      ...cleanTail,
+    ];
+
+    rec.agent.state.messages = compacted;
+    rec.updatedAt = new Date().toISOString();
+    rec.lastMetrics = computeContextBreakdown(compacted, { tps: rec.lastMetrics?.tps ?? null, live: false }, rec.role);
+    this.save(rec);
+    const afterMetrics = rec.lastMetrics;
+    const savedPct =
+      beforeMetrics.contextTokens > 0
+        ? Math.max(0, Math.round(((beforeMetrics.contextTokens - afterMetrics.contextTokens) * 100) / beforeMetrics.contextTokens))
+        : 0;
+    return {
+      beforeTokens: beforeMetrics.contextTokens,
+      afterTokens: afterMetrics.contextTokens,
+      savedPct,
+      summary,
+      transcript: this.formatTranscript(rec),
+    };
   }
 
   get(id) {
@@ -526,12 +840,26 @@ export class SessionStore {
     }
   }
 
+  /** Scope-checked lookup: ensures guests can NEVER read or mutate admin or other-guest sessions. */
+  getForScope(id, scope = { role: "admin", owner: "admin" }) {
+    const rec = this.get(id);
+    if (!rec) return { status: 404, rec: null };
+    const wantRole = scope?.role === "guest" ? "guest" : "admin";
+    const wantOwner = wantRole === "admin" ? "admin" : String(scope?.owner || "guest:anon");
+    if (rec.role !== wantRole || rec.owner !== wantOwner) {
+      return { status: 403, rec: null };
+    }
+    return { status: 200, rec };
+  }
+
   remove(id) {
     const rec = this.sessions.get(id);
     if (rec) {
       for (const entry of rec.pendingConfirms.values()) {
         try { entry.resolve(false); } catch {}
       }
+      rec.queuedItems = [];
+      try { rec.agent.clearAllQueues(); } catch {}
       try { rec.agent.abort(); } catch {}
       rec.broadcast("deleted", { id });
       for (const res of rec.sseClients) {
@@ -544,49 +872,64 @@ export class SessionStore {
     if (fs.existsSync(fp)) fs.unlinkSync(fp);
   }
 
-  list() {
+  list(scope = { role: "admin", owner: "admin" }) {
+    const wantRole = scope?.role === "guest" ? "guest" : "admin";
+    const wantOwner = wantRole === "admin" ? "admin" : String(scope?.owner || "guest:anon");
     const byId = new Map();
     for (const fn of fs.readdirSync(this.dir)) {
       if (!fn.endsWith(".json")) continue;
       try {
         const d = JSON.parse(fs.readFileSync(path.join(this.dir, fn), "utf-8"));
-        if (d?.id) {
+        const dRole = d?.role === "guest" ? "guest" : "admin";
+        const dOwner = dRole === "admin" ? "admin" : String(d?.owner || "");
+        if (d?.id && dRole === wantRole && dOwner === wantOwner) {
           byId.set(d.id, {
             id: d.id,
-            title: d.title || "运维会话",
+            role: dRole,
+            title: d.title || (dRole === "guest" ? "访客只读会话" : "运维会话"),
             createdAt: d.createdAt,
             updatedAt: d.updatedAt,
             thinking: d.thinking ?? true,
+            thinkingLevel: normalizeThinkingLevel(d.thinkingLevel ?? d.thinking, true),
             messageCount: (d.messages || []).filter((m) => m.role === "user").length,
             isRunning: false,
             pendingConfirmCount: 0,
+            queuedCount: 0,
           });
         }
       } catch {}
     }
     for (const [id, rec] of this.sessions.entries()) {
+      if (rec.role !== wantRole || rec.owner !== wantOwner) continue;
       byId.set(id, {
         id,
+        role: rec.role,
         title: rec.title,
         createdAt: rec.createdAt,
         updatedAt: rec.updatedAt,
-        thinking: rec.thinking,
+        thinking: rec.thinkingLevel !== "off",
+        thinkingLevel: rec.thinkingLevel,
         messageCount: (rec.agent.state.messages || []).filter((m) => m.role === "user").length,
         isRunning: !!rec.agent.state.isStreaming,
         pendingConfirmCount: rec.pendingConfirms.size,
+        queuedCount: rec.queuedItems.length,
       });
     }
+    const maxItems = wantRole === "guest" ? 12 : 30;
     return [...byId.values()]
       .sort((a, b) => String(b.updatedAt || "").localeCompare(String(a.updatedAt || "")))
-      .slice(0, 30);
+      .slice(0, maxItems);
   }
 
   formatTranscript(rec) {
     return {
       id: rec.id,
+      role: rec.role || "admin",
       title: rec.title,
-      thinking: rec.thinking,
+      thinking: rec.thinkingLevel !== "off",
+      thinkingLevel: rec.thinkingLevel,
       isRunning: !!rec.agent.state.isStreaming,
+      queuedItems: this.publicQueueView(rec),
       pendingConfirms: [...rec.pendingConfirms.values()].map((c) => ({
         confirm_id: c.id,
         tool_call_id: c.toolCallId,
@@ -594,7 +937,7 @@ export class SessionStore {
         args: c.args,
         summary: c.summary,
       })),
-      metrics: computeTranscriptMetrics(rec.agent.state.messages, rec.lastMetrics),
+      metrics: computeContextBreakdown(rec.agent.state.messages, rec.lastMetrics, rec.role),
       items: buildTranscriptItems(rec.agent.state.messages, rec.live),
     };
   }

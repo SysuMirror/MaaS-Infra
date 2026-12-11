@@ -80,6 +80,35 @@ export const infraApi = {
   agentAbort: (id) => request(`/api/infra/agent/sessions/${encodeURIComponent(id)}/abort`, { method: "POST", body: "{}" }),
   agentSteer: (id, message, attachments = []) =>
     request(`/api/infra/agent/sessions/${encodeURIComponent(id)}/steer`, { method: "POST", body: JSON.stringify({ message, attachments }) }),
+  agentQueue: (id, message, mode = "followup", attachments = []) =>
+    request(`/api/infra/agent/sessions/${encodeURIComponent(id)}/queue`, {
+      method: "POST",
+      body: JSON.stringify({ message, mode, attachments }),
+    }),
+  agentPromoteQueue: (id, qid) =>
+    request(`/api/infra/agent/sessions/${encodeURIComponent(id)}/queue/promote`, {
+      method: "POST",
+      body: JSON.stringify({ id: qid }),
+    }),
+  agentRemoveQueue: (id, qid) =>
+    request(`/api/infra/agent/sessions/${encodeURIComponent(id)}/queue/${encodeURIComponent(qid)}`, {
+      method: "DELETE",
+    }),
+  agentClearQueue: (id) =>
+    request(`/api/infra/agent/sessions/${encodeURIComponent(id)}/queue/clear`, {
+      method: "POST",
+      body: "{}",
+    }),
+  agentCompact: (id) =>
+    request(`/api/infra/agent/sessions/${encodeURIComponent(id)}/compact`, {
+      method: "POST",
+      body: "{}",
+    }),
+  agentRename: (id, title) =>
+    request(`/api/infra/agent/sessions/${encodeURIComponent(id)}/rename`, {
+      method: "POST",
+      body: JSON.stringify({ title }),
+    }),
   agentConfirm: (id, confirm_id, approved) =>
     request(`/api/infra/agent/sessions/${encodeURIComponent(id)}/confirm`, {
       method: "POST",

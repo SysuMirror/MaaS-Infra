@@ -1,13 +1,56 @@
 /**
  * SysuMirror AI Infra SRE Ops Agent HTTP + SSE Sidecar.
- * Mounted behind rag_proxy /api/infra/agent/* (protected by ConsoleAuth).
- * Features: SSE keepalive heartbeat, live reconnect stream (/events), steer broadcast, HITL confirm.
+ * Features: Dual-role RBAC (admin vs guest read-only with strict session isolation & rate limits),
+ * SSE keepalive heartbeat, live reconnect stream (/events),
+ * Queue (followUp) + Steer management, /compact summarization, rename, HITL confirm.
  */
 import http from "node:http";
 import { AGENT_HOST, AGENT_PORT, MODEL_ID, SSE_HEARTBEAT_MS } from "./config.mjs";
-import { SessionStore } from "./session_store.mjs";
+import { SessionStore, normalizeThinkingLevel } from "./session_store.mjs";
 
 const store = new SessionStore();
+
+// Lightweight in-memory guest rate limiter (fail-safe protection for shared GPU cluster)
+const GUEST_RPM_LIMIT = 12;
+const GUEST_CONCURRENT_LIMIT = 3;
+const guestRateLog = new Map(); // owner -> number[] timestamps
+
+function checkGuestRateLimit(owner) {
+  const now = Date.now();
+  const windowStart = now - 60_000;
+  const hist = (guestRateLog.get(owner) || []).filter((t) => t > windowStart);
+  if (hist.length >= GUEST_RPM_LIMIT) {
+    guestRateLog.set(owner, hist);
+    return "访客请求过于频繁（每分钟上限 12 次），请稍候再试或登录管理员账号。";
+  }
+  let activeGuests = 0;
+  for (const rec of store.sessions.values()) {
+    if (rec.role === "guest" && rec.agent?.state?.isStreaming) activeGuests += 1;
+  }
+  if (activeGuests >= GUEST_CONCURRENT_LIMIT) {
+    return "当前访客体验通道繁忙，请稍候几秒再试。";
+  }
+  hist.push(now);
+  guestRateLog.set(owner, hist);
+  if (guestRateLog.size > 500) {
+    for (const [k, v] of guestRateLog.entries()) {
+      if (!v.length || v[v.length - 1] < windowStart) guestRateLog.delete(k);
+    }
+  }
+  return null;
+}
+
+/** Fail-closed caller scope extracted from trusted gateway proxy headers. */
+function getCallerScope(req) {
+  const role = req.headers["x-infra-role"] === "admin" ? "admin" : "guest";
+  const owner =
+    role === "admin"
+      ? "admin"
+      : String(req.headers["x-infra-owner"] || "guest:anon")
+          .replace(/[^a-zA-Z0-9:_.-]/g, "")
+          .slice(0, 80) || "guest:anon";
+  return { role, owner };
+}
 
 function sendJson(res, status, obj) {
   const buf = Buffer.from(JSON.stringify(obj), "utf-8");
@@ -96,11 +139,24 @@ function attachSse(req, res, rec) {
   return cleanup;
 }
 
+function lookupScopedOrReply(res, sid, scope) {
+  const { status, rec } = store.getForScope(sid, scope);
+  if (!rec) {
+    sendJson(res, status, {
+      ok: false,
+      error: status === 403 ? "无权访问该会话" : "Session not found",
+    });
+    return null;
+  }
+  return rec;
+}
+
 const server = http.createServer(async (req, res) => {
   try {
     const url = new URL(req.url || "/", `http://${AGENT_HOST}:${AGENT_PORT}`);
     const p = url.pathname;
     const method = req.method || "GET";
+    const scope = getCallerScope(req);
 
     if (p === "/health" && method === "GET") {
       return sendJson(res, 200, {
@@ -108,40 +164,95 @@ const server = http.createServer(async (req, res) => {
         engine: "@mariozechner/pi-agent-core",
         model: MODEL_ID,
         port: AGENT_PORT,
+        role: scope.role,
       });
     }
 
     if (p === "/sessions" && method === "GET") {
-      return sendJson(res, 200, { ok: true, data: store.list() });
+      return sendJson(res, 200, { ok: true, data: store.list(scope), role: scope.role });
     }
 
     if (p === "/sessions" && method === "POST") {
       const body = await readJson(req);
-      const rec = store.create(null, { title: body.title || "新运维会话", thinking: body.thinking ?? true });
+      const rec = store.create(null, {
+        role: scope.role,
+        owner: scope.owner,
+        title: body.title || (scope.role === "guest" ? "访客只读会话" : "新运维会话"),
+        thinking: body.thinking ?? true,
+        thinkingLevel: body.thinkingLevel,
+      });
       store.save(rec);
       return sendJson(res, 200, { ok: true, data: store.formatTranscript(rec) });
     }
 
-    const mSess = p.match(/^\/sessions\/([a-zA-Z0-9_-]+)(?:\/(chat|events|abort|steer|confirm))?$/);
+    // Queue item delete: DELETE /sessions/:id/queue/:qid
+    const mQueueItem = p.match(/^\/sessions\/([a-zA-Z0-9_-]+)\/queue\/([a-zA-Z0-9_-]+)$/);
+    if (mQueueItem && method === "DELETE") {
+      const rec = lookupScopedOrReply(res, mQueueItem[1], scope);
+      if (!rec) return;
+      const ok = store.removeQueued(rec, mQueueItem[2]);
+      return sendJson(res, ok ? 200 : 404, { ok, data: store.publicQueueView(rec) });
+    }
+
+    // Queue sub-actions: /sessions/:id/queue/(promote|clear)
+    const mQueueAct = p.match(/^\/sessions\/([a-zA-Z0-9_-]+)\/queue\/(promote|clear)$/);
+    if (mQueueAct && method === "POST") {
+      const rec = lookupScopedOrReply(res, mQueueAct[1], scope);
+      if (!rec) return;
+      if (mQueueAct[2] === "clear") {
+        store.clearQueued(rec);
+        return sendJson(res, 200, { ok: true, data: [] });
+      }
+      const body = await readJson(req);
+      const ok = store.promoteQueued(rec, String(body.id || ""));
+      return sendJson(res, ok ? 200 : 404, { ok, data: store.publicQueueView(rec) });
+    }
+
+    const mSess = p.match(/^\/sessions\/([a-zA-Z0-9_-]+)(?:\/(chat|events|abort|steer|queue|confirm|compact|rename))?$/);
     if (mSess) {
       const sid = mSess[1];
       const action = mSess[2] || "";
 
       if (!action && method === "GET") {
-        const rec = store.get(sid);
-        if (!rec) return sendJson(res, 404, { ok: false, error: "Session not found" });
+        const rec = lookupScopedOrReply(res, sid, scope);
+        if (!rec) return;
         return sendJson(res, 200, { ok: true, data: store.formatTranscript(rec) });
       }
 
       if (!action && method === "DELETE") {
+        const rec = lookupScopedOrReply(res, sid, scope);
+        if (!rec) return;
         store.remove(sid);
         return sendJson(res, 200, { ok: true });
       }
 
-      // Live SSE reconnect endpoint for an active session
+      if (action === "rename" && method === "POST") {
+        const rec = lookupScopedOrReply(res, sid, scope);
+        if (!rec) return;
+        const body = await readJson(req);
+        const title = String(body.title || "").trim().slice(0, 48);
+        if (!title) return sendJson(res, 400, { ok: false, error: "标题不能为空" });
+        rec.title = title;
+        rec.updatedAt = new Date().toISOString();
+        store.save(rec);
+        rec.broadcast("session", { id: rec.id, title: rec.title });
+        return sendJson(res, 200, { ok: true, data: { id: rec.id, title: rec.title } });
+      }
+
+      if (action === "compact" && method === "POST") {
+        const rec = lookupScopedOrReply(res, sid, scope);
+        if (!rec) return;
+        try {
+          const result = await store.compact(rec);
+          return sendJson(res, 200, { ok: true, data: result });
+        } catch (err) {
+          return sendJson(res, 400, { ok: false, error: String(err?.message || err) });
+        }
+      }
+
       if (action === "events" && method === "GET") {
-        const rec = store.get(sid);
-        if (!rec) return sendJson(res, 404, { ok: false, error: "Session not found" });
+        const rec = lookupScopedOrReply(res, sid, scope);
+        if (!rec) return;
         const cleanup = attachSse(req, res, rec);
         res.write(`event: snapshot\ndata: ${JSON.stringify(store.formatTranscript(rec))}\n\n`);
         if (!rec.agent.state.isStreaming) {
@@ -160,18 +271,22 @@ const server = http.createServer(async (req, res) => {
       }
 
       if (action === "abort" && method === "POST") {
-        const rec = store.get(sid);
-        if (!rec) return sendJson(res, 404, { ok: false, error: "Session not found" });
+        const rec = lookupScopedOrReply(res, sid, scope);
+        if (!rec) return;
         for (const entry of rec.pendingConfirms.values()) {
           try { entry.resolve(false); } catch {}
         }
+        store.clearQueued(rec);
         rec.agent.abort();
         return sendJson(res, 200, { ok: true });
       }
 
       if (action === "confirm" && method === "POST") {
-        const rec = store.get(sid);
-        if (!rec) return sendJson(res, 404, { ok: false, error: "Session not found" });
+        if (scope.role !== "admin") {
+          return sendJson(res, 403, { ok: false, error: "Admin permission required" });
+        }
+        const rec = lookupScopedOrReply(res, sid, scope);
+        if (!rec) return;
         const body = await readJson(req);
         const entry = rec.pendingConfirms.get(String(body.confirm_id || ""));
         if (!entry) return sendJson(res, 404, { ok: false, error: "Confirmation expired or not found" });
@@ -179,32 +294,45 @@ const server = http.createServer(async (req, res) => {
         return sendJson(res, 200, { ok: true, approved: !!body.approved });
       }
 
-      if (action === "steer" && method === "POST") {
-        const rec = store.get(sid);
-        if (!rec) return sendJson(res, 404, { ok: false, error: "Session not found" });
+      if ((action === "steer" || action === "queue") && method === "POST") {
+        const rec = lookupScopedOrReply(res, sid, scope);
+        if (!rec) return;
+        if (scope.role !== "admin") {
+          const limited = checkGuestRateLimit(scope.owner);
+          if (limited) return sendJson(res, 429, { ok: false, error: limited });
+        }
         const body = await readJson(req);
         const msg = String(body.message || "").trim();
         const atts = Array.isArray(body.attachments) ? body.attachments : [];
         if (!msg && !atts.length) return sendJson(res, 400, { ok: false, error: "Empty message" });
-        const ts = Date.now();
+        const mode = action === "steer" ? "steer" : body.mode === "steer" ? "steer" : "followup";
         const { parts } = buildUserContent(msg, atts);
-        rec.agent.steer({ role: "user", content: parts, timestamp: ts });
-        rec.broadcast("steer_injected", { text: msg, ts });
-        return sendJson(res, 200, { ok: true });
+        const entry = store.enqueue(rec, { mode, parts, ts: Date.now() });
+        return sendJson(res, 200, { ok: true, data: entry, queuedItems: store.publicQueueView(rec) });
       }
 
       if (action === "chat" && method === "POST") {
-        const rec = store.get(sid) || store.create(sid);
+        const lookup = store.getForScope(sid, scope);
+        if (lookup.status === 403) {
+          return sendJson(res, 403, { ok: false, error: "无权访问该会话" });
+        }
+        if (scope.role !== "admin") {
+          const limited = checkGuestRateLimit(scope.owner);
+          if (limited) return sendJson(res, 429, { ok: false, error: limited });
+        }
+        const rec = lookup.rec || store.create(sid, { role: scope.role, owner: scope.owner });
         const body = await readJson(req);
         const msg = String(body.message || "").trim();
         const atts = Array.isArray(body.attachments) ? body.attachments : [];
         if (!msg && !atts.length) return sendJson(res, 400, { ok: false, error: "消息和附件不能同时为空" });
 
-        if (typeof body.thinking === "boolean") {
-          rec.thinking = body.thinking;
-          rec.agent.state.thinkingLevel = body.thinking ? "low" : "off";
+        if (body.thinkingLevel !== undefined || typeof body.thinking === "boolean") {
+          const lvl = normalizeThinkingLevel(body.thinkingLevel ?? body.thinking, rec.thinking);
+          rec.thinkingLevel = lvl;
+          rec.thinking = lvl !== "off";
+          rec.agent.state.thinkingLevel = lvl;
         }
-        if (rec.title === "新运维会话") {
+        if (rec.title === "新运维会话" || rec.title === "访客只读会话") {
           const baseTitle = msg || (atts[0]?.type === "image" ? `图片: ${atts[0].name || "截图"}` : `附件: ${atts[0]?.name || "文件"}`);
           rec.title = baseTitle.slice(0, 24) + (baseTitle.length > 24 ? "…" : "");
         }
@@ -213,13 +341,12 @@ const server = http.createServer(async (req, res) => {
         const { parts } = buildUserContent(msg, atts, pageCtx);
 
         const cleanup = attachSse(req, res, rec);
-        res.write(`event: session\ndata: ${JSON.stringify({ id: rec.id, title: rec.title })}\n\n`);
+        res.write(`event: session\ndata: ${JSON.stringify({ id: rec.id, title: rec.title, role: rec.role })}\n\n`);
 
         try {
           if (rec.agent.state.isStreaming) {
-            const ts = Date.now();
-            rec.agent.steer({ role: "user", content: parts, timestamp: ts });
-            rec.broadcast("steer_injected", { text: msg, ts });
+            const mode = body.mode === "steer" ? "steer" : "followup";
+            store.enqueue(rec, { mode, parts, ts: Date.now() });
             await rec.agent.waitForIdle();
           } else {
             await rec.agent.prompt({ role: "user", content: parts, timestamp: Date.now() });
