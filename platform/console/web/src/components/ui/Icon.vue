@@ -167,5 +167,16 @@ defineProps({
       <circle cx="12" cy="10.5" r="2.2" />
       <path d="M8.5 16c.8-1.6 2-2.2 3.5-2.2s2.7.6 3.5 2.2" />
     </template>
+    <template v-else-if="name === 'at'">
+      <circle cx="12" cy="12" r="4" />
+      <path d="M16 8v5a2.5 2.5 0 0 0 5 0v-1a9 9 0 1 0-3.5 7.1" />
+    </template>
+    <template v-else-if="name === 'arrow-up'">
+      <path d="M12 19V5M6 11l6-6 6 6" />
+    </template>
+    <template v-else-if="name === 'brain'">
+      <path d="M9.5 4.5a3 3 0 0 0-5.2 2A3.2 3.2 0 0 0 3 9.2a3.2 3.2 0 0 0 1.4 2.7 3.2 3.2 0 0 0 .5 4.2 3 3 0 0 0 4.6 2.4V4.5z" />
+      <path d="M14.5 4.5a3 3 0 0 1 5.2 2A3.2 3.2 0 0 1 21 9.2a3.2 3.2 0 0 1-1.4 2.7 3.2 3.2 0 0 1-.5 4.2 3 3 0 0 1-4.6 2.4V4.5z" />
+    </template>
   </svg>
 </template>
