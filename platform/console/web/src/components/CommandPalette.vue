@@ -1,7 +1,7 @@
 <script setup>
 import { computed, nextTick, onMounted, onUnmounted, ref, watch } from "vue";
 import { infraApi } from "../api/client";
-import { jumpToLog, navigate, refreshAll, showToast, store, toggleTheme, watchJob } from "../stores/console";
+import { jumpToLog, navigate, refreshAll, showToast, store, toggleAgentCenter, toggleTheme, watchJob } from "../stores/console";
 
 const q = ref("");
 const inputRef = ref(null);
@@ -14,6 +14,7 @@ const actions = [
   { group: "导航", label: "服务 · 进程控制、路由表与巡检", run: () => navigate("services") },
   { group: "导航", label: "治理 · 流控维护、清理、告警与白名单", run: () => navigate("governance") },
   { group: "导航", label: "日志 · 11 路实时日志与审计", run: () => navigate("logs") },
+  { group: "快捷操作", label: "打开 Pi 运维 Agent (⌘J)", run: () => toggleAgentCenter(true) },
   { group: "快捷操作", label: "运行 20/20 契约门禁测试", run: () => runDiag("contract") },
   { group: "快捷操作", label: "运行全生态 7 节点探活", run: () => runDiag("ecosystem_probe") },
   { group: "快捷操作", label: "运行文本 3 题探活", run: () => runDiag("text_probe") },

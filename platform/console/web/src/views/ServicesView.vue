@@ -24,6 +24,7 @@ const svcLogMap = {
   "rag-proxy": "rag-proxy-out",
   "face-service": "face-service",
   "health-watchdog": "health-watchdog",
+  "infra-agent": "infra-agent-out",
   "tts-tunnel": "tts-tunnel-err",
 };
 

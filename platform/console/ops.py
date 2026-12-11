@@ -43,12 +43,14 @@ LOG_SOURCES: dict[str, Path] = {
     "face-service": DEPLOY_LOGS_DIR / "face-service.out.log",
     "face-service-err": DEPLOY_LOGS_DIR / "face-service.err.log",
     "health-watchdog": LOGS_DIR / "health-watchdog.log",
+    "infra-agent-out": DEPLOY_LOGS_DIR / "infra-agent.out.log",
+    "infra-agent-err": DEPLOY_LOGS_DIR / "infra-agent.err.log",
     "tts-tunnel-err": DEPLOY_LOGS_DIR / "tts-tunnel.err.log",
     "supervisord": DEPLOY_LOGS_DIR / "supervisord.log",
     "audit": AUDIT_LOG,
 }
 
-ALLOWED_SERVICES = {"strata-a", "face-service", "health-watchdog", "tts-tunnel", "rag-proxy"}
+ALLOWED_SERVICES = {"strata-a", "face-service", "health-watchdog", "tts-tunnel", "rag-proxy", "infra-agent"}
 ALLOWED_ENV_KEYS = {
     "STRATA_KV_PAGED_COW": {"0", "1"},
     "STRATA_PIPED_MTP": {"0", "1"},

@@ -15,6 +15,8 @@ const sourceOptions = [
   { value: "face-service", label: "face-service stdout" },
   { value: "face-service-err", label: "face-service stderr" },
   { value: "health-watchdog", label: "health-watchdog" },
+  { value: "infra-agent-out", label: "infra-agent stdout" },
+  { value: "infra-agent-err", label: "infra-agent stderr" },
   { value: "tts-tunnel-err", label: "tts-tunnel stderr" },
   { value: "supervisord", label: "supervisord" },
   { value: "audit", label: "控制台审计日志" },

@@ -9,6 +9,73 @@ from typing import Any, Callable
 from console.auth import ConsoleAuth
 from console.ops import ConsoleOps
 
+def _proxy_agent(handler, method: str, subpath: str, query: str = "") -> None:
+    """Stream-proxy authenticated /api/infra/agent/* requests to Pi Ops Agent (:18096)."""
+    import http.client
+
+    target_path = "/" + subpath.lstrip("/")
+    if query:
+        target_path += "?" + query
+    body = b""
+    if method in ("POST", "PUT", "PATCH"):
+        cl = int(handler.headers.get("Content-Length") or 0)
+        if cl > 2 * 1024 * 1024:
+            _send_json(handler, 413, {"ok": False, "error": "Request too large"})
+            return
+        if cl > 0:
+            body = handler.rfile.read(cl)
+
+    conn = http.client.HTTPConnection("127.0.0.1", 18096, timeout=180)
+    try:
+        hdrs = {"Content-Type": handler.headers.get("Content-Type") or "application/json"}
+        if body:
+            hdrs["Content-Length"] = str(len(body))
+        conn.request(method, target_path, body=body if body else None, headers=hdrs)
+        resp = conn.getresponse()
+        ctype = resp.getheader("Content-Type") or "application/json; charset=utf-8"
+        is_sse = "text/event-stream" in ctype.lower()
+
+        handler.send_response(resp.status)
+        handler.send_header("Content-Type", ctype)
+        handler.send_header("Cache-Control", "no-cache, no-store")
+        handler.send_header("X-Frame-Options", "DENY")
+        handler.send_header("X-Content-Type-Options", "nosniff")
+        if is_sse:
+            handler.send_header("X-Accel-Buffering", "no")
+        else:
+            cl_out = resp.getheader("Content-Length")
+            if cl_out:
+                handler.send_header("Content-Length", cl_out)
+        handler.end_headers()
+
+        if is_sse:
+            while True:
+                chunk = resp.read1(4096) if hasattr(resp, "read1") else resp.read(1024)
+                if not chunk:
+                    break
+                try:
+                    handler.wfile.write(chunk)
+                    handler.wfile.flush()
+                except (BrokenPipeError, ConnectionResetError):
+                    break
+        else:
+            raw = resp.read()
+            try:
+                handler.wfile.write(raw)
+            except (BrokenPipeError, ConnectionResetError):
+                pass
+    except Exception as e:
+        try:
+            _send_json(handler, 502, {"ok": False, "error": f"Ops Agent unreachable: {e}"})
+        except Exception:
+            pass
+    finally:
+        try:
+            conn.close()
+        except Exception:
+            pass
+
+
 DIST_DIR = Path(__file__).resolve().parent / "dist"
 ASSETS_DIR = DIST_DIR / "assets"
 _ASSET_MIME = {
@@ -233,6 +300,11 @@ def handle_infra_request(
     authed, actor = auth.check_request(handler.headers, oauth_claims=oauth_claims)
     if not authed:
         _send_json(handler, 401, {"ok": False, "error": "Admin authentication required"})
+        return True
+
+    if path == "/api/infra/agent" or path.startswith("/api/infra/agent/"):
+        sub = path[len("/api/infra/agent"):] or "/health"
+        _proxy_agent(handler, method, sub, query=parsed.query)
         return True
 
     qs = urllib.parse.parse_qs(parsed.query)

@@ -71,4 +71,18 @@ export const infraApi = {
   saveAlertThresholds: (thresholds) =>
     request("/api/infra/alerts/thresholds", { method: "POST", body: JSON.stringify({ thresholds }) }),
   runDiag: (kind) => request("/api/infra/diag", { method: "POST", body: JSON.stringify({ kind }) }),
+  agentHealth: () => request("/api/infra/agent/health"),
+  agentSessions: () => request("/api/infra/agent/sessions"),
+  agentCreateSession: (payload = {}) =>
+    request("/api/infra/agent/sessions", { method: "POST", body: JSON.stringify(payload) }),
+  agentGetSession: (id) => request(`/api/infra/agent/sessions/${encodeURIComponent(id)}`),
+  agentDeleteSession: (id) => request(`/api/infra/agent/sessions/${encodeURIComponent(id)}`, { method: "DELETE" }),
+  agentAbort: (id) => request(`/api/infra/agent/sessions/${encodeURIComponent(id)}/abort`, { method: "POST", body: "{}" }),
+  agentSteer: (id, message) =>
+    request(`/api/infra/agent/sessions/${encodeURIComponent(id)}/steer`, { method: "POST", body: JSON.stringify({ message }) }),
+  agentConfirm: (id, confirm_id, approved) =>
+    request(`/api/infra/agent/sessions/${encodeURIComponent(id)}/confirm`, {
+      method: "POST",
+      body: JSON.stringify({ confirm_id, approved }),
+    }),
 };

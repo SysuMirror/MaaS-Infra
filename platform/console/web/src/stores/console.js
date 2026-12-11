@@ -29,6 +29,7 @@ export const store = reactive({
   activeJob: null,
   jobs: [],
   jobOpen: false,
+  agentOpen: false,
   selectedJobId: "",
   unreadDone: 0,
   flyingTask: null,
@@ -191,8 +192,17 @@ export function toggleJobCenter(forceState = null) {
   const next = forceState === null ? !store.jobOpen : !!forceState;
   store.jobOpen = next;
   if (next) {
+    store.agentOpen = false;
     store.unreadDone = 0;
     refreshJobs();
+  }
+}
+
+export function toggleAgentCenter(forceState = null) {
+  const next = forceState === null ? !store.agentOpen : !!forceState;
+  store.agentOpen = next;
+  if (next) {
+    store.jobOpen = false;
   }
 }
 

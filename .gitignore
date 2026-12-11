@@ -222,3 +222,4 @@ deploy/infra-alert-rules.json
 /platform/gateway/runtime/config.json
 /platform/gateway/runtime/*.out.log
 /platform/gateway/runtime/*.jsonl
+/platform/console/agent/node_modules
