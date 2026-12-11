@@ -2067,14 +2067,10 @@ a:focus-visible {
   justify-content: center;
   flex-shrink: 0;
   overflow: hidden;
+  color: var(--accent);
 }
 [data-theme="dark"] .ap-brand-badge {
   box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.12);
-}
-.ap-brand-badge img { width: 18px; height: 18px; object-fit: contain; }
-.ap-brand-badge.pulsing {
-  border-color: rgba(30, 168, 150, 0.55);
-  animation: apAvatarPulse 1.6s ease-in-out infinite;
 }
 .ap-head-left .ap-title {
   font-size: 13.5px;

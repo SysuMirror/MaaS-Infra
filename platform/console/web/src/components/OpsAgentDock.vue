@@ -994,12 +994,12 @@ onUnmounted(() => {
 
         <header class="ap-head">
           <div class="ap-head-left">
-            <span class="ap-brand-badge" :class="{ pulsing: streaming }">
-              <img :src="'/web/logo.svg'" alt="" @error="$event.target.style.display = 'none'" />
+            <span class="ap-brand-badge" aria-hidden="true">
+              <Icon name="bot" :size="16" />
             </span>
             <span class="ap-title" :title="currentTitle">{{ currentTitle }}</span>
             <span v-if="streaming" class="ap-live-pill">
-              <span class="ap-live-dot"></span>
+              <Icon name="loader" :size="11" class="ico-spin" />
               <span>运行中</span>
             </span>
             <span v-else class="ap-model-pill">Qwen4</span>
@@ -1068,7 +1068,7 @@ onUnmounted(() => {
         >
           <div v-if="!items.length" class="ap-welcome">
             <div class="ap-wel-orb">
-              <Icon name="spark" :size="24" />
+              <Icon name="bot" :size="24" />
             </div>
             <h3>SysuMirror 运维助手</h3>
             <p class="muted">
@@ -1341,7 +1341,7 @@ onUnmounted(() => {
         <circle cx="22" cy="22" r="19" stroke="rgba(255,255,255,0.28)" stroke-width="2.5" />
         <path d="M22 3 A19 19 0 0 1 41 22" stroke="#ffffff" stroke-width="2.8" stroke-linecap="round" />
       </svg>
-      <Icon :name="store.agentOpen ? 'close' : 'spark'" :size="20" />
+      <Icon :name="store.agentOpen ? 'close' : 'bot'" :size="21" />
       <span v-if="totalPendingConfirms > 0" class="orb-badge" style="background:var(--warn)">!</span>
     </button>
     <!-- Image Lightbox Preview -->
