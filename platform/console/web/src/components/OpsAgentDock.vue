@@ -192,6 +192,29 @@ const toolLabels = {
   cleanup_storage: "清理临时存储",
 };
 
+const toolIcons = {
+  get_cluster_overview: "activity",
+  get_gpu_detail: "cpu",
+  get_infer_analytics: "chart",
+  search_infer_requests: "search",
+  get_routing_health: "network",
+  read_log: "terminal",
+  get_storage_status: "drive",
+  read_project_file: "file",
+  run_readonly_cmd: "terminal",
+  run_diagnostic_probe: "shield",
+  manage_service: "power",
+  manage_gpu: "cpu",
+  cleanup_storage: "trash",
+};
+
+function toolStateClass(blk) {
+  if (!blk.done) return "st-run";
+  if (blk.aborted) return "st-muted";
+  if (blk.isError && String(blk.result || "").includes("管理员拒绝")) return "st-warn";
+  return blk.isError ? "st-err" : "st-ok";
+}
+
 const routePrompts = {
   overview: [
     "全面体检当前集群状态、告警和 GPU 利用率",
@@ -1022,7 +1045,7 @@ onUnmounted(() => {
               :class="{ active: s.id === currentId }"
               @click="openSession(s.id)"
             >
-              <span class="dot" :class="s.pendingConfirmCount ? 'warn' : s.isRunning ? 'ok' : 'muted-dot'"></span>
+              <span class="ap-sess-ico" :class="s.pendingConfirmCount ? 'st-warn' : s.isRunning ? 'st-ok' : ''"><Icon name="chat" :size="13" /></span>
               <div style="min-width:0;flex:1">
                 <div class="ap-sess-title">{{ s.title }}</div>
                 <div class="mono muted" style="font-size:10.5px">
@@ -1122,11 +1145,16 @@ onUnmounted(() => {
                   }"
                 >
                   <button type="button" class="ap-tool-head" @click="blk._open = !blk._open">
-                    <span class="dot" :class="toolDotClass(blk)"></span>
+                    <span class="ap-tool-ico" :class="toolStateClass(blk)">
+                      <Icon :name="toolIcons[blk.name] || 'wrench'" :size="13" />
+                    </span>
                     <strong>{{ toolLabels[blk.name] || blk.name }}</strong>
                     <span v-if="toolHint(blk)" class="ap-tool-hint mono">{{ toolHint(blk) }}</span>
-                    <span class="mono muted" style="font-size:11px;margin-left:auto;flex-shrink:0">
-                      {{ toolStatusLabel(blk) }}
+                    <span class="ap-tool-stat mono" :class="toolStateClass(blk)">
+                      <Icon v-if="!blk.done" name="loader" :size="12" class="ico-spin" />
+                      <Icon v-else-if="!blk.aborted && !blk.isError" name="check" :size="12" />
+                      <Icon v-else-if="blk.isError && !String(blk.result || '').includes('管理员拒绝')" name="close" :size="12" />
+                      <span>{{ toolStatusLabel(blk) }}</span>
                     </span>
                   </button>
                   <div v-if="blk._open" class="ap-tool-detail">

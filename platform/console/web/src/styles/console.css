@@ -2329,3 +2329,58 @@ a:focus-visible {
   .agent-genie-enter-from { opacity: 0; transform: translateY(24px) scale(0.26); }
   .agent-genie-leave-to { opacity: 0; transform: translateY(24px) scale(0.18); }
 }
+
+
+/* ===== Semantic Tool Icons (replacing plain dots) ===== */
+.ap-tool-ico {
+  width: 24px;
+  height: 24px;
+  border-radius: 8px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  background: var(--surface-2);
+  border: 1px solid var(--border-subtle-line);
+  color: var(--text-muted);
+}
+.ap-tool-ico.st-ok { background: var(--ok-bg); border-color: rgba(30, 168, 150, 0.22); color: var(--ok-text); }
+.ap-tool-ico.st-run { background: var(--warn-bg); border-color: rgba(217, 138, 43, 0.3); color: var(--warn-text); }
+.ap-tool-ico.st-warn { background: var(--warn-bg); border-color: rgba(217, 138, 43, 0.3); color: var(--warn-text); }
+.ap-tool-ico.st-err { background: var(--err-bg); border-color: rgba(217, 83, 83, 0.28); color: var(--err-text); }
+.ap-tool-ico.st-muted { background: var(--surface-2); color: var(--text-subtle); }
+
+.ap-tool-stat {
+  margin-left: auto;
+  flex-shrink: 0;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 11px;
+  color: var(--text-muted);
+}
+.ap-tool-stat.st-ok { color: var(--ok-text); }
+.ap-tool-stat.st-run { color: var(--warn-text); }
+.ap-tool-stat.st-warn { color: var(--warn-text); }
+.ap-tool-stat.st-err { color: var(--err-text); }
+
+@keyframes icoSpin {
+  to { transform: rotate(360deg); }
+}
+.ico-spin {
+  animation: icoSpin 0.9s linear infinite;
+}
+
+.ap-sess-ico {
+  width: 24px;
+  height: 24px;
+  border-radius: 8px;
+  background: var(--ctrl-bg);
+  color: var(--text-subtle);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+}
+.ap-sess-ico.st-ok { background: var(--ok-bg); color: var(--ok-text); }
+.ap-sess-ico.st-warn { background: var(--warn-bg); color: var(--warn-text); }
