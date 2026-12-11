@@ -1,4 +1,5 @@
 <script setup>
+import { formatFlatKv } from "../utils/formatters";
 import { computed, ref, watch } from "vue";
 import { infraApi } from "../api/client";
 import { confirmAction, showToast, store, watchJob } from "../stores/console";
@@ -83,7 +84,7 @@ async function applyLlm(dryRun) {
   const r = await infraApi.setLlmGpus(selectedGpus.value, dryRun);
   if (!r.ok) return showToast("失败: " + r.error);
   if (dryRun) {
-    dryRunMsg.value = "预检: " + JSON.stringify(r.data.result);
+    dryRunMsg.value = "预检通过 · " + (formatFlatKv(r.data.result) || "配置无冲突，可执行切换");
     showToast("预检通过");
   } else {
     watchJob(r.data.id);

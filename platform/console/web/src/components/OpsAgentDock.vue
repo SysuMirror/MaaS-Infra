@@ -3,6 +3,7 @@ import { computed, nextTick, onMounted, onUnmounted, ref, watch } from "vue";
 import { infraApi } from "../api/client";
 import { showToast, store, toggleAgentCenter } from "../stores/console";
 import { renderMarkdown } from "../utils/markdown";
+import { formatArgChips, formatConfirmMeta, summarizeToolOutput } from "../utils/formatters";
 import GlassSwitch from "./ui/GlassSwitch.vue";
 import Icon from "./ui/Icon.vue";
 
@@ -918,19 +919,47 @@ onUnmounted(() => {
                     </span>
                   </button>
                   <div v-if="blk._open" class="ap-tool-detail">
-                    <div v-if="Object.keys(blk.args || {}).length" class="mono muted" style="font-size:11px;margin:6px 0 4px">
-                      参数: {{ JSON.stringify(blk.args) }}
+                    <div v-if="formatArgChips(blk.args).length" class="ap-arg-chips">
+                      <span v-for="ch in formatArgChips(blk.args)" :key="ch.label" class="ap-arg-chip">
+                        <span class="muted">{{ ch.label }}</span>
+                        <strong>{{ ch.value }}</strong>
+                      </span>
                     </div>
-                    <div v-if="blk.result" style="position:relative">
-                      <button
-                        type="button"
-                        class="ap-mini-copy"
-                        @click.stop="copyText(blk.result, '已复制工具输出')"
-                      >
-                        复制
-                      </button>
-                      <pre class="ap-tool-out">{{ blk.result }}</pre>
-                    </div>
+                    <template v-if="blk.result">
+                      <div v-if="!blk._raw && summarizeToolOutput(blk.name, blk.result)" class="ap-tool-kv">
+                        <div
+                          v-for="(row, rIdx) in summarizeToolOutput(blk.name, blk.result)"
+                          :key="rIdx"
+                          class="ap-kv-row"
+                          :class="{ stack: row.pre }"
+                        >
+                          <span class="ap-kv-k">{{ row.k }}</span>
+                          <pre v-if="row.pre" class="ap-tool-out" style="margin-top:4px">{{ row.v }}</pre>
+                          <span v-else class="ap-kv-v">{{ row.v }}</span>
+                        </div>
+                      </div>
+                      <div v-else style="position:relative">
+                        <pre class="ap-tool-out">{{ blk.result }}</pre>
+                      </div>
+                      <div class="ap-tool-foot">
+                        <button
+                          v-if="summarizeToolOutput(blk.name, blk.result)"
+                          type="button"
+                          class="ap-copy-btn"
+                          @click.stop="blk._raw = !blk._raw"
+                        >
+                          {{ blk._raw ? "简洁视图" : "原始数据" }}
+                        </button>
+                        <button
+                          type="button"
+                          class="ap-copy-btn"
+                          @click.stop="copyText(blk.result, '已复制工具输出')"
+                        >
+                          <Icon name="copy" :size="11" />
+                          <span>复制</span>
+                        </button>
+                      </div>
+                    </template>
                   </div>
                 </div>
 
@@ -970,10 +999,21 @@ onUnmounted(() => {
 
           <!-- Human-in-the-Loop Confirmation Cards -->
           <div v-for="c in pendingConfirms" :key="c.confirm_id" class="ap-confirm">
-            <div class="ap-cfm-title">需要管理员确认变更</div>
+            <div class="ap-cfm-head">
+              <span class="ap-cfm-badge">{{ formatConfirmMeta(c).badge }}</span>
+              <span class="ap-cfm-title">需要管理员确认</span>
+            </div>
             <div class="ap-cfm-desc">{{ c.summary }}</div>
-            <pre class="ap-cfm-args">{{ JSON.stringify(c.args, null, 2) }}</pre>
-            <div class="btn-row" style="justify-content:flex-end;margin-top:8px">
+            <div class="ap-cfm-kv">
+              <div v-for="row in formatConfirmMeta(c).rows" :key="row.label" class="ap-cfm-row">
+                <span class="ap-cfm-k">{{ row.label }}</span>
+                <span class="ap-cfm-v" :class="{ mono: row.mono }">{{ row.value }}</span>
+              </div>
+            </div>
+            <div v-if="formatConfirmMeta(c).impact" class="ap-cfm-impact">
+              {{ formatConfirmMeta(c).impact }}
+            </div>
+            <div class="btn-row" style="justify-content:flex-end;margin-top:10px">
               <button class="btn sm" @click="respondConfirm(c.confirm_id, false)">拒绝</button>
               <button class="btn sm primary" @click="respondConfirm(c.confirm_id, true)">批准执行</button>
             </div>

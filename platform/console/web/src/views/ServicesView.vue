@@ -52,7 +52,7 @@ async function doLlmPower(action) {
   if (!(await confirmAction(label, `确认向 strata-a 发送 ${action}？`, action === "unload"))) return;
   const r = await infraApi.llmPower(action);
   if (!r.ok) return showToast("失败: " + r.error);
-  showToast(r.data?.ok ? "操作完成" : "失败: " + JSON.stringify(r.data));
+  showToast(r.data?.ok ? "操作完成" : "失败: " + (r.data?.error || r.data?.message || "请查看任务中心日志"));
 }
 
 async function doSwitchRel(version) {
