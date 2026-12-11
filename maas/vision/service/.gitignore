@@ -1,0 +1,9 @@
+# Runtime data and secrets — never commit.
+secrets/
+data/
+logs/
+models-root/
+.venv/
+.ort-gpu/
+__pycache__/
+*.pyc

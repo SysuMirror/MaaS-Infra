@@ -1,0 +1,30 @@
+# Platform 平台底座层规范（platform/AGENTS.md）
+- 继承 `/home/cloud/PROJECT-AGENTS.md`（目录名为 `/home/cloud/platform/`；**严禁在 `/home/cloud/platform/` 根目录放置 `__init__.py`**，以保证 PEP 420 下永不遮蔽 Python 标准库 `platform`；各子包通过 `sys.path` / `sse_platform.pth` 直接以 `gateway.*`、`monitor.*`、`rag.*`、`console.*` 导入）。
+- 本层承载跨模态共享基础设施（均已从 `rag_proxy.py` 拆出并配单测）：
+  - `platform/gateway/`：`hub_routes.py`、`agent_routes.py`、`tts_routes.py`、`auth_routes.py`、`http_server.py`（防 fd 耗尽空转的 `RagHTTPServer`），单测 `platform/gateway/test_routes.py`。
+  - `platform/rag/`：`window_guard.py`（token 上界估算/窗口守卫/思考预算）、`chunking.py`（回合结构化分块）、`context_engine.py`（增量嵌入/精排/组装），单测 `platform/rag/test_window_guard.py` + `platform/gateway/runtime/test_chunking.py`。
+  - `platform/monitor/`：`services.py`（本机/邻 Pod/Spark 健康与 GPU 采集），单测 `platform/monitor/test_monitor.py`。
+- 任何改动必须运行 `/home/cloud/tools/run_all_tests.py` 并在 `:8081` 影子网关过 20/20 契约后再重载 `:8080`。
+
+## 2026-12-10 网关高并发稳定性与抗打爆加固
+- **连接线程上限 (`platform/gateway/http_server.py`)**：`RagHTTPServer` 内置 `max_connections=256` + `request_queue_size=256`，超限直接返回轻量 `503 Retry-After: 2` 且不新起线程，防突发连接洪峰打爆 FD/线程。
+- **断流零放大 (`platform/gateway/runtime/rag_proxy.py`)**：显式捕获 `BrokenPipeError`/`ConnectionResetError` 计入 `client_disconnects`，不再误记 `upstream_errors`、不再向已断/已流式 socket 写 502、不再触发 `do_POST` 降级重跑（彻底消除客户端取消造成的 2× GPU 放大）。
+- **请求体与头部守卫**：`_read_body()` 严格校验 `Content-Length`（非法/负值返回 `400`），默认上限 `max_body_mb=32`（超限零读取直接返回 `413`）。
+- **长上下文排队防死等**：`LONG_SEM` 增加排队上限（`long_ctx_max_queue=8`）、等待超时（`long_ctx_max_wait_s=90`）与 `MSG_PEEK` 断连探活，排队期间已断开的客户端直接中止、不浪费 GPU prefill。
+- **全局过载 + 单客户端公平限流**：`max_inflight=64`（`503 Retry-After: 5`）、`max_inflight_per_client=48`（`429 Retry-After: 3`），且 `/health`、`/concurrency`、`/v1/status`、`/`、`/web/*` 免受 `INFLIGHT` 阻塞，保障控制面与监控页永不假死。
+- **压测脚本**：`tools/bench_gateway_stress.py`（5 场景端到端压测：48 路混流、16 路断流风暴、6×12K 长文+死连接+短文隔离、异常/40MB 超大包注入、96 路突发洪峰）。
+
+## Gateway High-QPS Acceleration (2026-12-10)
+- `platform/gateway/static_cache.py` (`StaticAssetCache`): serves `/`, `/web/*`, `/fonts/*` directly from RAM (`maas/llm/runtime/serve/web/`, prewarmed at boot, 2s stat throttle, ETag/304, strict traversal guard, byte-for-byte identical to `:8093`, zero proxy hops).
+- `platform/gateway/http_server.py` (`RagHTTPServer`): pre-warmed `ThreadPoolExecutor(max_workers=max_connections)` + `TCP_NODELAY` on every accepted socket (eliminates 40ms Nagle+Delayed-ACK stalls on keep-alive & SSE) while preserving `max_connections=256` fast-503 shedding.
+- `rag_proxy.py`: `1.0s` TTL micro-cache on upstream `/health` probe & `infer_store.status()`, and `0.15s` single-flight micro-cache on `GET /v1/status` (counters/sessions/connections remain real-time).
+- Verified ceiling (C3): control-plane & static Keep-Alive QPS `1,222–1,703 QPS` (`p50=5.5ms`), fresh-TCP under 8-slot LLM saturation `413–726 QPS` (up from `278 QPS`).
+
+## AI Infra 管理控制台与 GPU 调度（2026-12-10）
+- `platform/console/`（挂载于 `https://ai.ssemarket.cn/infra` 与 `/api/infra/*`）：
+  - 独立管理员 Token + HMAC-SHA256 HttpOnly Cookie 鉴权（密钥存 `/home/cloud/deploy/infra-admin-token.txt`，`0600`，严禁入库）；
+  - 与 `strata-llm` 完全解耦，绕过推理并发限流门，引擎重启/不可用期间管理台仍可秒开；
+  - 复用 `tools/gpu-ctl.py` 提供 GPU 拓扑查看、LLM/Face 灵活切卡、一键释放指定卡、Supervisord 启停、LLM Unload/Load、不可变版本切换、白名单 `STRATA_*` 调参、日志 tail/过滤、在线诊断探针与审计记录（`logs/infra-console-audit.jsonl`）；
+  - 前端工程：`platform/console/web/` 为标准 Vue 3 + Vite 模块化 SPA（`src/api/`、`src/stores/`、`src/components/`、`src/views/`、`src/styles/`，hash 路由 `#/overview`·`#/gpu`·`#/infer`·`#/services`·`#/governance`·`#/logs`）；改动前端后在 `platform/console/web/` 执行 `npm run build` 生成 `platform/console/dist/`，由 `routes.py` 托管（`dist/index.html` `no-store`，`dist/assets/*` 强缓存 `immutable` + 路径穿越守卫）；
+  - 鉴权复用主站 OAuth SSO（`ssecho_session`）与管理员白名单（`deploy/infra-admins.json`，`0600`，严禁入库），首次用 Admin Token 一键绑定；
+  - 单测：`platform/console/test_console.py`（已接入 `tools/run_all_tests.py`）。

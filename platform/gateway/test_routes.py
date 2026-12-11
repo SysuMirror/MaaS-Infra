@@ -1,0 +1,273 @@
+#!/usr/bin/env python3
+"""Unit tests for infra.gateway route handlers and RagHTTPServer."""
+import io
+import json
+import sys
+import tempfile
+import threading
+import time
+import unittest
+from pathlib import Path
+from types import SimpleNamespace
+
+if "/home/cloud" not in sys.path:
+    sys.path.insert(0, "/home/cloud")
+if "/home/cloud/platform" not in sys.path: sys.path.insert(1, "/home/cloud/platform")
+
+from gateway.agent_routes import (
+    handle_agent_run_post,
+    handle_agent_stop_post,
+    handle_agent_stream_get,
+)
+from gateway.auth_routes import handle_auth_get
+from gateway.http_server import RagHTTPServer
+from gateway.hub_routes import handle_hub_route, handle_infer_get, handle_tool_get
+from gateway.tts_routes import handle_tts_route
+
+
+class _MockHandler:
+    OAUTH_CALLBACK = "/oauth/callback"
+
+    def __init__(self, path="/", query=None, body=b"", authed=True, session=None, uid="u-1", headers=None):
+        self.path = path
+        self._q = dict(query or {})
+        self._body = body
+        self._authed = authed
+        self._sess = session
+        self._uid = uid
+        self.headers = dict(headers or {})
+        self.rfile = io.BytesIO(body)
+        self.wfile = io.BytesIO()
+        self.resp_code = None
+        self.resp_json = None
+        self.resp_html = None
+        self.resp_redirect = None
+        self.resp_headers = {}
+        self.close_connection = False
+
+    def _query(self):
+        return self._q
+
+    def _require_user(self):
+        if not self._authed:
+            self._send_json(401, {"error": {"code": "NOT_LOGGED_IN"}})
+            return False
+        return True
+
+    def _session(self):
+        return self._sess
+
+    def _ws_uid(self):
+        return self._uid
+
+    def _read_body(self):
+        return self._body
+
+    def _hub_body(self):
+        return json.loads(self._body.decode("utf-8")) if self._body else {}
+
+    def _send_json(self, code, obj, headers=None):
+        self.resp_code = code
+        self.resp_json = obj
+
+    def _send_html(self, code, title, detail, extra_headers=None):
+        self.resp_code = code
+        self.resp_html = (title, detail)
+
+    def _send_redirect(self, location, cookies=None):
+        self.resp_code = 302
+        self.resp_redirect = (location, cookies or [])
+
+    def send_response(self, code):
+        self.resp_code = code
+
+    def send_header(self, k, v):
+        self.resp_headers[k] = v
+
+    def end_headers(self):
+        pass
+
+    def _tool_get(self, path):
+        handle_tool_get(self, path, self._deps)
+
+
+class TestGatewayRoutes(unittest.TestCase):
+    def test_hub_routes_workspace_and_signed_image(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            img_dir = root / "u-1" / "images"
+            img_dir.mkdir(parents=True)
+            (img_dir / "pic.png").write_bytes(b"\x89PNG\r\n")
+            (root / "u-1" / "skills").mkdir(parents=True)
+            (root / "u-1" / "note.txt").write_text("hello world", encoding="utf-8")
+
+            deps = SimpleNamespace(
+                _ws_img_sig=lambda u, n, e: f"sig-{u}-{n}-{e}",
+                _ws_root=lambda: root,
+                _ws_safe=lambda s: s,
+                ws_meta=lambda u: {"user": u, "skills": []},
+                ws_dir=lambda u: root / u,
+                ws_path=lambda u, rel: root / u / rel,
+                ws_tree=lambda u: ["note.txt"],
+                ws_search=lambda u, q: [{"file": "note.txt", "q": q}],
+                ws_mcp=lambda u: [],
+                ws_write_mcp=lambda u, s: None,
+                ws_image_url=lambda u, n: f"/workspace/image?uid={u}&name={n}",
+                WS_LOCK=threading.Lock(),
+                _SKILL_MAX=1024,
+                SANDBOX={"envs": [{"id": "python", "label": "Python", "note": "", "ext": ".py", "compile": None, "lab": False}]},
+                kb_list=lambda u: {"docs": []},
+                kb_add=lambda u, n, **kw: {"ok": True, "name": n},
+                kb_search=lambda u, q, k, rerank=True: {"hits": []},
+                kb_delete=lambda u, i: {"ok": True},
+                job_status=lambda u, i, o: {"id": i, "offset": o},
+                job_list=lambda u: [],
+                job_start=lambda *a, **kw: {"id": "j1"},
+                job_stop=lambda u, i: {"ok": True},
+                run_code=lambda *a, **kw: {"exit": 0, "stdout": "42"},
+                ensure_lab=lambda u, **kw: root / u / "lab",
+                lab_cfg=lambda: {"dirname": "lab"},
+                tool_search=lambda q, n: {"results": [q]},
+                tool_fetch=lambda url, mc: {"text": url},
+                tool_image_search=lambda q, n: {"images": []},
+                tool_fetch_image=lambda url: {"b64": ""},
+                tool_mcp_list=lambda u: {"servers": []},
+                tool_mcp_call=lambda u, s, t, a: {"ok": True},
+                LANE_LOCK=threading.Lock(),
+                LANE_CACHE={"http://127.0.0.1:8093": {"status": {"model": "qwen4", "loaded": True}}},
+                upstreams=lambda: ["http://127.0.0.1:8093"],
+                lane_label=lambda u: "main",
+                services_snapshot=lambda: [],
+                gpu_snapshot=lambda: [],
+                spark_snapshot=lambda: {},
+                log=lambda *a: None,
+            )
+
+            # Signed image works even when unauthenticated
+            exp = int(time.time()) + 60
+            h_img = _MockHandler(
+                path="/workspace/image",
+                query={"uid": "u-1", "name": "pic.png", "exp": str(exp), "sig": f"sig-u-1-pic.png-{exp}"},
+                authed=False,
+            )
+            handle_hub_route(h_img, "GET", deps)
+            self.assertEqual(h_img.resp_code, 200)
+            self.assertEqual(h_img.wfile.getvalue(), b"\x89PNG\r\n")
+
+            # Unauthenticated /workspace rejected
+            h_unauth = _MockHandler(path="/workspace", authed=False)
+            handle_hub_route(h_unauth, "GET", deps)
+            self.assertEqual(h_unauth.resp_code, 401)
+
+            # Authenticated GET /workspace & /workspace/file & /tool/status
+            h_ws = _MockHandler(path="/workspace")
+            handle_hub_route(h_ws, "GET", deps)
+            self.assertEqual(h_ws.resp_code, 200)
+            self.assertEqual(h_ws.resp_json["user"], "u-1")
+
+            h_file = _MockHandler(path="/workspace/file", query={"path": "note.txt"})
+            handle_hub_route(h_file, "GET", deps)
+            self.assertEqual(h_file.resp_json["text"], "hello world")
+
+            h_st = _MockHandler(path="/tool/status")
+            h_st._deps = deps
+            handle_hub_route(h_st, "GET", deps)
+            self.assertEqual(h_st.resp_code, 200)
+            self.assertEqual(h_st.resp_json["lanes"][0]["model"], "qwen4")
+
+            # POST /workspace/skill + DELETE /workspace/skill
+            h_sk = _MockHandler(path="/workspace/skill", body=json.dumps({"name": "demo", "content": "# hi"}).encode())
+            handle_hub_route(h_sk, "POST", deps)
+            self.assertEqual(h_sk.resp_code, 200)
+            self.assertTrue((root / "u-1" / "skills" / "demo.md").exists())
+
+            h_del = _MockHandler(path="/workspace/skill", query={"name": "demo"})
+            handle_hub_route(h_del, "DELETE", deps)
+            self.assertFalse((root / "u-1" / "skills" / "demo.md").exists())
+
+    def test_agent_routes(self):
+        cancel = threading.Event()
+        runs = {}
+
+        def start(uid, cid, model, msgs, mr, params):
+            runs["r1"] = {"uid": uid, "status": "done", "cancel": cancel, "cond": None}
+            return "r1"
+
+        emitted = []
+        deps = SimpleNamespace(
+            agent_start=start,
+            AGENT_MAX_ROUNDS=8,
+            log=lambda *a: None,
+            agent_get=lambda rid: runs.get(rid),
+            agent_events_after=lambda run, last: [{"seq": 1, "type": "done"}] if last == 0 else [],
+            _agent_emit=lambda run, typ: emitted.append(typ),
+            _agent_write_meta=lambda run: None,
+        )
+
+        h_run = _MockHandler(body=json.dumps({"model": "qwen4", "messages": [{"role": "user", "content": "hi"}]}).encode())
+        handle_agent_run_post(h_run, deps)
+        self.assertEqual(h_run.resp_code, 200)
+        self.assertEqual(h_run.resp_json["run_id"], "r1")
+
+        h_stream = _MockHandler(query={"run_id": "r1", "cursor": "0"})
+        handle_agent_stream_get(h_stream, deps)
+        self.assertEqual(h_stream.resp_code, 200)
+        self.assertIn(b'"seq": 1', h_stream.wfile.getvalue())
+
+        # Cross-user forbidden
+        h_other = _MockHandler(query={"run_id": "r1"}, uid="u-2")
+        handle_agent_stream_get(h_other, deps)
+        self.assertEqual(h_other.resp_code, 403)
+
+        runs["r1"]["status"] = "running"
+        h_stop = _MockHandler(body=json.dumps({"run_id": "r1"}).encode())
+        handle_agent_stop_post(h_stop, deps)
+        self.assertEqual(h_stop.resp_code, 200)
+        self.assertTrue(cancel.is_set())
+        self.assertEqual(emitted, ["cancelled"])
+
+    def test_tts_and_infer_and_auth_routes(self):
+        deps = SimpleNamespace(
+            tts_cfg=lambda: {"local_url": "http://127.0.0.1:9", "voice": {"id": "hutao", "name": "胡桃"}},
+            tts_say=lambda text, speed: b"RIFFWAVE",
+            _authorized=lambda h: h.get("x-api-key") == "ok",
+            infer_store=SimpleNamespace(
+                raw=lambda i: {"id": i} if i == "1" else None,
+                query=lambda **kw: {"items": [], "total": 0},
+                hot=lambda: [{"id": "live1"}],
+                stats=lambda d: {"days": d},
+                detail=lambda i: {"id": i} if i == "1" else None,
+                rag_meta=lambda i: {"id": i, "chunks": []} if i == "1" else None,
+            ),
+        )
+        h_v = _MockHandler(path="/tts/voices")
+        handle_tts_route(h_v, "GET", deps)
+        self.assertEqual(h_v.resp_json["voices"][0]["id"], "hutao")
+
+        h_say = _MockHandler(path="/tts/say", body=json.dumps({"text": "你好"}).encode())
+        handle_tts_route(h_say, "POST", deps)
+        self.assertEqual(h_say.resp_code, 200)
+        self.assertEqual(h_say.wfile.getvalue(), b"RIFFWAVE")
+
+        # /infer/raw requires login session (not just api key)
+        h_raw_no = _MockHandler(headers={"x-api-key": "ok"}, session=None)
+        handle_infer_get(h_raw_no, "/infer/raw", {"id": "1"}, deps)
+        self.assertEqual(h_raw_no.resp_code, 401)
+
+        # /infer/list works with api key
+        h_list = _MockHandler(headers={"x-api-key": "ok"}, session=None)
+        handle_infer_get(h_list, "/infer/list", {}, deps)
+        self.assertEqual(h_list.resp_code, 200)
+        self.assertEqual(h_list.resp_json["live"], [{"id": "live1"}])
+
+        # /auth/me when oauth is None -> 503
+        h_auth = _MockHandler()
+        handle_auth_get(h_auth, "/auth/me", {}, None, lambda *a: None)
+        self.assertEqual(h_auth.resp_code, 503)
+
+    def test_rag_http_server_open_fds(self):
+        self.assertGreater(RagHTTPServer._open_fds(), 0)
+
+
+if __name__ == "__main__":
+    unittest.main()

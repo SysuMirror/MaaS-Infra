@@ -1,0 +1,416 @@
+"""HTTP route handler for /infra and /api/infra/* mounted inside rag_proxy.py."""
+from __future__ import annotations
+
+import json
+import urllib.parse
+from pathlib import Path
+from typing import Any, Callable
+
+from console.auth import ConsoleAuth
+from console.ops import ConsoleOps
+
+DIST_DIR = Path(__file__).resolve().parent / "dist"
+ASSETS_DIR = DIST_DIR / "assets"
+_ASSET_MIME = {
+    ".js": "application/javascript; charset=utf-8",
+    ".mjs": "application/javascript; charset=utf-8",
+    ".css": "text/css; charset=utf-8",
+    ".svg": "image/svg+xml",
+    ".png": "image/png",
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+    ".woff2": "font/woff2",
+    ".json": "application/json; charset=utf-8",
+}
+
+_SINGLETON_AUTH: ConsoleAuth | None = None
+_SINGLETON_OPS: ConsoleOps | None = None
+
+
+def get_console_singletons() -> tuple[ConsoleAuth, ConsoleOps]:
+    global _SINGLETON_AUTH, _SINGLETON_OPS
+    if _SINGLETON_AUTH is None:
+        _SINGLETON_AUTH = ConsoleAuth()
+    if _SINGLETON_OPS is None:
+        _SINGLETON_OPS = ConsoleOps()
+    return _SINGLETON_AUTH, _SINGLETON_OPS
+
+
+def start_console_telemetry(gw_snapshot_fn: Callable[[], dict[str, Any]] | None = None) -> None:
+    _, ops = get_console_singletons()
+    ops.attach_gateway(gw_snapshot_fn)
+
+
+def _send_bytes(handler, status: int, content_type: str, body: bytes, extra_headers: dict[str, str] | None = None, cache_control: str = "no-store"):
+    try:
+        handler.send_response(status)
+        handler.send_header("Content-Type", content_type)
+        handler.send_header("Content-Length", str(len(body)))
+        handler.send_header("Cache-Control", cache_control)
+        handler.send_header("X-Frame-Options", "DENY")
+        handler.send_header("X-Content-Type-Options", "nosniff")
+        for k, v in (extra_headers or {}).items():
+            handler.send_header(k, v)
+        handler.end_headers()
+        if getattr(handler, "command", "GET") != "HEAD":
+            handler.wfile.write(body)
+    except (BrokenPipeError, ConnectionResetError):
+        pass
+
+
+def _send_json(handler, status: int, obj: Any, extra_headers: dict[str, str] | None = None):
+    raw = json.dumps(obj, ensure_ascii=False).encode("utf-8")
+    _send_bytes(handler, status, "application/json; charset=utf-8", raw, extra_headers=extra_headers)
+
+
+def _read_json_body(handler, max_bytes: int = 1024 * 1024) -> dict[str, Any]:
+    cl = int(handler.headers.get("Content-Length") or 0)
+    if cl <= 0:
+        return {}
+    if cl > max_bytes:
+        raise ValueError("Request body too large")
+    raw = handler.rfile.read(cl)
+    if not raw:
+        return {}
+    obj = json.loads(raw.decode("utf-8"))
+    if not isinstance(obj, dict):
+        raise ValueError("JSON body must be an object")
+    return obj
+
+
+def _client_ip(handler) -> str:
+    xff = handler.headers.get("X-Forwarded-For") or ""
+    if xff:
+        return xff.split(",")[0].strip()
+    ca = getattr(handler, "client_address", None)
+    return ca[0] if ca else "unknown"
+
+
+def _sso_public(claims: dict[str, Any] | None) -> dict[str, Any] | None:
+    if not claims or not isinstance(claims, dict):
+        return None
+    return {
+        "id": str(claims.get("sub") or ""),
+        "name": str(claims.get("name") or ""),
+        "avatar": str(claims.get("avatar") or ""),
+    }
+
+
+def is_infra_path(path: str) -> bool:
+    p = path.split("?", 1)[0]
+    return p == "/infra" or p.startswith("/infra/") or p.startswith("/api/infra/")
+
+
+def handle_infra_request(
+    handler,
+    method: str,
+    raw_path: str,
+    gw_snapshot_fn: Callable[[], dict[str, Any]] | None = None,
+    oauth_session_fn: Callable[[], dict[str, Any] | None] | None = None,
+    concurrency_fn: Callable[[], dict[str, Any]] | None = None,
+    gov_control: dict[str, Callable[..., Any]] | None = None,
+    auth: ConsoleAuth | None = None,
+    ops: ConsoleOps | None = None,
+) -> bool:
+    """Handle /infra and /api/infra/*. Returns True if handled."""
+    parsed = urllib.parse.urlsplit(raw_path)
+    path = parsed.path
+    if not is_infra_path(path):
+        return False
+
+    if auth is None or ops is None:
+        a0, o0 = get_console_singletons()
+        auth = auth or a0
+        ops = ops or o0
+
+    if gw_snapshot_fn is not None:
+        ops.attach_gateway(gw_snapshot_fn)
+
+    oauth_claims = oauth_session_fn() if oauth_session_fn else None
+
+    # Serve Vue 3 + Vite SPA shell (dist/index.html)
+    if path in ("/infra", "/infra/"):
+        if method not in ("GET", "HEAD"):
+            _send_json(handler, 405, {"ok": False, "error": "Method not allowed"})
+            return True
+        index_html = DIST_DIR / "index.html"
+        if not index_html.is_file():
+            _send_json(handler, 500, {"ok": False, "error": "dist/index.html missing; run npm run build in platform/console/web"})
+            return True
+        _send_bytes(handler, 200, "text/html; charset=utf-8", index_html.read_bytes(), cache_control="no-store")
+        return True
+
+    # Serve fingerprinted Vite static assets (dist/assets/*)
+    if path.startswith("/infra/assets/"):
+        if method not in ("GET", "HEAD"):
+            _send_json(handler, 405, {"ok": False, "error": "Method not allowed"})
+            return True
+        rel = urllib.parse.unquote(path[len("/infra/assets/"):])
+        if not rel or "/" in rel or "\\" in rel or ".." in rel or "\x00" in rel:
+            _send_json(handler, 400, {"ok": False, "error": "Invalid asset path"})
+            return True
+        assets_root = ASSETS_DIR.resolve()
+        target = (assets_root / rel).resolve()
+        if target.parent != assets_root:
+            _send_json(handler, 400, {"ok": False, "error": "Invalid asset path"})
+            return True
+        if not target.is_file():
+            _send_json(handler, 404, {"ok": False, "error": "Asset not found"})
+            return True
+        mime = _ASSET_MIME.get(target.suffix.lower(), "application/octet-stream")
+        _send_bytes(
+            handler, 200, mime, target.read_bytes(),
+            cache_control="public, max-age=31536000, immutable",
+        )
+        return True
+
+    if path.startswith("/infra/"):
+        _send_json(handler, 404, {"ok": False, "error": "Not found"})
+        return True
+
+    # Auth status
+    if path == "/api/infra/me" and method == "GET":
+        ok, actor = auth.check_request(handler.headers, oauth_claims=oauth_claims)
+        _send_json(handler, 200, {
+            "ok": True,
+            "authenticated": ok,
+            "actor": actor,
+            "sso_user": _sso_public(oauth_claims),
+            "sso_is_admin": auth.is_admin_claims(oauth_claims),
+        })
+        return True
+
+    if path == "/api/infra/login" and method == "POST":
+        ip = _client_ip(handler)
+        if not auth.check_rate_limit(ip):
+            _send_json(handler, 429, {"ok": False, "error": "Too many failed attempts; retry in 60s"})
+            return True
+        try:
+            body = _read_json_body(handler)
+        except Exception as e:
+            _send_json(handler, 400, {"ok": False, "error": str(e)})
+            return True
+        tok = body.get("token", "")
+        if not auth.verify_token(tok):
+            auth.record_fail(ip)
+            _send_json(handler, 401, {"ok": False, "error": "Invalid admin token"})
+            return True
+        auth.clear_fails(ip)
+
+        bound = False
+        if body.get("bind_sso") and oauth_claims and oauth_claims.get("sub"):
+            auth.add_admin(
+                str(oauth_claims.get("sub")),
+                name=str(oauth_claims.get("name") or ""),
+                added_by="self-bind-token",
+            )
+            try:
+                ops.write_audit(
+                    "admin.bind_sso",
+                    {"sub": str(oauth_claims.get("sub")), "name": str(oauth_claims.get("name") or "")},
+                    True, "bound via admin token", actor="self-bind",
+                )
+            except Exception:
+                pass
+            bound = True
+
+        is_https = (handler.headers.get("X-Forwarded-Proto") or "").lower() == "https"
+        _send_json(
+            handler, 200,
+            {"ok": True, "authenticated": True, "actor": "admin-session", "bound_sso": bound},
+            extra_headers={"Set-Cookie": auth.make_set_cookie_header(secure=is_https)},
+        )
+        return True
+
+    if path == "/api/infra/logout" and method == "POST":
+        _send_json(
+            handler, 200, {"ok": True},
+            extra_headers={"Set-Cookie": auth.make_clear_cookie_header()},
+        )
+        return True
+
+    # Auth gate for all operational APIs
+    authed, actor = auth.check_request(handler.headers, oauth_claims=oauth_claims)
+    if not authed:
+        _send_json(handler, 401, {"ok": False, "error": "Admin authentication required"})
+        return True
+
+    qs = urllib.parse.parse_qs(parsed.query)
+    try:
+        if method == "GET":
+            if path == "/api/infra/overview":
+                snap = gw_snapshot_fn() if gw_snapshot_fn else {}
+                conc = concurrency_fn() if concurrency_fn else {}
+                gov = gov_control["get"]() if (gov_control and "get" in gov_control) else {}
+                _send_json(handler, 200, {"ok": True, "data": ops.get_overview(snap, conc, gov)})
+                return True
+            if path == "/api/infra/infer/analytics":
+                rng = (qs.get("range") or ["24h"])[0]
+                _send_json(handler, 200, {"ok": True, "data": ops.get_infer_analytics(rng)})
+                return True
+
+            if path == "/api/infra/infer/requests":
+                q_s = (qs.get("q") or [""])[0]
+                mdl = (qs.get("model") or [""])[0]
+                errs = (qs.get("errors_only") or ["0"])[0] in ("1", "true", "yes")
+                lim = int((qs.get("limit") or ["40"])[0])
+                off = int((qs.get("offset") or ["0"])[0])
+                _send_json(handler, 200, {"ok": True, "data": ops.query_infer_requests(q=q_s, model=mdl, errors_only=errs, limit=lim, offset=off)})
+                return True
+
+            if path.startswith("/api/infra/infer/requests/"):
+                rid = urllib.parse.unquote(path[len("/api/infra/infer/requests/"):])
+                det = ops.get_infer_request_detail(rid)
+                if not det:
+                    _send_json(handler, 404, {"ok": False, "error": f"Request {rid} not found"})
+                else:
+                    _send_json(handler, 200, {"ok": True, "data": det})
+                return True
+
+            if path == "/api/infra/routing":
+                _send_json(handler, 200, {"ok": True, "data": ops.get_routing_topology()})
+                return True
+
+            if path == "/api/infra/timeseries":
+                _send_json(handler, 200, {"ok": True, "data": ops.get_timeseries()})
+                return True
+            if path == "/api/infra/storage":
+                force = (qs.get("force") or ["0"])[0] == "1"
+                _send_json(handler, 200, {"ok": True, "data": ops.get_storage(force=force)})
+                return True
+            if path == "/api/infra/releases":
+                _send_json(handler, 200, {"ok": True, "data": ops.list_releases()})
+                return True
+            if path == "/api/infra/config":
+                _send_json(handler, 200, {"ok": True, "data": ops.get_config()})
+                return True
+            if path == "/api/infra/admins":
+                _send_json(handler, 200, {"ok": True, "data": auth.list_admins()})
+                return True
+            if path == "/api/infra/logs":
+                source = (qs.get("source") or ["strata-llm"])[0]
+                lines = int((qs.get("lines") or ["200"])[0])
+                q = (qs.get("q") or [""])[0]
+                _send_json(handler, 200, {"ok": True, "data": ops.tail_log(source, lines=lines, query=q)})
+                return True
+            if path == "/api/infra/logs/download":
+                source = (qs.get("source") or ["strata-llm"])[0]
+                lines = int((qs.get("lines") or ["1000"])[0])
+                q = (qs.get("q") or [""])[0]
+                res = ops.tail_log(source, lines=lines, query=q)
+                raw = ("\n".join(res.get("lines") or []) + "\n").encode("utf-8")
+                _send_bytes(
+                    handler, 200, "text/plain; charset=utf-8", raw,
+                    extra_headers={"Content-Disposition": f'attachment; filename="{source}.log"'},
+                )
+                return True
+            if path == "/api/infra/benchmarks":
+                _send_json(handler, 200, {"ok": True, "data": ops.list_benchmarks()})
+                return True
+            if path.startswith("/api/infra/benchmarks/"):
+                name = path[len("/api/infra/benchmarks/"):]
+                _send_json(handler, 200, {"ok": True, "data": ops.read_benchmark(name)})
+                return True
+            if path == "/api/infra/audit":
+                limit = int((qs.get("limit") or ["50"])[0])
+                _send_json(handler, 200, {"ok": True, "data": ops.list_audit(limit=limit)})
+                return True
+            if path == "/api/infra/jobs":
+                _send_json(handler, 200, {"ok": True, "data": ops.jobs.list_all(30)})
+                return True
+            if path.startswith("/api/infra/jobs/"):
+                jid = path[len("/api/infra/jobs/"):]
+                j = ops.jobs.get(jid)
+                if not j:
+                    _send_json(handler, 404, {"ok": False, "error": "Job not found"})
+                else:
+                    _send_json(handler, 200, {"ok": True, "data": j})
+                return True
+
+        elif method == "POST":
+            body = _read_json_body(handler)
+            if path == "/api/infra/governance/gateway":
+                if not gov_control or "update" not in gov_control:
+                    raise ValueError("Gateway live governance controller unavailable")
+                res = gov_control["update"](body)
+                ops.write_audit("governance.gateway", body, True, json.dumps(res, ensure_ascii=False)[:240], actor=actor)
+                _send_json(handler, 200, {"ok": True, "data": res})
+                return True
+            if path == "/api/infra/governance/cleanup":
+                target = str(body.get("target", "")).strip()
+                res = ops.run_cleanup(target, actor=actor)
+                _send_json(handler, 200, {"ok": True, "data": res})
+                return True
+            if path == "/api/infra/alerts/thresholds":
+                th = ops.telemetry.save_thresholds(body.get("thresholds") or body)
+                ops.write_audit("governance.alerts", th, True, "updated thresholds", actor=actor)
+                _send_json(handler, 200, {"ok": True, "data": th})
+                return True
+            if path == "/api/infra/admins":
+                sub = str(body.get("sub", "")).strip()
+                name = str(body.get("name", "")).strip()
+                admins = auth.add_admin(sub, name=name, added_by=actor)
+                ops.write_audit("admin.add", {"sub": sub, "name": name}, True, "", actor=actor)
+                _send_json(handler, 200, {"ok": True, "data": admins})
+                return True
+            if path == "/api/infra/admins/remove":
+                sub = str(body.get("sub", "")).strip()
+                admins = auth.remove_admin(sub)
+                ops.write_audit("admin.remove", {"sub": sub}, True, "", actor=actor)
+                _send_json(handler, 200, {"ok": True, "data": admins})
+                return True
+            if path == "/api/infra/gpu/llm":
+                gpus = body.get("gpus")
+                if not isinstance(gpus, list) or not gpus:
+                    raise ValueError("gpus must be a non-empty list of GPU indices")
+                res = ops.submit_gpu_llm([int(x) for x in gpus], bool(body.get("dry_run", False)), actor)
+                _send_json(handler, 200, {"ok": True, "data": res})
+                return True
+            if path == "/api/infra/gpu/face":
+                target = str(body.get("gpu", "")).strip()
+                res = ops.submit_gpu_face(target, bool(body.get("dry_run", False)), actor)
+                _send_json(handler, 200, {"ok": True, "data": res})
+                return True
+            if path == "/api/infra/gpu/release":
+                gpu_idx = int(body["gpu"])
+                ff = str(body.get("face_fallback", "cpu"))
+                lf = body.get("llm_fallback")
+                res = ops.submit_gpu_release(gpu_idx, ff, lf, bool(body.get("dry_run", False)), actor)
+                _send_json(handler, 200, {"ok": True, "data": res})
+                return True
+            if path == "/api/infra/service":
+                res = ops.submit_service_action(str(body.get("name", "")), str(body.get("action", "")), actor)
+                _send_json(handler, 200, {"ok": True, "data": res})
+                return True
+            if path == "/api/infra/llm/unload":
+                _send_json(handler, 200, {"ok": True, "data": ops.submit_llm_power("unload", actor)})
+                return True
+            if path == "/api/infra/llm/load":
+                _send_json(handler, 200, {"ok": True, "data": ops.submit_llm_power("load", actor)})
+                return True
+            if path == "/api/infra/release/switch":
+                res = ops.submit_release_switch(str(body.get("version", "")), bool(body.get("dry_run", False)), actor)
+                _send_json(handler, 200, {"ok": True, "data": res})
+                return True
+            if path == "/api/infra/config/env":
+                res = ops.update_llm_env(body.get("updates") or {}, bool(body.get("dry_run", True)), actor)
+                _send_json(handler, 200, {"ok": True, "data": res})
+                return True
+            if path == "/api/infra/diag":
+                res = ops.submit_diagnostic(str(body.get("kind", "")), actor)
+                _send_json(handler, 200, {"ok": True, "data": res})
+                return True
+
+        _send_json(handler, 404, {"ok": False, "error": f"Unknown /api/infra route: {method} {path}"})
+        return True
+    except (BrokenPipeError, ConnectionResetError):
+        return True
+    except FileNotFoundError as e:
+        _send_json(handler, 404, {"ok": False, "error": f"Not found: {e}"})
+        return True
+    except (ValueError, KeyError) as e:
+        _send_json(handler, 400, {"ok": False, "error": str(e)})
+        return True
+    except Exception as e:
+        _send_json(handler, 500, {"ok": False, "error": str(e)})
+        return True

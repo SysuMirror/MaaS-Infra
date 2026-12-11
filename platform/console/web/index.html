@@ -1,0 +1,20 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-font="system">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover" />
+  <title>SysuMirror · Infra 控制台</title>
+  <link rel="stylesheet" href="/web/tokens.css" />
+  <script>
+    (function () {
+      if (localStorage.getItem("sse_infra_theme") === "dark") {
+        document.documentElement.setAttribute("data-theme", "dark");
+      }
+    })();
+  </script>
+</head>
+<body>
+  <div id="app"></div>
+  <script type="module" src="/src/main.js"></script>
+</body>
+</html>
