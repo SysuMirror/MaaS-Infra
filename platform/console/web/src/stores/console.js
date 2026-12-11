@@ -27,7 +27,13 @@ export const store = reactive({
   overview: null,
   timeseries: null,
   activeJob: null,
-  jobHidden: false,
+  jobs: [],
+  jobOpen: false,
+  selectedJobId: "",
+  unreadDone: 0,
+  flyingTask: null,
+  bubbleCatchSeq: 0,
+  whisperMsg: "",
   toastMsg: "",
   modal: { open: false, title: "", body: "", danger: false },
   requestDrawer: { open: false, loading: false, id: "", data: null, error: "" },
@@ -38,8 +44,18 @@ export const store = reactive({
 let pollTimer = null;
 let jobTimer = null;
 let toastTimer = null;
+let whisperTimer = null;
 let modalResolve = null;
 let pollCount = 0;
+let lastPointer = { x: window.innerWidth / 2, y: window.innerHeight / 2 };
+
+window.addEventListener(
+  "pointerdown",
+  (e) => {
+    lastPointer = { x: e.clientX, y: e.clientY };
+  },
+  { passive: true, capture: true }
+);
 
 export function navigate(routeId) {
   const target = VALID_ROUTES.has(routeId) ? routeId : "overview";
@@ -110,12 +126,22 @@ export function toggleTheme() {
   localStorage.setItem("sse_infra_theme", next);
 }
 
+export async function refreshJobs() {
+  const r = await infraApi.jobs();
+  if (r.ok && Array.isArray(r.data)) {
+    store.jobs = r.data;
+    if (!store.selectedJobId && r.data.length) {
+      store.selectedJobId = r.data[0].id;
+    }
+  }
+}
+
 export async function refreshOverview() {
   const r = await infraApi.overview();
   if (r.ok) {
     store.overview = r.data;
     if (r.data.active_jobs?.length && !store.activeJob) {
-      watchJob(r.data.active_jobs[0].id);
+      watchJob(r.data.active_jobs[0].id, { animate: false });
     }
   }
 }
@@ -143,20 +169,71 @@ export function setRefreshInterval(ms) {
   }
 }
 
-export function watchJob(jobId) {
-  store.jobHidden = false;
+function upsertJob(j) {
+  if (!j || !j.id) return;
+  const idx = store.jobs.findIndex((x) => x.id === j.id);
+  if (idx >= 0) store.jobs.splice(idx, 1, j);
+  else store.jobs.unshift(j);
+  if (store.jobs.length > 20) store.jobs.length = 20;
+}
+
+export function setWhisper(msg, autoClearMs = 0) {
+  store.whisperMsg = msg;
+  clearTimeout(whisperTimer);
+  if (autoClearMs > 0) {
+    whisperTimer = setTimeout(() => {
+      store.whisperMsg = "";
+    }, autoClearMs);
+  }
+}
+
+export function toggleJobCenter(forceState = null) {
+  const next = forceState === null ? !store.jobOpen : !!forceState;
+  store.jobOpen = next;
+  if (next) {
+    store.unreadDone = 0;
+    refreshJobs();
+  }
+}
+
+export function watchJob(jobId, opts = {}) {
+  const animate = opts.animate !== false;
+  store.selectedJobId = jobId;
   clearInterval(jobTimer);
+
+  if (animate) {
+    store.flyingTask = {
+      id: `${jobId}-${Date.now()}`,
+      label: opts.label || "任务已投递",
+      fromX: lastPointer.x,
+      fromY: lastPointer.y,
+    };
+  }
+
+  let wasRunning = true;
   const tick = async () => {
     const r = await infraApi.job(jobId);
-    if (!r.ok) return;
-    store.activeJob = r.data;
-    if (r.data.state !== "running") {
+    if (!r.ok || !r.data) return;
+    const j = r.data;
+    store.activeJob = j;
+    upsertJob(j);
+    const shortLabel = (j.label || j.kind || "任务").replace(/^Diagnostic:\s*/i, "");
+    if (j.state === "running") {
+      setWhisper(`${shortLabel} · 运行中…`, 0);
+    } else {
       clearInterval(jobTimer);
+      const sec = j.duration_ms != null ? ` ${(j.duration_ms / 1000).toFixed(1)}s` : "";
+      setWhisper(j.state === "succeeded" ? `✓ ${shortLabel}${sec}` : `✕ ${shortLabel} 失败`, 4500);
+      if (wasRunning && !store.jobOpen) {
+        store.unreadDone += 1;
+        store.bubbleCatchSeq += 1;
+      }
+      wasRunning = false;
       refreshAll();
     }
   };
   tick();
-  jobTimer = setInterval(tick, 1000);
+  jobTimer = setInterval(tick, 900);
 }
 
 export async function bootAuth() {
@@ -169,7 +246,7 @@ export async function bootAuth() {
   store.authenticated = !!r.authenticated;
   store.booted = true;
   if (store.authenticated) {
-    await refreshAll();
+    await Promise.all([refreshAll(), refreshJobs()]);
     setRefreshInterval(store.refreshMs);
   }
 }

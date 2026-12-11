@@ -61,11 +61,18 @@ async function doSwitchRel(version) {
   watchJob(r.data.id);
 }
 
+const diagLabels = {
+  text_probe: "文本 3 题探活",
+  vision_probe: "512² 视觉探活",
+  ecosystem_probe: "7 节点探活",
+  contract: "20/20 契约门禁",
+  quick_bench: "并发压测 N=1/4",
+};
+
 async function runDiag(kind) {
   const r = await infraApi.runDiag(kind);
   if (!r.ok) return showToast("失败: " + r.error);
-  watchJob(r.data.id);
-  showToast("已启动巡检任务");
+  watchJob(r.data.id, { label: diagLabels[kind] || kind });
 }
 
 onMounted(() => {

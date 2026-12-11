@@ -88,8 +88,7 @@ function rowTime(r) {
 async function quickProbe() {
   const r = await infraApi.runDiag("text_probe");
   if (!r.ok) return showToast("失败: " + r.error);
-  watchJob(r.data.id);
-  showToast("已触发快速文本探活");
+  watchJob(r.data.id, { label: "文本 3 题探活" });
 }
 
 onMounted(async () => {

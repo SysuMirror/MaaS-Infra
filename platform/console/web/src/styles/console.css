@@ -1154,3 +1154,206 @@ tbody tr.clickable:hover td { background: var(--surface-2); }
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { animation-duration: 0.01ms !important; transition-duration: 0.01ms !important; }
 }
+
+/* ===== Bottom-Right Floating Task Bubble & macOS Genie Toss ===== */
+.job-dock {
+  position: fixed;
+  right: 22px;
+  bottom: 22px;
+  z-index: 65;
+  display: flex;
+  align-items: flex-end;
+  gap: 10px;
+}
+
+.job-orb {
+  position: relative;
+  width: 52px;
+  height: 52px;
+  border-radius: 18px;
+  border: 1px solid var(--border);
+  background: var(--surface-strong);
+  backdrop-filter: blur(22px) saturate(160%);
+  -webkit-backdrop-filter: blur(22px) saturate(160%);
+  color: var(--text);
+  box-shadow: 0 18px 36px -14px rgba(15, 34, 42, 0.28), inset 0 1px 0 rgba(255, 255, 255, 0.85);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  transition: transform 0.34s var(--spring), box-shadow 0.24s ease, color 0.18s ease, border-color 0.18s ease;
+}
+[data-theme="dark"] .job-orb {
+  box-shadow: 0 18px 40px -12px rgba(0, 0, 0, 0.65), inset 0 1px 0 rgba(255, 255, 255, 0.14);
+}
+.job-orb:hover { transform: translateY(-3px) scale(1.07); color: var(--accent); border-color: rgba(30, 168, 150, 0.45); }
+.job-orb:active { transform: scale(0.9); transition-duration: 0.1s; }
+.job-orb.st-running { color: var(--accent); border-color: rgba(30, 168, 150, 0.55); }
+.job-orb.st-succeeded { color: var(--ok-text); }
+.job-orb.st-failed { color: var(--err-text); border-color: rgba(217, 83, 83, 0.45); }
+
+/* Juicy macOS squash-and-stretch catch bounce when a tossed task lands */
+@keyframes orbCatch {
+  0% { transform: scale(1, 1); }
+  25% { transform: scale(1.26, 0.82); }
+  52% { transform: scale(0.9, 1.14); }
+  76% { transform: scale(1.06, 0.96); }
+  100% { transform: scale(1, 1); }
+}
+.job-orb.catching { animation: orbCatch 0.54s var(--spring) both; }
+
+@keyframes orbRipple {
+  0% { transform: scale(0.85); opacity: 0.65; }
+  100% { transform: scale(1.75); opacity: 0; }
+}
+.orb-ripple {
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  border: 2px solid var(--accent);
+  pointer-events: none;
+  animation: orbRipple 0.65s ease-out forwards;
+}
+
+@keyframes orbSpin {
+  to { transform: rotate(360deg); }
+}
+.orb-spin {
+  position: absolute;
+  inset: 3px;
+  width: 44px;
+  height: 44px;
+  pointer-events: none;
+  animation: orbSpin 1.15s linear infinite;
+}
+
+.orb-badge {
+  position: absolute;
+  top: -5px;
+  right: -5px;
+  min-width: 19px;
+  height: 19px;
+  padding: 0 5px;
+  border-radius: 999px;
+  background: linear-gradient(135deg, #27b9a4, #1a9b8b);
+  color: #fff;
+  font-size: 11px;
+  font-weight: 700;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  box-shadow: 0 4px 10px -2px rgba(26, 155, 139, 0.55);
+  border: 1.5px solid var(--surface-strong);
+}
+
+/* Non-intrusive Whisper Pill */
+.job-whisper {
+  height: 36px;
+  padding: 0 14px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: var(--surface-strong);
+  backdrop-filter: blur(20px);
+  box-shadow: var(--glass-shadow);
+  color: var(--text);
+  font-size: 12.5px;
+  font-weight: 500;
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  cursor: pointer;
+  margin-bottom: 8px;
+  white-space: nowrap;
+  max-width: 260px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.job-whisper:hover { transform: translateY(-2px); }
+
+/* Flying Task Pill (parabolic toss into orb) */
+.job-fly-pill {
+  position: fixed;
+  z-index: 300;
+  pointer-events: none;
+  padding: 7px 14px;
+  border-radius: 999px;
+  background: linear-gradient(135deg, rgba(39, 185, 164, 0.92), rgba(45, 140, 240, 0.92));
+  color: #fff;
+  font-size: 12px;
+  font-weight: 600;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  box-shadow: 0 14px 30px -8px rgba(30, 168, 150, 0.55);
+  white-space: nowrap;
+}
+.job-fly-pill .dot { background: #fff; box-shadow: none; }
+
+/* Expanded Frosted Glass Task Center Popover (Genie scale from bottom-right orb!) */
+.job-popover {
+  position: absolute;
+  right: 0;
+  bottom: 64px;
+  width: min(520px, calc(100vw - 24px));
+  background: var(--surface-strong);
+  backdrop-filter: blur(26px) saturate(160%);
+  -webkit-backdrop-filter: blur(26px) saturate(160%);
+  border: 1px solid var(--border);
+  border-radius: 24px;
+  padding: 16px 18px;
+  box-shadow: 0 28px 60px -18px rgba(15, 34, 42, 0.28), inset 0 1px 0 rgba(255, 255, 255, 0.85);
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+[data-theme="dark"] .job-popover {
+  box-shadow: 0 28px 64px -16px rgba(0, 0, 0, 0.72), inset 0 1px 0 rgba(255, 255, 255, 0.14);
+}
+.jp-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
+.jp-empty { font-size: 12.5px; padding: 18px 6px; text-align: center; }
+.jp-tabs { display: flex; gap: 6px; overflow-x: auto; padding-bottom: 4px; }
+.jp-tab {
+  border: 1px solid var(--ctrl-border);
+  background: var(--ctrl-bg);
+  color: var(--text-muted);
+  border-radius: 999px;
+  padding: 4px 10px;
+  font-size: 11.5px;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  cursor: pointer;
+  white-space: nowrap;
+  flex-shrink: 0;
+  transition: transform 0.24s var(--spring), background 0.15s, border-color 0.15s;
+}
+.jp-tab:hover { background: var(--ctrl-bg-hover); color: var(--text); }
+.jp-tab.active { background: var(--accent-bg); border-color: var(--accent); color: var(--accent); font-weight: 600; }
+.jp-tab-lbl { max-width: 140px; overflow: hidden; text-overflow: ellipsis; }
+.jp-body { display: flex; flex-direction: column; gap: 8px; }
+.jp-meta { display: flex; align-items: center; justify-content: space-between; gap: 8px; font-size: 12.5px; }
+.jp-log { max-height: 240px; font-size: 11.5px; }
+
+/* Genie Spring Popover Transition (expands from / sucks back into bottom-right orb!) */
+.genie-spring-enter-active {
+  transform-origin: calc(100% - 26px) 100%;
+  transition: opacity 0.22s ease, transform 0.42s var(--spring);
+}
+.genie-spring-leave-active {
+  transform-origin: calc(100% - 26px) 100%;
+  transition: opacity 0.18s ease, transform 0.24s cubic-bezier(0.55, 0.05, 0.68, 0.53);
+}
+.genie-spring-enter-from { opacity: 0; transform: translateY(20px) scale(0.28); }
+.genie-spring-leave-to { opacity: 0; transform: translateY(24px) scale(0.18); }
+
+.whisper-spring-enter-active { transition: opacity 0.2s ease, transform 0.36s var(--spring); }
+.whisper-spring-leave-active { transition: opacity 0.16s ease, transform 0.18s ease; }
+.whisper-spring-enter-from { opacity: 0; transform: translateX(16px) scale(0.86); }
+.whisper-spring-leave-to { opacity: 0; transform: translateX(12px) scale(0.9); }
+
+@media (max-width: 820px) {
+  .job-dock { right: 12px; bottom: calc(74px + env(safe-area-inset-bottom)); }
+  .job-orb { width: 48px; height: 48px; border-radius: 16px; }
+  .job-popover { right: 0; bottom: 58px; width: calc(100vw - 24px); max-height: 62vh; }
+  .job-whisper { max-width: calc(100vw - 88px); font-size: 12px; }
+}
