@@ -2631,3 +2631,126 @@ a:focus-visible {
     gap: 14px;
   }
 }
+
+
+/* ===== Refined High-Contrast Frosted Login Modal ===== */
+.login-modal-mask {
+  background: rgba(15, 28, 36, 0.34);
+  backdrop-filter: blur(8px);
+  -webkit-backdrop-filter: blur(8px);
+}
+[data-theme="dark"] .login-modal-mask {
+  background: rgba(5, 10, 14, 0.62);
+}
+
+.login-modal-card {
+  width: min(400px, calc(100vw - 28px));
+  padding: 24px 24px 22px;
+  border-radius: 24px;
+  background: rgba(255, 255, 255, 0.94);
+  backdrop-filter: blur(28px) saturate(160%);
+  -webkit-backdrop-filter: blur(28px) saturate(160%);
+  border: 1px solid rgba(51, 79, 82, 0.1);
+  box-shadow:
+    0 32px 72px -20px rgba(15, 34, 42, 0.32),
+    inset 0 1px 0 rgba(255, 255, 255, 0.95);
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+[data-theme="dark"] .login-modal-card {
+  background: rgba(24, 34, 44, 0.94);
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  box-shadow:
+    0 36px 80px -18px rgba(0, 0, 0, 0.78),
+    inset 0 1px 0 rgba(255, 255, 255, 0.12);
+}
+
+.lm-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+}
+.lm-brand {
+  display: flex;
+  align-items: center;
+  gap: 11px;
+}
+.lm-logo-box {
+  width: 38px;
+  height: 38px;
+  border-radius: 12px;
+  background: var(--ctrl-bg);
+  border: 1px solid var(--border-subtle-line);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+}
+.lm-logo-box img { width: 22px; height: 22px; object-fit: contain; }
+.lm-title { margin: 0; font-size: 16px; font-weight: 700; color: var(--text); line-height: 1.25; }
+.lm-sub { margin: 2px 0 0; font-size: 12px; color: var(--text-muted); }
+
+.lm-sso {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.lm-sso-user {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 9px 12px;
+  border-radius: 12px;
+  background: var(--ctrl-bg);
+  border: 1px solid var(--border-subtle-line);
+  font-size: 12.5px;
+}
+.lm-btn-main {
+  width: 100%;
+  height: 42px;
+  border-radius: 13px !important;
+  font-size: 13.5px;
+  font-weight: 600;
+}
+.lm-hint {
+  margin: 0;
+  font-size: 11.5px;
+  color: var(--text-subtle);
+  text-align: center;
+}
+
+.lm-divider {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  font-size: 11.5px;
+  color: var(--text-subtle);
+}
+.lm-divider::before,
+.lm-divider::after {
+  content: "";
+  flex: 1;
+  height: 1px;
+  background: var(--border-subtle-line);
+}
+
+.lm-form {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.lm-btn-sec {
+  width: 100%;
+  height: 40px;
+  border-radius: 13px !important;
+  font-size: 13px;
+  font-weight: 600;
+}
+.lm-err {
+  font-size: 12px;
+  color: var(--err-text);
+  text-align: center;
+}
