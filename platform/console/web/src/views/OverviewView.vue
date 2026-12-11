@@ -1,4 +1,5 @@
 <script setup>
+import Icon from "../components/ui/Icon.vue";
 import { computed, onMounted, ref } from "vue";
 import { infraApi } from "../api/client";
 import {
@@ -148,9 +149,20 @@ onMounted(async () => {
           </nav>
 
           <div class="vnav-foot">
-            <button class="btn sm" @click="toggleTheme">{{ store.theme === "dark" ? "浅色" : "深色" }}</button>
-            <a class="btn sm" href="/#chat">主站</a>
-            <button class="btn sm" @click="logout">退出</button>
+            <button
+              class="btn icon-btn"
+              :title="store.theme === 'dark' ? '切换浅色主题' : '切换深色主题'"
+              aria-label="切换主题"
+              @click="toggleTheme"
+            >
+              <Icon :name="store.theme === 'dark' ? 'sun' : 'moon'" :size="15" />
+            </button>
+            <a class="btn icon-btn" href="/#chat" title="返回主站" aria-label="返回主站">
+              <Icon name="home" :size="15" />
+            </a>
+            <button class="btn icon-btn" title="退出登录" aria-label="退出登录" @click="logout">
+              <Icon name="logout" :size="15" />
+            </button>
           </div>
         </aside>
 

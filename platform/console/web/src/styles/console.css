@@ -1895,3 +1895,67 @@ tbody tr.clickable:hover td { background: var(--surface-2); }
   cursor: pointer;
 }
 .ap-copy-btn:hover { background: var(--ctrl-bg); color: var(--accent); }
+
+
+/* ===== Crisp Icon Buttons & Refined Focus-Visible Ring ===== */
+.ui-ico { display: inline-block; flex-shrink: 0; }
+button:focus:not(:focus-visible),
+a:focus:not(:focus-visible) {
+  outline: none;
+}
+button:focus-visible,
+a:focus-visible {
+  outline: 2px solid rgba(30, 168, 150, 0.48);
+  outline-offset: 2px;
+}
+
+.btn.icon-btn {
+  width: 31px;
+  height: 31px;
+  padding: 0;
+  border-radius: 999px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  color: var(--text-muted);
+}
+.btn.icon-btn:hover:not(:disabled) {
+  color: var(--accent);
+}
+.btn.icon-btn.active {
+  background: var(--accent-bg);
+  border-color: var(--accent);
+  color: var(--accent);
+}
+.btn.icon-btn.has-count {
+  width: auto;
+  padding: 0 9px;
+}
+.btn.icon-btn.sm-ico {
+  width: 26px;
+  height: 26px;
+}
+.vnav-foot {
+  justify-content: center;
+  gap: 10px;
+}
+.vnav-foot .btn.icon-btn {
+  flex: 1;
+  max-width: 58px;
+  height: 34px;
+  border-radius: 12px;
+}
+.ap-head .btn.icon-btn {
+  width: 28px;
+  height: 28px;
+}
+.ap-head .btn.icon-btn.has-count {
+  width: auto;
+  padding: 0 8px;
+}
+.ap-copy-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}

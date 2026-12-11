@@ -24,6 +24,7 @@ import OpsAgentDock from "./components/OpsAgentDock.vue";
 import RequestDrawer from "./components/RequestDrawer.vue";
 import CommandPalette from "./components/CommandPalette.vue";
 import GlassSelect from "./components/ui/GlassSelect.vue";
+import Icon from "./components/ui/Icon.vue";
 
 const refreshOptions = [
   { value: 3000, label: "3s 刷新" },
@@ -116,8 +117,8 @@ onMounted(() => {
         <div class="spacer"></div>
 
         <div class="top-right">
-          <button class="btn sm cmd-trigger desktop-only" title="快捷命令 (Ctrl+K)" @click="store.cmdOpen = true">
-            <span>搜索</span>
+          <button class="btn sm cmd-trigger desktop-only" title="快捷命令 (⌘K)" @click="store.cmdOpen = true">
+            <Icon name="search" :size="14" />
             <kbd>⌘K</kbd>
           </button>
           <div class="status-chip">
@@ -132,11 +133,26 @@ onMounted(() => {
             :options="refreshOptions"
             @change="onIntervalChange"
           />
-          <button class="btn sm" @click="onManualRefresh">刷新</button>
-          <button class="btn sm desktop-only" @click="toggleTheme">{{ store.theme === "dark" ? "浅色" : "深色" }}</button>
-          <a class="btn sm desktop-only" href="/#chat">主站</a>
-          <button class="btn sm desktop-only" @click="logout">退出</button>
-          <button class="btn sm mobile-only" @click="mobileMenuOpen = !mobileMenuOpen">更多</button>
+          <button class="btn icon-btn" title="立即刷新" aria-label="立即刷新" @click="onManualRefresh">
+            <Icon name="refresh" :size="15" />
+          </button>
+          <button
+            class="btn icon-btn desktop-only"
+            :title="store.theme === 'dark' ? '切换浅色主题' : '切换深色主题'"
+            aria-label="切换主题"
+            @click="toggleTheme"
+          >
+            <Icon :name="store.theme === 'dark' ? 'sun' : 'moon'" :size="15" />
+          </button>
+          <a class="btn icon-btn desktop-only" href="/#chat" title="返回主站" aria-label="返回主站">
+            <Icon name="home" :size="15" />
+          </a>
+          <button class="btn icon-btn desktop-only" title="退出登录" aria-label="退出登录" @click="logout">
+            <Icon name="logout" :size="15" />
+          </button>
+          <button class="btn icon-btn mobile-only" title="更多" aria-label="更多" @click="mobileMenuOpen = !mobileMenuOpen">
+            <Icon name="more" :size="16" />
+          </button>
         </div>
       </header>
     </div>

@@ -4,6 +4,7 @@ import { infraApi } from "../api/client";
 import { showToast, store, toggleAgentCenter } from "../stores/console";
 import { renderMarkdown } from "../utils/markdown";
 import GlassSwitch from "./ui/GlassSwitch.vue";
+import Icon from "./ui/Icon.vue";
 
 const sessions = ref([]);
 const currentId = ref("");
@@ -789,12 +790,30 @@ onUnmounted(() => {
             </div>
           </div>
           <div class="btn-row">
-            <button class="btn sm" :class="{ active: showSessions }" @click="showSessions = !showSessions">
-              会话 ({{ sessions.length }})
+            <button
+              class="btn icon-btn has-count"
+              :class="{ active: showSessions }"
+              :title="`历史会话 (${sessions.length})`"
+              aria-label="历史会话"
+              @click="showSessions = !showSessions"
+            >
+              <Icon name="history" :size="14" />
+              <span v-if="sessions.length" class="mono" style="font-size:11px">{{ sessions.length }}</span>
             </button>
-            <button class="btn sm" title="新建空白会话" @click="startNewDraft">新会话</button>
-            <button class="btn sm desktop-only" @click="wide = !wide">{{ wide ? "标准" : "加宽" }}</button>
-            <button class="btn sm" title="收起 (Esc)" @click="toggleAgentCenter(false)">收起</button>
+            <button class="btn icon-btn" title="新建会话" aria-label="新建会话" @click="startNewDraft">
+              <Icon name="plus" :size="15" />
+            </button>
+            <button
+              class="btn icon-btn desktop-only"
+              :title="wide ? '标准宽度' : '加宽面板'"
+              aria-label="切换宽度"
+              @click="wide = !wide"
+            >
+              <Icon :name="wide ? 'shrink' : 'expand'" :size="14" />
+            </button>
+            <button class="btn icon-btn" title="收起 (Esc)" aria-label="收起" @click="toggleAgentCenter(false)">
+              <Icon name="close" :size="15" />
+            </button>
           </div>
         </header>
 
@@ -819,7 +838,7 @@ onUnmounted(() => {
                   <span v-if="s.isRunning" style="color:var(--accent);font-weight:600"> · 运行中</span>
                 </div>
               </div>
-              <button class="btn sm danger" title="删除会话" @click.stop="removeSession(s.id)">删</button>
+              <button class="btn icon-btn sm-ico danger" title="删除会话" aria-label="删除会话" @click.stop="removeSession(s.id)"><Icon name="trash" :size="13" /></button>
             </div>
           </div>
         </Transition>
@@ -944,7 +963,7 @@ onUnmounted(() => {
 
               <!-- Footer Actions -->
               <div v-if="!m.streaming && extractAnswerText(m)" class="ap-msg-foot">
-                <button type="button" class="ap-copy-btn" @click="copyReply(m)">复制回答</button>
+                <button type="button" class="ap-copy-btn" @click="copyReply(m)"><Icon name="copy" :size="12" /><span>复制</span></button>
               </div>
             </div>
           </div>
@@ -985,9 +1004,13 @@ onUnmounted(() => {
               <span class="mono muted desktop-only" style="font-size:10.5px">⌘J 开关</span>
             </div>
             <div class="btn-row">
-              <button v-if="streaming" class="btn sm danger" @click="stopRun">停止</button>
+              <button v-if="streaming" class="btn sm danger" title="中止当前生成" @click="stopRun">
+                <Icon name="stop" :size="12" />
+                <span>停止</span>
+              </button>
               <button class="btn sm primary" :disabled="!inputText.trim()" @click="sendPrompt()">
-                {{ streaming ? "追加" : "发送" }}
+                <Icon name="send" :size="13" />
+                <span>{{ streaming ? "追加" : "发送" }}</span>
               </button>
             </div>
           </div>

@@ -2,6 +2,7 @@
 import { computed, nextTick, onMounted, onUnmounted, ref, watch } from "vue";
 import { infraApi } from "../api/client";
 import { showToast, store, toggleJobCenter } from "../stores/console";
+import Icon from "./ui/Icon.vue";
 
 const orbRef = ref(null);
 const flyRef = ref(null);
@@ -169,8 +170,12 @@ onUnmounted(() => {
             </span>
           </div>
           <div class="btn-row">
-            <button v-if="selectedJob?.logs?.length" class="btn sm" @click="copyLogs">复制</button>
-            <button class="btn sm" @click="toggleJobCenter(false)">收起</button>
+            <button v-if="selectedJob?.logs?.length" class="btn icon-btn" title="复制任务日志" aria-label="复制任务日志" @click="copyLogs">
+              <Icon name="copy" :size="14" />
+            </button>
+            <button class="btn icon-btn" title="收起 (Esc)" aria-label="收起" @click="toggleJobCenter(false)">
+              <Icon name="close" :size="15" />
+            </button>
           </div>
         </header>
 
