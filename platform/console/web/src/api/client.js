@@ -78,8 +78,8 @@ export const infraApi = {
   agentGetSession: (id) => request(`/api/infra/agent/sessions/${encodeURIComponent(id)}`),
   agentDeleteSession: (id) => request(`/api/infra/agent/sessions/${encodeURIComponent(id)}`, { method: "DELETE" }),
   agentAbort: (id) => request(`/api/infra/agent/sessions/${encodeURIComponent(id)}/abort`, { method: "POST", body: "{}" }),
-  agentSteer: (id, message) =>
-    request(`/api/infra/agent/sessions/${encodeURIComponent(id)}/steer`, { method: "POST", body: JSON.stringify({ message }) }),
+  agentSteer: (id, message, attachments = []) =>
+    request(`/api/infra/agent/sessions/${encodeURIComponent(id)}/steer`, { method: "POST", body: JSON.stringify({ message, attachments }) }),
   agentConfirm: (id, confirm_id, approved) =>
     request(`/api/infra/agent/sessions/${encodeURIComponent(id)}/confirm`, {
       method: "POST",

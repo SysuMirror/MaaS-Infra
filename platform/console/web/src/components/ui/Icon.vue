@@ -83,5 +83,16 @@ defineProps({
     <template v-else-if="name === 'arrow-down'">
       <path d="M12 5v14M6 13l6 6 6-6" />
     </template>
+    <template v-else-if="name === 'paperclip'">
+      <path d="M21.44 11.05l-8.49 8.49a5.5 5.5 0 0 1-7.78-7.78l8.49-8.49a3.5 3.5 0 1 1 4.95 4.95l-8.49 8.49a1.5 1.5 0 0 1-2.12-2.12l7.78-7.78" />
+    </template>
+    <template v-else-if="name === 'file'">
+      <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z" />
+      <path d="M14 2v6h6" />
+    </template>
+    <template v-else-if="name === 'spark'">
+      <path d="M12 3l1.9 5.6L19.5 10.5l-5.6 1.9L12 18l-1.9-5.6-5.6-1.9 5.6-1.9L12 3z" />
+      <path d="M19 3v3m-1.5-1.5h3" />
+    </template>
   </svg>
 </template>

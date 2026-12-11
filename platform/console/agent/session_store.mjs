@@ -72,7 +72,7 @@ export function buildTranscriptItems(rawMessages, liveState = null) {
   for (const m of raw) {
     if (m.role === "toolResult" && m.toolCallId) {
       const txt = (m.content || []).map((c) => c.text || "").join("\n");
-      toolResults.set(m.toolCallId, { text: txt.slice(0, 2000), isError: !!m.isError });
+      toolResults.set(m.toolCallId, { text: txt.slice(0, 16000), isError: !!m.isError });
     }
   }
 
@@ -82,14 +82,27 @@ export function buildTranscriptItems(rawMessages, liveState = null) {
   for (const m of raw) {
     if (m.role === "user") {
       curAssistant = null;
-      const text =
+      const blocks = Array.isArray(m.content) ? m.content : [];
+      const rawText =
         typeof m.content === "string"
           ? m.content
-          : (m.content || []).map((c) => c.text || "").join("");
+          : blocks.filter((c) => c.type === "text").map((c) => c.text || "").join("\n");
+      const images = blocks
+        .filter((c) => c.type === "image" && c.data)
+        .map((c) => ({ mimeType: c.mimeType || "image/png", data: c.data }));
+      // Extract clean file attachment headers injected by server.mjs so user bubbles stay tidy
+      const files = [];
+      let visibleText = rawText.replace(/\n*\[附件文件:\s*([^\]]+)\]\n```[\s\S]*?```/g, (_, fname) => {
+        files.push({ name: fname.trim() });
+        return "";
+      });
+      visibleText = visibleText.replace(/^\[当前控制台页面:\s*[^\]]+\]\n?/, "").trim();
       items.push({
         id: `u-${m.timestamp || items.length}`,
         role: "user",
-        text,
+        text: visibleText,
+        images,
+        files,
         ts: m.timestamp || Date.now(),
       });
     } else if (m.role === "assistant") {
@@ -393,7 +406,7 @@ export class SessionStore {
         if (lb) {
           lb.done = true;
           lb.isError = !!ev.isError;
-          lb.result = txt.slice(0, 2000);
+          lb.result = txt.slice(0, 16000);
           lb.durationMs = durationMs;
         }
         rec.broadcast("tool_end", {
@@ -401,7 +414,7 @@ export class SessionStore {
           tool_name: ev.toolName,
           is_error: !!ev.isError,
           duration_ms: durationMs,
-          preview: txt.slice(0, 2000),
+          preview: txt.slice(0, 16000),
         });
       } else if (ev.type === "message_end" && ev.message?.role === "assistant") {
         // Message is now persisted in agent.state.messages; reset live delta buffer for next turn

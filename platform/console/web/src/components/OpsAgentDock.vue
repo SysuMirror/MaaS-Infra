@@ -20,6 +20,157 @@ const userScrolledUp = ref(false);
 const bodyEl = ref(null);
 const inputRef = ref(null);
 const nowTick = ref(Date.now());
+const pendingAttachments = ref([]);
+const fileInputRef = ref(null);
+const dragOver = ref(false);
+const lightboxSrc = ref("");
+let dragDepth = 0;
+
+const TEXT_EXT_RE = /\.(txt|log|json|ya?ml|md|py|sh|conf|cfg|ini|csv|toml|js|mjs|ts|vue|css|html|xml|sql|env\.example)$/i;
+
+function fmtBytes(n) {
+  const v = Number(n || 0);
+  if (v >= 1024 * 1024) return `${(v / (1024 * 1024)).toFixed(1)} MB`;
+  if (v >= 1024) return `${Math.round(v / 1024)} KB`;
+  return `${v} B`;
+}
+
+function readImageCompressed(file) {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onerror = () => reject(new Error("读取图片失败"));
+    reader.onload = () => {
+      const dataUrl = String(reader.result || "");
+      const img = new Image();
+      img.onerror = () => reject(new Error("图片解码失败"));
+      img.onload = () => {
+        const MAX_DIM = 1280;
+        let { width, height } = img;
+        if (width > MAX_DIM || height > MAX_DIM) {
+          const scale = MAX_DIM / Math.max(width, height);
+          width = Math.round(width * scale);
+          height = Math.round(height * scale);
+        }
+        const canvas = document.createElement("canvas");
+        canvas.width = width;
+        canvas.height = height;
+        const ctx = canvas.getContext("2d");
+        ctx.drawImage(img, 0, 0, width, height);
+        const outMime = file.type === "image/png" && file.size < 450 * 1024 ? "image/png" : "image/jpeg";
+        const compressed = canvas.toDataURL(outMime, 0.86);
+        const base64 = compressed.split(",")[1] || "";
+        resolve({
+          id: `att-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+          type: "image",
+          name: file.name || "screenshot.png",
+          mimeType: outMime,
+          data: base64,
+          previewUrl: compressed,
+          size: Math.round((base64.length * 3) / 4),
+        });
+      };
+      img.src = dataUrl;
+    };
+    reader.readAsDataURL(file);
+  });
+}
+
+async function addFiles(fileList) {
+  const list = [...(fileList || [])];
+  if (!list.length) return;
+  for (const file of list) {
+    if (pendingAttachments.value.length >= 4) {
+      showToast("单条消息最多附加 4 个图片/文件");
+      break;
+    }
+    if (file.type && /^image\/(png|jpeg|jpg|webp|gif)$/i.test(file.type)) {
+      if (file.size > 15 * 1024 * 1024) {
+        showToast(`${file.name} 超过 15MB 上限`);
+        continue;
+      }
+      try {
+        const item = await readImageCompressed(file);
+        pendingAttachments.value.push(item);
+      } catch (e) {
+        showToast(String(e?.message || "图片处理失败"));
+      }
+    } else if (
+      (file.type && file.type.startsWith("text/")) ||
+      file.type === "application/json" ||
+      TEXT_EXT_RE.test(file.name || "")
+    ) {
+      if (file.size > 512 * 1024) {
+        showToast(`${file.name} 过大，将截取前 48KB 内容`);
+      }
+      try {
+        const raw = await file.text();
+        pendingAttachments.value.push({
+          id: `att-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+          type: "file",
+          name: file.name || "attachment.txt",
+          size: file.size,
+          text: raw.slice(0, 48000),
+        });
+      } catch {
+        showToast(`读取 ${file.name} 失败`);
+      }
+    } else {
+      showToast(`暂不支持 ${file.name || "该格式"}，支持图片与常见日志/文本/代码文件`);
+    }
+  }
+}
+
+function removeAttachment(id) {
+  pendingAttachments.value = pendingAttachments.value.filter((a) => a.id !== id);
+}
+
+function triggerFilePick() {
+  fileInputRef.value?.click();
+}
+
+function onFilePicked(e) {
+  addFiles(e.target?.files);
+  if (e.target) e.target.value = "";
+}
+
+function onPaste(e) {
+  const dt = e.clipboardData;
+  if (!dt) return;
+  const files = [];
+  for (const item of dt.items || []) {
+    if (item.kind === "file") {
+      const f = item.getAsFile();
+      if (f) files.push(f);
+    }
+  }
+  if (files.length) {
+    e.preventDefault();
+    addFiles(files);
+  }
+}
+
+function onPanelDragEnter(e) {
+  if (!e.dataTransfer?.types?.includes("Files")) return;
+  dragDepth += 1;
+  dragOver.value = true;
+}
+
+function onPanelDragOver(e) {
+  if (!e.dataTransfer?.types?.includes("Files")) return;
+  e.preventDefault();
+}
+
+function onPanelDragLeave() {
+  dragDepth = Math.max(0, dragDepth - 1);
+  if (dragDepth === 0) dragOver.value = false;
+}
+
+function onPanelDrop(e) {
+  e.preventDefault();
+  dragDepth = 0;
+  dragOver.value = false;
+  if (e.dataTransfer?.files?.length) addFiles(e.dataTransfer.files);
+}
 
 let streamAbort = null; // Aborts ONLY the local browser fetch reader on session switch/unmount
 let scrollRaf = 0;
@@ -574,27 +725,39 @@ function retryLast(idx) {
 
 async function sendPrompt(customText = null) {
   const text = String(customText ?? inputText.value).trim();
-  if (!text) return;
+  const atts = customText === null ? [...pendingAttachments.value] : [];
+  if (!text && !atts.length) return;
   if (customText === null) {
     inputText.value = "";
+    pendingAttachments.value = [];
     nextTick(autoResizeInput);
   }
   showSessions.value = false;
   userScrolledUp.value = false;
 
+  const payloadAtts = atts.map((a) =>
+    a.type === "image"
+      ? { type: "image", name: a.name, mimeType: a.mimeType, data: a.data }
+      : { type: "file", name: a.name, size: a.size, text: a.text }
+  );
+
   // If currently streaming in this session, steer mid-run!
   if (streaming.value && currentId.value) {
     const sid = currentId.value;
-    const r = await infraApi.agentSteer(sid, text);
+    const r = await infraApi.agentSteer(sid, text, payloadAtts);
     if (!r.ok) showToast(r.error || "追加指令失败");
     return;
   }
+
+  const draftTitle =
+    text ||
+    (atts[0]?.type === "image" ? `图片: ${atts[0].name || "截图"}` : `附件: ${atts[0]?.name || "文件"}`);
 
   // Lazy-create session only when actually sending a message
   let sid = currentId.value;
   if (!sid) {
     const cr = await infraApi.agentCreateSession({
-      title: text.slice(0, 24) + (text.length > 24 ? "…" : ""),
+      title: draftTitle.slice(0, 24) + (draftTitle.length > 24 ? "…" : ""),
       thinking: thinkingOn.value,
     });
     if (!cr.ok || !cr.data) return showToast("创建 Agent 会话失败");
@@ -603,7 +766,7 @@ async function sendPrompt(customText = null) {
     sessions.value = [
       {
         id: sid,
-        title: cr.data.title || text.slice(0, 24),
+        title: cr.data.title || draftTitle.slice(0, 24),
         updatedAt: new Date().toISOString(),
         thinking: thinkingOn.value,
         messageCount: 1,
@@ -614,7 +777,14 @@ async function sendPrompt(customText = null) {
     ];
   }
 
-  items.value.push({ id: `u-${Date.now()}`, role: "user", text, ts: Date.now() });
+  items.value.push({
+    id: `u-${Date.now()}`,
+    role: "user",
+    text,
+    images: atts.filter((a) => a.type === "image").map((a) => ({ mimeType: a.mimeType, data: a.data })),
+    files: atts.filter((a) => a.type === "file").map((a) => ({ name: a.name })),
+    ts: Date.now(),
+  });
   const assistantMsg = {
     id: `a-${Date.now()}`,
     role: "assistant",
@@ -640,6 +810,7 @@ async function sendPrompt(customText = null) {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
         message: text,
+        attachments: payloadAtts,
         thinking: thinkingOn.value,
         page_route: store.route,
       }),
@@ -725,9 +896,12 @@ function onKeyGlobal(e) {
     toggleAgentCenter();
     return;
   }
-  if (e.key === "Escape" && store.agentOpen) {
-    if (showSessions.value) showSessions.value = false;
-    else toggleAgentCenter(false);
+  if (e.key === "Escape") {
+    if (lightboxSrc.value) { lightboxSrc.value = ""; return; }
+    if (store.agentOpen) {
+      if (showSessions.value) showSessions.value = false;
+      else toggleAgentCenter(false);
+    }
   }
 }
 
@@ -777,18 +951,35 @@ onUnmounted(() => {
 <template>
   <div id="agent-dock-root" class="agent-dock">
     <!-- Expanded Frosted Glass Pi Ops Agent Panel -->
-    <Transition name="genie-spring">
-      <section v-if="store.agentOpen" class="agent-panel" :class="{ wide }" aria-label="运维 Agent">
+    <Transition name="agent-genie">
+      <section
+        v-if="store.agentOpen"
+        class="agent-panel"
+        :class="{ wide, 'drag-over': dragOver }"
+        aria-label="运维 Agent"
+        @dragenter="onPanelDragEnter"
+        @dragover="onPanelDragOver"
+        @dragleave="onPanelDragLeave"
+        @drop="onPanelDrop"
+      >
+        <div v-if="dragOver" class="ap-drop-mask">
+          <div class="ap-drop-box">
+            <Icon name="paperclip" :size="22" />
+            <span>松手添加图片或日志/文本文件</span>
+          </div>
+        </div>
+
         <header class="ap-head">
-          <div style="display:flex;align-items:center;gap:9px;min-width:0">
-            <span class="ap-avatar" :class="{ pulsing: streaming }">✦</span>
-            <div style="min-width:0">
-              <div class="ap-title" :title="currentTitle">{{ currentTitle }}</div>
-              <div class="ap-sub mono">
-                Pi Agent · Qwen4-35B-A3B
-                <span v-if="streaming" class="ap-live-tag">运行中</span>
-              </div>
-            </div>
+          <div class="ap-head-left">
+            <span class="ap-brand-badge" :class="{ pulsing: streaming }">
+              <img :src="'/web/logo.svg'" alt="" @error="$event.target.style.display = 'none'" />
+            </span>
+            <span class="ap-title" :title="currentTitle">{{ currentTitle }}</span>
+            <span v-if="streaming" class="ap-live-pill">
+              <span class="ap-live-dot"></span>
+              <span>运行中</span>
+            </span>
+            <span v-else class="ap-model-pill">Qwen4</span>
           </div>
           <div class="btn-row">
             <button
@@ -853,10 +1044,12 @@ onUnmounted(() => {
           @mousedown="showSessions = false"
         >
           <div v-if="!items.length" class="ap-welcome">
-            <div class="ap-wel-orb">✦</div>
-            <h3>SysuMirror 运维 Agent</h3>
+            <div class="ap-wel-orb">
+              <Icon name="spark" :size="24" />
+            </div>
+            <h3>SysuMirror 运维助手</h3>
             <p class="muted">
-              基于 Pi Agent 封装，直连自部署 Qwen4，实时读取集群指标、13 路日志与 57 万推理记录；高危变更自动弹窗审批。
+              直连自部署多模态 Qwen4，支持粘贴截图 / 拖入日志排查，实时读取集群指标与 13 路日志，高危变更弹窗确认。
             </p>
             <div class="ap-quick">
               <button
@@ -873,9 +1066,27 @@ onUnmounted(() => {
           </div>
 
           <div v-for="(m, idx) in items" :key="m.id || idx" class="ap-msg" :class="m.role">
-            <div v-if="m.role === 'user'" class="ap-bubble-user">
-              <span v-if="m._steer" class="ap-steer-pill">追加</span>
-              <span>{{ m.text }}</span>
+            <div v-if="m.role === 'user'" class="ap-user-wrap">
+              <div v-if="m.images?.length" class="ap-user-imgs">
+                <img
+                  v-for="(im, iIdx) in m.images"
+                  :key="iIdx"
+                  :src="`data:${im.mimeType};base64,${im.data}`"
+                  alt="上传图片"
+                  class="ap-user-img"
+                  @click="lightboxSrc = `data:${im.mimeType};base64,${im.data}`"
+                />
+              </div>
+              <div v-if="m.files?.length" class="ap-user-files">
+                <span v-for="(f, fIdx) in m.files" :key="fIdx" class="ap-user-file-chip">
+                  <Icon name="file" :size="12" />
+                  <span>{{ f.name }}</span>
+                </span>
+              </div>
+              <div v-if="m.text || m._steer" class="ap-bubble-user">
+                <span v-if="m._steer" class="ap-steer-pill">追加</span>
+                <span>{{ m.text }}</span>
+              </div>
             </div>
 
             <div v-else class="ap-bubble-ai">
@@ -1029,26 +1240,58 @@ onUnmounted(() => {
 
         <!-- Composer Footer -->
         <footer class="ap-foot">
+          <div v-if="pendingAttachments.length" class="ap-att-tray">
+            <div v-for="att in pendingAttachments" :key="att.id" class="ap-att-item" :class="att.type">
+              <template v-if="att.type === 'image'">
+                <img :src="att.previewUrl" :alt="att.name" class="ap-att-thumb" @click="lightboxSrc = att.previewUrl" />
+              </template>
+              <template v-else>
+                <Icon name="file" :size="13" />
+                <span class="ap-att-name">{{ att.name }}</span>
+                <span class="mono muted" style="font-size:10px">{{ fmtBytes(att.size) }}</span>
+              </template>
+              <button type="button" class="ap-att-del" title="移除" @click="removeAttachment(att.id)">×</button>
+            </div>
+          </div>
+
+          <input
+            ref="fileInputRef"
+            type="file"
+            multiple
+            accept="image/png,image/jpeg,image/webp,image/gif,.log,.txt,.json,.yaml,.yml,.md,.py,.sh,.conf,.ini,.csv,.toml"
+            style="display:none"
+            @change="onFilePicked"
+          />
+
           <textarea
             ref="inputRef"
             v-model="inputText"
             rows="2"
             class="ap-textarea"
-            :placeholder="streaming ? '运行中可输入追加指令纠偏，或点击停止…' : '输入运维问题或排查指令… (Enter 发送，Shift+Enter 换行)'"
+            :placeholder="streaming ? '运行中可追加纠偏指令，或粘贴截图…' : '输入运维问题、直接粘贴截图，或拖入日志文件…'"
             @input="autoResizeInput"
             @keydown="onInputKey"
+            @paste="onPaste"
           ></textarea>
           <div class="ap-foot-bar">
-            <div style="display:flex;align-items:center;gap:10px">
+            <div style="display:flex;align-items:center;gap:8px">
+              <button
+                type="button"
+                class="btn icon-btn sm-ico"
+                title="上传图片或日志/文本文件（也支持 Ctrl+V 粘贴截图）"
+                aria-label="上传附件"
+                @click="triggerFilePick"
+              >
+                <Icon name="paperclip" :size="14" />
+              </button>
               <GlassSwitch v-model="thinkingOn" label="思考" />
-              <span class="mono muted desktop-only" style="font-size:10.5px">⌘J 开关</span>
             </div>
             <div class="btn-row">
               <button v-if="streaming" class="btn sm danger" title="中止当前生成" @click="stopRun">
                 <Icon name="stop" :size="12" />
                 <span>停止</span>
               </button>
-              <button class="btn sm primary" :disabled="!inputText.trim()" @click="sendPrompt()">
+              <button class="btn sm primary" :disabled="!inputText.trim() && !pendingAttachments.length" @click="sendPrompt()">
                 <Icon name="send" :size="13" />
                 <span>{{ streaming ? "追加" : "发送" }}</span>
               </button>
@@ -1070,8 +1313,19 @@ onUnmounted(() => {
         <circle cx="22" cy="22" r="19" stroke="rgba(255,255,255,0.28)" stroke-width="2.5" />
         <path d="M22 3 A19 19 0 0 1 41 22" stroke="#ffffff" stroke-width="2.8" stroke-linecap="round" />
       </svg>
-      <span class="agent-orb-ico">{{ store.agentOpen ? "×" : "✦" }}</span>
+      <Icon :name="store.agentOpen ? 'close' : 'spark'" :size="20" />
       <span v-if="totalPendingConfirms > 0" class="orb-badge" style="background:var(--warn)">!</span>
     </button>
+    <!-- Image Lightbox Preview -->
+    <Teleport to="body">
+      <Transition name="modal-spring">
+        <div v-if="lightboxSrc" class="ap-lightbox" @click="lightboxSrc = ''">
+          <img :src="lightboxSrc" alt="预览大图" @click.stop />
+          <button type="button" class="ap-lb-close" title="关闭 (Esc)" @click="lightboxSrc = ''">
+            <Icon name="close" :size="18" />
+          </button>
+        </div>
+      </Transition>
+    </Teleport>
   </div>
 </template>

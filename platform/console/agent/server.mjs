@@ -24,11 +24,46 @@ async function readJson(req) {
   let len = 0;
   for await (const ch of req) {
     len += ch.length;
-    if (len > 2 * 1024 * 1024) throw new Error("Body too large");
+    if (len > 12 * 1024 * 1024) throw new Error("Body too large (max 12MB)");
     chunks.push(ch);
   }
   if (!chunks.length) return {};
   return JSON.parse(Buffer.concat(chunks).toString("utf-8"));
+}
+
+function buildUserContent(msg, attachments = [], pageCtx = "") {
+  const parts = [];
+  let text = String(msg || "").trim();
+  const safeAtts = Array.isArray(attachments) ? attachments.slice(0, 4) : [];
+  const fileBlocks = [];
+  const imageBlocks = [];
+
+  for (const att of safeAtts) {
+    if (!att || typeof att !== "object") continue;
+    if (att.type === "image" && typeof att.data === "string" && att.data.length > 0) {
+      const mime = String(att.mimeType || "image/png");
+      if (/^image\/(png|jpeg|jpg|webp|gif)$/i.test(mime)) {
+        const cleanB64 = att.data.replace(/^data:[^;]+;base64,/, "");
+        imageBlocks.push({ type: "image", data: cleanB64, mimeType: mime === "image/jpg" ? "image/jpeg" : mime });
+      }
+    } else if (att.type === "file" && typeof att.text === "string") {
+      const fname = String(att.name || "attachment.txt").replace(/[\r\n\]]+/g, "_").slice(0, 80);
+      const body = att.text.slice(0, 48000);
+      fileBlocks.push(`[附件文件: ${fname}]\n\`\`\`\n${body}\n\`\`\``);
+    }
+  }
+
+  if (!text) {
+    if (imageBlocks.length && fileBlocks.length) text = "请结合图片和附件内容帮我分析排查。";
+    else if (imageBlocks.length) text = "请查看这张图片并帮我分析。";
+    else if (fileBlocks.length) text = "请查看附件内容并帮我分析。";
+  }
+
+  const prefix = pageCtx && /当前页|这个页面|这里|本页/.test(text) ? `[当前控制台页面: ${pageCtx}]\n` : "";
+  const fullText = [prefix + text, ...fileBlocks].filter(Boolean).join("\n\n");
+  if (fullText) parts.push({ type: "text", text: fullText });
+  parts.push(...imageBlocks);
+  return { parts, hasImages: imageBlocks.length > 0, hasFiles: fileBlocks.length > 0 };
 }
 
 function attachSse(req, res, rec) {
@@ -149,9 +184,11 @@ const server = http.createServer(async (req, res) => {
         if (!rec) return sendJson(res, 404, { ok: false, error: "Session not found" });
         const body = await readJson(req);
         const msg = String(body.message || "").trim();
-        if (!msg) return sendJson(res, 400, { ok: false, error: "Empty message" });
+        const atts = Array.isArray(body.attachments) ? body.attachments : [];
+        if (!msg && !atts.length) return sendJson(res, 400, { ok: false, error: "Empty message" });
         const ts = Date.now();
-        rec.agent.steer({ role: "user", content: msg, timestamp: ts });
+        const { parts } = buildUserContent(msg, atts);
+        rec.agent.steer({ role: "user", content: parts, timestamp: ts });
         rec.broadcast("steer_injected", { text: msg, ts });
         return sendJson(res, 200, { ok: true });
       }
@@ -160,21 +197,20 @@ const server = http.createServer(async (req, res) => {
         const rec = store.get(sid) || store.create(sid);
         const body = await readJson(req);
         const msg = String(body.message || "").trim();
-        if (!msg) return sendJson(res, 400, { ok: false, error: "消息不能为空" });
+        const atts = Array.isArray(body.attachments) ? body.attachments : [];
+        if (!msg && !atts.length) return sendJson(res, 400, { ok: false, error: "消息和附件不能同时为空" });
 
         if (typeof body.thinking === "boolean") {
           rec.thinking = body.thinking;
           rec.agent.state.thinkingLevel = body.thinking ? "low" : "off";
         }
-        if (rec.title === "新运维会话" && msg.length > 0) {
-          rec.title = msg.slice(0, 24) + (msg.length > 24 ? "…" : "");
+        if (rec.title === "新运维会话") {
+          const baseTitle = msg || (atts[0]?.type === "image" ? `图片: ${atts[0].name || "截图"}` : `附件: ${atts[0]?.name || "文件"}`);
+          rec.title = baseTitle.slice(0, 24) + (baseTitle.length > 24 ? "…" : "");
         }
 
-        // Optional lightweight page context hint (not persisted as visible user clutter)
         const pageCtx = body.page_route ? String(body.page_route).trim() : "";
-        const promptText = pageCtx && /当前页|这个页面|这里|本页/.test(msg)
-          ? `[当前控制台页面: ${pageCtx}]\n${msg}`
-          : msg;
+        const { parts } = buildUserContent(msg, atts, pageCtx);
 
         const cleanup = attachSse(req, res, rec);
         res.write(`event: session\ndata: ${JSON.stringify({ id: rec.id, title: rec.title })}\n\n`);
@@ -182,11 +218,11 @@ const server = http.createServer(async (req, res) => {
         try {
           if (rec.agent.state.isStreaming) {
             const ts = Date.now();
-            rec.agent.steer({ role: "user", content: promptText, timestamp: ts });
+            rec.agent.steer({ role: "user", content: parts, timestamp: ts });
             rec.broadcast("steer_injected", { text: msg, ts });
             await rec.agent.waitForIdle();
           } else {
-            await rec.agent.prompt(promptText);
+            await rec.agent.prompt({ role: "user", content: parts, timestamp: Date.now() });
           }
         } catch (err) {
           const em = String(err?.message || err);

@@ -19,7 +19,7 @@ def _proxy_agent(handler, method: str, subpath: str, query: str = "") -> None:
     body = b""
     if method in ("POST", "PUT", "PATCH"):
         cl = int(handler.headers.get("Content-Length") or 0)
-        if cl > 2 * 1024 * 1024:
+        if cl > 12 * 1024 * 1024:
             _send_json(handler, 413, {"ok": False, "error": "Request too large"})
             return
         if cl > 0:
