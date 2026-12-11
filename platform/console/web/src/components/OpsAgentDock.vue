@@ -20,6 +20,22 @@ const userScrolledUp = ref(false);
 const bodyEl = ref(null);
 const inputRef = ref(null);
 const nowTick = ref(Date.now());
+const sessionMetrics = ref({
+  tps: null,
+  live: false,
+  contextTokens: 0,
+  contextWindow: 131072,
+  contextPct: 0,
+  inputTokens: 0,
+  cacheReadTokens: 0,
+  outputTokens: 0,
+});
+
+function fmtTokCompact(n) {
+  const v = Number(n || 0);
+  if (v >= 1000) return `${(v / 1000).toFixed(v >= 10000 ? 0 : 1)}K`;
+  return String(Math.round(v));
+}
 const pendingAttachments = ref([]);
 const fileInputRef = ref(null);
 const dragOver = ref(false);
@@ -444,7 +460,13 @@ async function consumeSseStream(res, sid) {
       pendingConfirms.value = data.pendingConfirms || [];
       thinkingOn.value = data.thinking ?? thinkingOn.value;
       streaming.value = !!data.isRunning;
+      if (data.metrics) sessionMetrics.value = { ...sessionMetrics.value, ...data.metrics };
       scheduleScroll(true);
+      return;
+    }
+
+    if (evt === "metrics") {
+      sessionMetrics.value = { ...sessionMetrics.value, ...data };
       return;
     }
 
@@ -684,6 +706,7 @@ async function openSession(sid) {
     pendingConfirms.value = r.data.pendingConfirms || [];
     thinkingOn.value = r.data.thinking ?? true;
     streaming.value = !!r.data.isRunning;
+    sessionMetrics.value = r.data.metrics || { tps: null, live: false, contextTokens: 0, contextWindow: 131072, contextPct: 0, inputTokens: 0, cacheReadTokens: 0, outputTokens: 0 };
     await nextTick();
     scheduleScroll(true);
     if (r.data.isRunning) {
@@ -698,6 +721,7 @@ function startNewDraft() {
   currentId.value = "";
   items.value = [];
   pendingConfirms.value = [];
+  sessionMetrics.value = { tps: null, live: false, contextTokens: 0, contextWindow: 131072, contextPct: 0, inputTokens: 0, cacheReadTokens: 0, outputTokens: 0 };
   streaming.value = false;
   showSessions.value = false;
   userScrolledUp.value = false;
@@ -997,7 +1021,7 @@ onUnmounted(() => {
             <span class="ap-brand-badge" aria-hidden="true">
               <Icon name="bot" :size="16" />
             </span>
-            <span class="ap-title" :title="currentTitle">{{ currentTitle }}</span>
+            <span class="ap-title" :title="currentTitle">运维Agent</span>
             <span v-if="streaming" class="ap-live-pill">
               <Icon name="loader" :size="11" class="ico-spin" />
               <span>运行中</span>
@@ -1302,7 +1326,7 @@ onUnmounted(() => {
             @paste="onPaste"
           ></textarea>
           <div class="ap-foot-bar">
-            <div style="display:flex;align-items:center;gap:8px">
+            <div class="ap-foot-left">
               <button
                 type="button"
                 class="btn icon-btn sm-ico"
@@ -1313,6 +1337,26 @@ onUnmounted(() => {
                 <Icon name="paperclip" :size="14" />
               </button>
               <GlassSwitch v-model="thinkingOn" label="思考" />
+              <div
+                v-if="sessionMetrics.tps || sessionMetrics.contextTokens > 0"
+                class="ap-telemetry mono"
+                :title="`输入 ${sessionMetrics.inputTokens || 0} + 缓存命中 ${sessionMetrics.cacheReadTokens || 0} + 输出 ${sessionMetrics.outputTokens || 0} / 上下文上限 ${fmtTokCompact(sessionMetrics.contextWindow)}`"
+              >
+                <span v-if="sessionMetrics.tps" class="ap-tel-tps" :class="{ live: streaming }">
+                  {{ sessionMetrics.tps.toFixed(0) }} t/s
+                </span>
+                <span v-if="sessionMetrics.contextTokens > 0" class="ap-tel-ctx">
+                  <span class="ap-ctx-bar">
+                    <i
+                      :style="{
+                        width: Math.min(100, Math.max(3, sessionMetrics.contextPct || 0)) + '%',
+                        background: sessionMetrics.contextPct > 85 ? 'var(--err)' : sessionMetrics.contextPct > 65 ? 'var(--warn)' : 'var(--accent)',
+                      }"
+                    ></i>
+                  </span>
+                  <span>{{ fmtTokCompact(sessionMetrics.contextTokens) }}/{{ fmtTokCompact(sessionMetrics.contextWindow) }}</span>
+                </span>
+              </div>
             </div>
             <div class="btn-row">
               <button v-if="streaming" class="btn sm danger" title="中止当前生成" @click="stopRun">

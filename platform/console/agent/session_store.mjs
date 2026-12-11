@@ -16,6 +16,36 @@ import {
 } from "./config.mjs";
 import { createOpsTools, describeConfirmation, requiresConfirmation } from "./tools.mjs";
 
+const CONTEXT_WINDOW_TOKENS = 131072;
+
+function computeTranscriptMetrics(rawMessages, lastMetrics = null) {
+  let latestUsage = null;
+  if (Array.isArray(rawMessages)) {
+    for (let i = rawMessages.length - 1; i >= 0; i--) {
+      const m = rawMessages[i];
+      if (m?.role === "assistant" && m.usage && ((m.usage.input || 0) + (m.usage.cacheRead || 0) + (m.usage.output || 0) > 0)) {
+        latestUsage = m.usage;
+        break;
+      }
+    }
+  }
+  const inputTokens = latestUsage?.input || 0;
+  const cacheReadTokens = latestUsage?.cacheRead || 0;
+  const outputTokens = latestUsage?.output || 0;
+  const contextTokens = inputTokens + cacheReadTokens + outputTokens;
+  const contextPct = Math.min(100, Number(((contextTokens * 100) / CONTEXT_WINDOW_TOKENS).toFixed(1)));
+  return {
+    tps: lastMetrics?.tps ?? null,
+    live: !!lastMetrics?.live,
+    contextTokens: contextTokens || lastMetrics?.contextTokens || 0,
+    contextWindow: CONTEXT_WINDOW_TOKENS,
+    contextPct: contextTokens ? contextPct : (lastMetrics?.contextPct || 0),
+    inputTokens,
+    cacheReadTokens,
+    outputTokens: outputTokens || lastMetrics?.outputTokens || 0,
+  };
+}
+
 /**
  * Sanitize & window message history before sending to Qwen:
  * 1. Replace aborted/errored assistant turns with a clean closed assistant marker so
@@ -261,6 +291,8 @@ export class SessionStore {
       pendingConfirms: new Map(),
       toolTimers: new Map(),
       live: { active: false, startedAt: 0, blocks: [] },
+      turnTiming: { startAt: 0, firstTokAt: 0, deltaChars: 0, lastEmitAt: 0 },
+      lastMetrics: null,
       agent: null,
     };
 
@@ -353,14 +385,38 @@ export class SessionStore {
             if (b.startedAt && !b.durationMs) b.durationMs = Date.now() - b.startedAt;
           }
         }
+        rec.turnTiming = { startAt: Date.now(), firstTokAt: 0, deltaChars: 0, lastEmitAt: 0 };
         rec.broadcast("turn_start", { ts: Date.now() });
       } else if (ev.type === "message_update") {
         const ame = ev.assistantMessageEvent;
         if (!ame) return;
+        const trackLiveSpeed = (deltaStr) => {
+          const now = Date.now();
+          if (!rec.turnTiming.firstTokAt) rec.turnTiming.firstTokAt = now;
+          rec.turnTiming.deltaChars += deltaStr.length;
+          if (now - rec.turnTiming.lastEmitAt >= 260) {
+            rec.turnTiming.lastEmitAt = now;
+            const elapsedSec = Math.max(0.25, (now - rec.turnTiming.firstTokAt) / 1000);
+            // Approximate CJK/English hybrid tokens (~1.6 chars/token) during live stream
+            const estOut = Math.max(1, Math.round(rec.turnTiming.deltaChars / 1.6));
+            const estTps = Number((estOut / elapsedSec).toFixed(1));
+            const base = computeTranscriptMetrics(rec.agent.state.messages, rec.lastMetrics);
+            rec.lastMetrics = {
+              ...base,
+              tps: estTps,
+              live: true,
+              outputTokens: estOut,
+              contextTokens: Math.max(base.contextTokens, estOut),
+              contextPct: Math.min(100, Number(((Math.max(base.contextTokens, estOut) * 100) / CONTEXT_WINDOW_TOKENS).toFixed(1))),
+            };
+            rec.broadcast("metrics", rec.lastMetrics);
+          }
+        };
         if (ame.type === "thinking_delta" && ame.delta) {
           const blk = ensureLiveBlock("thinking");
           blk.text += ame.delta;
           rec.broadcast("thinking_delta", { delta: ame.delta });
+          trackLiveSpeed(ame.delta);
         } else if (ame.type === "text_delta" && ame.delta) {
           // Close any open thinking block when answer text begins
           for (const b of rec.live.blocks) {
@@ -372,6 +428,7 @@ export class SessionStore {
           const blk = ensureLiveBlock("text");
           blk.text += ame.delta;
           rec.broadcast("text_delta", { delta: ame.delta });
+          trackLiveSpeed(ame.delta);
         }
       } else if (ev.type === "tool_execution_start") {
         for (const b of rec.live.blocks) {
@@ -419,6 +476,13 @@ export class SessionStore {
       } else if (ev.type === "message_end" && ev.message?.role === "assistant") {
         // Message is now persisted in agent.state.messages; reset live delta buffer for next turn
         rec.live.blocks = [];
+        const usage = ev.message.usage || {};
+        const outTok = usage.output || 0;
+        const elapsedSec = Math.max(0.08, (Date.now() - (rec.turnTiming.firstTokAt || rec.turnTiming.startAt || Date.now())) / 1000);
+        const exactTps = outTok > 0 ? Number((outTok / elapsedSec).toFixed(1)) : (rec.lastMetrics?.tps ?? null);
+        const m = computeTranscriptMetrics([...(rec.agent.state.messages || []), ev.message], { tps: exactTps, live: false });
+        rec.lastMetrics = m;
+        rec.broadcast("metrics", m);
         if (ev.message.stopReason === "aborted") {
           rec.broadcast("aborted", { message: "已中止当前回复" });
         } else if (ev.message.stopReason === "error") {
@@ -521,6 +585,7 @@ export class SessionStore {
         args: c.args,
         summary: c.summary,
       })),
+      metrics: computeTranscriptMetrics(rec.agent.state.messages, rec.lastMetrics),
       items: buildTranscriptItems(rec.agent.state.messages, rec.live),
     };
   }

@@ -191,8 +191,8 @@ async function release(idx) {
       </div>
     </div>
 
-    <!-- GPU Scheduler -->
-    <div class="grid g-2 sec-gap">
+    <!-- GPU Scheduler (Admin Only) -->
+    <div v-if="store.isAdmin" class="grid g-2 sec-gap">
       <div class="card">
         <div class="card-h">
           <h2>LLM 显卡分配</h2>
@@ -235,6 +235,10 @@ async function release(idx) {
           <button class="btn danger sm" @click="release(2)">释放 GPU 2</button>
         </div>
       </div>
+    </div>
+    <div v-else class="readonly-hint sec-gap">
+      <span>当前为公开只读展示模式，登录管理员账号可进行显卡切卡与释放调度。</span>
+      <button class="btn sm primary" @click="store.loginModalOpen = true">管理员登录</button>
     </div>
   </div>
 </template>

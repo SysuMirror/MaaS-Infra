@@ -148,5 +148,24 @@ defineProps({
       <circle cx="14.8" cy="12.5" r="1.2" fill="currentColor" stroke="none" />
       <path d="M9.5 16h5" />
     </template>
+    <template v-else-if="name === 'lock'">
+      <rect x="5" y="11" width="14" height="10" rx="2.5" />
+      <path d="M8 11V7.5a4 4 0 0 1 8 0V11" />
+    </template>
+    <template v-else-if="name === 'globe'">
+      <circle cx="12" cy="12" r="9" />
+      <path d="M3 12h18M12 3a13 13 0 0 1 0 18M12 3a13 13 0 0 0 0 18" />
+    </template>
+    <template v-else-if="name === 'server'">
+      <rect x="3" y="4" width="18" height="6.5" rx="2" />
+      <rect x="3" y="13.5" width="18" height="6.5" rx="2" />
+      <circle cx="7" cy="7.25" r="0.9" fill="currentColor" stroke="none" />
+      <circle cx="7" cy="16.75" r="0.9" fill="currentColor" stroke="none" />
+    </template>
+    <template v-else-if="name === 'scan'">
+      <path d="M4 8V6a2 2 0 0 1 2-2h2M16 4h2a2 2 0 0 1 2 2v2M20 16v2a2 2 0 0 1-2 2h-2M8 20H6a2 2 0 0 1-2-2v-2" />
+      <circle cx="12" cy="10.5" r="2.2" />
+      <path d="M8.5 16c.8-1.6 2-2.2 3.5-2.2s2.7.6 3.5 2.2" />
+    </template>
   </svg>
 </template>

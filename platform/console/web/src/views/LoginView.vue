@@ -4,6 +4,7 @@ import { infraApi } from "../api/client";
 import { bootAuth, store } from "../stores/console";
 import GlassInput from "../components/ui/GlassInput.vue";
 import GlassSwitch from "../components/ui/GlassSwitch.vue";
+import Icon from "../components/ui/Icon.vue";
 
 const token = ref("");
 const bindSso = ref(true);
@@ -25,13 +26,15 @@ async function onSubmit() {
     return;
   }
   token.value = "";
+  store.loginModalOpen = false;
   await bootAuth();
 }
 </script>
 
 <template>
-  <div class="login-wrap">
-    <div class="login-card">
+  <div class="modal-mask login-modal-mask" @click.self="store.loginModalOpen = false">
+    <div class="login-card login-modal-card">
+      <button type="button" class="btn icon-btn login-close" title="返回只读浏览" @click="store.loginModalOpen = false"><Icon name="close" :size="15" /></button>
       <div class="login-logo">
         <img :src="'/web/logo.svg'" alt="" @error="$event.target.style.display = 'none'" />
         <span>SysuMirror · Infra 控制台</span>

@@ -11,6 +11,7 @@ export const ROUTES = [
 ];
 
 const VALID_ROUTES = new Set(ROUTES.map((r) => r.id));
+export const PUBLIC_ROUTES = new Set(["overview", "gpu", "infer", "services"]);
 
 function parseHash() {
   const h = (window.location.hash || "").replace(/^#\/?/, "").split("?")[0];
@@ -20,6 +21,9 @@ function parseHash() {
 export const store = reactive({
   booted: false,
   authenticated: false,
+  isAdmin: false,
+  role: "guest",
+  loginModalOpen: false,
   me: null,
   route: parseHash(),
   theme: document.documentElement.getAttribute("data-theme") === "dark" ? "dark" : "light",
@@ -60,6 +64,11 @@ window.addEventListener(
 
 export function navigate(routeId) {
   const target = VALID_ROUTES.has(routeId) ? routeId : "overview";
+  if (!store.isAdmin && !PUBLIC_ROUTES.has(target)) {
+    store.loginModalOpen = true;
+    showToast("该页面仅管理员可用，请先登录");
+    return;
+  }
   store.route = target;
   if (window.location.hash !== `#/${target}`) {
     window.location.hash = `#/${target}`;
@@ -72,7 +81,7 @@ export function jumpToLog(source) {
 }
 
 export async function openRequestDrawer(reqId) {
-  if (!reqId) return;
+  if (!reqId || !store.isAdmin) return;
   store.requestDrawer.open = true;
   store.requestDrawer.loading = true;
   store.requestDrawer.id = reqId;
@@ -92,7 +101,13 @@ export function closeRequestDrawer() {
 }
 
 window.addEventListener("hashchange", () => {
-  store.route = parseHash();
+  const next = parseHash();
+  if (!store.isAdmin && !PUBLIC_ROUTES.has(next)) {
+    store.route = "overview";
+    window.location.hash = "#/overview";
+  } else {
+    store.route = next;
+  }
 });
 
 export function showToast(msg) {
@@ -248,24 +263,43 @@ export function watchJob(jobId, opts = {}) {
 
 export async function bootAuth() {
   setUnauthorizedHandler(() => {
-    store.authenticated = false;
-    clearInterval(pollTimer);
+    if (store.isAdmin) {
+      store.isAdmin = false;
+      store.role = "guest";
+      store.agentOpen = false;
+      store.jobOpen = false;
+    }
   });
   const r = await infraApi.me();
   store.me = r;
-  store.authenticated = !!r.authenticated;
-  store.booted = true;
-  if (store.authenticated) {
-    await Promise.all([refreshAll(), refreshJobs()]);
-    setRefreshInterval(store.refreshMs);
+  store.isAdmin = !!(r.is_admin ?? r.authenticated);
+  store.role = r.role || (store.isAdmin ? "admin" : "guest");
+  store.authenticated = true; // Guests enter read-only showcase directly
+  if (store.isAdmin) store.loginModalOpen = false;
+  if (!store.isAdmin && !PUBLIC_ROUTES.has(store.route)) {
+    store.route = "overview";
+    window.location.hash = "#/overview";
   }
+  store.booted = true;
+  const tasks = [refreshAll()];
+  if (store.isAdmin) tasks.push(refreshJobs());
+  await Promise.all(tasks);
+  setRefreshInterval(store.refreshMs);
 }
 
 export async function logout() {
   await infraApi.logout();
-  clearInterval(pollTimer);
-  store.authenticated = false;
+  store.isAdmin = false;
+  store.role = "guest";
+  store.agentOpen = false;
+  store.jobOpen = false;
   store.me = await infraApi.me();
+  if (!PUBLIC_ROUTES.has(store.route)) {
+    store.route = "overview";
+    window.location.hash = "#/overview";
+  }
+  await refreshAll();
+  showToast("已切换为只读浏览模式");
 }
 
 export function fmtNum(n) {
