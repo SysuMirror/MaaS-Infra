@@ -1,4 +1,5 @@
 <script setup>
+import Icon from "../components/ui/Icon.vue";
 import { computed, onMounted, ref } from "vue";
 import { infraApi } from "../api/client";
 import {
@@ -8,6 +9,7 @@ import {
   navigate,
   openRequestDrawer,
   refreshAll,
+  PUBLIC_ROUTES,
   ROUTES,
   showToast,
   store,
@@ -16,6 +18,7 @@ import {
 } from "../stores/console";
 import TopologyMap from "../components/TopologyMap.vue";
 
+const visibleRoutes = computed(() => (store.isAdmin ? ROUTES : ROUTES.filter((r) => PUBLIC_ROUTES.has(r.id))));
 const ov = computed(() => store.overview || {});
 const ts = computed(() => store.timeseries || {});
 const alerts = computed(() => ov.value.alert_summary?.alerts || []);
@@ -88,8 +91,7 @@ function rowTime(r) {
 async function quickProbe() {
   const r = await infraApi.runDiag("text_probe");
   if (!r.ok) return showToast("失败: " + r.error);
-  watchJob(r.data.id);
-  showToast("已触发快速文本探活");
+  watchJob(r.data.id, { label: "文本 3 题探活" });
 }
 
 onMounted(async () => {
@@ -135,7 +137,7 @@ onMounted(async () => {
           <div class="nav-group-label">CONSOLE</div>
           <nav class="vnav-list">
             <button
-              v-for="r in ROUTES"
+              v-for="r in visibleRoutes"
               :key="r.id"
               class="vnav-item"
               :class="{ active: store.route === r.id }"
@@ -149,9 +151,23 @@ onMounted(async () => {
           </nav>
 
           <div class="vnav-foot">
-            <button class="btn sm" @click="toggleTheme">{{ store.theme === "dark" ? "浅色" : "深色" }}</button>
-            <a class="btn sm" href="/#chat">主站</a>
-            <button class="btn sm" @click="logout">退出</button>
+            <button
+              class="btn icon-btn"
+              :title="store.theme === 'dark' ? '切换浅色主题' : '切换深色主题'"
+              aria-label="切换主题"
+              @click="toggleTheme"
+            >
+              <Icon :name="store.theme === 'dark' ? 'sun' : 'moon'" :size="15" />
+            </button>
+            <a class="btn icon-btn" href="/#chat" title="返回主站" aria-label="返回主站">
+              <Icon name="home" :size="15" />
+            </a>
+            <button v-if="store.isAdmin" class="btn icon-btn" title="退出管理员" aria-label="退出管理员" @click="logout">
+              <Icon name="logout" :size="15" />
+            </button>
+            <button v-else class="btn icon-btn" title="管理员登录" aria-label="管理员登录" @click="store.loginModalOpen = true">
+              <Icon name="lock" :size="15" />
+            </button>
           </div>
         </aside>
 
@@ -167,7 +183,7 @@ onMounted(async () => {
               v-for="(r, i) in recentRows"
               :key="r.id || i"
               class="req-mini-row"
-              @click="r.id && openRequestDrawer(r.id)"
+              @click="store.isAdmin && r.id && openRequestDrawer(r.id)"
             >
               <div style="min-width:0">
                 <div class="mono" style="font-weight:500;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">
@@ -250,8 +266,11 @@ onMounted(async () => {
           <button class="dock-tile" title="快捷命令 (⌘K)" @click="store.cmdOpen = true">
             <svg viewBox="0 0 24 24" width="19" height="19" fill="currentColor"><path d="M15.5 14h-.79l-.28-.27A6.47 6.47 0 0016 9.5 6.5 6.5 0 109.5 16c1.61 0 3.09-.59 4.23-1.57l.27.28v.79l5 4.99L20.49 19l-4.99-5zm-6 0C7.01 14 5 11.99 5 9.5S7.01 5 9.5 5 14 7.01 14 9.5 11.99 14 9.5 14z" /></svg>
           </button>
-          <button class="dock-tile" title="实时日志" @click="navigate('logs')">
+          <button v-if="store.isAdmin" class="dock-tile" title="实时日志" @click="navigate('logs')">
             <svg viewBox="0 0 24 24" width="19" height="19" fill="currentColor"><path d="M4 5h16v2H4V5zm0 4h16v2H4V9zm0 4h12v2H4v-2zm0 4h9v2H4v-2z" /></svg>
+          </button>
+          <button v-else class="dock-tile" title="服务与拓扑" @click="navigate('services')">
+            <svg viewBox="0 0 24 24" width="19" height="19" fill="currentColor"><path d="M4 6h16v4H4V6zm0 8h16v4H4v-4zm2 1.5v1h2v-1H6zm0-8v1h2v-1H6z" /></svg>
           </button>
           <button class="dock-tile" title="刷新实时指标" @click="refreshAll(); showToast('已刷新')">
             <svg viewBox="0 0 24 24" width="19" height="19" fill="currentColor"><path d="M17.65 6.35A7.958 7.958 0 0012 4c-4.42 0-7.99 3.58-7.99 8s3.57 8 7.99 8c3.73 0 6.84-2.55 7.73-6h-2.08A5.99 5.99 0 0112 18c-3.31 0-6-2.69-6-6s2.69-6 6-6c1.66 0 3.14.69 4.22 1.78L13 11h7V4l-2.35 2.35z" /></svg>
@@ -289,8 +308,12 @@ onMounted(async () => {
       <!-- RIGHT COLUMN: CTA Row + Inset LCD Speed Bezel + Services Matrix + Gateway Capsule -->
       <div class="sp-col sp-col-right">
         <div class="cta-row">
-          <button class="btn primary" style="height:38px;padding:0 18px;border-radius:14px" @click="navigate('services')">
+          <button v-if="store.isAdmin" class="btn primary" style="height:38px;padding:0 18px;border-radius:14px" @click="navigate('services')">
             服务与巡检
+          </button>
+          <button v-else class="btn primary" style="height:38px;padding:0 18px;border-radius:14px" @click="store.loginModalOpen = true">
+            <Icon name="lock" :size="14" />
+            <span>管理员登录</span>
           </button>
           <span class="muted mono" style="font-size:12px">{{ nowDateStr }}</span>
         </div>
@@ -328,7 +351,7 @@ onMounted(async () => {
 
         <!-- Sleek Music-Player-Style Host & Gateway Status Capsule -->
         <article class="squircle capsule-bar">
-          <div class="cap-info" style="cursor:pointer" @click="navigate('governance')">
+          <div class="cap-info" :style="{ cursor: store.isAdmin ? 'pointer' : 'default' }" @click="store.isAdmin && navigate('governance')">
             <div class="cap-title">
               {{ ov.governance?.maintenance_mode ? "网关维护中" : "网关正常" }} · CPU {{ ov.live_point?.cpu_pct ?? 0 }}% · RAM {{ ov.host?.ram?.pct ?? 0 }}%
             </div>
@@ -336,7 +359,7 @@ onMounted(async () => {
               <i :style="{ width: Math.min(100, ov.host?.ram?.pct || 0) + '%' }"></i>
             </div>
           </div>
-          <button class="cap-play" title="一键运行文本探活" @click="quickProbe">
+          <button v-if="store.isAdmin" class="cap-play" title="一键运行文本探活" @click="quickProbe">
             <svg viewBox="0 0 24 24" width="16" height="16" fill="currentColor"><path d="M8 5v14l11-7L8 5z" /></svg>
           </button>
         </article>

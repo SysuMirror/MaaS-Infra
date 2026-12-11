@@ -1580,6 +1580,9 @@ class Handler(BaseHTTPRequestHandler):
                     up=pick_upstream(self.headers.get("X-Strata-Session") or self.path))
 
     def do_DELETE(self):
+        if _is_infra_path(self.path):
+            _handle_infra_request(self, "DELETE", self.path, gw_snapshot_fn=health, oauth_session_fn=self._session, concurrency_fn=concurrency, gov_control={"get": _infra_gov_get, "update": _infra_gov_update})
+            return
         self._rec = None
         if self.path.split("?")[0].startswith(("/tool/", "/workspace")):
             self._hub_route("DELETE")

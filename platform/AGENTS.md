@@ -28,3 +28,8 @@
   - 前端工程：`platform/console/web/` 为标准 Vue 3 + Vite 模块化 SPA（`src/api/`、`src/stores/`、`src/components/`、`src/views/`、`src/styles/`，hash 路由 `#/overview`·`#/gpu`·`#/infer`·`#/services`·`#/governance`·`#/logs`）；改动前端后在 `platform/console/web/` 执行 `npm run build` 生成 `platform/console/dist/`，由 `routes.py` 托管（`dist/index.html` `no-store`，`dist/assets/*` 强缓存 `immutable` + 路径穿越守卫）；
   - 鉴权复用主站 OAuth SSO（`ssecho_session`）与管理员白名单（`deploy/infra-admins.json`，`0600`，严禁入库），首次用 Admin Token 一键绑定；
   - 单测：`platform/console/test_console.py`（已接入 `tools/run_all_tests.py`）。
+
+## Pi 运维 Agent 架构（`platform/console/agent/`）
+- 基于 `@mariozechner/pi-agent-core` + `@mariozechner/pi-ai` 封装，使用用户态 Node 22（`/home/cloud/.local/node22/bin/node`），直连自部署 `qwen4-35ba3b`（`http://127.0.0.1:8080/v1`，启用 `thinkingFormat: "qwen-chat-template"`）。
+- 进程由 Supervisord 托管（`deploy/programs/infra-agent.conf`，监听 `127.0.0.1:18096`，避开单测端口 `8096-8098`），经 `platform/console/routes.py` 的 `/api/infra/agent/*` 统一走管理员鉴权与 SSE 流式代理。
+- 模块拆分：`config.mjs`（模型与 Prompt）、`tools.mjs`（12 项运维工具与变更审批策略）、`session_store.mjs`（会话持久化至 `logs/infra-agent-sessions/`、Pi Agent 生命周期、`beforeToolCall` 人工确认门禁）、`server.mjs`（薄 HTTP/SSE 路由）、`test_agent.mjs`（已接入 `tools/run_all_tests.py`）。

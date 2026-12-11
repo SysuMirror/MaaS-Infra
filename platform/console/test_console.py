@@ -112,16 +112,51 @@ class TestConsoleRoutesAndSafety(unittest.TestCase):
             ops = ConsoleOps(audit_log=Path(td) / "audit.jsonl")
             sso_claims = {"sub": "561", "name": "测试管理员"}
 
-            # Logged into main site but not yet whitelisted -> 401 on overview, /me exposes sso_user
+            # Guest (unauthenticated) -> /me reports role=guest, public_readonly=True
+            h_guest = _MockHandler("GET")
+            handle_infra_request(h_guest, "GET", "/api/infra/me", auth=auth, ops=ops)
+            self.assertEqual(h_guest.status, 200)
+            self.assertEqual(h_guest.json()["role"], "guest")
+            self.assertFalse(h_guest.json()["is_admin"])
+            self.assertTrue(h_guest.json()["public_readonly"])
+
+            # Logged into main site but not yet whitelisted -> role=user, public overview allowed (sanitized),
+            # but sensitive GETs & ALL mutations return 403!
             h_me = _MockHandler("GET")
             handle_infra_request(h_me, "GET", "/api/infra/me", oauth_session_fn=lambda: sso_claims, auth=auth, ops=ops)
             self.assertEqual(h_me.status, 200)
             self.assertFalse(h_me.json()["authenticated"])
+            self.assertEqual(h_me.json()["role"], "user")
             self.assertEqual(h_me.json()["sso_user"]["id"], "561")
 
-            h = _MockHandler("GET")
-            handle_infra_request(h, "GET", "/api/infra/overview", oauth_session_fn=lambda: sso_claims, auth=auth, ops=ops)
-            self.assertEqual(h.status, 401)
+            h_pub = _MockHandler("GET")
+            handle_infra_request(h_pub, "GET", "/api/infra/overview", oauth_session_fn=lambda: sso_claims, auth=auth, ops=ops)
+            self.assertEqual(h_pub.status, 200)
+            self.assertEqual(h_pub.json()["data"]["active_jobs"], [])
+
+            for admin_only_get in (
+                "/api/infra/logs?source=strata-llm",
+                "/api/infra/config",
+                "/api/infra/admins",
+                "/api/infra/audit",
+                "/api/infra/jobs",
+                "/api/infra/infer/requests/req-123",
+                "/api/infra/agent/sessions",
+            ):
+                h_blk = _MockHandler("GET")
+                handle_infra_request(h_blk, "GET", admin_only_get, oauth_session_fn=lambda: sso_claims, auth=auth, ops=ops)
+                self.assertEqual(h_blk.status, 403, f"expected 403 on {admin_only_get}")
+
+            for admin_only_post in (
+                "/api/infra/service",
+                "/api/infra/gpu/llm",
+                "/api/infra/governance/cleanup",
+                "/api/infra/diag",
+                "/api/infra/agent/sessions",
+            ):
+                h_mut = _MockHandler("POST", body=b"{}")
+                handle_infra_request(h_mut, "POST", admin_only_post, oauth_session_fn=lambda: sso_claims, auth=auth, ops=ops)
+                self.assertEqual(h_mut.status, 403, f"expected 403 on POST {admin_only_post}")
 
             # One-time token login with bind_sso=True -> automatically whitelists sub=561!
             h_bind = _MockHandler("POST", body=json.dumps({"token": "tok-xyz", "bind_sso": True}).encode())

@@ -11,6 +11,7 @@ export const ROUTES = [
 ];
 
 const VALID_ROUTES = new Set(ROUTES.map((r) => r.id));
+export const PUBLIC_ROUTES = new Set(["overview", "gpu", "infer", "services"]);
 
 function parseHash() {
   const h = (window.location.hash || "").replace(/^#\/?/, "").split("?")[0];
@@ -20,6 +21,9 @@ function parseHash() {
 export const store = reactive({
   booted: false,
   authenticated: false,
+  isAdmin: false,
+  role: "guest",
+  loginModalOpen: false,
   me: null,
   route: parseHash(),
   theme: document.documentElement.getAttribute("data-theme") === "dark" ? "dark" : "light",
@@ -27,7 +31,14 @@ export const store = reactive({
   overview: null,
   timeseries: null,
   activeJob: null,
-  jobHidden: false,
+  jobs: [],
+  jobOpen: false,
+  agentOpen: false,
+  selectedJobId: "",
+  unreadDone: 0,
+  flyingTask: null,
+  bubbleCatchSeq: 0,
+  whisperMsg: "",
   toastMsg: "",
   modal: { open: false, title: "", body: "", danger: false },
   requestDrawer: { open: false, loading: false, id: "", data: null, error: "" },
@@ -38,11 +49,26 @@ export const store = reactive({
 let pollTimer = null;
 let jobTimer = null;
 let toastTimer = null;
+let whisperTimer = null;
 let modalResolve = null;
 let pollCount = 0;
+let lastPointer = { x: window.innerWidth / 2, y: window.innerHeight / 2 };
+
+window.addEventListener(
+  "pointerdown",
+  (e) => {
+    lastPointer = { x: e.clientX, y: e.clientY };
+  },
+  { passive: true, capture: true }
+);
 
 export function navigate(routeId) {
   const target = VALID_ROUTES.has(routeId) ? routeId : "overview";
+  if (!store.isAdmin && !PUBLIC_ROUTES.has(target)) {
+    store.loginModalOpen = true;
+    showToast("该页面仅管理员可用，请先登录");
+    return;
+  }
   store.route = target;
   if (window.location.hash !== `#/${target}`) {
     window.location.hash = `#/${target}`;
@@ -55,7 +81,7 @@ export function jumpToLog(source) {
 }
 
 export async function openRequestDrawer(reqId) {
-  if (!reqId) return;
+  if (!reqId || !store.isAdmin) return;
   store.requestDrawer.open = true;
   store.requestDrawer.loading = true;
   store.requestDrawer.id = reqId;
@@ -75,7 +101,13 @@ export function closeRequestDrawer() {
 }
 
 window.addEventListener("hashchange", () => {
-  store.route = parseHash();
+  const next = parseHash();
+  if (!store.isAdmin && !PUBLIC_ROUTES.has(next)) {
+    store.route = "overview";
+    window.location.hash = "#/overview";
+  } else {
+    store.route = next;
+  }
 });
 
 export function showToast(msg) {
@@ -110,12 +142,22 @@ export function toggleTheme() {
   localStorage.setItem("sse_infra_theme", next);
 }
 
+export async function refreshJobs() {
+  const r = await infraApi.jobs();
+  if (r.ok && Array.isArray(r.data)) {
+    store.jobs = r.data;
+    if (!store.selectedJobId && r.data.length) {
+      store.selectedJobId = r.data[0].id;
+    }
+  }
+}
+
 export async function refreshOverview() {
   const r = await infraApi.overview();
   if (r.ok) {
     store.overview = r.data;
     if (r.data.active_jobs?.length && !store.activeJob) {
-      watchJob(r.data.active_jobs[0].id);
+      watchJob(r.data.active_jobs[0].id, { animate: false });
     }
   }
 }
@@ -143,42 +185,121 @@ export function setRefreshInterval(ms) {
   }
 }
 
-export function watchJob(jobId) {
-  store.jobHidden = false;
+function upsertJob(j) {
+  if (!j || !j.id) return;
+  const idx = store.jobs.findIndex((x) => x.id === j.id);
+  if (idx >= 0) store.jobs.splice(idx, 1, j);
+  else store.jobs.unshift(j);
+  if (store.jobs.length > 20) store.jobs.length = 20;
+}
+
+export function setWhisper(msg, autoClearMs = 0) {
+  store.whisperMsg = msg;
+  clearTimeout(whisperTimer);
+  if (autoClearMs > 0) {
+    whisperTimer = setTimeout(() => {
+      store.whisperMsg = "";
+    }, autoClearMs);
+  }
+}
+
+export function toggleJobCenter(forceState = null) {
+  const next = forceState === null ? !store.jobOpen : !!forceState;
+  store.jobOpen = next;
+  if (next) {
+    store.agentOpen = false;
+    store.unreadDone = 0;
+    refreshJobs();
+  }
+}
+
+export function toggleAgentCenter(forceState = null) {
+  const next = forceState === null ? !store.agentOpen : !!forceState;
+  store.agentOpen = next;
+  if (next) {
+    store.jobOpen = false;
+  }
+}
+
+export function watchJob(jobId, opts = {}) {
+  const animate = opts.animate !== false;
+  store.selectedJobId = jobId;
   clearInterval(jobTimer);
+
+  if (animate) {
+    store.flyingTask = {
+      id: `${jobId}-${Date.now()}`,
+      label: opts.label || "任务已投递",
+      fromX: lastPointer.x,
+      fromY: lastPointer.y,
+    };
+  }
+
+  let wasRunning = true;
   const tick = async () => {
     const r = await infraApi.job(jobId);
-    if (!r.ok) return;
-    store.activeJob = r.data;
-    if (r.data.state !== "running") {
+    if (!r.ok || !r.data) return;
+    const j = r.data;
+    store.activeJob = j;
+    upsertJob(j);
+    const shortLabel = (j.label || j.kind || "任务").replace(/^Diagnostic:\s*/i, "");
+    if (j.state === "running") {
+      setWhisper(`${shortLabel} · 运行中…`, 0);
+    } else {
       clearInterval(jobTimer);
+      const sec = j.duration_ms != null ? ` ${(j.duration_ms / 1000).toFixed(1)}s` : "";
+      setWhisper(j.state === "succeeded" ? `✓ ${shortLabel}${sec}` : `✕ ${shortLabel} 失败`, 4500);
+      if (wasRunning && !store.jobOpen) {
+        store.unreadDone += 1;
+        store.bubbleCatchSeq += 1;
+      }
+      wasRunning = false;
       refreshAll();
     }
   };
   tick();
-  jobTimer = setInterval(tick, 1000);
+  jobTimer = setInterval(tick, 900);
 }
 
 export async function bootAuth() {
   setUnauthorizedHandler(() => {
-    store.authenticated = false;
-    clearInterval(pollTimer);
+    if (store.isAdmin) {
+      store.isAdmin = false;
+      store.role = "guest";
+      store.agentOpen = false;
+      store.jobOpen = false;
+    }
   });
   const r = await infraApi.me();
   store.me = r;
-  store.authenticated = !!r.authenticated;
-  store.booted = true;
-  if (store.authenticated) {
-    await refreshAll();
-    setRefreshInterval(store.refreshMs);
+  store.isAdmin = !!(r.is_admin ?? r.authenticated);
+  store.role = r.role || (store.isAdmin ? "admin" : "guest");
+  store.authenticated = true; // Guests enter read-only showcase directly
+  if (store.isAdmin) store.loginModalOpen = false;
+  if (!store.isAdmin && !PUBLIC_ROUTES.has(store.route)) {
+    store.route = "overview";
+    window.location.hash = "#/overview";
   }
+  store.booted = true;
+  const tasks = [refreshAll()];
+  if (store.isAdmin) tasks.push(refreshJobs());
+  await Promise.all(tasks);
+  setRefreshInterval(store.refreshMs);
 }
 
 export async function logout() {
   await infraApi.logout();
-  clearInterval(pollTimer);
-  store.authenticated = false;
+  store.isAdmin = false;
+  store.role = "guest";
+  store.agentOpen = false;
+  store.jobOpen = false;
   store.me = await infraApi.me();
+  if (!PUBLIC_ROUTES.has(store.route)) {
+    store.route = "overview";
+    window.location.hash = "#/overview";
+  }
+  await refreshAll();
+  showToast("已切换为只读浏览模式");
 }
 
 export function fmtNum(n) {

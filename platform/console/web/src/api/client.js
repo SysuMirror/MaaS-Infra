@@ -49,6 +49,7 @@ export const infraApi = {
   benchmarks: () => request("/api/infra/benchmarks"),
   readBenchmark: (name) => request(`/api/infra/benchmarks/${encodeURIComponent(name)}`),
   audit: (limit = 50) => request(`/api/infra/audit?limit=${limit}`),
+  jobs: () => request("/api/infra/jobs"),
   job: (id) => request(`/api/infra/jobs/${encodeURIComponent(id)}`),
   setLlmGpus: (gpus, dry_run = false) =>
     request("/api/infra/gpu/llm", { method: "POST", body: JSON.stringify({ gpus, dry_run }) }),
@@ -70,4 +71,18 @@ export const infraApi = {
   saveAlertThresholds: (thresholds) =>
     request("/api/infra/alerts/thresholds", { method: "POST", body: JSON.stringify({ thresholds }) }),
   runDiag: (kind) => request("/api/infra/diag", { method: "POST", body: JSON.stringify({ kind }) }),
+  agentHealth: () => request("/api/infra/agent/health"),
+  agentSessions: () => request("/api/infra/agent/sessions"),
+  agentCreateSession: (payload = {}) =>
+    request("/api/infra/agent/sessions", { method: "POST", body: JSON.stringify(payload) }),
+  agentGetSession: (id) => request(`/api/infra/agent/sessions/${encodeURIComponent(id)}`),
+  agentDeleteSession: (id) => request(`/api/infra/agent/sessions/${encodeURIComponent(id)}`, { method: "DELETE" }),
+  agentAbort: (id) => request(`/api/infra/agent/sessions/${encodeURIComponent(id)}/abort`, { method: "POST", body: "{}" }),
+  agentSteer: (id, message, attachments = []) =>
+    request(`/api/infra/agent/sessions/${encodeURIComponent(id)}/steer`, { method: "POST", body: JSON.stringify({ message, attachments }) }),
+  agentConfirm: (id, confirm_id, approved) =>
+    request(`/api/infra/agent/sessions/${encodeURIComponent(id)}/confirm`, {
+      method: "POST",
+      body: JSON.stringify({ confirm_id, approved }),
+    }),
 };

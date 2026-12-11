@@ -82,6 +82,10 @@ def main() -> int:
             if not run_step(Path(t).relative_to("/home/cloud").as_posix(), [PYTHON, t]):
                 ok = False
 
+    print("\n=== 2b. Pi Ops Agent Tests ===")
+    if not run_step("node platform/console/agent/test_agent.mjs", ["/home/cloud/.local/node22/bin/node", "/home/cloud/platform/console/agent/test_agent.mjs"]):
+        ok = False
+
     if not args.skip_cpp:
         print("\n=== 3. C++ Engine Tests & CLI Introspection ===")
         if not run_step(

@@ -24,6 +24,7 @@ const svcLogMap = {
   "rag-proxy": "rag-proxy-out",
   "face-service": "face-service",
   "health-watchdog": "health-watchdog",
+  "infra-agent": "infra-agent-out",
   "tts-tunnel": "tts-tunnel-err",
 };
 
@@ -51,7 +52,7 @@ async function doLlmPower(action) {
   if (!(await confirmAction(label, `确认向 strata-a 发送 ${action}？`, action === "unload"))) return;
   const r = await infraApi.llmPower(action);
   if (!r.ok) return showToast("失败: " + r.error);
-  showToast(r.data?.ok ? "操作完成" : "失败: " + JSON.stringify(r.data));
+  showToast(r.data?.ok ? "操作完成" : "失败: " + (r.data?.error || r.data?.message || "请查看任务中心日志"));
 }
 
 async function doSwitchRel(version) {
@@ -61,11 +62,18 @@ async function doSwitchRel(version) {
   watchJob(r.data.id);
 }
 
+const diagLabels = {
+  text_probe: "文本 3 题探活",
+  vision_probe: "512² 视觉探活",
+  ecosystem_probe: "7 节点探活",
+  contract: "20/20 契约门禁",
+  quick_bench: "并发压测 N=1/4",
+};
+
 async function runDiag(kind) {
   const r = await infraApi.runDiag(kind);
   if (!r.ok) return showToast("失败: " + r.error);
-  watchJob(r.data.id);
-  showToast("已启动巡检任务");
+  watchJob(r.data.id, { label: diagLabels[kind] || kind });
 }
 
 onMounted(() => {
@@ -80,15 +88,16 @@ onMounted(() => {
     <div class="card">
       <div class="card-h">
         <h2>进程管理 (Supervisord)</h2>
-        <div class="btn-row">
+        <div v-if="store.isAdmin" class="btn-row">
           <button class="btn sm warn" @click="doLlmPower('unload')">Unload 显存</button>
           <button class="btn sm ok" @click="doLlmPower('load')">Load 模型</button>
         </div>
+        <span v-else class="pill">只读监控</span>
       </div>
       <div class="table-wrap">
         <table>
           <thead>
-            <tr><th>进程</th><th>状态</th><th>详情</th><th>操作</th></tr>
+            <tr><th>进程</th><th>状态</th><th>详情</th><th v-if="store.isAdmin">操作</th></tr>
           </thead>
           <tbody>
             <tr v-if="!procs.length"><td colspan="4" class="muted">暂无进程信息</td></tr>
@@ -100,7 +109,7 @@ onMounted(() => {
                 </span>
               </td>
               <td class="mono muted">{{ p.detail || "-" }}</td>
-              <td>
+              <td v-if="store.isAdmin">
                 <div class="btn-row">
                   <button class="btn sm" @click="doSvc(p.name, 'restart')">重启</button>
                   <button class="btn sm" @click="doSvc(p.name, 'start')">启动</button>
@@ -179,8 +188,8 @@ onMounted(() => {
       </div>
     </div>
 
-    <!-- One-Click Ops Diagnostics -->
-    <div class="card sec-gap">
+    <!-- One-Click Ops Diagnostics (Admin Only) -->
+    <div v-if="store.isAdmin" class="card sec-gap">
       <div class="card-h">
         <h2>一键运维巡检</h2>
         <div class="btn-row">
@@ -202,7 +211,7 @@ onMounted(() => {
       <div class="table-wrap">
         <table>
           <thead>
-            <tr><th>版本目录</th><th>构建版本 / SHA</th><th>组件</th><th>构建时间</th><th>状态</th><th>操作</th></tr>
+            <tr><th>版本目录</th><th>构建版本 / SHA</th><th>组件</th><th>构建时间</th><th>状态</th><th v-if="store.isAdmin">操作</th></tr>
           </thead>
           <tbody>
             <tr v-if="!releaseList.length"><td colspan="6" class="muted">暂无可用版本</td></tr>
@@ -220,7 +229,7 @@ onMounted(() => {
               </td>
               <td class="mono muted">{{ (v.build?.built_at || "").slice(0, 19).replace("T", " ") || "-" }}</td>
               <td><span class="pill" :class="(v.is_current || v.active) ? 'ok' : ''">{{ (v.is_current || v.active) ? "当前" : "待机" }}</span></td>
-              <td>
+              <td v-if="store.isAdmin">
                 <button v-if="!(v.is_current || v.active)" class="btn sm primary" @click="doSwitchRel(v.name || v.version)">切换</button>
                 <span v-else class="muted">-</span>
               </td>

@@ -256,6 +256,7 @@ onMounted(() => {
         <h2>推理请求浏览器</h2>
         <div class="btn-row">
           <GlassInput
+            v-if="store.isAdmin"
             v-model="reqQ"
             size="sm"
             search
@@ -287,10 +288,10 @@ onMounted(() => {
           <tbody>
             <tr v-if="!reqData.items?.length"><td colspan="9" class="muted">无匹配记录</td></tr>
             <tr
-              v-for="r in reqData.items || []"
-              :key="r.id"
-              class="clickable"
-              @click="openRequestDrawer(r.id)"
+              v-for="(r, idx) in reqData.items || []"
+              :key="r.id || idx"
+              :class="{ clickable: store.isAdmin }"
+              @click="store.isAdmin && r.id && openRequestDrawer(r.id)"
             >
               <td class="mono">{{ String(r.iso || "").slice(5, 19) }}</td>
               <td class="mono">{{ r.model || "-" }}</td>
@@ -312,7 +313,7 @@ onMounted(() => {
 
       <div class="btn-row" style="justify-content:space-between;margin-top:10px">
         <span class="muted mono" style="font-size:12px">
-          共 {{ fmtNum(reqData.total) }} 条 · 第 {{ reqOffset + 1 }}–{{ Math.min(reqOffset + reqLimit, reqData.total) }} 条（点击任意行查看 54 字段详情）
+          共 {{ fmtNum(reqData.total) }} 条 · 第 {{ reqOffset + 1 }}–{{ Math.min(reqOffset + reqLimit, reqData.total) }} 条{{ store.isAdmin ? "（点击任意行查看 54 字段详情）" : "（只读脱敏展示）" }}
         </span>
         <div class="btn-row">
           <button class="btn sm" :disabled="reqOffset <= 0" @click="prevPage">上一页</button>

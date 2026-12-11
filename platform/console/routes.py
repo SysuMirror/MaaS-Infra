@@ -9,6 +9,82 @@ from typing import Any, Callable
 from console.auth import ConsoleAuth
 from console.ops import ConsoleOps
 
+def _proxy_agent(handler, method: str, subpath: str, query: str = "") -> None:
+    """Stream-proxy authenticated /api/infra/agent/* requests to Pi Ops Agent (:18096)."""
+    import http.client
+
+    target_path = "/" + subpath.lstrip("/")
+    if query:
+        target_path += "?" + query
+    body = b""
+    if method in ("POST", "PUT", "PATCH"):
+        cl = int(handler.headers.get("Content-Length") or 0)
+        if cl > 12 * 1024 * 1024:
+            _send_json(handler, 413, {"ok": False, "error": "Request too large"})
+            return
+        if cl > 0:
+            body = handler.rfile.read(cl)
+
+    conn = http.client.HTTPConnection("127.0.0.1", 18096, timeout=600)
+    headers_sent = False
+    try:
+        hdrs = {"Content-Type": handler.headers.get("Content-Type") or "application/json"}
+        if body:
+            hdrs["Content-Length"] = str(len(body))
+        conn.request(method, target_path, body=body if body else None, headers=hdrs)
+        resp = conn.getresponse()
+        ctype = resp.getheader("Content-Type") or "application/json; charset=utf-8"
+        is_sse = "text/event-stream" in ctype.lower()
+
+        if is_sse:
+            # HTTP/1.1 SSE without Transfer-Encoding: chunked MUST close cleanly at EOF
+            handler.close_connection = True
+            handler.send_response(resp.status)
+            handler.send_header("Content-Type", ctype)
+            handler.send_header("Cache-Control", "no-cache, no-store")
+            handler.send_header("Connection", "close")
+            handler.send_header("X-Accel-Buffering", "no")
+            handler.send_header("X-Frame-Options", "DENY")
+            handler.send_header("X-Content-Type-Options", "nosniff")
+            handler.end_headers()
+            headers_sent = True
+            while True:
+                chunk = resp.read1(4096) if hasattr(resp, "read1") else resp.read(1024)
+                if not chunk:
+                    break
+                try:
+                    handler.wfile.write(chunk)
+                    handler.wfile.flush()
+                except (BrokenPipeError, ConnectionResetError, OSError):
+                    break
+        else:
+            raw = resp.read()
+            handler.send_response(resp.status)
+            handler.send_header("Content-Type", ctype)
+            handler.send_header("Content-Length", str(len(raw)))
+            handler.send_header("Cache-Control", "no-store")
+            handler.send_header("X-Frame-Options", "DENY")
+            handler.send_header("X-Content-Type-Options", "nosniff")
+            handler.end_headers()
+            headers_sent = True
+            try:
+                handler.wfile.write(raw)
+                handler.wfile.flush()
+            except (BrokenPipeError, ConnectionResetError, OSError):
+                pass
+    except Exception as e:
+        if not headers_sent:
+            try:
+                _send_json(handler, 502, {"ok": False, "error": f"Ops Agent unreachable: {e}"})
+            except Exception:
+                pass
+    finally:
+        try:
+            conn.close()
+        except Exception:
+            pass
+
+
 DIST_DIR = Path(__file__).resolve().parent / "dist"
 ASSETS_DIR = DIST_DIR / "assets"
 _ASSET_MIME = {
@@ -96,6 +172,96 @@ def _sso_public(claims: dict[str, Any] | None) -> dict[str, Any] | None:
     }
 
 
+
+_PUBLIC_READONLY_GET_PATHS = {
+    "/api/infra/overview",
+    "/api/infra/timeseries",
+    "/api/infra/infer/analytics",
+    "/api/infra/infer/requests",
+    "/api/infra/routing",
+    "/api/infra/benchmarks",
+    "/api/infra/storage",
+    "/api/infra/releases",
+}
+
+
+def _is_public_readonly_get(method: str, path: str) -> bool:
+    if method != "GET":
+        return False
+    if path in _PUBLIC_READONLY_GET_PATHS:
+        return True
+    if path.startswith("/api/infra/benchmarks/"):
+        return True
+    return False
+
+
+def _sanitize_request_row(r: dict) -> dict:
+    keep = (
+        "ts", "iso", "model", "http_status", "state", "finish_reason",
+        "ttft_ms", "decode_tok_s", "prompt_tokens", "completion_tokens",
+        "cached_tokens", "total_ms", "is_stream", "has_image",
+    )
+    return {k: r.get(k) for k in keep if k in r}
+
+
+def _sanitize_overview_public(d: dict) -> dict:
+    out = dict(d)
+    out["active_jobs"] = []
+    if isinstance(out.get("recent_requests"), list):
+        out["recent_requests"] = [_sanitize_request_row(r) for r in out["recent_requests"] if isinstance(r, dict)]
+    if isinstance(out.get("gpus"), list):
+        clean_gpus = []
+        for g in out["gpus"]:
+            if not isinstance(g, dict):
+                continue
+            gg = dict(g)
+            if isinstance(gg.get("processes"), list):
+                gg["processes"] = [
+                    {
+                        "pid": "-" if p.get("scope") != "local" else p.get("pid"),
+                        "name": p.get("name") or "compute",
+                        "scope": p.get("scope") or "local",
+                        "mem_mib": p.get("mem_mib", 0),
+                    }
+                    for p in gg["processes"]
+                    if isinstance(p, dict)
+                ]
+            clean_gpus.append(gg)
+        out["gpus"] = clean_gpus
+    return out
+
+
+def _sanitize_requests_public(d: dict) -> dict:
+    out = dict(d)
+    if isinstance(out.get("items"), list):
+        out["items"] = [_sanitize_request_row(r) for r in out["items"] if isinstance(r, dict)]
+    return out
+
+
+def _mask_upstream_url(url: str) -> str:
+    u = str(url or "")
+    if "127.0.0.1" in u or "localhost" in u:
+        return "本机推理引擎"
+    if "spark" in u.lower() or "gb10" in u.lower():
+        return "远端 Spark 节点"
+    if ".svc.cluster.local" in u:
+        return "集群内部服务"
+    return "受管推理节点"
+
+
+def _sanitize_routing_public(d: dict) -> dict:
+    out = dict(d)
+    if isinstance(out.get("model_routes"), dict):
+        out["model_routes"] = {k: _mask_upstream_url(v) for k, v in out["model_routes"].items()}
+    if isinstance(out.get("endpoints"), list):
+        out["endpoints"] = [
+            {k: v for k, v in ep.items() if k not in ("url", "target", "host", "ip")}
+            for ep in out["endpoints"]
+            if isinstance(ep, dict)
+        ]
+    return out
+
+
 def is_infra_path(path: str) -> bool:
     p = path.split("?", 1)[0]
     return p == "/infra" or p.startswith("/infra/") or p.startswith("/api/infra/")
@@ -168,13 +334,19 @@ def handle_infra_request(
         _send_json(handler, 404, {"ok": False, "error": "Not found"})
         return True
 
-    # Auth status
+    # Auth status (RBAC: admin / user / guest)
     if path == "/api/infra/me" and method == "GET":
         ok, actor = auth.check_request(handler.headers, oauth_claims=oauth_claims)
+        role = "admin" if ok else ("user" if oauth_claims else "guest")
+        pub_actor = actor if ok else (str(oauth_claims.get("name") or "user") if oauth_claims else "guest")
         _send_json(handler, 200, {
             "ok": True,
             "authenticated": ok,
-            "actor": actor,
+            "is_admin": ok,
+            "role": role,
+            "can_write": ok,
+            "public_readonly": True,
+            "actor": pub_actor,
             "sso_user": _sso_public(oauth_claims),
             "sso_is_admin": auth.is_admin_claims(oauth_claims),
         })
@@ -229,10 +401,16 @@ def handle_infra_request(
         )
         return True
 
-    # Auth gate for all operational APIs
-    authed, actor = auth.check_request(handler.headers, oauth_claims=oauth_claims)
-    if not authed:
-        _send_json(handler, 401, {"ok": False, "error": "Admin authentication required"})
+    # Tiered RBAC gate: guests/users may access sanitized public read-only showcase GETs;
+    # all sensitive GETs (logs/config/admins/audit/jobs/request-detail/agent) and ALL mutations require Admin.
+    is_admin, actor = auth.check_request(handler.headers, oauth_claims=oauth_claims)
+    if not is_admin and not _is_public_readonly_get(method, path):
+        _send_json(handler, 403, {"ok": False, "error": "Admin permission required"})
+        return True
+
+    if path == "/api/infra/agent" or path.startswith("/api/infra/agent/"):
+        sub = path[len("/api/infra/agent"):] or "/health"
+        _proxy_agent(handler, method, sub, query=parsed.query)
         return True
 
     qs = urllib.parse.parse_qs(parsed.query)
@@ -242,7 +420,10 @@ def handle_infra_request(
                 snap = gw_snapshot_fn() if gw_snapshot_fn else {}
                 conc = concurrency_fn() if concurrency_fn else {}
                 gov = gov_control["get"]() if (gov_control and "get" in gov_control) else {}
-                _send_json(handler, 200, {"ok": True, "data": ops.get_overview(snap, conc, gov)})
+                ov_data = ops.get_overview(snap, conc, gov)
+                if not is_admin:
+                    ov_data = _sanitize_overview_public(ov_data)
+                _send_json(handler, 200, {"ok": True, "data": ov_data})
                 return True
             if path == "/api/infra/infer/analytics":
                 rng = (qs.get("range") or ["24h"])[0]
@@ -255,7 +436,10 @@ def handle_infra_request(
                 errs = (qs.get("errors_only") or ["0"])[0] in ("1", "true", "yes")
                 lim = int((qs.get("limit") or ["40"])[0])
                 off = int((qs.get("offset") or ["0"])[0])
-                _send_json(handler, 200, {"ok": True, "data": ops.query_infer_requests(q=q_s, model=mdl, errors_only=errs, limit=lim, offset=off)})
+                rq_data = ops.query_infer_requests(q=q_s if is_admin else "", model=mdl, errors_only=errs, limit=min(lim, 40), offset=off)
+                if not is_admin:
+                    rq_data = _sanitize_requests_public(rq_data)
+                _send_json(handler, 200, {"ok": True, "data": rq_data})
                 return True
 
             if path.startswith("/api/infra/infer/requests/"):
@@ -268,14 +452,17 @@ def handle_infra_request(
                 return True
 
             if path == "/api/infra/routing":
-                _send_json(handler, 200, {"ok": True, "data": ops.get_routing_topology()})
+                rt_data = ops.get_routing_topology()
+                if not is_admin:
+                    rt_data = _sanitize_routing_public(rt_data)
+                _send_json(handler, 200, {"ok": True, "data": rt_data})
                 return True
 
             if path == "/api/infra/timeseries":
                 _send_json(handler, 200, {"ok": True, "data": ops.get_timeseries()})
                 return True
             if path == "/api/infra/storage":
-                force = (qs.get("force") or ["0"])[0] == "1"
+                force = is_admin and ((qs.get("force") or ["0"])[0] == "1")
                 _send_json(handler, 200, {"ok": True, "data": ops.get_storage(force=force)})
                 return True
             if path == "/api/infra/releases":

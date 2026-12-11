@@ -5,6 +5,7 @@ import {
   logout,
   navigate,
   refreshAll,
+  PUBLIC_ROUTES,
   ROUTES,
   setRefreshInterval,
   showToast,
@@ -20,9 +21,11 @@ import GovernanceView from "./views/GovernanceView.vue";
 import LogsView from "./views/LogsView.vue";
 import ConfirmModal from "./components/ConfirmModal.vue";
 import JobDrawer from "./components/JobDrawer.vue";
+import OpsAgentDock from "./components/OpsAgentDock.vue";
 import RequestDrawer from "./components/RequestDrawer.vue";
 import CommandPalette from "./components/CommandPalette.vue";
 import GlassSelect from "./components/ui/GlassSelect.vue";
+import Icon from "./components/ui/Icon.vue";
 
 const refreshOptions = [
   { value: 3000, label: "3s 刷新" },
@@ -51,6 +54,7 @@ const iconPaths = {
   logs: "M4 5h16v2H4V5zm0 4h16v2H4V9zm0 4h12v2H4v-2zm0 4h9v2H4v-2z",
 };
 
+const visibleRoutes = computed(() => (store.isAdmin ? ROUTES : ROUTES.filter((r) => PUBLIC_ROUTES.has(r.id))));
 const activeComponent = computed(() => viewMap[store.route] || OverviewView);
 const isHub = computed(() => store.route === "overview");
 
@@ -88,9 +92,7 @@ onMounted(() => {
 <template>
   <div class="ambient-canvas" aria-hidden="true"></div>
 
-  <LoginView v-if="store.booted && !store.authenticated" />
-
-  <div v-else-if="store.booted && store.authenticated" class="app-root">
+  <div v-if="store.booted" class="app-root">
     <!-- Floating Capsule Topbar: hidden on Desktop Hub (left floating glass card takes over), visible on sub-pages & mobile -->
     <div class="topbar-wrap" :class="{ 'mobile-only': isHub }">
       <header class="topbar">
@@ -102,7 +104,7 @@ onMounted(() => {
 
         <nav class="nav desktop-only">
           <button
-            v-for="r in ROUTES"
+            v-for="r in visibleRoutes"
             :key="r.id"
             class="nav-btn"
             :class="{ active: store.route === r.id }"
@@ -115,8 +117,8 @@ onMounted(() => {
         <div class="spacer"></div>
 
         <div class="top-right">
-          <button class="btn sm cmd-trigger desktop-only" title="快捷命令 (Ctrl+K)" @click="store.cmdOpen = true">
-            <span>搜索</span>
+          <button class="btn sm cmd-trigger desktop-only" title="快捷命令 (⌘K)" @click="store.cmdOpen = true">
+            <Icon name="search" :size="14" />
             <kbd>⌘K</kbd>
           </button>
           <div class="status-chip">
@@ -131,11 +133,30 @@ onMounted(() => {
             :options="refreshOptions"
             @change="onIntervalChange"
           />
-          <button class="btn sm" @click="onManualRefresh">刷新</button>
-          <button class="btn sm desktop-only" @click="toggleTheme">{{ store.theme === "dark" ? "浅色" : "深色" }}</button>
-          <a class="btn sm desktop-only" href="/#chat">主站</a>
-          <button class="btn sm desktop-only" @click="logout">退出</button>
-          <button class="btn sm mobile-only" @click="mobileMenuOpen = !mobileMenuOpen">更多</button>
+          <button class="btn icon-btn" title="立即刷新" aria-label="立即刷新" @click="onManualRefresh">
+            <Icon name="refresh" :size="15" />
+          </button>
+          <button
+            class="btn icon-btn desktop-only"
+            :title="store.theme === 'dark' ? '切换浅色主题' : '切换深色主题'"
+            aria-label="切换主题"
+            @click="toggleTheme"
+          >
+            <Icon :name="store.theme === 'dark' ? 'sun' : 'moon'" :size="15" />
+          </button>
+          <a class="btn icon-btn desktop-only" href="/#chat" title="返回主站" aria-label="返回主站">
+            <Icon name="home" :size="15" />
+          </a>
+          <button v-if="store.isAdmin" class="btn icon-btn desktop-only" title="退出管理员" aria-label="退出管理员" @click="logout">
+            <Icon name="logout" :size="15" />
+          </button>
+          <button v-else class="btn sm primary desktop-only" title="登录管理员解锁运维控制" @click="store.loginModalOpen = true">
+            <Icon name="lock" :size="13" />
+            <span>管理员</span>
+          </button>
+          <button class="btn icon-btn mobile-only" title="更多" aria-label="更多" @click="mobileMenuOpen = !mobileMenuOpen">
+            <Icon name="more" :size="16" />
+          </button>
         </div>
       </header>
     </div>
@@ -160,7 +181,8 @@ onMounted(() => {
           </button>
           <button class="btn sm" @click="store.cmdOpen = true; mobileMenuOpen = false">快捷命令</button>
           <a class="btn sm" href="/#chat">返回主站</a>
-          <button class="btn sm danger" @click="mobileMenuOpen = false; logout()">退出登录</button>
+          <button v-if="store.isAdmin" class="btn sm danger" @click="mobileMenuOpen = false; logout()">退出管理员</button>
+          <button v-else class="btn sm primary" @click="mobileMenuOpen = false; store.loginModalOpen = true">管理员登录</button>
         </div>
       </div>
     </div>
@@ -174,7 +196,7 @@ onMounted(() => {
     <!-- Mobile floating frosted bottom tab bar -->
     <nav class="mobile-tabbar mobile-only" aria-label="移动端导航">
       <button
-        v-for="r in ROUTES"
+        v-for="r in visibleRoutes"
         :key="r.id"
         class="mtab"
         :class="{ active: store.route === r.id }"
@@ -188,9 +210,13 @@ onMounted(() => {
     </nav>
 
     <ConfirmModal />
-    <JobDrawer />
-    <RequestDrawer />
+    <JobDrawer v-if="store.isAdmin" />
+    <OpsAgentDock v-if="store.isAdmin" />
+    <RequestDrawer v-if="store.isAdmin" />
     <CommandPalette />
+    <Transition name="modal-spring">
+      <LoginView v-if="store.loginModalOpen" />
+    </Transition>
     <Transition name="toast-spring">
       <div v-if="store.toastMsg" class="toast">{{ store.toastMsg }}</div>
     </Transition>

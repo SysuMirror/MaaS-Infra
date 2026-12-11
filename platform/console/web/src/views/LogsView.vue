@@ -1,4 +1,5 @@
 <script setup>
+import { formatFlatKv } from "../utils/formatters";
 import { computed, nextTick, onMounted, onUnmounted, ref, watch } from "vue";
 import { infraApi } from "../api/client";
 import { store } from "../stores/console";
@@ -15,6 +16,8 @@ const sourceOptions = [
   { value: "face-service", label: "face-service stdout" },
   { value: "face-service-err", label: "face-service stderr" },
   { value: "health-watchdog", label: "health-watchdog" },
+  { value: "infra-agent-out", label: "infra-agent stdout" },
+  { value: "infra-agent-err", label: "infra-agent stderr" },
   { value: "tts-tunnel-err", label: "tts-tunnel stderr" },
   { value: "supervisord", label: "supervisord" },
   { value: "audit", label: "控制台审计日志" },
@@ -165,7 +168,7 @@ onUnmounted(() => {
               <td class="mono">{{ a.actor || "-" }}</td>
               <td class="mono"><strong>{{ a.action }}</strong></td>
               <td><span class="pill" :class="a.ok ? 'ok' : 'err'">{{ a.ok ? "成功" : "失败" }}</span></td>
-              <td class="mono muted">{{ a.detail || JSON.stringify(a.params || {}) }}</td>
+              <td class="mono muted">{{ a.detail || formatFlatKv(a.params) || "-" }}</td>
             </tr>
           </tbody>
         </table>
