@@ -64,6 +64,49 @@ const MENTION_ITEMS = [
   { id: "tool-contract", label: "@契约门禁", group: "巡检", desc: "运行 20/20 接口契约检查", icon: "shield", hint: "@契约门禁 (run_diagnostic_probe contract)" },
 ];
 
+const SLASH_COMMANDS = [
+  { cmd: "/health", label: "/health", desc: "全面体检集群状态、告警与 GPU 利用率", icon: "activity", prompt: "全面体检当前集群状态、告警和 GPU 利用率" },
+  { cmd: "/gpu", label: "/gpu", desc: "查看 3 张 4090D 与 Spark 显存及进程归属", icon: "cpu", prompt: "查看 3 张 4090D 和 Spark GB10 的显存占用、温度和具体进程归属" },
+  { cmd: "/infer", label: "/infer", desc: "分析近 24h 延迟分位（P50/P95/P99）与缓存命中", icon: "chart", prompt: "分析近 24h 推理延迟分位（P50/P95/P99）、解码吞吐和 KV 缓存命中率" },
+  { cmd: "/errors", label: "/errors", desc: "排查近期异常请求与核心错误日志", icon: "terminal", prompt: "排查近期异常推理请求，并扫描 strata-llm 和 rag-proxy-err 关键报错" },
+  { cmd: "/probe", label: "/probe", desc: "触发 20/20 接口契约门禁巡检", icon: "shield", prompt: "运行一次 contract（20/20 接口契约门禁）在线巡检并汇报结果" },
+  { cmd: "/disk", label: "/disk", desc: "检查主盘、/tmp 与视觉缓存占用情况", icon: "drive", prompt: "检查主机磁盘、/tmp 和视觉缓存占用情况，评估是否需要清理" },
+  { cmd: "/new", label: "/new", desc: "新建空白运维会话", icon: "plus", action: "new" },
+];
+
+const slashOpen = ref(false);
+const slashQuery = ref("");
+const slashIdx = ref(0);
+
+const filteredSlashes = computed(() => {
+  const kw = slashQuery.value.trim().toLowerCase();
+  if (!kw) return SLASH_COMMANDS;
+  return SLASH_COMMANDS.filter((c) => c.cmd.includes(kw) || c.desc.toLowerCase().includes(kw));
+});
+
+function closeSlash() {
+  slashOpen.value = false;
+  slashQuery.value = "";
+}
+
+function selectSlash(item) {
+  if (!item) return;
+  inputText.value = "";
+  closeSlash();
+  nextTick(autoResizeInput);
+  if (item.action === "new") {
+    startNewDraft();
+    return;
+  }
+  if (item.prompt) sendPrompt(item.prompt);
+}
+
+const ctxRingDash = computed(() => {
+  const pct = Math.min(100, Math.max(0, Number(sessionMetrics.value.contextPct || 0)));
+  const circ = 2 * Math.PI * 5.2;
+  return `${((pct / 100) * circ).toFixed(2)} ${circ.toFixed(2)}`;
+});
+
 const filteredMentions = computed(() => {
   const kw = mentionQuery.value.trim().toLowerCase();
   if (!kw) return MENTION_ITEMS;
@@ -125,6 +168,19 @@ function onComposerInput() {
   const val = inputText.value;
   const caret = el ? el.selectionStart : val.length;
   const upToCaret = val.slice(0, caret);
+
+  // Leading `/` triggers Codex-style slash command menu
+  const sm = upToCaret.match(/^\/([a-zA-Z0-9_-]{0,16})$/);
+  if (sm) {
+    closeMention();
+    slashOpen.value = true;
+    slashQuery.value = sm[1] || "";
+    slashIdx.value = 0;
+    return;
+  } else if (slashOpen.value) {
+    closeSlash();
+  }
+
   const m = upToCaret.match(/(?:^|\s)@([^\s@]{0,20})$/);
   if (m) {
     mentionOpen.value = true;
@@ -1039,6 +1095,29 @@ async function respondConfirm(confirmId, approved) {
 }
 
 function onInputKey(e) {
+  if (slashOpen.value && filteredSlashes.value.length) {
+    if (e.key === "ArrowDown") {
+      e.preventDefault();
+      slashIdx.value = (slashIdx.value + 1) % filteredSlashes.value.length;
+      return;
+    }
+    if (e.key === "ArrowUp") {
+      e.preventDefault();
+      slashIdx.value = (slashIdx.value - 1 + filteredSlashes.value.length) % filteredSlashes.value.length;
+      return;
+    }
+    if ((e.key === "Enter" || e.key === "Tab") && !e.isComposing) {
+      e.preventDefault();
+      selectSlash(filteredSlashes.value[slashIdx.value] || filteredSlashes.value[0]);
+      return;
+    }
+    if (e.key === "Escape") {
+      e.preventDefault();
+      e.stopPropagation();
+      closeSlash();
+      return;
+    }
+  }
   if (mentionOpen.value && filteredMentions.value.length) {
     if (e.key === "ArrowDown") {
       e.preventDefault();
@@ -1428,13 +1507,41 @@ onUnmounted(() => {
           </button>
         </Transition>
 
-        <!-- Unified Codex / ChatGPT Style Composer Footer -->
+        <!-- Authentic Codex App Style Composer & Under-Bar -->
         <footer class="ap-foot">
+          <!-- Floating / Slash Command Popover -->
+          <Transition name="pop-spring">
+            <div v-if="slashOpen" class="ap-mention-pop" role="listbox" aria-label="快捷指令">
+              <div class="ap-mp-head">
+                <span>快捷运维指令</span>
+                <span class="mono muted">↑↓ 选择 · Enter 执行</span>
+              </div>
+              <div v-if="!filteredSlashes.length" class="muted" style="font-size:12px;padding:12px;text-align:center">
+                无匹配指令
+              </div>
+              <div v-else class="ap-mp-list">
+                <button
+                  v-for="(sc, sIdx) in filteredSlashes"
+                  :key="sc.cmd"
+                  type="button"
+                  class="ap-mp-item"
+                  :class="{ active: sIdx === slashIdx }"
+                  @mouseenter="slashIdx = sIdx"
+                  @mousedown.prevent="selectSlash(sc)"
+                >
+                  <span class="ap-mp-ico"><Icon :name="sc.icon" :size="13" /></span>
+                  <span class="ap-mp-label mono">{{ sc.label }}</span>
+                  <span class="ap-mp-desc">{{ sc.desc }}</span>
+                </button>
+              </div>
+            </div>
+          </Transition>
+
           <!-- Floating @ Mention Autocomplete Popover -->
           <Transition name="pop-spring">
             <div v-if="mentionOpen" class="ap-mention-pop" role="listbox" aria-label="引用集群资源">
               <div class="ap-mp-head">
-                <span>引用资源或日志</span>
+                <span>引用集群资源</span>
                 <span class="mono muted">↑↓ 选择 · Enter 插入</span>
               </div>
               <div v-if="!filteredMentions.length" class="muted" style="font-size:12px;padding:12px;text-align:center">
@@ -1468,8 +1575,8 @@ onUnmounted(() => {
             @change="onFilePicked"
           />
 
-          <div class="ap-composer" :class="{ focused: mentionOpen }">
-            <!-- Inline Mentions & Attachments Strip INSIDE the box -->
+          <div class="ap-composer" :class="{ focused: mentionOpen || slashOpen }">
+            <!-- Inline Context Chips & Attachments -->
             <div v-if="pendingMentions.length || pendingAttachments.length" class="ap-att-tray">
               <span v-for="mt in pendingMentions" :key="mt.id" class="ap-mention-chip">
                 <Icon :name="mt.icon" :size="12" />
@@ -1489,19 +1596,19 @@ onUnmounted(() => {
               </div>
             </div>
 
-            <!-- Borderless Auto-Growing Textarea -->
+            <!-- Spacious Borderless Input -->
             <textarea
               ref="inputRef"
               v-model="inputText"
               rows="2"
               class="ap-textarea-flat"
-              :placeholder="streaming ? '输入追加指令纠偏，输入 @ 引用对象…' : '问点什么… 输入 @ 引用显卡/服务/日志，或直接粘贴截图'"
+              :placeholder="streaming ? '输入追加指令纠偏，或按停止…' : 'Ask anything… 输入 / 指令、@ 引用资源，或粘贴截图'"
               @input="onComposerInput"
               @keydown="onInputKey"
               @paste="onPaste"
             ></textarea>
 
-            <!-- Integrated Bottom Toolbar INSIDE the box -->
+            <!-- Quiet Codex In-Box Bottom Row -->
             <div class="ap-composer-bar">
               <div class="ap-cb-left">
                 <button
@@ -1517,7 +1624,7 @@ onUnmounted(() => {
                   type="button"
                   class="ap-cb-ico"
                   :class="{ active: mentionOpen }"
-                  title="输入 @ 引用显卡、服务、日志或巡检"
+                  title="引用显卡、服务、日志 (@)"
                   aria-label="引用资源"
                   @click="openMentionMenu"
                 >
@@ -1525,61 +1632,75 @@ onUnmounted(() => {
                 </button>
                 <button
                   type="button"
-                  class="ap-think-pill"
+                  class="ap-codex-opt"
                   :class="{ on: thinkingOn }"
-                  :title="thinkingOn ? '深度思考已开启（点击关闭）' : '深度思考已关闭（点击开启）'"
+                  :title="thinkingOn ? '点击关闭深度思考' : '点击开启深度思考'"
                   @click="thinkingOn = !thinkingOn"
                 >
                   <Icon name="brain" :size="13" />
-                  <span>思考</span>
+                  <span>{{ thinkingOn ? "深度思考" : "快速回答" }}</span>
                 </button>
               </div>
 
               <div class="ap-cb-right">
-                <div
-                  v-if="sessionMetrics.tps || sessionMetrics.contextTokens > 0"
-                  class="ap-tel-inline mono"
-                  :title="`输入 ${sessionMetrics.inputTokens || 0} + 缓存命中 ${sessionMetrics.cacheReadTokens || 0} + 输出 ${sessionMetrics.outputTokens || 0} / 上下文上限 ${fmtTokCompact(sessionMetrics.contextWindow)}`"
-                >
-                  <span v-if="sessionMetrics.tps" :class="{ 'tel-live': streaming }">
-                    {{ sessionMetrics.tps.toFixed(0) }} t/s
-                  </span>
-                  <span v-if="sessionMetrics.tps && sessionMetrics.contextTokens > 0" class="tel-sep">·</span>
-                  <span v-if="sessionMetrics.contextTokens > 0" class="ap-tel-ctx">
-                    <span class="ap-ctx-bar">
-                      <i
-                        :style="{
-                          width: Math.min(100, Math.max(3, sessionMetrics.contextPct || 0)) + '%',
-                          background: sessionMetrics.contextPct > 85 ? 'var(--err)' : sessionMetrics.contextPct > 65 ? 'var(--warn)' : 'var(--accent)',
-                        }"
-                      ></i>
-                    </span>
-                    <span>{{ fmtTokCompact(sessionMetrics.contextTokens) }}/{{ fmtTokCompact(sessionMetrics.contextWindow) }}</span>
-                  </span>
-                </div>
-
                 <button
                   v-if="streaming && !inputText.trim() && !pendingAttachments.length && !pendingMentions.length"
                   type="button"
-                  class="ap-send-circle stop"
+                  class="ap-codex-send stop"
                   title="停止生成"
                   aria-label="停止生成"
                   @click="stopRun"
                 >
-                  <Icon name="stop" :size="13" />
+                  <Icon name="stop" :size="12" />
                 </button>
                 <button
                   v-else
                   type="button"
-                  class="ap-send-circle"
+                  class="ap-codex-send"
                   :disabled="!inputText.trim() && !pendingAttachments.length && !pendingMentions.length"
-                  :title="streaming ? '发送追加指令' : '发送 (Enter)'"
+                  :title="streaming ? '追加指令 (Enter)' : '发送 (Enter)'"
                   aria-label="发送"
                   @click="sendPrompt()"
                 >
                   <Icon name="arrow-up" :size="16" />
                 </button>
               </div>
+            </div>
+          </div>
+
+          <!-- Iconic Codex Under-Composer Status Strip -->
+          <div class="ap-underbar mono">
+            <div class="ap-ub-left">
+              <span class="ap-ub-item">
+                <Icon name="shield" :size="11" />
+                <span>高危操作需审批</span>
+              </span>
+              <span class="ap-ub-sep">·</span>
+              <span class="ap-ub-item">/ 指令 · @ 引用</span>
+            </div>
+            <div
+              class="ap-ub-right"
+              :title="sessionMetrics.contextTokens > 0
+                ? `输入 ${sessionMetrics.inputTokens || 0} + 缓存命中 ${sessionMetrics.cacheReadTokens || 0} + 输出 ${sessionMetrics.outputTokens || 0} / 上限 ${fmtTokCompact(sessionMetrics.contextWindow)}`
+                : '上下文窗口 131K'"
+            >
+              <span v-if="sessionMetrics.tps" class="ap-ub-tps" :class="{ live: streaming }">
+                {{ sessionMetrics.tps.toFixed(0) }} t/s
+              </span>
+              <span class="ap-ub-ctx">
+                <svg class="ap-ctx-ring" viewBox="0 0 14 14" width="13" height="13" aria-hidden="true">
+                  <circle cx="7" cy="7" r="5.2" fill="none" stroke="currentColor" stroke-opacity="0.18" stroke-width="1.8" />
+                  <circle
+                    cx="7" cy="7" r="5.2" fill="none"
+                    :stroke="sessionMetrics.contextPct > 85 ? 'var(--err)' : sessionMetrics.contextPct > 65 ? 'var(--warn)' : 'currentColor'"
+                    stroke-width="1.8"
+                    stroke-linecap="round"
+                    :stroke-dasharray="ctxRingDash"
+                    transform="rotate(-90 7 7)"
+                  />
+                </svg>
+                <span>{{ sessionMetrics.contextTokens > 0 ? `${fmtTokCompact(sessionMetrics.contextTokens)}/${fmtTokCompact(sessionMetrics.contextWindow)}` : "0/131K" }}</span>
+              </span>
             </div>
           </div>
         </footer>
