@@ -37,6 +37,104 @@ function fmtTokCompact(n) {
   return String(Math.round(v));
 }
 const pendingAttachments = ref([]);
+const pendingMentions = ref([]);
+const mentionOpen = ref(false);
+const mentionQuery = ref("");
+const mentionIdx = ref(0);
+let mentionStartPos = -1;
+
+const MENTION_ITEMS = [
+  { id: "gpu-0", label: "@GPU-0", group: "显卡", desc: "本地 RTX 4090D #0", icon: "cpu", hint: "@GPU-0 (查 get_gpu_detail 显卡 0)" },
+  { id: "gpu-1", label: "@GPU-1", group: "显卡", desc: "本地 RTX 4090D #1", icon: "cpu", hint: "@GPU-1 (查 get_gpu_detail 显卡 1)" },
+  { id: "gpu-2", label: "@GPU-2", group: "显卡", desc: "本地 RTX 4090D #2", icon: "cpu", hint: "@GPU-2 (查 get_gpu_detail 显卡 2)" },
+  { id: "spark", label: "@Spark-GB10", group: "显卡", desc: "远端 120G 统一内存节点", icon: "server", hint: "@Spark-GB10 (查 get_gpu_detail Spark)" },
+  { id: "svc-strata", label: "@strata-a", group: "服务", desc: "LLM 主推理引擎 :8093", icon: "spark", hint: "@strata-a (LLM 主引擎服务)" },
+  { id: "svc-proxy", label: "@rag-proxy", group: "服务", desc: "API 网关 :8080", icon: "shield", hint: "@rag-proxy (API 网关服务)" },
+  { id: "svc-face", label: "@face-service", group: "服务", desc: "人脸识别服务 :8095", icon: "scan", hint: "@face-service (人脸服务)" },
+  { id: "svc-watchdog", label: "@health-watchdog", group: "服务", desc: "健康巡检守护进程", icon: "activity", hint: "@health-watchdog (巡检守护进程)" },
+  { id: "svc-tts", label: "@tts-tunnel", group: "服务", desc: "TTS SSH 隧道", icon: "network", hint: "@tts-tunnel (语音隧道服务)" },
+  { id: "log-llm", label: "@log:strata-llm", group: "日志", desc: "主引擎实时推理日志", icon: "terminal", hint: "@log:strata-llm (read_log source=strata-llm)" },
+  { id: "log-proxy", label: "@log:rag-proxy-err", group: "日志", desc: "网关异常日志", icon: "terminal", hint: "@log:rag-proxy-err (read_log source=rag-proxy-err)" },
+  { id: "log-face", label: "@log:face-service", group: "日志", desc: "人脸服务日志", icon: "terminal", hint: "@log:face-service (read_log source=face-service)" },
+  { id: "log-agent", label: "@log:infra-agent-err", group: "日志", desc: "运维Agent 异常日志", icon: "terminal", hint: "@log:infra-agent-err (read_log source=infra-agent-err)" },
+  { id: "tool-infer", label: "@推理延迟24h", group: "数据", desc: "近 24h P50/P95/P99 与缓存命中", icon: "chart", hint: "@推理延迟24h (get_infer_analytics 24h)" },
+  { id: "tool-errs", label: "@异常请求", group: "数据", desc: "检索近期失败/超时请求", icon: "search", hint: "@异常请求 (search_infer_requests errors_only=true)" },
+  { id: "tool-disk", label: "@磁盘存储", group: "数据", desc: "主机盘、/tmp 与视觉缓存占用", icon: "drive", hint: "@磁盘存储 (get_storage_status)" },
+  { id: "tool-route", label: "@路由节点", group: "数据", desc: "6 个下游节点在线率与延迟", icon: "network", hint: "@路由节点 (get_routing_health)" },
+  { id: "tool-contract", label: "@契约门禁", group: "巡检", desc: "运行 20/20 接口契约检查", icon: "shield", hint: "@契约门禁 (run_diagnostic_probe contract)" },
+];
+
+const filteredMentions = computed(() => {
+  const kw = mentionQuery.value.trim().toLowerCase();
+  if (!kw) return MENTION_ITEMS;
+  return MENTION_ITEMS.filter(
+    (m) =>
+      m.label.toLowerCase().includes(kw) ||
+      m.desc.toLowerCase().includes(kw) ||
+      m.group.toLowerCase().includes(kw)
+  );
+});
+
+function closeMention() {
+  mentionOpen.value = false;
+  mentionQuery.value = "";
+  mentionStartPos = -1;
+}
+
+function openMentionMenu() {
+  mentionOpen.value = !mentionOpen.value;
+  mentionQuery.value = "";
+  mentionIdx.value = 0;
+  mentionStartPos = -1;
+  if (mentionOpen.value) nextTick(() => inputRef.value?.focus());
+}
+
+function selectMention(item) {
+  if (!item) return;
+  if (!pendingMentions.value.some((m) => m.id === item.id)) {
+    pendingMentions.value.push(item);
+  }
+  // Remove the typed `@query` token from textarea if triggered by typing `@`
+  if (mentionStartPos >= 0) {
+    const el = inputRef.value;
+    const caret = el ? el.selectionStart : inputText.value.length;
+    const before = inputText.value.slice(0, mentionStartPos);
+    const after = inputText.value.slice(caret);
+    inputText.value = (before + after).replace(/^\s+/, before ? " " : "");
+    nextTick(() => {
+      autoResizeInput();
+      if (el) {
+        const pos = before.length;
+        el.focus();
+        el.setSelectionRange(pos, pos);
+      }
+    });
+  } else {
+    nextTick(() => inputRef.value?.focus());
+  }
+  closeMention();
+}
+
+function removeMention(id) {
+  pendingMentions.value = pendingMentions.value.filter((m) => m.id !== id);
+}
+
+function onComposerInput() {
+  autoResizeInput();
+  const el = inputRef.value;
+  const val = inputText.value;
+  const caret = el ? el.selectionStart : val.length;
+  const upToCaret = val.slice(0, caret);
+  const m = upToCaret.match(/(?:^|\s)@([^\s@]{0,20})$/);
+  if (m) {
+    mentionOpen.value = true;
+    mentionQuery.value = m[1] || "";
+    mentionIdx.value = 0;
+    mentionStartPos = upToCaret.lastIndexOf("@");
+  } else if (mentionOpen.value && mentionStartPos >= 0) {
+    closeMention();
+  }
+}
 const fileInputRef = ref(null);
 const dragOver = ref(false);
 const lightboxSrc = ref("");
@@ -721,6 +819,8 @@ function startNewDraft() {
   currentId.value = "";
   items.value = [];
   pendingConfirms.value = [];
+  pendingMentions.value = [];
+  closeMention();
   sessionMetrics.value = { tps: null, live: false, contextTokens: 0, contextWindow: 131072, contextPct: 0, inputTokens: 0, cacheReadTokens: 0, outputTokens: 0 };
   streaming.value = false;
   showSessions.value = false;
@@ -773,12 +873,19 @@ function retryLast(idx) {
 async function sendPrompt(customText = null) {
   const text = String(customText ?? inputText.value).trim();
   const atts = customText === null ? [...pendingAttachments.value] : [];
-  if (!text && !atts.length) return;
+  const ments = customText === null ? [...pendingMentions.value] : [];
+  if (!text && !atts.length && !ments.length) return;
   if (customText === null) {
     inputText.value = "";
     pendingAttachments.value = [];
+    pendingMentions.value = [];
+    closeMention();
     nextTick(autoResizeInput);
   }
+  const mentionPrefix = ments.length ? `[引用对象: ${ments.map((m) => m.label).join(", ")}]
+` : "";
+  const effectiveText = text || (ments.length ? `请检查 ${ments.map((m) => m.label).join("、")} 的当前状态并简要总结。` : "");
+  const wireMessage = mentionPrefix + effectiveText;
   showSessions.value = false;
   userScrolledUp.value = false;
 
@@ -791,13 +898,13 @@ async function sendPrompt(customText = null) {
   // If currently streaming in this session, steer mid-run!
   if (streaming.value && currentId.value) {
     const sid = currentId.value;
-    const r = await infraApi.agentSteer(sid, text, payloadAtts);
+    const r = await infraApi.agentSteer(sid, wireMessage, payloadAtts);
     if (!r.ok) showToast(r.error || "追加指令失败");
     return;
   }
 
   const draftTitle =
-    text ||
+    effectiveText ||
     (atts[0]?.type === "image" ? `图片: ${atts[0].name || "截图"}` : `附件: ${atts[0]?.name || "文件"}`);
 
   // Lazy-create session only when actually sending a message
@@ -827,7 +934,8 @@ async function sendPrompt(customText = null) {
   items.value.push({
     id: `u-${Date.now()}`,
     role: "user",
-    text,
+    text: effectiveText,
+    mentions: ments.map((m) => m.label),
     images: atts.filter((a) => a.type === "image").map((a) => ({ mimeType: a.mimeType, data: a.data })),
     files: atts.filter((a) => a.type === "file").map((a) => ({ name: a.name })),
     ts: Date.now(),
@@ -856,7 +964,7 @@ async function sendPrompt(customText = null) {
       signal: ctrl.signal,
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
-        message: text,
+        message: wireMessage,
         attachments: payloadAtts,
         thinking: thinkingOn.value,
         page_route: store.route,
@@ -931,6 +1039,33 @@ async function respondConfirm(confirmId, approved) {
 }
 
 function onInputKey(e) {
+  if (mentionOpen.value && filteredMentions.value.length) {
+    if (e.key === "ArrowDown") {
+      e.preventDefault();
+      mentionIdx.value = (mentionIdx.value + 1) % filteredMentions.value.length;
+      return;
+    }
+    if (e.key === "ArrowUp") {
+      e.preventDefault();
+      mentionIdx.value = (mentionIdx.value - 1 + filteredMentions.value.length) % filteredMentions.value.length;
+      return;
+    }
+    if ((e.key === "Enter" || e.key === "Tab") && !e.isComposing) {
+      e.preventDefault();
+      selectMention(filteredMentions.value[mentionIdx.value] || filteredMentions.value[0]);
+      return;
+    }
+    if (e.key === "Escape") {
+      e.preventDefault();
+      e.stopPropagation();
+      closeMention();
+      return;
+    }
+  }
+  if (e.key === "Backspace" && !inputText.value && pendingMentions.value.length) {
+    pendingMentions.value.pop();
+    return;
+  }
   if (e.key === "Enter" && !e.shiftKey && !e.isComposing) {
     e.preventDefault();
     sendPrompt();
@@ -1124,6 +1259,9 @@ onUnmounted(() => {
                   @click="lightboxSrc = `data:${im.mimeType};base64,${im.data}`"
                 />
               </div>
+              <div v-if="m.mentions?.length" class="ap-user-files">
+                <span v-for="(mt, mIdx) in m.mentions" :key="mIdx" class="ap-user-mention-chip mono">{{ mt }}</span>
+              </div>
               <div v-if="m.files?.length" class="ap-user-files">
                 <span v-for="(f, fIdx) in m.files" :key="fIdx" class="ap-user-file-chip">
                   <Icon name="file" :size="12" />
@@ -1290,21 +1428,36 @@ onUnmounted(() => {
           </button>
         </Transition>
 
-        <!-- Composer Footer -->
+        <!-- Unified Codex / ChatGPT Style Composer Footer -->
         <footer class="ap-foot">
-          <div v-if="pendingAttachments.length" class="ap-att-tray">
-            <div v-for="att in pendingAttachments" :key="att.id" class="ap-att-item" :class="att.type">
-              <template v-if="att.type === 'image'">
-                <img :src="att.previewUrl" :alt="att.name" class="ap-att-thumb" @click="lightboxSrc = att.previewUrl" />
-              </template>
-              <template v-else>
-                <Icon name="file" :size="13" />
-                <span class="ap-att-name">{{ att.name }}</span>
-                <span class="mono muted" style="font-size:10px">{{ fmtBytes(att.size) }}</span>
-              </template>
-              <button type="button" class="ap-att-del" title="移除" @click="removeAttachment(att.id)">×</button>
+          <!-- Floating @ Mention Autocomplete Popover -->
+          <Transition name="pop-spring">
+            <div v-if="mentionOpen" class="ap-mention-pop" role="listbox" aria-label="引用集群资源">
+              <div class="ap-mp-head">
+                <span>引用资源或日志</span>
+                <span class="mono muted">↑↓ 选择 · Enter 插入</span>
+              </div>
+              <div v-if="!filteredMentions.length" class="muted" style="font-size:12px;padding:12px;text-align:center">
+                无匹配对象
+              </div>
+              <div v-else class="ap-mp-list">
+                <button
+                  v-for="(mt, mIdx) in filteredMentions"
+                  :key="mt.id"
+                  type="button"
+                  class="ap-mp-item"
+                  :class="{ active: mIdx === mentionIdx }"
+                  @mouseenter="mentionIdx = mIdx"
+                  @mousedown.prevent="selectMention(mt)"
+                >
+                  <span class="ap-mp-ico"><Icon :name="mt.icon" :size="13" /></span>
+                  <span class="ap-mp-label mono">{{ mt.label }}</span>
+                  <span class="ap-mp-desc">{{ mt.desc }}</span>
+                  <span class="ap-mp-grp">{{ mt.group }}</span>
+                </button>
+              </div>
             </div>
-          </div>
+          </Transition>
 
           <input
             ref="fileInputRef"
@@ -1315,58 +1468,118 @@ onUnmounted(() => {
             @change="onFilePicked"
           />
 
-          <textarea
-            ref="inputRef"
-            v-model="inputText"
-            rows="2"
-            class="ap-textarea"
-            :placeholder="streaming ? '运行中可追加纠偏指令，或粘贴截图…' : '输入运维问题、直接粘贴截图，或拖入日志文件…'"
-            @input="autoResizeInput"
-            @keydown="onInputKey"
-            @paste="onPaste"
-          ></textarea>
-          <div class="ap-foot-bar">
-            <div class="ap-foot-left">
-              <button
-                type="button"
-                class="btn icon-btn sm-ico"
-                title="上传图片或日志/文本文件（也支持 Ctrl+V 粘贴截图）"
-                aria-label="上传附件"
-                @click="triggerFilePick"
-              >
-                <Icon name="paperclip" :size="14" />
-              </button>
-              <GlassSwitch v-model="thinkingOn" label="思考" />
-              <div
-                v-if="sessionMetrics.tps || sessionMetrics.contextTokens > 0"
-                class="ap-telemetry mono"
-                :title="`输入 ${sessionMetrics.inputTokens || 0} + 缓存命中 ${sessionMetrics.cacheReadTokens || 0} + 输出 ${sessionMetrics.outputTokens || 0} / 上下文上限 ${fmtTokCompact(sessionMetrics.contextWindow)}`"
-              >
-                <span v-if="sessionMetrics.tps" class="ap-tel-tps" :class="{ live: streaming }">
-                  {{ sessionMetrics.tps.toFixed(0) }} t/s
-                </span>
-                <span v-if="sessionMetrics.contextTokens > 0" class="ap-tel-ctx">
-                  <span class="ap-ctx-bar">
-                    <i
-                      :style="{
-                        width: Math.min(100, Math.max(3, sessionMetrics.contextPct || 0)) + '%',
-                        background: sessionMetrics.contextPct > 85 ? 'var(--err)' : sessionMetrics.contextPct > 65 ? 'var(--warn)' : 'var(--accent)',
-                      }"
-                    ></i>
-                  </span>
-                  <span>{{ fmtTokCompact(sessionMetrics.contextTokens) }}/{{ fmtTokCompact(sessionMetrics.contextWindow) }}</span>
-                </span>
+          <div class="ap-composer" :class="{ focused: mentionOpen }">
+            <!-- Inline Mentions & Attachments Strip INSIDE the box -->
+            <div v-if="pendingMentions.length || pendingAttachments.length" class="ap-att-tray">
+              <span v-for="mt in pendingMentions" :key="mt.id" class="ap-mention-chip">
+                <Icon :name="mt.icon" :size="12" />
+                <span class="mono">{{ mt.label }}</span>
+                <button type="button" class="ap-chip-x" title="移除" @click="removeMention(mt.id)">×</button>
+              </span>
+              <div v-for="att in pendingAttachments" :key="att.id" class="ap-att-item" :class="att.type">
+                <template v-if="att.type === 'image'">
+                  <img :src="att.previewUrl" :alt="att.name" class="ap-att-thumb" @click="lightboxSrc = att.previewUrl" />
+                </template>
+                <template v-else>
+                  <Icon name="file" :size="13" />
+                  <span class="ap-att-name">{{ att.name }}</span>
+                  <span class="mono muted" style="font-size:10px">{{ fmtBytes(att.size) }}</span>
+                </template>
+                <button type="button" class="ap-att-del" title="移除" @click="removeAttachment(att.id)">×</button>
               </div>
             </div>
-            <div class="btn-row">
-              <button v-if="streaming" class="btn sm danger" title="中止当前生成" @click="stopRun">
-                <Icon name="stop" :size="12" />
-                <span>停止</span>
-              </button>
-              <button class="btn sm primary" :disabled="!inputText.trim() && !pendingAttachments.length" @click="sendPrompt()">
-                <Icon name="send" :size="13" />
-                <span>{{ streaming ? "追加" : "发送" }}</span>
-              </button>
+
+            <!-- Borderless Auto-Growing Textarea -->
+            <textarea
+              ref="inputRef"
+              v-model="inputText"
+              rows="2"
+              class="ap-textarea-flat"
+              :placeholder="streaming ? '输入追加指令纠偏，输入 @ 引用对象…' : '问点什么… 输入 @ 引用显卡/服务/日志，或直接粘贴截图'"
+              @input="onComposerInput"
+              @keydown="onInputKey"
+              @paste="onPaste"
+            ></textarea>
+
+            <!-- Integrated Bottom Toolbar INSIDE the box -->
+            <div class="ap-composer-bar">
+              <div class="ap-cb-left">
+                <button
+                  type="button"
+                  class="ap-cb-ico"
+                  title="上传图片或日志/文本文件"
+                  aria-label="上传附件"
+                  @click="triggerFilePick"
+                >
+                  <Icon name="plus" :size="15" />
+                </button>
+                <button
+                  type="button"
+                  class="ap-cb-ico"
+                  :class="{ active: mentionOpen }"
+                  title="输入 @ 引用显卡、服务、日志或巡检"
+                  aria-label="引用资源"
+                  @click="openMentionMenu"
+                >
+                  <Icon name="at" :size="14" />
+                </button>
+                <button
+                  type="button"
+                  class="ap-think-pill"
+                  :class="{ on: thinkingOn }"
+                  :title="thinkingOn ? '深度思考已开启（点击关闭）' : '深度思考已关闭（点击开启）'"
+                  @click="thinkingOn = !thinkingOn"
+                >
+                  <Icon name="brain" :size="13" />
+                  <span>思考</span>
+                </button>
+              </div>
+
+              <div class="ap-cb-right">
+                <div
+                  v-if="sessionMetrics.tps || sessionMetrics.contextTokens > 0"
+                  class="ap-tel-inline mono"
+                  :title="`输入 ${sessionMetrics.inputTokens || 0} + 缓存命中 ${sessionMetrics.cacheReadTokens || 0} + 输出 ${sessionMetrics.outputTokens || 0} / 上下文上限 ${fmtTokCompact(sessionMetrics.contextWindow)}`"
+                >
+                  <span v-if="sessionMetrics.tps" :class="{ 'tel-live': streaming }">
+                    {{ sessionMetrics.tps.toFixed(0) }} t/s
+                  </span>
+                  <span v-if="sessionMetrics.tps && sessionMetrics.contextTokens > 0" class="tel-sep">·</span>
+                  <span v-if="sessionMetrics.contextTokens > 0" class="ap-tel-ctx">
+                    <span class="ap-ctx-bar">
+                      <i
+                        :style="{
+                          width: Math.min(100, Math.max(3, sessionMetrics.contextPct || 0)) + '%',
+                          background: sessionMetrics.contextPct > 85 ? 'var(--err)' : sessionMetrics.contextPct > 65 ? 'var(--warn)' : 'var(--accent)',
+                        }"
+                      ></i>
+                    </span>
+                    <span>{{ fmtTokCompact(sessionMetrics.contextTokens) }}/{{ fmtTokCompact(sessionMetrics.contextWindow) }}</span>
+                  </span>
+                </div>
+
+                <button
+                  v-if="streaming && !inputText.trim() && !pendingAttachments.length && !pendingMentions.length"
+                  type="button"
+                  class="ap-send-circle stop"
+                  title="停止生成"
+                  aria-label="停止生成"
+                  @click="stopRun"
+                >
+                  <Icon name="stop" :size="13" />
+                </button>
+                <button
+                  v-else
+                  type="button"
+                  class="ap-send-circle"
+                  :disabled="!inputText.trim() && !pendingAttachments.length && !pendingMentions.length"
+                  :title="streaming ? '发送追加指令' : '发送 (Enter)'"
+                  aria-label="发送"
+                  @click="sendPrompt()"
+                >
+                  <Icon name="arrow-up" :size="16" />
+                </button>
+              </div>
             </div>
           </div>
         </footer>

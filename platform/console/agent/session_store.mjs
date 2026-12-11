@@ -120,10 +120,18 @@ export function buildTranscriptItems(rawMessages, liveState = null) {
       const images = blocks
         .filter((c) => c.type === "image" && c.data)
         .map((c) => ({ mimeType: c.mimeType || "image/png", data: c.data }));
-      // Extract clean file attachment headers injected by server.mjs so user bubbles stay tidy
+      // Extract clean file attachment headers & @mention hints so user bubbles stay tidy
       const files = [];
+      const mentions = [];
       let visibleText = rawText.replace(/\n*\[附件文件:\s*([^\]]+)\]\n```[\s\S]*?```/g, (_, fname) => {
         files.push({ name: fname.trim() });
+        return "";
+      });
+      visibleText = visibleText.replace(/^\[引用对象:\s*([^\]]+)\]\n?/m, (_, mlist) => {
+        for (const token of mlist.split(/[，,]\s*/)) {
+          const t = token.trim();
+          if (t) mentions.push(t);
+        }
         return "";
       });
       visibleText = visibleText.replace(/^\[当前控制台页面:\s*[^\]]+\]\n?/, "").trim();
@@ -133,6 +141,7 @@ export function buildTranscriptItems(rawMessages, liveState = null) {
         text: visibleText,
         images,
         files,
+        mentions,
         ts: m.timestamp || Date.now(),
       });
     } else if (m.role === "assistant") {
