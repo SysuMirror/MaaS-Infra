@@ -20,10 +20,10 @@ const hotChips = ref([...DEFAULT_CHIPS]);
 
 async function loadHotlist() {
   try {
-    const r = await fetch("/api/search/hotlist?limit=6");
+    const r = await fetch("/api/search/hotlist?limit=4");
     const j = await r.json();
     if (j.ok && Array.isArray(j.data?.items) && j.data.items.length) {
-      hotChips.value = j.data.items;
+      hotChips.value = j.data.items.slice(0, 4);
     }
   } catch {}
 }
