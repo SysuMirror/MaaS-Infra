@@ -211,6 +211,21 @@ class SearchPlatformTests(unittest.TestCase):
                 mcp_mod.get_search_engine = orig_getter
                 eng.store.close()
 
+    def test_hotlist_safety_filter_and_fail_closed(self):
+        from search.hotlist import HotlistManager, _HOTLIST_BLOCK_RE
+        self.assertTrue(_HOTLIST_BLOCK_RE.search("某地爆炸事故致多人伤亡"))
+        self.assertTrue(_HOTLIST_BLOCK_RE.search("某明星出轨离婚爆料"))
+        self.assertFalse(_HOTLIST_BLOCK_RE.search("SGLang PagedExperts 架构解析"))
+        with tempfile.TemporaryDirectory() as td:
+            st = SearchStore(Path(td) / "hot.db")
+            try:
+                hm = HotlistManager(st, start_scheduler=False)
+                pub = hm.get_public(limit=6)
+                self.assertGreaterEqual(len(pub["items"]), 4)
+                self.assertTrue(all("query" in x and "tag" in x for x in pub["items"]))
+            finally:
+                st.close()
+
 
 if __name__ == "__main__":
     unittest.main()

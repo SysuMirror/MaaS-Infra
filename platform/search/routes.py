@@ -819,6 +819,11 @@ def handle_search_web_request(handler, method: str, raw_path: str) -> bool:
             _serve_whitelisted_favicon(handler, eng, (qs.get("host") or [""])[0])
             return True
 
+        if path == "/api/search/hotlist" and method == "GET":
+            lim = min(8, max(1, int((qs.get("limit") or ["6"])[0])))
+            _send_json(handler, 200, {"ok": True, "data": eng.hotlist.get_public(limit=lim)})
+            return True
+
         if path == "/api/search/stats" and method == "GET":
             # Privacy isolation: do NOT broadcast other users' clicked pages or search history on public homepage
             _send_json(handler, 200, {"ok": True, "data": {"trending": []}})
