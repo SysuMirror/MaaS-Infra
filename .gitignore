@@ -10,8 +10,10 @@ deploy/infra-admin-token.txt
 deploy/infra-admins.json
 deploy/infra-alert-rules.json
 deploy/face-gpu.env
+deploy/search-local.env
 deploy/context.json
 deploy/supervisord.conf
+platform/search/plugins_local/
 platform/gateway/runtime/config.json
 platform/gateway/runtime/.session-secret
 maas/llm/profiles/*.json

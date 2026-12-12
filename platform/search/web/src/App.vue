@@ -1,42 +1,20 @@
 <script setup>
-import { computed, nextTick, onMounted, ref } from "vue";
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import { renderSearchMarkdown } from "./utils/markdown";
 
 const TABS = [
-  { id: "ai", label: "AI 模式", apiTab: "all", ai: true },
+  { id: "ai", label: "AI 概览", apiTab: "all", ai: true },
   { id: "all", label: "全部", apiTab: "all", ai: false },
-  { id: "academic", label: "学术论文", apiTab: "academic", ai: false },
-  { id: "code", label: "源码与排障", apiTab: "code", ai: false },
-  { id: "local", label: "本地知识库", apiTab: "local", ai: false },
+  { id: "academic", label: "学术", apiTab: "academic", ai: false },
+  { id: "code", label: "代码", apiTab: "code", ai: false },
 ];
 
 const QUICK_CHIPS = [
   "SGLang PagedExperts 原理与架构",
   "Fate 跨层门控 MoE 论文",
-  "vLLM CUDA OOM 排查与 KV Cache 优化",
-  "Strata Paged KV Cache 本地文档",
+  "vLLM CUDA OOM 排查与显存优化",
+  "FlashAttention-3 核心改进",
 ];
-
-const PROVIDER_LABELS = {
-  local_index: "本地库",
-  bing_rss: "Bing",
-  so360: "360",
-  github_repo: "GitHub",
-  github_issue: "Issues",
-  arxiv: "arXiv",
-  openalex: "OpenAlex",
-  npm_mirror: "npm",
-  searxng: "SearXNG",
-  tavily: "Tavily",
-};
-
-const CACHE_LABELS = {
-  l1_query_cache: "L1 缓存直出",
-  local_fts: "本地 FTS5 索引",
-  local_fts_fastpath: "本地库高分直出",
-  coalesced: "并发合并命中",
-  miss: "多源并发 RRF 融合",
-};
 
 const queryInput = ref("");
 const activeQuery = ref("");
@@ -44,23 +22,105 @@ const activeTab = ref("ai");
 const thinkingOn = ref(false);
 const darkTheme = ref(typeof document !== "undefined" && document.documentElement.getAttribute("data-theme") === "dark");
 
-const stats = ref(null);
+const HISTORY_KEY = "mirror_search_history_v1";
+
+function loadLocalHistory() {
+  try {
+    const raw = localStorage.getItem(HISTORY_KEY);
+    const arr = raw ? JSON.parse(raw) : [];
+    return Array.isArray(arr) ? arr.filter((x) => typeof x === "string" && x.trim()).slice(0, 8) : [];
+  } catch {
+    return [];
+  }
+}
+
+const localHistory = ref(typeof window !== "undefined" ? loadLocalHistory() : []);
 const results = ref([]);
-const searchMeta = ref(null);
+const highlightTerms = ref([]);
 const searching = ref(false);
+const loadingMore = ref(false);
+const currentPage = ref(1);
+const hasMore = ref(false);
+const sentinelEl = ref(null);
+let io = null;
 const errorMsg = ref("");
 
-// AI Mode multi-turn thread (Google AI Mode / Baidu AI Search)
-const aiTurns = ref([]); // [{ id, q, stage, thinking, showThink, answer, sources, followups, streaming, tps, elapsedMs, error }]
+// Live autocomplete dropdown
+const suggestions = ref([]);
+const sugOpen = ref(false);
+const sugIdx = ref(-1);
+let sugTimer = null;
+
+// AI Overview multi-turn conversation
+const aiTurns = ref([]);
 const followupInput = ref("");
 let activeAbort = null;
 
-// Plain-text safe reader drawer
+// Clean AI Streaming Reader modal
 const previewDoc = ref(null);
-const previewLoading = ref(false);
+const previewMode = ref("summary"); // summary | raw
+let previewAbort = null;
+
+// MCP Integration modal
+const mcpOpen = ref(false);
+const mcpTab = ref("cursor");
+const mcpCopied = ref("");
+const mcpEndpoint = computed(() =>
+  typeof window !== "undefined" ? `${window.location.origin}/api/search/mcp` : "https://ai.ssemarket.cn/api/search/mcp"
+);
+const mcpSnippets = computed(() => {
+  const ep = mcpEndpoint.value;
+  return {
+    cursor: JSON.stringify(
+      {
+        mcpServers: {
+          "mirror-search": {
+            type: "http",
+            url: ep,
+          },
+        },
+      },
+      null,
+      2
+    ),
+    cli: `# Claude Code\nclaude mcp add --transport http mirror-search ${ep}\n\n# OpenAI Codex (~/.codex/config.toml)\n[mcp_servers.mirror_search]\nurl = "${ep}"`,
+    curl: `curl -sS -X POST "${ep}" \\\n  -H "Content-Type: application/json" \\\n  -H "X-MCP-Client: my-agent/1.0" \\\n  -d '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"web_search","arguments":{"query":"SGLang PagedExperts","count":5}}}'`,
+  };
+});
+
+async function copyMcp(text, key) {
+  try {
+    await navigator.clipboard.writeText(text);
+    mcpCopied.value = key;
+    setTimeout(() => {
+      if (mcpCopied.value === key) mcpCopied.value = "";
+    }, 1800);
+  } catch {}
+}
 
 const isLanding = computed(() => !activeQuery.value);
 const anyAiStreaming = computed(() => aiTurns.value.some((t) => t.streaming));
+
+function escHtml(s) {
+  return String(s ?? "")
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
+}
+
+function highlightSnippet(text) {
+  let safe = escHtml(text || "");
+  const terms = (highlightTerms.value || []).filter((t) => t && t.length >= 2).slice(0, 6);
+  if (!terms.length) return safe;
+  const pat = terms.map((t) => escHtml(t).replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("|");
+  try {
+    return safe.replace(new RegExp(`(${pat})`, "gi"), '<strong class="sr-kw">$1</strong>');
+  } catch {
+    return safe;
+  }
+}
 
 function toggleTheme() {
   darkTheme.value = !darkTheme.value;
@@ -71,6 +131,25 @@ function toggleTheme() {
     document.documentElement.removeAttribute("data-theme");
     localStorage.setItem("sse_search_theme", "light");
   }
+}
+
+function saveLocalHistory(q) {
+  const clean = String(q || "").trim();
+  if (!clean) return;
+  const next = [clean, ...localHistory.value.filter((x) => x.toLowerCase() !== clean.toLowerCase())].slice(0, 8);
+  localHistory.value = next;
+  try { localStorage.setItem(HISTORY_KEY, JSON.stringify(next)); } catch {}
+}
+
+function removeLocalHistory(q) {
+  const next = localHistory.value.filter((x) => x !== q);
+  localHistory.value = next;
+  try { localStorage.setItem(HISTORY_KEY, JSON.stringify(next)); } catch {}
+}
+
+function clearLocalHistory() {
+  localHistory.value = [];
+  try { localStorage.removeItem(HISTORY_KEY); } catch {}
 }
 
 function goHome() {
@@ -84,7 +163,6 @@ function goHome() {
   url.searchParams.delete("q");
   url.searchParams.delete("tab");
   window.history.replaceState({}, "", url.pathname);
-  loadStats();
 }
 
 function stopStream() {
@@ -95,12 +173,60 @@ function stopStream() {
   for (const t of aiTurns.value) t.streaming = false;
 }
 
-async function loadStats() {
-  try {
-    const r = await fetch("/api/search/stats");
-    const j = await r.json();
-    if (j.ok) stats.value = j.data;
-  } catch {}
+function fetchSuggestions(val) {
+  clearTimeout(sugTimer);
+  const v = String(val || "").trim();
+  if (v.length < 2) {
+    // Only show THIS browser's own localStorage history when input is empty/short (zero cross-user leakage)
+    suggestions.value = localHistory.value
+      .filter((h) => !v || h.toLowerCase().includes(v.toLowerCase()))
+      .slice(0, 6)
+      .map((h) => ({ text: h, kind: "local_history" }));
+    sugIdx.value = -1;
+    return;
+  }
+  sugTimer = setTimeout(async () => {
+    try {
+      const r = await fetch(`/api/search/suggest?q=${encodeURIComponent(v)}&limit=6`);
+      const j = await r.json();
+      if (j.ok && Array.isArray(j.data)) {
+        suggestions.value = j.data;
+        sugIdx.value = -1;
+      }
+    } catch {}
+  }, 110);
+}
+
+function onInputFocus() {
+  sugOpen.value = true;
+  fetchSuggestions(queryInput.value);
+}
+
+function onInputBlur() {
+  setTimeout(() => { sugOpen.value = false; }, 160);
+}
+
+function onInputKeydown(e) {
+  if (!sugOpen.value || !suggestions.value.length) return;
+  if (e.key === "ArrowDown") {
+    e.preventDefault();
+    sugIdx.value = (sugIdx.value + 1) % suggestions.value.length;
+  } else if (e.key === "ArrowUp") {
+    e.preventDefault();
+    sugIdx.value = (sugIdx.value - 1 + suggestions.value.length) % suggestions.value.length;
+  } else if (e.key === "Escape") {
+    sugOpen.value = false;
+  } else if (e.key === "Enter" && sugIdx.value >= 0) {
+    e.preventDefault();
+    const hit = suggestions.value[sugIdx.value];
+    sugOpen.value = false;
+    if (hit) submitSearch(hit.text);
+  }
+}
+
+function pickSuggestion(item) {
+  sugOpen.value = false;
+  if (item?.text) submitSearch(item.text);
 }
 
 function syncUrl(q, tab) {
@@ -112,35 +238,78 @@ function syncUrl(q, tab) {
   window.history.replaceState({}, "", url.pathname + url.search);
 }
 
-async function runClassicSearch(q, apiTab) {
-  searching.value = true;
-  errorMsg.value = "";
+async function runClassicSearch(q, apiTab, page = 1) {
+  const isAppend = page > 1;
+  if (isAppend) loadingMore.value = true;
+  else {
+    searching.value = true;
+    errorMsg.value = "";
+    currentPage.value = 1;
+    hasMore.value = false;
+  }
   try {
+    const excludeUrls = isAppend ? results.value.map((r) => r.url).filter(Boolean) : [];
     const r = await fetch("/api/search/query", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ query: q, tab: apiTab, count: 10 }),
+      body: JSON.stringify({ query: q, tab: apiTab, count: 10, page, exclude_urls: excludeUrls }),
     });
     const j = await r.json();
     if (!r.ok || !j.ok) {
-      errorMsg.value = j.error || `HTTP ${r.status}`;
-      results.value = [];
+      if (!isAppend) {
+        errorMsg.value = j.error || `请求失败 (${r.status})`;
+        results.value = [];
+      }
+      hasMore.value = false;
       return;
     }
-    results.value = j.data?.results || [];
-    searchMeta.value = {
-      intent: j.data?.intent,
-      cache_hit: j.data?.cache_hit,
-      providers_used: j.data?.providers_used || [],
-      elapsed_ms: j.data?.elapsed_ms ?? 0,
-      count: results.value.length,
-    };
+    const incoming = j.data?.results || [];
+    if (isAppend) {
+      const seen = new Set(results.value.map((x) => x.url));
+      const fresh = incoming.filter((x) => !seen.has(x.url));
+      results.value = [...results.value, ...fresh];
+      currentPage.value = page;
+      hasMore.value = Boolean(j.data?.has_more) && fresh.length > 0 && page < 5;
+    } else {
+      results.value = incoming;
+      highlightTerms.value = j.data?.highlight_terms || [];
+      currentPage.value = 1;
+      hasMore.value = Boolean(j.data?.has_more) && incoming.length > 0;
+    }
   } catch (e) {
-    errorMsg.value = String(e?.message || e);
+    if (!isAppend) errorMsg.value = String(e?.message || e);
+    hasMore.value = false;
   } finally {
     searching.value = false;
+    loadingMore.value = false;
   }
 }
+
+async function loadMore() {
+  if (!activeQuery.value || !hasMore.value || loadingMore.value || searching.value) return;
+  const tabObj = TABS.find((t) => t.id === activeTab.value) || TABS[0];
+  await runClassicSearch(activeQuery.value, tabObj.apiTab, currentPage.value + 1);
+}
+
+function setupObserver() {
+  if (io) {
+    io.disconnect();
+    io = null;
+  }
+  if (!sentinelEl.value || typeof IntersectionObserver === "undefined") return;
+  io = new IntersectionObserver(
+    (entries) => {
+      if (entries.some((e) => e.isIntersecting)) {
+        loadMore();
+      }
+    },
+    { rootMargin: "220px 0px" }
+  );
+  io.observe(sentinelEl.value);
+}
+
+watch(sentinelEl, () => nextTick(setupObserver));
+onBeforeUnmount(() => { if (io) io.disconnect(); });
 
 async function streamAiTurn(q, apiTab, isFollowup = false) {
   stopStream();
@@ -148,23 +317,18 @@ async function streamAiTurn(q, apiTab, isFollowup = false) {
   const turn = ref({
     id: `t-${Date.now()}`,
     q,
-    stage: "正在检索本地 FTS5 知识库与多引擎源…",
+    stage: "正在搜索相关资料…",
     thinking: "",
     showThink: false,
     answer: "",
     sources: [],
     followups: [],
     streaming: true,
-    tps: null,
-    elapsedMs: null,
     error: "",
   }).value;
 
-  if (!isFollowup) {
-    aiTurns.value = [turn];
-  } else {
-    aiTurns.value.push(turn);
-  }
+  if (!isFollowup) aiTurns.value = [turn];
+  else aiTurns.value.push(turn);
 
   const history = [];
   if (isFollowup) {
@@ -183,16 +347,11 @@ async function streamAiTurn(q, apiTab, isFollowup = false) {
       method: "POST",
       signal: ctrl.signal,
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        query: q,
-        tab: apiTab,
-        thinking: thinkingOn.value,
-        history,
-      }),
+      body: JSON.stringify({ query: q, tab: apiTab, thinking: thinkingOn.value, history }),
     });
     if (!res.ok || !res.body) {
       const errJ = await res.json().catch(() => ({}));
-      turn.error = errJ.error || `请求失败 (HTTP ${res.status})`;
+      turn.error = errJ.error || `请求失败 (${res.status})`;
       turn.streaming = false;
       searching.value = false;
       return;
@@ -201,7 +360,6 @@ async function streamAiTurn(q, apiTab, isFollowup = false) {
     const reader = res.body.getReader();
     const decoder = new TextDecoder();
     let buf = "";
-    let curEvent = "message";
     while (true) {
       const { done, value } = await reader.read();
       if (done) break;
@@ -216,55 +374,46 @@ async function streamAiTurn(q, apiTab, isFollowup = false) {
           else if (ln.startsWith("data:")) dataLines.push(ln.slice(5).trim());
         }
         if (!dataLines.length) continue;
-        curEvent = evName;
         let d;
-        try {
-          d = JSON.parse(dataLines.join("\n"));
-        } catch {
-          continue;
-        }
-        if (curEvent === "stage") {
+        try { d = JSON.parse(dataLines.join("\n")); } catch { continue; }
+        if (evName === "stage") {
           turn.stage = d.label || "";
-        } else if (curEvent === "sources") {
+        } else if (evName === "sources") {
           turn.sources = d.results || [];
           if (!isFollowup) {
             results.value = turn.sources;
-            searchMeta.value = {
-              ...(d.meta || {}),
-              count: turn.sources.length,
-            };
+            highlightTerms.value = d.meta?.highlight_terms || activeQuery.value.split(/\s+/).filter((x) => x.length >= 2);
+            currentPage.value = 1;
+            hasMore.value = turn.sources.length > 0;
             searching.value = false;
+            nextTick(setupObserver);
           }
-        } else if (curEvent === "thinking") {
+        } else if (evName === "thinking") {
           turn.thinking += d.delta || "";
-        } else if (curEvent === "delta") {
+        } else if (evName === "delta") {
           turn.stage = "";
           turn.answer += d.delta || "";
-        } else if (curEvent === "followups") {
+        } else if (evName === "followups") {
           turn.followups = d.items || [];
-        } else if (curEvent === "error") {
+        } else if (evName === "error") {
           turn.error = d.message || "生成失败";
-        } else if (curEvent === "done") {
-          turn.tps = d.tps || null;
-          turn.elapsedMs = d.elapsed_ms || null;
         }
       }
     }
   } catch (e) {
-    if (e?.name !== "AbortError") {
-      turn.error = String(e?.message || e);
-    }
+    if (e?.name !== "AbortError") turn.error = String(e?.message || e);
   } finally {
     turn.streaming = false;
     searching.value = false;
     if (activeAbort === ctrl) activeAbort = null;
-    loadStats();
   }
 }
 
 async function submitSearch(customQ = null, customTab = null) {
   const q = String(customQ ?? queryInput.value).trim();
   if (!q) return;
+  sugOpen.value = false;
+  saveLocalHistory(q);
   queryInput.value = q;
   activeQuery.value = q;
   if (customTab) activeTab.value = customTab;
@@ -278,16 +427,13 @@ async function submitSearch(customQ = null, customTab = null) {
     stopStream();
     aiTurns.value = [];
     await runClassicSearch(q, tabObj.apiTab);
-    loadStats();
   }
 }
 
 async function switchTab(tabId) {
   if (activeTab.value === tabId) return;
   activeTab.value = tabId;
-  if (activeQuery.value) {
-    await submitSearch(activeQuery.value, tabId);
-  }
+  if (activeQuery.value) await submitSearch(activeQuery.value, tabId);
 }
 
 async function submitFollowup(customText = null) {
@@ -299,473 +445,541 @@ async function submitFollowup(customText = null) {
   await nextTick();
 }
 
+function closeReader() {
+  if (previewAbort) {
+    try { previewAbort.abort(); } catch {}
+    previewAbort = null;
+  }
+  previewDoc.value = null;
+}
+
 async function openReader(item) {
   if (!item?.url) return;
-  previewLoading.value = true;
-  previewDoc.value = { title: item.title, url: item.url, redirect_url: item.redirect_url, host: item.source, text: "", error: "" };
+  closeReader();
+  previewMode.value = "summary";
+  const doc = ref({
+    title: item.title,
+    siteName: item.site_name,
+    displayPath: item.display_path,
+    faviconUrl: item.favicon_url,
+    redirectUrl: item.redirect_url,
+    stage: "正在安全访问目标网页并提取正文…",
+    summary: "",
+    rawText: "",
+    streaming: true,
+    error: "",
+  }).value;
+  previewDoc.value = doc;
+
+  const ctrl = new AbortController();
+  previewAbort = ctrl;
   try {
-    const r = await fetch("/api/search/fetch", {
+    const res = await fetch("/api/search/summarize", {
       method: "POST",
+      signal: ctrl.signal,
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ url: item.url, max_chars: 5000 }),
+      body: JSON.stringify({ url: item.url, query: activeQuery.value || "" }),
     });
-    const j = await r.json();
-    if (!r.ok || !j.ok) {
-      previewDoc.value.error = j.error || `HTTP ${r.status}`;
-    } else {
-      previewDoc.value = {
-        ...previewDoc.value,
-        title: j.data?.title || item.title,
-        text: j.data?.text || "",
-        chars: j.data?.chars || 0,
-        cacheHit: j.data?.cache_hit || "miss",
-      };
+    if (!res.ok || !res.body) {
+      const errJ = await res.json().catch(() => ({}));
+      doc.error = errJ.error || `无法读取该页面 (${res.status})`;
+      doc.streaming = false;
+      doc.stage = "";
+      return;
+    }
+    const reader = res.body.getReader();
+    const decoder = new TextDecoder();
+    let buf = "";
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      buf += decoder.decode(value, { stream: true });
+      const parts = buf.split("\n\n");
+      buf = parts.pop() || "";
+      for (const blk of parts) {
+        let evName = "message";
+        const dataLines = [];
+        for (const ln of blk.split("\n")) {
+          if (ln.startsWith("event:")) evName = ln.slice(6).trim();
+          else if (ln.startsWith("data:")) dataLines.push(ln.slice(5).trim());
+        }
+        if (!dataLines.length) continue;
+        let d;
+        try { d = JSON.parse(dataLines.join("\n")); } catch { continue; }
+        if (evName === "stage") {
+          doc.stage = d.label || "";
+        } else if (evName === "meta") {
+          if (d.title) doc.title = d.title;
+          doc.rawText = d.raw_text || "";
+        } else if (evName === "delta") {
+          doc.stage = "";
+          doc.summary += d.delta || "";
+        } else if (evName === "error") {
+          doc.error = d.message || "速览失败";
+        }
+      }
     }
   } catch (e) {
-    previewDoc.value.error = String(e?.message || e);
+    if (e?.name !== "AbortError") doc.error = String(e?.message || e);
   } finally {
-    previewLoading.value = false;
+    doc.streaming = false;
+    doc.stage = "";
+    if (previewAbort === ctrl) previewAbort = null;
   }
-}
-
-function hostInitial(host) {
-  const s = String(host || "W").replace(/^www\./, "");
-  return (s[0] || "W").toUpperCase();
-}
-
-function onClickExternal(item) {
-  // Optimistically bump UI click counter so user sees instant feedback
-  if (item && typeof item.clicks === "number") {
-    item.clicks += 1;
-  }
-  setTimeout(loadStats, 900);
 }
 
 onMounted(() => {
-  loadStats();
   const params = new URLSearchParams(window.location.search);
   const q = params.get("q");
   const tab = params.get("tab");
   if (tab && TABS.some((t) => t.id === tab)) activeTab.value = tab;
-  if (q && q.trim()) {
-    submitSearch(q.trim(), activeTab.value);
-  }
+  if (q && q.trim()) submitSearch(q.trim(), activeTab.value);
 });
 </script>
 
 <template>
-  <div class="search-app" :class="{ landing: isLanding }">
-    <!-- Top Header -->
-    <header class="s-header" :class="{ sticky: !isLanding }">
-      <div class="s-header-inner">
-        <div class="s-header-left">
-          <button type="button" class="s-brand" @click="goHome">
-            <img :src="'/web/logo.svg'" alt="SysuMirror" class="s-logo" />
-            <span class="s-brand-name">SysuMirror <span class="s-brand-sub">Search</span></span>
+  <div class="sr-app" :class="{ landing: isLanding }">
+    <!-- Minimal Header -->
+    <header class="sr-header" :class="{ sticky: !isLanding }">
+      <div class="sr-header-inner">
+        <div class="sr-header-left">
+          <button type="button" class="sr-brand" @click="goHome">
+            <img :src="'/web/logo.svg'" alt="Mirror" class="sr-logo" />
+            <span class="sr-wordmark">Mirror</span>
           </button>
 
-          <!-- Compact Search Omnibox in Results Mode -->
-          <form v-if="!isLanding" class="s-omnibox compact" @submit.prevent="submitSearch()">
-            <svg class="s-ico-search" viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="2">
-              <circle cx="11" cy="11" r="7" /><path d="m20 20-3.5-3.5" />
-            </svg>
-            <input
-              v-model="queryInput"
-              type="text"
-              class="s-input"
-              placeholder="搜索技术文档、论文、报错或直接提问…"
-              autocomplete="off"
-            />
-            <button v-if="queryInput" type="button" class="s-clear" title="清空" @click="queryInput = ''">×</button>
-            <button
-              type="button"
-              class="s-think-chip"
-              :class="{ on: thinkingOn }"
-              title="开启/关闭 Qwen4 深度思考"
-              @click="thinkingOn = !thinkingOn"
-            >
-              思考
-            </button>
-            <button type="submit" class="s-go-btn" title="搜索" aria-label="搜索">
-              <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2.4">
-                <path d="M12 19V5M5 12l7-7 7 7" />
+          <!-- Sculpted Omnibox in Results Mode -->
+          <div v-if="!isLanding" class="sr-omni-wrap compact">
+            <form class="sr-omnibox compact" @submit.prevent="submitSearch()">
+              <svg class="sr-search-ico" viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="2">
+                <circle cx="11" cy="11" r="7" /><path d="m20 20-3.5-3.5" />
               </svg>
-            </button>
-          </form>
+              <input
+                v-model="queryInput"
+                type="text"
+                class="sr-input"
+                placeholder="搜索任何内容…"
+                autocomplete="off"
+                @focus="onInputFocus"
+                @blur="onInputBlur"
+                @input="fetchSuggestions(queryInput)"
+                @keydown="onInputKeydown"
+              />
+              <button v-if="queryInput" type="button" class="sr-clear" aria-label="清空" @click="queryInput = ''">×</button>
+              <button type="submit" class="sr-submit" aria-label="搜索">
+                <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2.2">
+                  <path d="M5 12h14M13 6l6 6-6 6" />
+                </svg>
+              </button>
+            </form>
+            <div v-if="sugOpen && suggestions.length" class="sr-sug-pop">
+              <button
+                v-for="(sg, sgi) in suggestions"
+                :key="sg.text"
+                type="button"
+                class="sr-sug-row"
+                :class="{ active: sgi === sugIdx }"
+                @mousedown.prevent="pickSuggestion(sg)"
+              >
+                <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" class="sr-sug-ico">
+                  <circle cx="11" cy="11" r="7" /><path d="m20 20-3.5-3.5" />
+                </svg>
+                <span class="sr-sug-txt">{{ sg.text }}</span>
+              </button>
+            </div>
+          </div>
         </div>
 
-        <nav class="s-nav">
-          <a href="/" class="s-nav-link">主站对话</a>
-          <a href="/infra" class="s-nav-link">Infra 控制台</a>
-          <button type="button" class="s-ico-btn" :title="darkTheme ? '切换浅色' : '切换深色'" @click="toggleTheme">
-            <svg v-if="darkTheme" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2">
+        <nav class="sr-nav">
+          <button type="button" class="sr-mcp-btn" title="通过 MCP 协议接入搜索中台" @click="mcpOpen = true">
+            <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M12 22v-5" /><path d="M9 8V2" /><path d="M15 8V2" /><path d="M18 8v5a4 4 0 0 1-4 4h-4a4 4 0 0 1-4-4V8Z" />
+            </svg>
+            <span>MCP</span>
+          </button>
+          <button type="button" class="sr-theme-btn" :title="darkTheme ? '浅色外观' : '深色外观'" @click="toggleTheme">
+            <svg v-if="darkTheme" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.9">
               <circle cx="12" cy="12" r="4" /><path d="M12 2v2m0 16v2M4.93 4.93l1.41 1.41m11.32 11.32 1.41 1.41M2 12h2m16 0h2M4.93 19.07l1.41-1.41m11.32-11.32 1.41-1.41" />
             </svg>
-            <svg v-else viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2">
+            <svg v-else viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.9">
               <path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z" />
             </svg>
           </button>
         </nav>
       </div>
 
-      <!-- Google/Baidu Style Horizontal Mode Tabs -->
-      <div v-if="!isLanding" class="s-tabs-bar">
-        <div class="s-tabs-inner">
+      <!-- Google-Clean Horizontal Tabs -->
+      <div v-if="!isLanding" class="sr-tabs-bar">
+        <div class="sr-tabs-inner">
           <button
             v-for="t in TABS"
             :key="t.id"
             type="button"
-            class="s-tab"
+            class="sr-tab"
             :class="{ active: activeTab === t.id, ai: t.ai }"
             @click="switchTab(t.id)"
           >
-            <svg v-if="t.ai" viewBox="0 0 24 24" width="14" height="14" fill="currentColor">
-              <path d="M12 2l2.4 7.2L22 12l-7.6 2.8L12 22l-2.4-7.2L2 12l7.6-2.8z" />
+            <svg v-if="t.ai" viewBox="0 0 24 24" width="13" height="13" fill="currentColor">
+              <path d="M12 2l2.3 6.9L21 12l-6.7 2.4L12 22l-2.3-7.6L3 12l6.7-3.1z" />
             </svg>
             <span>{{ t.label }}</span>
+          </button>
+          <button
+            v-if="activeTab === 'ai'"
+            type="button"
+            class="sr-think-toggle"
+            :class="{ on: thinkingOn }"
+            @click="thinkingOn = !thinkingOn"
+          >
+            深度思考
           </button>
         </div>
       </div>
     </header>
 
-    <!-- ================= LANDING HERO ================= -->
-    <main v-if="isLanding" class="s-hero">
-      <div class="s-hero-brand">
-        <img :src="'/web/logo.svg'" alt="SysuMirror" class="s-hero-logo" />
-        <h1>SysuMirror <span>Search</span></h1>
-        <p class="s-hero-sub">本地 FTS5 知识沉淀 + 多引擎并发 RRF 融合 + 自部署 Qwen4 实时解答</p>
+    <!-- ================= SERENE MINIMALIST LANDING ================= -->
+    <main v-if="isLanding" class="sr-hero">
+      <div class="sr-hero-logo-wrap">
+        <img :src="'/web/logo.svg'" alt="Mirror" class="sr-hero-logo" />
+        <h1 class="sr-hero-title">Mirror <span class="sr-hero-accent">Search</span></h1>
       </div>
 
-      <form class="s-omnibox hero-box" @submit.prevent="submitSearch()">
-        <svg class="s-ico-search" viewBox="0 0 24 24" width="19" height="19" fill="none" stroke="currentColor" stroke-width="2">
-          <circle cx="11" cy="11" r="7" /><path d="m20 20-3.5-3.5" />
-        </svg>
-        <input
-          v-model="queryInput"
-          type="text"
-          class="s-input"
-          placeholder="问任何技术、论文或工程问题，AI 实时检索并附可溯源引用…"
-          autofocus
-          autocomplete="off"
-        />
-        <button v-if="queryInput" type="button" class="s-clear" @click="queryInput = ''">×</button>
-        <button
-          type="button"
-          class="s-think-chip"
-          :class="{ on: thinkingOn }"
-          title="开启 Qwen4 深度思考"
-          @click="thinkingOn = !thinkingOn"
-        >
-          深度思考
-        </button>
-        <button type="submit" class="s-go-btn lg" :disabled="!queryInput.trim()" aria-label="开始搜索">
-          <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2.4">
-            <path d="M12 19V5M5 12l7-7 7 7" />
+      <div class="sr-omni-wrap hero-wrap">
+        <form class="sr-omnibox hero-box" @submit.prevent="submitSearch()">
+          <svg class="sr-search-ico" viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2">
+            <circle cx="11" cy="11" r="7" /><path d="m20 20-3.5-3.5" />
           </svg>
-        </button>
-      </form>
+          <input
+            v-model="queryInput"
+            type="text"
+            class="sr-input"
+            placeholder="搜索网页、论文、代码，或向 AI 提问…"
+            autofocus
+            autocomplete="off"
+            @focus="onInputFocus"
+            @blur="onInputBlur"
+            @input="fetchSuggestions(queryInput)"
+            @keydown="onInputKeydown"
+          />
+          <button v-if="queryInput" type="button" class="sr-clear" aria-label="清空" @click="queryInput = ''">×</button>
+          <button
+            type="button"
+            class="sr-ai-switch"
+            :class="{ on: activeTab === 'ai' }"
+            title="切换 AI 概览模式"
+            @click="activeTab = activeTab === 'ai' ? 'all' : 'ai'"
+          >
+            <svg viewBox="0 0 24 24" width="13" height="13" fill="currentColor">
+              <path d="M12 2l2.3 6.9L21 12l-6.7 2.4L12 22l-2.3-7.6L3 12l6.7-3.1z" />
+            </svg>
+            <span>AI</span>
+          </button>
+          <button type="submit" class="sr-submit lg" :disabled="!queryInput.trim()" aria-label="搜索">
+            <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2.2">
+              <path d="M5 12h14M13 6l6 6-6 6" />
+            </svg>
+          </button>
+        </form>
 
-      <!-- Mode Pills on Hero -->
-      <div class="s-hero-modes">
-        <button
-          v-for="t in TABS"
-          :key="t.id"
-          type="button"
-          class="s-mode-pill"
-          :class="{ active: activeTab === t.id }"
-          @click="activeTab = t.id"
-        >
-          <svg v-if="t.ai" viewBox="0 0 24 24" width="13" height="13" fill="currentColor">
-            <path d="M12 2l2.4 7.2L22 12l-7.6 2.8L12 22l-2.4-7.2L2 12l7.6-2.8z" />
-          </svg>
-          <span>{{ t.label }}</span>
+        <div v-if="sugOpen && suggestions.length" class="sr-sug-pop hero">
+          <button
+            v-for="(sg, sgi) in suggestions"
+            :key="sg.text"
+            type="button"
+            class="sr-sug-row"
+            :class="{ active: sgi === sugIdx }"
+            @mousedown.prevent="pickSuggestion(sg)"
+          >
+            <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" class="sr-sug-ico">
+              <circle cx="11" cy="11" r="7" /><path d="m20 20-3.5-3.5" />
+            </svg>
+            <span class="sr-sug-txt">{{ sg.text }}</span>
+          </button>
+        </div>
+      </div>
+
+      <!-- Quiet Curated Suggestions -->
+      <div class="sr-hero-chips">
+        <button v-for="c in QUICK_CHIPS" :key="c" type="button" class="sr-chip" @click="submitSearch(c)">
+          {{ c }}
         </button>
       </div>
 
-      <!-- Quick Example Queries -->
-      <div class="s-hero-chips">
-        <button v-for="c in QUICK_CHIPS" :key="c" type="button" class="s-chip" @click="submitSearch(c)">
-          <span>{{ c }}</span>
-        </button>
-      </div>
-
-      <!-- Live Self-Built Search Engine Status Strip -->
-      <div v-if="stats" class="s-hero-stats mono">
-        <span>本地库 <strong>{{ stats.index?.total_indexed_docs ?? 0 }}</strong> 篇</span>
-        <span class="dot">·</span>
-        <span>在线源 <strong>{{ (stats.providers || []).filter((p) => p.circuit !== 'open').length }}</strong> 路</span>
-        <span class="dot">·</span>
-        <span>302 外链点击 <strong>{{ stats.index?.total_outbound_clicks ?? 0 }}</strong> 次</span>
-        <span class="dot">·</span>
-        <span>零外部 JS / 严格 CSP</span>
-      </div>
-
-      <!-- Trending Clicked Docs (if any) -->
-      <div v-if="stats?.index?.top_clicked_docs?.length" class="s-hero-hot">
-        <span class="s-hot-lbl">热门访问</span>
-        <a
-          v-for="d in stats.index.top_clicked_docs.slice(0, 4)"
-          :key="d.doc_id"
-          :href="d.redirect_url"
-          target="_blank"
-          rel="noopener noreferrer nofollow ugc"
-          class="s-hot-pill"
-        >
-          <span>{{ d.title.slice(0, 26) }}</span>
-          <span class="mono s-hot-cnt">{{ d.clicks }}</span>
-        </a>
+      <!-- Per-Browser Local Search History (Strictly Private to This Browser's localStorage) -->
+      <div v-if="localHistory.length" class="sr-trending">
+        <span class="sr-trend-lbl">最近搜索</span>
+        <span v-for="hq in localHistory.slice(0, 5)" :key="hq" class="sr-hist-pill">
+          <button type="button" class="sr-hist-go" @click="submitSearch(hq)">{{ hq.slice(0, 22) }}</button>
+          <button type="button" class="sr-hist-del" aria-label="删除" @click.stop="removeLocalHistory(hq)">×</button>
+        </span>
+        <button type="button" class="sr-hist-clear" @click="clearLocalHistory">清空</button>
       </div>
     </main>
 
-    <!-- ================= RESULTS VIEW ================= -->
-    <main v-else class="s-results-layout">
-      <div class="s-main-col">
-        <div v-if="errorMsg" class="s-alert">{{ errorMsg }}</div>
+    <!-- ================= CLEAN GOOGLE-STANDARD RESULTS VIEW ================= -->
+    <main v-else class="sr-serp">
+      <div v-if="errorMsg" class="sr-alert">{{ errorMsg }}</div>
 
-        <!-- Google AI Mode / Baidu AI Search Card -->
-        <section v-if="activeTab === 'ai' && aiTurns.length" class="s-ai-card">
-          <div class="s-ai-head">
-            <div class="s-ai-brand">
-              <span class="s-ai-spark">
-                <svg viewBox="0 0 24 24" width="15" height="15" fill="currentColor">
-                  <path d="M12 2l2.4 7.2L22 12l-7.6 2.8L12 22l-2.4-7.2L2 12l7.6-2.8z" />
-                </svg>
-              </span>
-              <strong>AI 综合解答</strong>
-              <span class="s-pill-muted">Qwen4-35B</span>
-            </div>
-            <div class="s-ai-meta mono">
-              <span v-if="searchMeta?.cache_hit" class="s-pill-ok">{{ CACHE_LABELS[searchMeta.cache_hit] || searchMeta.cache_hit }}</span>
-              <span v-if="aiTurns[aiTurns.length - 1]?.tps">{{ aiTurns[aiTurns.length - 1].tps }} t/s</span>
-              <button v-if="anyAiStreaming" type="button" class="s-stop-btn" @click="stopStream">停止</button>
-            </div>
+      <!-- Luminous AI Overview Card -->
+      <section v-if="activeTab === 'ai' && aiTurns.length" class="sr-ai-card">
+        <div class="sr-ai-head">
+          <div class="sr-ai-title">
+            <span class="sr-ai-gem">
+              <svg viewBox="0 0 24 24" width="15" height="15" fill="currentColor">
+                <path d="M12 2l2.3 6.9L21 12l-6.7 2.4L12 22l-2.3-7.6L3 12l6.7-3.1z" />
+              </svg>
+            </span>
+            <span>AI 概览</span>
           </div>
-
-          <div v-for="(turn, idx) in aiTurns" :key="turn.id" class="s-ai-turn" :class="{ followup: idx > 0 }">
-            <div v-if="idx > 0" class="s-ai-fq">{{ turn.q }}</div>
-
-            <!-- Horizontal Citation Cards -->
-            <div v-if="turn.sources.length" class="s-cite-strip">
-              <a
-                v-for="(src, sIdx) in turn.sources.slice(0, 6)"
-                :key="src.doc_id || src.url"
-                :href="src.redirect_url || src.url"
-                target="_blank"
-                rel="noopener noreferrer nofollow ugc"
-                class="s-cite-card"
-                @click="onClickExternal(src)"
-              >
-                <div class="s-cc-top">
-                  <span class="s-cc-num mono">{{ sIdx + 1 }}</span>
-                  <span class="s-cc-host">{{ src.source }}</span>
-                  <span v-if="src.clicks > 0" class="s-cc-clk mono">{{ src.clicks }}</span>
-                </div>
-                <div class="s-cc-title">{{ src.title }}</div>
-              </a>
-            </div>
-
-            <!-- Live Stage Indicator -->
-            <div v-if="turn.stage && turn.streaming" class="s-ai-stage">
-              <span class="s-spinner"></span>
-              <span>{{ turn.stage }}</span>
-            </div>
-
-            <!-- Collapsible Thinking Trace -->
-            <div v-if="turn.thinking" class="s-think-fold">
-              <button type="button" class="s-think-btn" @click="turn.showThink = !turn.showThink">
-                <span>{{ turn.streaming && !turn.answer ? "深度思考中…" : "查看思考过程" }}</span>
-                <span class="mono">{{ turn.thinking.length }} 字 {{ turn.showThink ? "▾" : "▸" }}</span>
-              </button>
-              <pre v-if="turn.showThink" class="s-think-body">{{ turn.thinking }}</pre>
-            </div>
-
-            <div v-if="turn.error" class="s-alert">{{ turn.error }}</div>
-
-            <!-- Streaming Markdown Answer with Clickable [1] [2] 302 Citations -->
-            <div
-              v-if="turn.answer"
-              class="s-md"
-              :class="{ live: turn.streaming }"
-              v-html="renderSearchMarkdown(turn.answer, turn.sources)"
-            ></div>
-          </div>
-
-          <!-- Multi-turn Follow-up Chips + Inline Input (Google AI Mode signature!) -->
-          <div v-if="!anyAiStreaming" class="s-followup-box">
-            <div v-if="aiTurns[aiTurns.length - 1]?.followups?.length" class="s-fu-chips">
-              <button
-                v-for="fq in aiTurns[aiTurns.length - 1].followups"
-                :key="fq"
-                type="button"
-                class="s-fu-chip"
-                @click="submitFollowup(fq)"
-              >
-                <span>{{ fq }}</span>
-                <span class="s-fu-arr">→</span>
-              </button>
-            </div>
-            <form class="s-fu-form" @submit.prevent="submitFollowup()">
-              <input
-                v-model="followupInput"
-                type="text"
-                class="s-fu-input"
-                placeholder="针对以上检索结果继续追问…"
-                autocomplete="off"
-              />
-              <button type="submit" class="s-go-btn sm" :disabled="!followupInput.trim()" aria-label="追问">
-                <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2.4">
-                  <path d="M12 19V5M5 12l7-7 7 7" />
-                </svg>
-              </button>
-            </form>
-          </div>
-        </section>
-
-        <!-- Search Meta Strip -->
-        <div v-if="searchMeta" class="s-res-meta mono">
-          <span>找到 {{ results.length }} 条结果</span>
-          <span v-if="searchMeta.elapsed_ms != null">· {{ searchMeta.elapsed_ms }}ms</span>
-          <span v-if="searchMeta.providers_used?.length">
-            · 源: {{ searchMeta.providers_used.map((p) => PROVIDER_LABELS[p] || p).join(" + ") }}
-          </span>
-          <span v-if="searchMeta.cache_hit && searchMeta.cache_hit !== 'miss'">
-            · {{ CACHE_LABELS[searchMeta.cache_hit] || searchMeta.cache_hit }}
-          </span>
+          <button v-if="anyAiStreaming" type="button" class="sr-stop-btn" @click="stopStream">停止生成</button>
         </div>
 
-        <!-- Loading Skeleton -->
-        <div v-if="searching && !results.length" class="s-skel-list">
-          <div v-for="n in 4" :key="n" class="s-skel"></div>
-        </div>
+        <div v-for="(turn, idx) in aiTurns" :key="turn.id" class="sr-ai-turn" :class="{ followup: idx > 0 }">
+          <div v-if="idx > 0" class="sr-ai-fq">{{ turn.q }}</div>
 
-        <!-- Organic Ranked Results List (All Links Go Through DB-Bound 302 Click Tracking!) -->
-        <div v-else class="s-res-list">
-          <div v-if="!results.length && !searching" class="s-empty">
-            暂无匹配结果，试试换一组关键词或切换到「全部」标签。
-          </div>
-
-          <article v-for="(item, idx) in results" :key="item.doc_id || item.url" class="s-res-item">
-            <div class="s-ri-top">
-              <span class="s-ri-av">{{ hostInitial(item.source) }}</span>
-              <span class="s-ri-host">{{ item.source }}</span>
-              <span
-                v-for="p in (item.providers || [item.provider]).filter(Boolean)"
-                :key="p"
-                class="s-ri-badge"
-                :class="{ local: p === 'local_index' }"
-              >
-                {{ PROVIDER_LABELS[p] || p }}
-              </span>
-              <span v-if="item.clicks > 0" class="s-ri-clicks mono" title="经由站内 302 跳转累计访问，并参与点击加权排序">
-                {{ item.clicks }} 次访问
-              </span>
-            </div>
-
-            <h3 class="s-ri-title">
-              <a
-                v-if="item.redirect_url || String(item.url || '').startsWith('http')"
-                :href="item.redirect_url || item.url"
-                target="_blank"
-                rel="noopener noreferrer nofollow ugc"
-                @click="onClickExternal(item)"
-              >
-                <span class="s-ri-idx mono">[{{ idx + 1 }}]</span>
-                {{ item.title }}
-              </a>
-              <button v-else type="button" class="s-ri-doc-btn" @click="openReader(item)">
-                <span class="s-ri-idx mono">[{{ idx + 1 }}]</span>
-                {{ item.title }}
-              </button>
-            </h3>
-
-            <p class="s-ri-snip">{{ item.snippet }}</p>
-
-            <div class="s-ri-foot">
-              <span class="s-ri-url mono">{{ item.url }}</span>
-              <button type="button" class="s-ri-read" @click="openReader(item)">速读纯文本</button>
-            </div>
-          </article>
-        </div>
-      </div>
-
-      <!-- Right Side Rail (Desktop) -->
-      <aside class="s-side-col">
-        <div class="s-side-card">
-          <div class="s-sc-h">
-            <strong>混合搜索中台状态</strong>
-            <a href="/infra#services" class="s-sc-link">详情 →</a>
-          </div>
-          <div v-if="stats" class="s-sc-grid mono">
-            <div>
-              <span class="s-sc-l">本地索引</span>
-              <strong>{{ stats.index?.total_indexed_docs ?? 0 }}</strong>
-            </div>
-            <div>
-              <span class="s-sc-l">缓存命中</span>
-              <strong>{{ stats.runtime?.query_cache_hit_pct ?? 0 }}%</strong>
-            </div>
-            <div>
-              <span class="s-sc-l">302 点击</span>
-              <strong>{{ stats.index?.total_outbound_clicks ?? 0 }}</strong>
-            </div>
-          </div>
-          <div v-if="stats?.providers?.length" class="s-sc-provs">
-            <div v-for="p in stats.providers" :key="p.name" class="s-sc-prow">
-              <span class="s-sc-dot" :class="p.circuit === 'closed' ? 'ok' : 'err'"></span>
-              <span class="s-sc-pname">{{ p.label }}</span>
-              <span class="mono s-sc-ms">{{ p.ewma_ms ? `${Math.round(p.ewma_ms)}ms` : "-" }}</span>
-            </div>
-          </div>
-        </div>
-
-        <div v-if="stats?.index?.top_clicked_docs?.length" class="s-side-card">
-          <div class="s-sc-h">
-            <strong>热门点击排行</strong>
-            <span class="mono s-sc-sub">点击加权前移</span>
-          </div>
-          <div class="s-top-list">
+          <!-- Source Cards with Real Site Favicons -->
+          <div v-if="turn.sources.length" class="sr-sources-strip">
             <a
-              v-for="c in stats.index.top_clicked_docs.slice(0, 6)"
-              :key="c.doc_id"
-              :href="c.redirect_url"
+              v-for="(src, sIdx) in turn.sources.slice(0, 6)"
+              :key="src.doc_id || src.url"
+              :href="src.redirect_url || src.url"
               target="_blank"
               rel="noopener noreferrer nofollow ugc"
-              class="s-top-row"
+              class="sr-src-card"
             >
-              <span class="s-top-t">{{ c.title }}</span>
-              <span class="mono s-top-c">{{ c.clicks }}</span>
+              <div class="sr-src-head">
+                <img :src="src.favicon_url" :alt="src.site_name" class="sr-src-fav" width="16" height="16" />
+                <span class="sr-src-site">{{ src.site_name }}</span>
+                <span class="sr-src-idx">{{ sIdx + 1 }}</span>
+              </div>
+              <div class="sr-src-title">{{ src.title }}</div>
             </a>
           </div>
+
+          <div v-if="turn.stage && turn.streaming" class="sr-stage">
+            <span class="sr-dot-pulse"></span>
+            <span>{{ turn.stage }}</span>
+          </div>
+
+          <div v-if="turn.thinking" class="sr-think-fold">
+            <button type="button" class="sr-think-btn" @click="turn.showThink = !turn.showThink">
+              <span>{{ turn.streaming && !turn.answer ? "正在思考…" : "思考过程" }}</span>
+              <span>{{ turn.showThink ? "▾" : "▸" }}</span>
+            </button>
+            <pre v-if="turn.showThink" class="sr-think-body">{{ turn.thinking }}</pre>
+          </div>
+
+          <div v-if="turn.error" class="sr-alert">{{ turn.error }}</div>
+
+          <div
+            v-if="turn.answer"
+            class="sr-md"
+            v-html="renderSearchMarkdown(turn.answer, turn.sources)"
+          ></div>
         </div>
-      </aside>
+
+        <!-- Multi-Turn Follow-up Strip -->
+        <div v-if="!anyAiStreaming" class="sr-followup-area">
+          <div v-if="aiTurns[aiTurns.length - 1]?.followups?.length" class="sr-fu-chips">
+            <button
+              v-for="fq in aiTurns[aiTurns.length - 1].followups"
+              :key="fq"
+              type="button"
+              class="sr-fu-chip"
+              @click="submitFollowup(fq)"
+            >
+              <span>{{ fq }}</span>
+              <span class="sr-fu-arr">→</span>
+            </button>
+          </div>
+          <form class="sr-fu-form" @submit.prevent="submitFollowup()">
+            <input
+              v-model="followupInput"
+              type="text"
+              class="sr-fu-input"
+              placeholder="继续追问…"
+              autocomplete="off"
+            />
+            <button type="submit" class="sr-submit sm" :disabled="!followupInput.trim()" aria-label="发送追问">
+              <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2.2">
+                <path d="M5 12h14M13 6l6 6-6 6" />
+              </svg>
+            </button>
+          </form>
+        </div>
+      </section>
+
+      <!-- Loading Skeleton -->
+      <div v-if="searching && !results.length" class="sr-skel-list">
+        <div v-for="n in 4" :key="n" class="sr-skel">
+          <div class="sr-sk-line sm"></div>
+          <div class="sr-sk-line lg"></div>
+          <div class="sr-sk-line md"></div>
+        </div>
+      </div>
+
+      <!-- Authentic Standard Search Engine Results (Google/Bing/Baidu SERP Anatomy) -->
+      <section v-else class="sr-results">
+        <div v-if="!results.length && !searching" class="sr-empty">
+          没有找到相关结果，试试调整关键词。
+        </div>
+
+        <article v-for="item in results" :key="item.doc_id || item.url" class="sr-item">
+          <!-- Row 1: Real Target Favicon + Site Name + Clean Breadcrumb -->
+          <div class="sr-item-cite">
+            <span class="sr-fav-ring">
+              <img :src="item.favicon_url" :alt="item.site_name" class="sr-fav-img" width="18" height="18" loading="lazy" />
+            </span>
+            <div class="sr-cite-meta">
+              <span class="sr-site-name">{{ item.site_name }}</span>
+              <span class="sr-breadcrumb">{{ item.display_path }}</span>
+            </div>
+            <button type="button" class="sr-read-btn" @click="openReader(item)">速览</button>
+          </div>
+
+          <!-- Row 2: Classic Prominent Title -->
+          <h3 class="sr-item-title">
+            <a
+              v-if="item.redirect_url || (!item.is_local_doc && String(item.url || '').startsWith('http'))"
+              :href="item.redirect_url || item.url"
+              target="_blank"
+              rel="noopener noreferrer nofollow ugc"
+            >
+              {{ item.title }}
+            </a>
+            <button v-else type="button" class="sr-doc-link" @click="openReader(item)">
+              {{ item.title }}
+            </button>
+          </h3>
+
+          <!-- Row 3: Clean Snippet with Subtle Bold Keywords -->
+          <p class="sr-item-snip">
+            <span v-if="item.published" class="sr-date">{{ item.published.slice(0, 10) }} — </span>
+            <span v-html="highlightSnippet(item.snippet)"></span>
+          </p>
+        </article>
+
+        <!-- Automatic Infinite-Scroll Pagination Sentinel + Manual Load More -->
+        <div v-if="results.length" ref="sentinelEl" class="sr-pager">
+          <div v-if="loadingMore" class="sr-stage">
+            <span class="sr-dot-pulse"></span>
+            <span>正在加载更多结果…</span>
+          </div>
+          <button v-else-if="hasMore" type="button" class="sr-more-btn" @click="loadMore">
+            加载更多结果
+          </button>
+          <span v-else class="sr-end-cap">已显示全部相关结果</span>
+        </div>
+      </section>
     </main>
 
-    <!-- Safe Zero-JS Plain-Text Reader Drawer -->
-    <div v-if="previewDoc" class="s-modal-mask" @click.self="previewDoc = null">
-      <div class="s-reader-modal" role="dialog" aria-label="安全纯文本速读">
-        <div class="s-rm-head">
-          <div style="min-width:0;flex:1">
-            <div class="s-rm-title">{{ previewDoc.title }}</div>
-            <div class="s-rm-sub mono">
-              {{ previewDoc.host }} · 零 JS 纯文本安全提取
-              <span v-if="previewDoc.cacheHit && previewDoc.cacheHit !== 'miss'"> · {{ previewDoc.cacheHit }}</span>
+    <!-- MCP Integration Modal -->
+    <div v-if="mcpOpen" class="sr-modal-mask" @click.self="mcpOpen = false">
+      <div class="sr-mcp-modal" role="dialog" aria-label="MCP 搜索接入">
+        <div class="sr-mcp-head">
+          <div class="sr-mcp-title-row">
+            <span class="sr-mcp-ico">
+              <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M12 22v-5" /><path d="M9 8V2" /><path d="M15 8V2" /><path d="M18 8v5a4 4 0 0 1-4 4h-4a4 4 0 0 1-4-4V8Z" />
+              </svg>
+            </span>
+            <div>
+              <div class="sr-mcp-title">MCP 搜索接入</div>
+              <div class="sr-mcp-sub">标准 MCP Streamable HTTP · JSON-RPC 2.0，供外部 Agent 快速接入检索能力</div>
             </div>
           </div>
-          <a
-            v-if="previewDoc.redirect_url"
-            :href="previewDoc.redirect_url"
-            target="_blank"
-            rel="noopener noreferrer nofollow ugc"
-            class="s-rm-open"
-          >
-            打开原网页 ↗
-          </a>
-          <button type="button" class="s-ico-btn" @click="previewDoc = null">×</button>
+          <button type="button" class="sr-theme-btn" aria-label="关闭" @click="mcpOpen = false">×</button>
         </div>
-        <div class="s-rm-body">
-          <div v-if="previewLoading" class="s-ai-stage"><span class="s-spinner"></span> 正在安全抓取并剥离脚本…</div>
-          <div v-else-if="previewDoc.error" class="s-alert">{{ previewDoc.error }}</div>
-          <pre v-else class="s-rm-text">{{ previewDoc.text }}</pre>
+
+        <div class="sr-mcp-body">
+          <div class="sr-mcp-sec-lbl">服务地址</div>
+          <div class="sr-mcp-ep-row">
+            <code class="sr-mcp-ep">{{ mcpEndpoint }}</code>
+            <button type="button" class="sr-mcp-copy" @click="copyMcp(mcpEndpoint, 'ep')">
+              {{ mcpCopied === "ep" ? "已复制" : "复制" }}
+            </button>
+          </div>
+
+          <div class="sr-mcp-tabs">
+            <button type="button" class="sr-mcp-tab" :class="{ active: mcpTab === 'cursor' }" @click="mcpTab = 'cursor'">
+              Cursor / Windsurf
+            </button>
+            <button type="button" class="sr-mcp-tab" :class="{ active: mcpTab === 'cli' }" @click="mcpTab = 'cli'">
+              Claude Code / Codex
+            </button>
+            <button type="button" class="sr-mcp-tab" :class="{ active: mcpTab === 'curl' }" @click="mcpTab = 'curl'">
+              cURL 测试
+            </button>
+          </div>
+
+          <div class="sr-mcp-code-wrap">
+            <button type="button" class="sr-mcp-copy float" @click="copyMcp(mcpSnippets[mcpTab], 'code')">
+              {{ mcpCopied === "code" ? "已复制" : "复制配置" }}
+            </button>
+            <pre class="sr-mcp-code"><code>{{ mcpSnippets[mcpTab] }}</code></pre>
+          </div>
+
+          <div class="sr-mcp-sec-lbl" style="margin-top:16px">可用工具</div>
+          <div class="sr-mcp-tools">
+            <div class="sr-mcp-tool">
+              <code>web_search</code>
+              <span>中英文网页检索，支持翻页与 <code>site:</code> / <code>"短语"</code> / <code>-排除</code> 语法</span>
+            </div>
+            <div class="sr-mcp-tool">
+              <code>web_fetch</code>
+              <span>零 JS 安全抓取公开网页纯文本正文</span>
+            </div>
+            <div class="sr-mcp-tool">
+              <code>search_suggest</code>
+              <span>获取实时搜索联想建议</span>
+            </div>
+          </div>
+
+          <div class="sr-mcp-foot">
+            所有 MCP 请求将自动归档留痕，单 IP 限流 60 次/分钟。
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <!-- Clean AI Streaming Reader Drawer -->
+    <div v-if="previewDoc" class="sr-modal-mask" @click.self="closeReader">
+      <div class="sr-reader" role="dialog" aria-label="网页 AI 速览">
+        <div class="sr-reader-head">
+          <img :src="previewDoc.faviconUrl" :alt="previewDoc.siteName" class="sr-fav-img" width="20" height="20" />
+          <div style="min-width:0;flex:1">
+            <div class="sr-reader-title">{{ previewDoc.title }}</div>
+            <div class="sr-reader-sub">{{ previewDoc.siteName }} · {{ previewDoc.displayPath }}</div>
+          </div>
+          <div class="sr-reader-actions">
+            <div v-if="previewDoc.rawText" class="sr-reader-seg">
+              <button type="button" :class="{ active: previewMode === 'summary' }" @click="previewMode = 'summary'">AI 速览</button>
+              <button type="button" :class="{ active: previewMode === 'raw' }" @click="previewMode = 'raw'">纯文本</button>
+            </div>
+            <a
+              v-if="previewDoc.redirectUrl"
+              :href="previewDoc.redirectUrl"
+              target="_blank"
+              rel="noopener noreferrer nofollow ugc"
+              class="sr-reader-ext"
+            >
+              原网页 ↗
+            </a>
+            <button type="button" class="sr-theme-btn" aria-label="关闭" @click="closeReader">×</button>
+          </div>
+        </div>
+        <div class="sr-reader-body">
+          <div v-if="previewDoc.stage" class="sr-stage" style="margin-bottom:10px">
+            <span class="sr-dot-pulse"></span>
+            <span>{{ previewDoc.stage }}</span>
+          </div>
+          <div v-if="previewDoc.error" class="sr-alert">{{ previewDoc.error }}</div>
+          <div
+            v-else-if="previewMode === 'summary' && previewDoc.summary"
+            class="sr-md"
+            v-html="renderSearchMarkdown(previewDoc.summary, [])"
+          ></div>
+          <pre v-else-if="previewMode === 'raw'" class="sr-reader-text">{{ previewDoc.rawText }}</pre>
         </div>
       </div>
     </div>

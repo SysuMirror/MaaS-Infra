@@ -8,6 +8,9 @@ const routing = ref(null);
 const loadingRoute = ref(false);
 const searchStats = ref(null);
 const loadingSearch = ref(false);
+const searchAudit = ref(null);
+const auditChannel = ref('all');
+const auditFilter = ref('');
 const seedUrl = ref("");
 const seeding = ref(false);
 
@@ -16,6 +19,20 @@ async function loadSearchStats() {
   const r = await infraApi.searchStats();
   loadingSearch.value = false;
   if (r.ok) searchStats.value = r.data;
+  if (store.isAdmin) loadSearchAudit();
+}
+
+async function loadSearchAudit() {
+  if (!store.isAdmin) return;
+  const r = await infraApi.searchAudit(auditChannel.value, auditFilter.value.trim(), 50);
+  if (r.ok) searchAudit.value = r.data;
+}
+
+function fmtAuditTs(ts) {
+  if (!ts) return "-";
+  const d = new Date(ts * 1000);
+  const p = (n) => String(n).padStart(2, "0");
+  return `${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}`;
 }
 
 async function doIndexDocs() {
@@ -249,7 +266,7 @@ onMounted(() => {
         <h2>自建混合搜索中台</h2>
         <div class="btn-row">
           <span v-if="searchStats" class="pill info mono">
-            本地索引 {{ searchStats.index?.total_indexed_docs ?? 0 }} 篇 · {{ searchStats.index?.db_size_kb ?? 0 }} KB
+            本地索引 {{ searchStats.index?.total_indexed_docs ?? 0 }} 篇 · 插件 {{ (searchStats.plugins || []).filter((x) => x.ok).length }}
           </span>
           <span v-if="searchStats" class="pill ok mono">
             缓存命中 {{ searchStats.runtime?.query_cache_hit_pct ?? 0 }}%
@@ -257,7 +274,6 @@ onMounted(() => {
           <button class="btn sm" :disabled="loadingSearch" @click="loadSearchStats">
             {{ loadingSearch ? "刷新中…" : "刷新" }}
           </button>
-          <button v-if="store.isAdmin" class="btn sm" :disabled="seeding" @click="doIndexDocs">索引本地文档</button>
           <button v-if="store.isAdmin" class="btn sm" @click="doClearSearchCache">清 L1 缓存</button>
         </div>
       </div>
@@ -266,7 +282,7 @@ onMounted(() => {
         <div class="sk-card">
           <div class="sk-l">本地 FTS5 文档库</div>
           <div class="sk-v mono">{{ searchStats.index?.total_indexed_docs ?? 0 }}</div>
-          <div class="sk-s">完整网页 {{ searchStats.index?.full_pages_cached ?? 0 }} · 本地文档 {{ searchStats.index?.local_docs_indexed ?? 0 }}</div>
+          <div class="sk-s">完整网页 {{ searchStats.index?.full_pages_cached ?? 0 }} · MCP 调用 {{ searchStats.index?.mcp_calls_total ?? 0 }}</div>
         </div>
         <div class="sk-card">
           <div class="sk-l">L1 查询缓存</div>
@@ -335,6 +351,58 @@ onMounted(() => {
                 <td class="mono muted">{{ c.host }}</td>
                 <td class="mono muted">{{ c.doc_id }}</td>
                 <td class="mono"><strong>{{ c.clicks }}</strong></td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+
+      <div v-if="store.isAdmin" style="margin-top:16px;padding-top:14px;border-top:1px solid var(--line-soft, #e5e7eb)">
+        <div class="card-h" style="margin-bottom:8px;padding:0">
+          <h3 style="font-size:13.5px;margin:0">MCP & 外部检索留痕审计</h3>
+          <div class="btn-row">
+            <span v-if="searchAudit?.summary" class="pill info mono">
+              MCP {{ searchAudit.summary.mcp_calls }} 次 · 独立客户端 {{ searchAudit.summary.unique_clients }} · 总留痕 {{ searchAudit.summary.total_calls }}
+            </span>
+            <select v-model="auditChannel" class="input" style="height:28px;padding:0 8px;width:auto;font-size:12px" @change="loadSearchAudit">
+              <option value="all">全部通道</option>
+              <option value="mcp">仅 MCP</option>
+              <option value="web">仅 Web</option>
+              <option value="infra_agent">仅运维Agent</option>
+            </select>
+            <input
+              v-model="auditFilter"
+              class="input"
+              style="height:28px;width:170px;font-size:12px"
+              placeholder="筛选关键词 / 客户端 / IP"
+              @keydown.enter.prevent="loadSearchAudit"
+            />
+            <button class="btn sm" @click="loadSearchAudit">查询</button>
+          </div>
+        </div>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr><th>时间</th><th>通道</th><th>客户端 / IP</th><th>工具</th><th>检索词 / 目标 URL</th><th>命中</th><th>耗时</th><th>状态</th></tr>
+            </thead>
+            <tbody>
+              <tr v-if="!searchAudit?.items?.length"><td colspan="8" class="muted">暂无留痕记录</td></tr>
+              <tr v-for="row in (searchAudit?.items || []).slice(0, 25)" :key="row.id">
+                <td class="mono muted" style="white-space:nowrap">{{ fmtAuditTs(row.ts) }}</td>
+                <td><span class="pill" :class="row.channel === 'mcp' ? 'info' : ''">{{ row.channel }}</span></td>
+                <td class="mono" style="font-size:11.5px">
+                  <div>{{ row.client_name || "-" }}</div>
+                  <div class="muted">{{ row.caller_ip || "-" }}</div>
+                </td>
+                <td class="mono">{{ row.tool_name || row.method }}</td>
+                <td style="max-width:260px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap" :title="row.query_text">
+                  {{ row.query_text || "-" }}
+                </td>
+                <td class="mono">{{ row.result_count }}</td>
+                <td class="mono muted">{{ row.latency_ms ? `${row.latency_ms}ms` : "-" }}</td>
+                <td>
+                  <span class="pill" :class="row.status === 'ok' ? 'ok' : row.status === 'blocked' ? 'warn' : 'err'">{{ row.status }}</span>
+                </td>
               </tr>
             </tbody>
           </table>
