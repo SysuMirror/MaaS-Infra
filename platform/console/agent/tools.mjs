@@ -11,6 +11,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { promisify } from "node:util";
 import { Type } from "@mariozechner/pi-ai";
+import { webFetch, webFetchBatch, webSearch, webSearchBatch } from "./web_tools.mjs";
 
 const execFileAsync = promisify(execFile);
 const HOME = "/home/cloud";
@@ -316,6 +317,44 @@ export function createOpsTools(role = "admin") {
         const r = await infraFetch("/api/infra/storage?force=0", {}, signal, 20000, fetchRole);
         if (!r.ok) throw new Error(r.error || `HTTP ${r.status}`);
         return textResult(r.data);
+      },
+    },
+
+    {
+      name: "web_search",
+      label: "联网搜索",
+      description: "并发联网检索公网技术资料、论文、开源项目文档与报错排查线索（纯文本结果，不执行任何外部 JS）。支持单条 query 或并发传入 queries（最多 5 组关键词并行检索并自动去重）。",
+      parameters: Type.Object({
+        query: Type.Optional(Type.String({ description: "单条搜索关键词（中英文均可）" })),
+        queries: Type.Optional(Type.Array(Type.String(), { description: "并发多组搜索关键词（最多 5 个，同时并行检索）" })),
+        count: Type.Optional(Type.Number({ description: "每组返回条数，默认 5（并发时默认 4，最大 8）" })),
+      }),
+      async execute(_id, params, signal) {
+        if (Array.isArray(params.queries) && params.queries.length > 0) {
+          const data = await webSearchBatch(params.queries, params.count ?? 4, signal);
+          return textResult(data, 12000);
+        }
+        const data = await webSearch(params.query, params.count ?? 5, signal);
+        return textResult(data, 10000);
+      },
+    },
+
+    {
+      name: "web_fetch",
+      label: "读取网页正文",
+      description: "并发安全抓取指定公网 http/https 网页的纯文本正文（强制 SSRF 防护禁内网/回环，彻底剥离 script/style/iframe/svg 与 HTML 标签，不执行远程 JS）。支持单条 url 或并发传入 urls（最多 4 个网址同时抓取）。",
+      parameters: Type.Object({
+        url: Type.Optional(Type.String({ description: "单个公网 http:// 或 https:// 网页地址" })),
+        urls: Type.Optional(Type.Array(Type.String(), { description: "并发抓取多个公网 http/https 网页地址（最多 4 个）" })),
+        max_chars: Type.Optional(Type.Number({ description: "单页最大返回字符数，默认 6000（批量默认 3500）" })),
+      }),
+      async execute(_id, params, signal) {
+        if (Array.isArray(params.urls) && params.urls.length > 0) {
+          const data = await webFetchBatch(params.urls, params.max_chars ?? 3500, signal);
+          return textResult(data, 14000);
+        }
+        const data = await webFetch(params.url, params.max_chars ?? 6000, signal);
+        return textResult(data, 12000);
       },
     },
   ];

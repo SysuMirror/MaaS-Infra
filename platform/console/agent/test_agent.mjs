@@ -6,6 +6,7 @@ import path from "node:path";
 import { SessionStore, buildTranscriptItems, computeContextBreakdown, sanitizeContextMessages } from "./session_store.mjs";
 import { GUEST_ALLOWED_TOOLS } from "./config.mjs";
 import { createOpsTools, describeConfirmation, requiresConfirmation } from "./tools.mjs";
+import { assertSafePublicUrl, extractSafePlainText, isPrivateIp, webFetchBatch } from "./web_tools.mjs";
 
 const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "infra-agent-test-"));
 try {
@@ -26,9 +27,12 @@ try {
     "manage_service",
     "manage_gpu",
     "cleanup_storage",
+    "web_search",
+    "web_fetch",
   ]) {
     assert.ok(names.has(req), `missing tool ${req}`);
   }
+  assert.equal(tools.length, 15, `expected 15 admin tools, got ${tools.length}`);
   assert.equal(requiresConfirmation("get_cluster_overview", {}), false);
   assert.equal(requiresConfirmation("run_diagnostic_probe", { kind: "text_probe" }), false);
   assert.equal(requiresConfirmation("manage_service", { name: "strata-a", action: "restart" }), true);
@@ -182,11 +186,102 @@ try {
   const bdGuest = computeContextBreakdown(multiTurn, null, "guest");
   assert.ok(bdGuest.breakdown.system < bd.breakdown.system);
 
+  // 12. SSRF Guard blocks loopback, private IPv4/IPv6, IPv4-mapped IPv6, cloud metadata, internal DNS, non-http, credentials, non-standard ports
+  assert.equal(isPrivateIp("127.0.0.1"), true);
+  assert.equal(isPrivateIp("10.0.0.1"), true);
+  assert.equal(isPrivateIp("172.16.5.1"), true);
+  assert.equal(isPrivateIp("192.168.1.1"), true);
+  assert.equal(isPrivateIp("169.254.169.254"), true);
+  assert.equal(isPrivateIp("100.64.0.1"), true);
+  assert.equal(isPrivateIp("::1"), true);
+  assert.equal(isPrivateIp("::ffff:127.0.0.1"), true);
+  assert.equal(isPrivateIp("::ffff:7f00:1"), true);
+  assert.equal(isPrivateIp("fe80::1"), true);
+  assert.equal(isPrivateIp("fc00::1"), true);
+  assert.equal(isPrivateIp("1.1.1.1"), false);
+  assert.equal(isPrivateIp("8.8.8.8"), false);
+
+  for (const badUrl of [
+    "http://127.0.0.1:18096/sessions",
+    "http://localhost:8080/api/infra/config",
+    "http://169.254.169.254/latest/meta-data/",
+    "http://10.0.0.1/",
+    "http://172.16.0.1/",
+    "http://192.168.1.1/",
+    "http://[::1]/",
+    "http://[::ffff:127.0.0.1]/",
+    "http://group-embeding.clouds.svc.cluster.local/",
+    "http://metadata.google.internal/",
+    "file:///etc/passwd",
+    "javascript:alert(1)",
+    "data:text/html,<script>alert(1)</script>",
+    "http://user:pass@1.1.1.1/",
+    "http://1.1.1.1:8080/",
+  ]) {
+    let blocked = false;
+    try {
+      await assertSafePublicUrl(badUrl);
+    } catch {
+      blocked = true;
+    }
+    assert.ok(blocked, `SSRF guard failed to block: ${badUrl}`);
+  }
+  await assertSafePublicUrl("https://1.1.1.1/");
+
+  // 13. XSS & Active-Content Stripping on untrusted HTML
+  const dirtyHtml = `<!doctype html><html><head><title>Safe &amp; <b>Title</b></title>
+    <style>body{display:none}</style><script>alert(document.cookie)</script></head>
+    <body><!-- secret comment --><p>Hello <b>World</b></p>
+    <img src="x" onerror="alert(1)"><svg onload="alert(2)"><script>evil()</script></svg>
+    <iframe src="https://evil.test/x"></iframe><object data="x"></object>
+    <a href="javascript:alert(3)" onclick="steal()">ClickMe</a></body></html>`;
+  const clean = extractSafePlainText(dirtyHtml, "text/html", 2000);
+  assert.equal(clean.title, "Safe & Title");
+  assert.ok(clean.text.includes("Hello World"));
+  assert.ok(clean.text.includes("ClickMe"));
+  assert.ok(!/alert\(|document\.cookie|onerror|onload|onclick|<script|<iframe|<svg|secret comment/i.test(clean.text));
+
+  // 14. Frontend Markdown renderer XSS hardening
+  const mdPath = path.resolve(path.dirname(new URL(import.meta.url).pathname), "../web/src/utils/markdown.js");
+  if (fs.existsSync(mdPath)) {
+    const { renderMarkdown } = await import(mdPath);
+    const xssMd = [
+      `<script>alert(1)</script>`,
+      `<img src=x onerror=alert(1)>`,
+      `<svg/onload=alert(1)>`,
+      `[bad1](javascript:alert(1))`,
+      `[bad2](data:text/html,<script>alert(1)</script>)`,
+      `[bad3](//evil.example/x)`,
+      `![tracker](https://evil.example/pixel.png)`,
+      `[SGLang](https://github.com/sgl-project/sglang?a=1&b=2)`,
+    ].join("\n");
+    const rendered = renderMarkdown(xssMd);
+    assert.ok(!/<script\b/i.test(rendered), "rendered must not contain raw <script>");
+    assert.ok(!/<img\b/i.test(rendered), "rendered must not render external <img>");
+    assert.ok(!/<svg\b/i.test(rendered), "rendered must not contain raw <svg>");
+    assert.ok(!/href="javascript:/i.test(rendered), "javascript: href must be blocked");
+    assert.ok(!/href="data:/i.test(rendered), "data: href must be blocked");
+    assert.ok(!/href="\/\//i.test(rendered), "protocol-relative // href must be blocked");
+    assert.ok(rendered.includes('href="https://github.com/sgl-project/sglang?a=1&amp;b=2"'), "safe https link with query must render cleanly without double escaping");
+    assert.ok(rendered.includes('rel="noopener noreferrer nofollow ugc"'), "external links must include strict rel attributes");
+  }
+
+  // 15. Concurrent webFetchBatch isolates per-URL SSRF rejections cleanly in parallel
+  const batchRes = await webFetchBatch([
+    "http://127.0.0.1:18096/sessions",
+    "http://169.254.169.254/latest/meta-data/",
+    "javascript:alert(1)",
+  ]);
+  assert.equal(batchRes.batch, true);
+  assert.equal(batchRes.total, 3);
+  assert.equal(batchRes.succeeded, 0);
+  assert.ok(batchRes.pages.every((p) => p.ok === false && p.error));
+
   store2.remove(rAdm.id);
   store2.remove(rGA.id);
   store2.remove(rec.id);
   assert.equal(store2.get(rec.id), null);
-  console.log("[PASS] infra-agent unit & safety tests passed (11/11)");
+  console.log("[PASS] infra-agent unit & safety tests passed (15/15)");
 } finally {
   fs.rmSync(tmpDir, { recursive: true, force: true });
 }

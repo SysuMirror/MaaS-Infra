@@ -194,6 +194,38 @@ export function summarizeToolOutput(toolName, rawText) {
     return lines.length ? lines : null;
   }
 
+  if (toolName === "web_search" && Array.isArray(d.results)) {
+    if (d.batch && Array.isArray(d.queries)) {
+      lines.push({ k: "并发检索", v: `${d.queries.length} 组关键词 · 去重后 ${d.results.length} 条${d.elapsed_ms ? ` · ${d.elapsed_ms}ms` : ""}` });
+    } else {
+      lines.push({ k: "搜索词", v: `${d.query || "-"}（返回 ${d.results.length} 条）` });
+    }
+    for (const r of d.results.slice(0, 5)) {
+      lines.push({
+        k: r.source || "网页",
+        v: `${r.title || r.url}${r.snippet ? ` — ${r.snippet.slice(0, 90)}` : ""}`,
+      });
+    }
+    return lines;
+  }
+
+  if (toolName === "web_fetch") {
+    if (d.batch && Array.isArray(d.pages)) {
+      lines.push({ k: "并发抓取", v: `成功 ${d.succeeded}/${d.total} 页${d.elapsed_ms ? ` · ${d.elapsed_ms}ms` : ""} · 纯文本脱脚本安全模式` });
+      for (const p of d.pages) {
+        lines.push({ k: p.ok ? (p.title || p.final_url || "网页") : "失败", v: p.ok ? `${p.chars} 字符 · ${p.final_url}` : (p.error || "抓取失败") });
+      }
+      return lines;
+    }
+    if (d.title) lines.push({ k: "网页标题", v: d.title });
+    lines.push({ k: "来源地址", v: d.final_url || d.url || "-" });
+    lines.push({
+      k: "正文提取",
+      v: `${d.chars ?? 0} 字符${d.truncated ? "（已截断）" : ""} · 纯文本脱脚本安全模式`,
+    });
+    return lines;
+  }
+
   if (toolName === "read_log" && typeof d.lines === "string") {
     return [{ k: `${d.source || "日志"} (${d.returned ?? 0} 行)`, v: d.lines.slice(-600) || "(空)", pre: true }];
   }

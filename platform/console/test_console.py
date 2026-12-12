@@ -217,6 +217,19 @@ class TestConsoleRoutesAndSafety(unittest.TestCase):
             self.assertEqual(h_env.status, 400)
 
 
+    def test_infra_html_csp_headers(self):
+        with tempfile.TemporaryDirectory() as td:
+            auth = ConsoleAuth(token_file=Path(td) / "tok.txt", admins_file=Path(td) / "admins.json", env_token="tok-xyz")
+            ops = ConsoleOps()
+            h = _MockHandler("GET")
+            handle_infra_request(h, "GET", "/infra", oauth_session_fn=lambda: None, auth=auth, ops=ops)
+            if h.status == 200:
+                csp = h.resp_headers.get("Content-Security-Policy", "")
+                self.assertIn("script-src 'self'", csp)
+                self.assertIn("object-src 'none'", csp)
+                self.assertIn("frame-src 'none'", csp)
+                self.assertEqual(h.resp_headers.get("Referrer-Policy"), "no-referrer")
+
     def test_guest_agent_proxy_scope(self):
         from unittest import mock
         import console.routes as rmod
