@@ -49,8 +49,10 @@ class SearchPlatformTests(unittest.TestCase):
         self.assertIn("Hello", ex["text"])
 
     def test_detect_unreadable_interstitial_pages(self):
-        # 1. Douban Proof-of-Work / SHA-512 challenge
-        bad1, _ = detect_unreadable_page("豆瓣", "sec.douban.com 请完成安全验证 sha-512 nonce challenge difficulty redirect")
+        # 1. Douban Proof-of-Work redirect + HTML disguised as text/plain
+        ex_douban = extract_safe_plain_text("<!DOCTYPE html><html><title>豆瓣</title><body><p>载入中 ...</p><script>sha512()</script></body></html>", "text/plain")
+        self.assertNotIn("sha512", ex_douban["text"])
+        bad1, _ = detect_unreadable_page(ex_douban["title"], ex_douban["text"], final_url="https://sec.douban.com/c?r=https://movie.douban.com/subject/24753670/")
         self.assertTrue(bad1)
         # 2. Cloudflare challenge
         bad2, _ = detect_unreadable_page("Just a moment...", "Checking your browser before accessing example.com. Verify you are human.")

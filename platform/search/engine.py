@@ -625,7 +625,7 @@ class SearchEngine:
                 }
 
         fetched = safe_http_fetch_text(raw_url, max_chars=max(max_chars, 12000))
-        unreadable, reason = detect_unreadable_page(fetched["title"], fetched["text"])
+        unreadable, reason = detect_unreadable_page(fetched["title"], fetched["text"], final_url=fetched["final_url"])
         if not unreadable:
             try:
                 self.store.upsert_page(
