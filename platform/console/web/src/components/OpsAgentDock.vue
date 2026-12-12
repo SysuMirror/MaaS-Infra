@@ -62,7 +62,7 @@ const contextBuckets = computed(() => {
   const win = Math.max(1, m.contextWindow || 131072);
   const pct = (v) => Number(((v * 100) / win).toFixed(2));
   return [
-    { key: "system", label: store.isAdmin ? "系统提示与 13 工具定义" : "系统提示与 6 只读工具", tokens: bd.system || 0, pct: pct(bd.system || 0), color: "#64748b" },
+    { key: "system", label: store.isAdmin ? "系统提示与 15 工具定义" : "系统提示与 8 只读工具", tokens: bd.system || 0, pct: pct(bd.system || 0), color: "#64748b" },
     { key: "user", label: "用户输入与附件", tokens: bd.user || 0, pct: pct(bd.user || 0), color: "#1ea896" },
     { key: "tools", label: "工具调用与返回数据", tokens: bd.tools || 0, pct: pct(bd.tools || 0), color: "#d98a2b" },
     { key: "assistant", label: "思考过程与助手回复", tokens: bd.assistant || 0, pct: pct(bd.assistant || 0), color: "#7c6ae6" },
@@ -109,6 +109,7 @@ const SLASH_COMMANDS = [
   { cmd: "/errors", label: "/errors", desc: "排查近期异常请求与核心错误日志", icon: "terminal", prompt: "排查近期异常推理请求，并扫描 strata-llm 和 rag-proxy-err 关键报错" },
   { cmd: "/probe", label: "/probe", desc: "触发 20/20 接口契约门禁巡检", icon: "shield", prompt: "运行一次 contract（20/20 接口契约门禁）在线巡检并汇报结果" },
   { cmd: "/disk", label: "/disk", desc: "检查主盘、/tmp 与视觉缓存占用情况", icon: "drive", prompt: "检查主机磁盘、/tmp 和视觉缓存占用情况，评估是否需要清理" },
+  { cmd: "/search", label: "/search", desc: "联网检索公网技术文档、论文或报错资料", icon: "globe", prompt: "请帮我联网搜索：" },
   { cmd: "/context", label: "/context", desc: "查看当前上下文 Token 占用构成与缓存命中", icon: "chart", action: "context" },
   { cmd: "/compact", label: "/compact", desc: "压缩历史对话释放上下文空间", icon: "shrink", action: "compact" },
   { cmd: "/export", label: "/export", desc: "导出当前排障记录为 Markdown 文件", icon: "file", action: "export" },
@@ -419,6 +420,8 @@ const toolLabels = {
   manage_service: "服务启停控制",
   manage_gpu: "GPU 调度",
   cleanup_storage: "清理临时存储",
+  web_search: "联网搜索",
+  web_fetch: "读取网页正文",
 };
 
 const toolIcons = {
@@ -435,6 +438,8 @@ const toolIcons = {
   manage_service: "power",
   manage_gpu: "cpu",
   cleanup_storage: "trash",
+  web_search: "globe",
+  web_fetch: "globe",
 };
 
 function toolStateClass(blk) {

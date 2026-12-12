@@ -375,7 +375,29 @@ def handle_infra_request(
         if not index_html.is_file():
             _send_json(handler, 500, {"ok": False, "error": "dist/index.html missing; run npm run build in platform/console/web"})
             return True
-        _send_bytes(handler, 200, "text/html; charset=utf-8", index_html.read_bytes(), cache_control="no-store")
+        _send_bytes(
+            handler,
+            200,
+            "text/html; charset=utf-8",
+            index_html.read_bytes(),
+            extra_headers={
+                "Content-Security-Policy": (
+                    "default-src 'self'; "
+                    "script-src 'self'; "
+                    "style-src 'self' 'unsafe-inline'; "
+                    "img-src 'self' data: blob:; "
+                    "font-src 'self' data:; "
+                    "connect-src 'self'; "
+                    "object-src 'none'; "
+                    "frame-src 'none'; "
+                    "base-uri 'self'; "
+                    "form-action 'self'; "
+                    "frame-ancestors 'none'"
+                ),
+                "Referrer-Policy": "no-referrer",
+            },
+            cache_control="no-store",
+        )
         return True
 
     # Serve fingerprinted Vite static assets (dist/assets/*)

@@ -11,13 +11,24 @@ function esc(s) {
     .replace(/&/g, "&amp;")
     .replace(/</g, "&lt;")
     .replace(/>/g, "&gt;")
-    .replace(/"/g, "&quot;");
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
 }
 
-function safeHref(url) {
-  const u = String(url || "").trim();
-  if (/^(https?:\/\/|\/|#)/i.test(u)) return esc(u);
-  return "";
+function safeHref(escapedUrl) {
+  // Undo only &amp; from Step 2 HTML escaping so query strings (?a=1&b=2) aren't double-escaped
+  const u = String(escapedUrl || "").replace(/&amp;/g, "&").trim();
+  if (!u || /[\u0000-\u001f\u007f\s]/.test(u)) return "";
+  // Explicitly reject protocol-relative URLs (//evil.com), javascript:, data:, vbscript:, file:, etc.
+  if (u.startsWith("//")) return "";
+  if (u.startsWith("#")) return esc(u);
+  try {
+    const parsed = new URL(u);
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return "";
+    return esc(parsed.toString());
+  } catch {
+    return "";
+  }
 }
 
 function inlineMd(s) {
@@ -30,14 +41,22 @@ function inlineMd(s) {
     return `\u0000CODE${idx}\u0000`;
   });
 
-  // Step 2: Escape HTML
+  // Step 2: Escape ALL HTML (blocks <script>, <img onerror=...>, <svg onload=...>, <iframe>)
   let out = esc(tokenized);
 
-  // Step 3: Safe Markdown links [label](url)
+  // Step 3a: Neutralize external Markdown images ![alt](url) -> never render external <img> (no tracking pixels / SVG XSS)
+  out = out.replace(/!\[([^\]]*)\]\(([^)\s]+)\)/g, (_, alt, url) => {
+    const href = safeHref(url);
+    const label = alt || "外部图片";
+    if (!href) return label;
+    return `<a class="md-link" href="${href}" target="_blank" rel="noopener noreferrer nofollow ugc">[图片: ${label}]</a>`;
+  });
+
+  // Step 3b: Safe Markdown links [label](url) (strict http/https whitelist + nofollow ugc)
   out = out.replace(/\[([^\]]+)\]\(([^)\s]+)\)/g, (_, label, url) => {
     const href = safeHref(url);
-    if (!href) return esc(label);
-    return `<a class="md-link" href="${href}" target="_blank" rel="noopener noreferrer">${label}</a>`;
+    if (!href) return label;
+    return `<a class="md-link" href="${href}" target="_blank" rel="noopener noreferrer nofollow ugc">${label}</a>`;
   });
 
   // Step 4: Bold, strikethrough, italic (word-safe italic avoids snake_case mangling)
