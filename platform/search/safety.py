@@ -204,6 +204,76 @@ def canonicalize_url(raw_url: str) -> str:
         return (raw_url or "").strip()
 
 
+_ANTIBOT_RE = re.compile(
+    r"(?:"
+    r"just a moment\.{0,3}|checking your browser|verify you are human|attention required!\s*\|\s*cloudflare|"
+    r"enable javascript and cookies|cf-browser-verification|ddos protection by cloudflare|"
+    r"proof[- ]of[- ]work|sec\.douban\.com|禁止访问|访问过于频繁|请求异常|您的访问受到限制|"
+    r"安全验证|人机验证|行为验证|滑动验证|请完成验证|验证码|安全检测|反爬虫|检测到异常请求|"
+    r"access denied|403 forbidden|401 unauthorized|bot verification|are you a robot|"
+    r"please complete the security check|please verify you are a human"
+    r")",
+    re.I,
+)
+
+_LOGIN_WALL_RE = re.compile(
+    r"(?:"
+    r"请先登录|登录后查看|扫码登录|立即登录|微信扫一扫|打开.{0,8}app.{0,8}查看|"
+    r"sign in to continue|log in to view|subscribe to read"
+    r")",
+    re.I,
+)
+
+_JS_SHELL_RE = re.compile(
+    r"(?:"
+    r"you need to enable javascript|please enable javascript|javascript is required|"
+    r"请开启\s*javascript|浏览器不支持\s*javascript|当前浏览器不支持"
+    r")",
+    re.I,
+)
+
+
+def detect_unreadable_page(title: str, text: str) -> tuple[bool, str]:
+    """Fast (<1ms) heuristic check whether fetched page text is an anti-bot challenge, login wall, or empty JS shell.
+
+    Returns (is_unreadable, friendly_reason). Prevents wasting LLM tokens summarizing WAF/CAPTCHA pages.
+    """
+    t_title = (title or "").strip()
+    t_body = re.sub(r"\s+", " ", (text or "")).strip()
+    combined = f"{t_title} {t_body[:1500]}"
+    body_len = len(t_body)
+
+    if body_len < 60:
+        if _ANTIBOT_RE.search(combined):
+            return True, "该站点开启了访问安全验证，暂无法直接抓取正文内容。"
+        if _LOGIN_WALL_RE.search(combined):
+            return True, "该页面需要登录或客户端授权后才能查看完整内容。"
+        return True, "该页面可提取的正文极少（可能为纯前端动态渲染），建议直接访问原网页查看。"
+
+    # Strong anti-bot / WAF / PoW challenge signatures (short/medium page or explicit title hit)
+    if _ANTIBOT_RE.search(t_title):
+        return True, "该站点返回了安全验证/访问限制页，暂无法直接读取正文。"
+    if body_len < 1600 and _ANTIBOT_RE.search(t_body):
+        return True, "该站点开启了安全验证或访问频率限制，暂无法直接抓取正文。"
+    # Douban / generic SHA-512 PoW challenge heuristic when body is short and technical-challenge heavy
+    if body_len < 1400 and re.search(r"(sha-?512|sha-?256)", t_body, re.I) and re.search(r"(nonce|challenge|difficulty|redirect|跳转|验证)", t_body, re.I):
+        return True, "该站点触发了浏览器验证挑战，暂无法直接读取页面正文。"
+
+    # JS-required empty SPA shell
+    if body_len < 500 and _JS_SHELL_RE.search(combined):
+        return True, "该页面依赖浏览器脚本动态加载正文，静态抓取无法获取有效内容。"
+
+    # Login / App-only wall (short text dominated by login prompts)
+    if body_len < 550 and _LOGIN_WALL_RE.search(combined):
+        return True, "该页面需要登录后才能浏览完整内容，建议直接打开原网页。"
+
+    # Garbled / mostly non-printable replacement characters
+    if body_len >= 40 and (t_body.count("\ufffd") / body_len) > 0.12:
+        return True, "该页面编码格式异常，暂无法提取清晰文本内容。"
+
+    return False, ""
+
+
 def extract_safe_plain_text(raw_body: str, content_type: str = "text/html", max_chars: int = 8000) -> dict[str, Any]:
     """Strip all scripts, styles, iframes, SVGs, comments, and HTML tags; return pure safe plain text."""
     cap = max(500, min(16000, int(max_chars or 8000)))

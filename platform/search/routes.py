@@ -15,7 +15,7 @@ from typing import Any
 
 from .engine import get_search_engine
 from .mcp import MCP_PROTOCOL_VERSION, MCP_SERVER_INFO, MCP_TOOLS, handle_mcp_jsonrpc
-from .safety import USER_AGENT, assert_safe_public_url, assert_safe_query, is_public_web_url
+from .safety import USER_AGENT, assert_safe_public_url, assert_safe_query, detect_unreadable_page, is_public_web_url
 
 DIST_DIR = Path(__file__).resolve().parent / "dist"
 ASSETS_DIR = DIST_DIR / "assets"
@@ -527,9 +527,10 @@ def _stream_ai_answer(handler, body: dict[str, Any]) -> None:
 
 
 def _stream_page_summary(handler, body: dict[str, Any]) -> None:
-    """Safe Agent Webpage Summary (SSE): SSRF-validated zero-JS fetch -> Qwen4 streaming Markdown summary."""
+    """Safe Agent Webpage Summary (SSE): SSRF-validated zero-JS fetch -> Lightweight readability pre-check -> Qwen4 streaming summary."""
     raw_url = str(body.get("url") or "").strip()
     query_ctx = str(body.get("query") or "").strip()[:160]
+    fallback_snippet = str(body.get("snippet") or "").strip()[:400]
     assert_safe_public_url(raw_url)
 
     handler.close_connection = True
@@ -544,27 +545,58 @@ def _stream_page_summary(handler, body: dict[str, Any]) -> None:
 
     eng = get_search_engine()
     t0 = time.monotonic()
-    if not _sse_write(handler, "stage", {"step": "fetching", "label": "正在安全访问目标网页并提取正文…"}):
+    if not _sse_write(handler, "stage", {"step": "fetching", "label": "正在安全访问目标网页并校验正文…"}):
         return
     try:
         fetched = eng.fetch_url(raw_url, max_chars=9000)
     except Exception as e:
-        _sse_write(handler, "error", {"message": f"无法安全访问该网页：{e}"})
+        _sse_write(handler, "unavailable", {
+            "reason": f"无法访问目标网页：{e}",
+            "snippet": fallback_snippet,
+        })
+        _sse_write(handler, "done", {"ok": False, "elapsed_ms": int((time.monotonic() - t0) * 1000)})
         return
 
     page_title = fetched.get("title") or raw_url
     page_text = (fetched.get("text") or "").strip()
+
+    # Lightweight pre-check: NEVER waste LLM tokens summarizing anti-bot / PoW / login-wall / empty JS-shell pages!
+    unreadable = bool(fetched.get("unreadable"))
+    reason = str(fetched.get("unreadable_reason") or "")
+    if not unreadable:
+        unreadable, reason = detect_unreadable_page(page_title, page_text)
+
+    if unreadable:
+        elapsed_ms = int((time.monotonic() - t0) * 1000)
+        try:
+            eng.store.log_audit(
+                channel="web",
+                method="summarize",
+                tool_name="web_summarize",
+                client_name="search-web",
+                user_agent=str(handler.headers.get("User-Agent") or ""),
+                caller_ip=_client_ip(handler),
+                query_text=raw_url,
+                result_count=0,
+                result_summary=reason[:120],
+                status="unreadable",
+                latency_ms=elapsed_ms,
+            )
+        except Exception:
+            pass
+        _sse_write(handler, "unavailable", {
+            "reason": reason or "目标页面受站点访问限制，暂无法提取有效正文。",
+            "snippet": fallback_snippet,
+        })
+        _sse_write(handler, "done", {"ok": True, "unreadable": True, "elapsed_ms": elapsed_ms})
+        return
+
     if not _sse_write(handler, "meta", {
         "title": page_title,
         "final_url": fetched.get("final_url") or raw_url,
         "chars": fetched.get("chars") or len(page_text),
         "raw_text": page_text[:6000],
     }):
-        return
-
-    if len(page_text) < 40:
-        _sse_write(handler, "delta", {"delta": "该页面可提取的正文文本较少（可能依赖前端动态渲染或需要登录），建议点击右上角「访问原网页」直接查看。"})
-        _sse_write(handler, "done", {"ok": True, "elapsed_ms": int((time.monotonic() - t0) * 1000)})
         return
 
     if not _sse_write(handler, "stage", {"step": "summarizing", "label": "正在提炼网页核心内容…"}):

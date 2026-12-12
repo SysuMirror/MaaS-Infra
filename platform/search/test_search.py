@@ -12,7 +12,7 @@ from search.engine import SearchEngine, classify_intent, rrf_fuse
 from search.mcp import handle_mcp_jsonrpc
 from search.providers import SearchProvider
 from search.query_planner import plan_query, score_result_relevance
-from search.safety import assert_safe_public_url, assert_safe_query, canonicalize_url, contains_sensitive_secret, extract_safe_plain_text
+from search.safety import assert_safe_public_url, assert_safe_query, canonicalize_url, contains_sensitive_secret, detect_unreadable_page, extract_safe_plain_text
 from search.store import SearchStore, make_doc_id
 
 
@@ -47,6 +47,26 @@ class SearchPlatformTests(unittest.TestCase):
         ex = extract_safe_plain_text("<html><script>alert(1)</script><p>Hello <b>World</b></p></html>")
         self.assertNotIn("alert", ex["text"])
         self.assertIn("Hello", ex["text"])
+
+    def test_detect_unreadable_interstitial_pages(self):
+        # 1. Douban Proof-of-Work / SHA-512 challenge
+        bad1, _ = detect_unreadable_page("豆瓣", "sec.douban.com 请完成安全验证 sha-512 nonce challenge difficulty redirect")
+        self.assertTrue(bad1)
+        # 2. Cloudflare challenge
+        bad2, _ = detect_unreadable_page("Just a moment...", "Checking your browser before accessing example.com. Verify you are human.")
+        self.assertTrue(bad2)
+        # 3. Short login wall
+        bad3, _ = detect_unreadable_page("知乎 - 有问题就会有答案", "请先登录后查看完整内容，打开知乎 App 扫码登录")
+        self.assertTrue(bad3)
+        # 4. Empty / JS-only shell
+        bad4, _ = detect_unreadable_page("App", "You need to enable JavaScript to run this app.")
+        self.assertTrue(bad4)
+        # 5. Legitimate real article MUST pass!
+        ok, _ = detect_unreadable_page(
+            "SGLang PagedExperts 原理与架构",
+            "SGLang 团队提出了 PagedExperts 机制，将 MoE 模型的专家权重像操作系统的内存页一样进行按需换入换出，使得 16GB 显存消费级显卡也能流畅运行 167GB 超大规模混合专家模型。" * 2,
+        )
+        self.assertFalse(ok)
 
     def test_public_pool_rejects_internal_docs_and_secrets(self):
         with tempfile.TemporaryDirectory() as td:
