@@ -233,37 +233,50 @@ _JS_SHELL_RE = re.compile(
 )
 
 
-def detect_unreadable_page(title: str, text: str) -> tuple[bool, str]:
-    """Fast (<1ms) heuristic check whether fetched page text is an anti-bot challenge, login wall, or empty JS shell.
+_UNREADABLE_URL_RE = re.compile(
+    r"(?:^https?://(?:sec\.douban\.com|wappass\.baidu\.com|passport\.|login\.|auth\.|verify\.)|"
+    r"/(?:captcha|antispider|challenge|verify|security[-_]?check|waf[-_]?verify|login|signin)\b)",
+    re.I,
+)
+
+
+def detect_unreadable_page(title: str, text: str, final_url: str = "") -> tuple[bool, str]:
+    """Fast (<1ms) heuristic check whether fetched page is an anti-bot challenge, login wall, or empty JS shell.
 
     Returns (is_unreadable, friendly_reason). Prevents wasting LLM tokens summarizing WAF/CAPTCHA pages.
     """
     t_title = (title or "").strip()
     t_body = re.sub(r"\s+", " ", (text or "")).strip()
+    f_url = (final_url or "").strip()
     combined = f"{t_title} {t_body[:1500]}"
     body_len = len(t_body)
 
+    # 0. Redirected to a known security/challenge/login-wall URL (e.g. sec.douban.com, wappass.baidu.com)
+    if f_url and _UNREADABLE_URL_RE.search(f_url):
+        if any(k in f_url.lower() for k in ("login", "signin", "passport", "auth.")):
+            return True, "该页面跳转至登录页，需要登录后才能查看完整内容。"
+        return True, "该站点开启了安全验证拦截，暂无法直接读取页面正文。"
+
     if body_len < 60:
-        if _ANTIBOT_RE.search(combined):
+        if _ANTIBOT_RE.search(combined) or "载入中" in t_body or "loading" in t_body.lower():
             return True, "该站点开启了访问安全验证，暂无法直接抓取正文内容。"
         if _LOGIN_WALL_RE.search(combined):
             return True, "该页面需要登录或客户端授权后才能查看完整内容。"
         return True, "该页面可提取的正文极少（可能为纯前端动态渲染），建议直接访问原网页查看。"
 
-    # Strong anti-bot / WAF / PoW challenge signatures (short/medium page or explicit title hit)
+    # Strong anti-bot / WAF / PoW challenge signatures
     if _ANTIBOT_RE.search(t_title):
         return True, "该站点返回了安全验证/访问限制页，暂无法直接读取正文。"
     if body_len < 1600 and _ANTIBOT_RE.search(t_body):
         return True, "该站点开启了安全验证或访问频率限制，暂无法直接抓取正文。"
-    # Douban / generic SHA-512 PoW challenge heuristic when body is short and technical-challenge heavy
-    if body_len < 1400 and re.search(r"(sha-?512|sha-?256)", t_body, re.I) and re.search(r"(nonce|challenge|difficulty|redirect|跳转|验证)", t_body, re.I):
+    if body_len < 3000 and re.search(r"(sha-?512|sha-?256)", t_body, re.I) and re.search(r"(nonce|challenge|difficulty|redirect|跳转|验证)", t_body, re.I):
         return True, "该站点触发了浏览器验证挑战，暂无法直接读取页面正文。"
 
     # JS-required empty SPA shell
     if body_len < 500 and _JS_SHELL_RE.search(combined):
         return True, "该页面依赖浏览器脚本动态加载正文，静态抓取无法获取有效内容。"
 
-    # Login / App-only wall (short text dominated by login prompts)
+    # Login / App-only wall
     if body_len < 550 and _LOGIN_WALL_RE.search(combined):
         return True, "该页面需要登录后才能浏览完整内容，建议直接打开原网页。"
 
@@ -278,7 +291,9 @@ def extract_safe_plain_text(raw_body: str, content_type: str = "text/html", max_
     """Strip all scripts, styles, iframes, SVGs, comments, and HTML tags; return pure safe plain text."""
     cap = max(500, min(16000, int(max_chars or 8000)))
     raw = str(raw_body or "")
-    is_plain = bool(re.match(r"^(text/(plain|markdown|csv)|application/json)", content_type or "", re.I))
+    # Even if upstream sends text/plain (like sec.douban.com), ALWAYS strip HTML/scripts when body looks like HTML!
+    looks_html = bool(re.match(r"^\s*(?:<!doctype\s+html|<html\b|<head\b|<body\b|<div\b|<script\b)", raw[:200], re.I))
+    is_plain = (not looks_html) and bool(re.match(r"^(text/(plain|markdown|csv)|application/json)", content_type or "", re.I))
 
     title = ""
     if is_plain:
