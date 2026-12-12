@@ -717,7 +717,7 @@ onMounted(() => {
         </div>
       </div>
 
-      <!-- Curated, Compliance-Audited & Ranked Hotlist Recommendations -->
+      <!-- Curated, Compliance-Audited & Ranked Hotlist Recommendations (Clean Text Only, No Tag Clutter) -->
       <div class="sr-hero-chips">
         <button
           v-for="c in hotChips"
@@ -726,8 +726,7 @@ onMounted(() => {
           class="sr-chip"
           @click="submitSearch(c.query)"
         >
-          <span v-if="c.tag" class="sr-chip-tag">{{ c.tag }}</span>
-          <span>{{ c.query }}</span>
+          {{ c.query }}
         </button>
       </div>
 
