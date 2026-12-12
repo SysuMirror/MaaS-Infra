@@ -241,7 +241,7 @@ def collect_hot_candidates(store=None) -> list[dict[str, str]]:
     return clean
 
 
-def review_and_rank_with_llm(candidates: list[dict[str, str]], *, timeout_s: float = 18.0) -> tuple[list[dict[str, Any]], list[dict[str, str]], str]:
+def review_and_rank_with_llm(candidates: list[dict[str, str]], *, timeout_s: float = 28.0) -> tuple[list[dict[str, Any]], list[dict[str, str]], str]:
     """Run local Qwen4-35B compliance audit, topic polishing, and tech/AI editorial ranking.
 
     Returns (approved_items, rejected_items, status_note).
@@ -261,7 +261,7 @@ def review_and_rank_with_llm(candidates: list[dict[str, str]], *, timeout_s: flo
         "精选与排序规则（放入 approved，共 4~6 条，按关注度与格调 score 降序）：\n"
         "1. 紧扣 Mirror 调性：聚焦 **AI 大模型突破、前沿科学发现、重磅开源项目/Agent 工程、硬核数码科技**，兼顾高校科研与开发者兴趣；\n"
         "2. 提炼为干练优雅的中文搜索短语（6~15 字，不带引号/感叹号/前缀/营销词，读起来像用户主动想搜的话题），标注 tag（仅限 AI、科技、开源、科学、开发 之一，仅后台记录）和 score（75~99 整数）。\n"
-        '严格返回 JSON 格式：{"approved":[{"query":"...","tag":"AI","score":95,"source":"..."}],"rejected":[{"title":"...","reason":"..."}]}'
+        '严格返回 JSON 格式（rejected 最多列 6 条最典型拦截项，reason 不超 15 字）：{"approved":[{"query":"...","tag":"AI","score":95,"source":"..."}],"rejected":[{"title":"...","reason":"..."}]}'
     )
 
     payload = json.dumps({
@@ -272,7 +272,7 @@ def review_and_rank_with_llm(candidates: list[dict[str, str]], *, timeout_s: flo
         ],
         "stream": False,
         "temperature": 0.12,
-        "max_tokens": 1200,
+        "max_tokens": 1600,
         "chat_template_kwargs": {"enable_thinking": False},
     }).encode("utf-8")
 
