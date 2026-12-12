@@ -25,7 +25,15 @@ from .query_planner import (
     plan_query,
     score_result_relevance,
 )
-from .safety import assert_safe_public_url, assert_safe_query, canonicalize_url, contains_sensitive_secret, is_public_web_url, safe_http_fetch_text
+from .safety import (
+    assert_safe_public_url,
+    assert_safe_query,
+    canonicalize_url,
+    contains_sensitive_secret,
+    detect_unreadable_page,
+    is_public_web_url,
+    safe_http_fetch_text,
+)
 from .store import DEFAULT_DB_PATH, SearchStore, make_doc_id
 
 _REWRITE_LOCK = threading.Lock()
@@ -617,17 +625,19 @@ class SearchEngine:
                 }
 
         fetched = safe_http_fetch_text(raw_url, max_chars=max(max_chars, 12000))
-        try:
-            self.store.upsert_page(
-                fetched["canonical_url"],
-                title=fetched["title"],
-                snippet=fetched["text"][:320],
-                body=fetched["text"],
-                source="web_fetch",
-                is_full_page=True,
-            )
-        except ValueError:
-            pass
+        unreadable, reason = detect_unreadable_page(fetched["title"], fetched["text"])
+        if not unreadable:
+            try:
+                self.store.upsert_page(
+                    fetched["canonical_url"],
+                    title=fetched["title"],
+                    snippet=fetched["text"][:320],
+                    body=fetched["text"],
+                    source="web_fetch",
+                    is_full_page=True,
+                )
+            except ValueError:
+                pass
         return {
             "url": raw_url,
             "final_url": fetched["final_url"],
@@ -636,6 +646,8 @@ class SearchEngine:
             "chars": fetched["chars"],
             "truncated": fetched["chars"] > max_chars,
             "cache_hit": "miss",
+            "unreadable": unreadable,
+            "unreadable_reason": reason,
             "untrusted_web_content": True,
             "text": fetched["text"][:max_chars],
         }

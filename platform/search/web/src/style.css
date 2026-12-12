@@ -1132,3 +1132,59 @@ html, body {
   .sr-reader-head { flex-wrap: wrap; }
   .sr-reader-actions { width: 100%; justify-content: flex-end; }
 }
+
+/* Clean Unreadable / Anti-Bot Fallback Card inside AI Reader */
+.sr-unavail-box {
+  padding: 20px;
+  border-radius: 14px;
+  border: 1px solid var(--border);
+  background: var(--surface-tint);
+}
+.sr-unavail-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 15px;
+  font-weight: 600;
+  color: var(--text);
+}
+.sr-unavail-head svg { color: var(--accent); flex-shrink: 0; }
+.sr-unavail-reason {
+  margin: 8px 0 0;
+  font-size: 13.5px;
+  line-height: 1.6;
+  color: var(--text-2);
+}
+.sr-unavail-snip {
+  margin-top: 14px;
+  padding: 12px 14px;
+  border-radius: 10px;
+  border: 1px solid var(--border);
+  background: var(--surface);
+}
+.sr-unavail-snip-lbl {
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--text-3);
+  margin-bottom: 4px;
+}
+.sr-unavail-snip p {
+  margin: 0;
+  font-size: 13px;
+  line-height: 1.6;
+  color: var(--text-2);
+}
+.sr-unavail-cta {
+  display: inline-flex;
+  align-items: center;
+  margin-top: 14px;
+  padding: 8px 16px;
+  border-radius: 999px;
+  background: var(--accent);
+  color: #ffffff;
+  font-size: 13px;
+  font-weight: 500;
+  text-decoration: none;
+  transition: opacity 0.15s ease;
+}
+.sr-unavail-cta:hover { opacity: 0.9; }

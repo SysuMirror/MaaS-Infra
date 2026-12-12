@@ -462,10 +462,12 @@ async function openReader(item) {
     siteName: item.site_name,
     displayPath: item.display_path,
     faviconUrl: item.favicon_url,
-    redirectUrl: item.redirect_url,
-    stage: "正在安全访问目标网页并提取正文…",
+    redirectUrl: item.redirect_url || item.url,
+    stage: "正在安全访问目标网页并校验正文…",
     summary: "",
     rawText: "",
+    unavailableReason: "",
+    fallbackSnippet: item.snippet || "",
     streaming: true,
     error: "",
   }).value;
@@ -478,7 +480,7 @@ async function openReader(item) {
       method: "POST",
       signal: ctrl.signal,
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ url: item.url, query: activeQuery.value || "" }),
+      body: JSON.stringify({ url: item.url, query: activeQuery.value || "", snippet: item.snippet || "" }),
     });
     if (!res.ok || !res.body) {
       const errJ = await res.json().catch(() => ({}));
@@ -514,6 +516,10 @@ async function openReader(item) {
         } else if (evName === "delta") {
           doc.stage = "";
           doc.summary += d.delta || "";
+        } else if (evName === "unavailable") {
+          doc.stage = "";
+          doc.unavailableReason = d.reason || "该页面受站点访问限制，暂无法直接速览。";
+          if (d.snippet) doc.fallbackSnippet = d.snippet;
         } else if (evName === "error") {
           doc.error = d.message || "速览失败";
         }
@@ -973,7 +979,29 @@ onMounted(() => {
             <span class="sr-dot-pulse"></span>
             <span>{{ previewDoc.stage }}</span>
           </div>
-          <div v-if="previewDoc.error" class="sr-alert">{{ previewDoc.error }}</div>
+          <div v-if="previewDoc.unavailableReason" class="sr-unavail-box">
+            <div class="sr-unavail-head">
+              <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                <circle cx="12" cy="12" r="10" /><line x1="12" y1="8" x2="12" y2="12" /><line x1="12" y1="16" x2="12.01" y2="16" />
+              </svg>
+              <span>暂无法直接速览此页面</span>
+            </div>
+            <p class="sr-unavail-reason">{{ previewDoc.unavailableReason }}</p>
+            <div v-if="previewDoc.fallbackSnippet" class="sr-unavail-snip">
+              <div class="sr-unavail-snip-lbl">已知检索摘要</div>
+              <p>{{ previewDoc.fallbackSnippet }}</p>
+            </div>
+            <a
+              v-if="previewDoc.redirectUrl"
+              :href="previewDoc.redirectUrl"
+              target="_blank"
+              rel="noopener noreferrer nofollow ugc"
+              class="sr-unavail-cta"
+            >
+              直接打开原网页查看 ↗
+            </a>
+          </div>
+          <div v-else-if="previewDoc.error" class="sr-alert">{{ previewDoc.error }}</div>
           <div
             v-else-if="previewMode === 'summary' && previewDoc.summary"
             class="sr-md"
