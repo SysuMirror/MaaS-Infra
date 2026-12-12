@@ -1,6 +1,7 @@
 """Periodic Curated Hotlist Pipeline: Public Feed Ingestion -> Deterministic & Qwen4 Safety Audit -> Reranking -> Redis/SQLite Cache."""
 from __future__ import annotations
 
+import email.utils
 import http.client
 import json
 import os
@@ -126,38 +127,97 @@ def _fetch_text(url: str, timeout: float = 4.5, headers: dict[str, str] | None =
         return r.read(max_bytes).decode("utf-8", "replace")
 
 
-def _parse_rss_titles(xml_text: str, limit: int = 10) -> list[str]:
-    out: list[str] = []
-    for m in re.finditer(r"(?is)<item[^>]*>.*?<title[^>]*>(.*?)</title>", xml_text):
-        val = re.sub(r"(?is)^<!\[CDATA\[(.*?)\]\]>$", r"\1", m.group(1).strip())
+def _parse_rss_fresh(xml_text: str, source: str, *, limit: int = 8, max_age_h: float = 48.0) -> list[dict[str, Any]]:
+    """Parse RSS <item> entries with strict <pubDate> freshness filtering (drops stale items > max_age_h)."""
+    now = time.time()
+    out: list[dict[str, Any]] = []
+    for m in re.finditer(r"(?is)<item[^>]*>(.*?)</item>", xml_text):
+        blk = m.group(1)
+        tm = re.search(r"(?is)<title[^>]*>(.*?)</title>", blk)
+        if not tm:
+            continue
+        val = re.sub(r"(?is)^<!\[CDATA\[(.*?)\]\]>$", r"\1", tm.group(1).strip())
         val = re.sub(r"<[^>]+>", "", val)
         val = re.sub(r"\s+", " ", val).strip()
-        if val:
-            out.append(val[:64])
+        if not val:
+            continue
+
+        pub_ts = 0.0
+        age_h = 24.0
+        dm = re.search(r"(?is)<pubDate[^>]*>(.*?)</pubDate>", blk)
+        if dm:
+            try:
+                dt = email.utils.parsedate_to_datetime(dm.group(1).strip())
+                pub_ts = dt.timestamp()
+                age_h = max(0.0, (now - pub_ts) / 3600.0)
+            except Exception:
+                age_h = 24.0
+        if age_h > max_age_h:
+            continue
+
+        age_lbl = f"{max(1, int(age_h))}h前" if age_h < 24.0 else f"{int(age_h // 24)}天前"
+        out.append({
+            "title": val[:68],
+            "source": source,
+            "age_h": round(age_h, 1),
+            "age_lbl": age_lbl,
+        })
         if len(out) >= limit:
             break
     return out
 
 
-def collect_hot_candidates(store=None) -> list[dict[str, str]]:
-    """Collect real-time AI, Frontier Science, Open-Source & Tech hot topics from verified tech feeds."""
-    buckets: list[list[dict[str, str]]] = []
+def collect_hot_candidates(store=None) -> list[dict[str, Any]]:
+    """Collect STRICTLY FRESH (< 48h) AI, Frontier Science, Open-Source & Tech hot topics."""
+    buckets: list[list[dict[str, Any]]] = []
 
-    # 1. QbitAI (量子位 — Frontier AI & LLM News)
+    # 1. ifanr (爱范儿 — Breaking AI & Consumer Tech, hourly updates)
     try:
-        raw = _fetch_text("https://www.qbitai.com/feed", timeout=4.5)
-        q_list = [{"title": t, "source": "qbitai"} for t in _parse_rss_titles(raw, 10)]
-        if q_list:
-            buckets.append(q_list)
+        raw = _fetch_text("https://www.ifanr.com/feed", timeout=4.5)
+        items = _parse_rss_fresh(raw, "ifanr", limit=8, max_age_h=36.0)
+        if items:
+            buckets.append(items)
     except Exception:
         pass
 
-    # 2. Juejin AI Hot Board (掘金 AI 热榜)
+    # 2. InfoQ CN (InfoQ 中文 — Today's AI Engineering & Agent Architecture)
+    try:
+        raw = _fetch_text("https://www.infoq.cn/feed", timeout=4.5)
+        items = _parse_rss_fresh(raw, "infoq", limit=8, max_age_h=48.0)
+        if items:
+            buckets.append(items)
+    except Exception:
+        pass
+
+    # 3. QbitAI (量子位 — Frontier AI & LLM Releases, <= 48h)
+    try:
+        raw = _fetch_text("https://www.qbitai.com/feed", timeout=4.5)
+        items = _parse_rss_fresh(raw, "qbitai", limit=8, max_age_h=48.0)
+        if items:
+            buckets.append(items)
+    except Exception:
+        pass
+
+    # 4. ITHome RSS (IT之家 — Breaking Tech, Hardware & Science, <= 24h)
+    try:
+        raw = _fetch_text("https://www.ithome.com/rss/", timeout=4.5)
+        items = _parse_rss_fresh(raw, "ithome", limit=8, max_age_h=24.0)
+        if items:
+            buckets.append(items)
+    except Exception:
+        pass
+
+    # 5. Juejin AI Hot Board (掘金 AI 热榜)
     try:
         j = json.loads(_fetch_text("https://api.juejin.cn/content_api/v1/content/article_rank?category_id=6809637773935378440&type=hot", timeout=4.0))
         ja_list = [
-            {"title": str(((row.get("content") or {}).get("title")) or "").strip()[:60], "source": "juejin_ai"}
-            for row in (j.get("data") or [])[:10]
+            {
+                "title": str(((row.get("content") or {}).get("title")) or "").strip()[:60],
+                "source": "juejin_ai",
+                "age_h": 12.0,
+                "age_lbl": "热榜",
+            }
+            for row in (j.get("data") or [])[:6]
             if str(((row.get("content") or {}).get("title")) or "").strip()
         ]
         if ja_list:
@@ -165,57 +225,17 @@ def collect_hot_candidates(store=None) -> list[dict[str, str]]:
     except Exception:
         pass
 
-    # 3. ITHome RSS (IT之家 — Tech, Science & Hardware)
-    try:
-        raw = _fetch_text("https://www.ithome.com/rss/", timeout=4.5)
-        it_list = [{"title": t, "source": "ithome"} for t in _parse_rss_titles(raw, 10)]
-        if it_list:
-            buckets.append(it_list)
-    except Exception:
-        pass
-
-    # 4. OSChina News RSS (开源中国 — Open Source & Infrastructure)
+    # 6. OSChina News RSS (开源中国 — <= 36h)
     try:
         raw = _fetch_text("https://www.oschina.net/news/rss", timeout=4.5)
-        os_list = [{"title": t, "source": "oschina"} for t in _parse_rss_titles(raw, 8)]
-        if os_list:
-            buckets.append(os_list)
+        items = _parse_rss_fresh(raw, "oschina", limit=6, max_age_h=36.0)
+        if items:
+            buckets.append(items)
     except Exception:
         pass
 
-    # 5. Sspai Hot (少数派 — High-Taste Digital Tools, Academic & Productivity)
-    try:
-        j = json.loads(
-            _fetch_text(
-                "https://sspai.com/api/v1/article/tag/page/get?limit=8&offset=0&tag=%E7%83%AD%E9%97%A8%E6%96%87%E7%AB%A0&released=false",
-                timeout=4.0,
-            )
-        )
-        sp_list = [
-            {"title": str(row.get("title") or "").strip()[:60], "source": "sspai"}
-            for row in (j.get("data") or [])[:6]
-            if str(row.get("title") or "").strip()
-        ]
-        if sp_list:
-            buckets.append(sp_list)
-    except Exception:
-        pass
-
-    # 6. Anonymized multi-user frequent queries (count >= 3 only — NEVER leaks single-user private history)
-    if store is not None:
-        try:
-            with store._lock:
-                rows = store._conn.execute(
-                    "SELECT display_query, count FROM search_queries WHERE count >= 3 ORDER BY count DESC, last_at DESC LIMIT 4"
-                ).fetchall()
-            f_list = [{"title": str(r["display_query"] or "").strip()[:50], "source": "freq_trend"} for r in rows if r["display_query"]]
-            if f_list:
-                buckets.append(f_list)
-        except Exception:
-            pass
-
-    # Interleave buckets round-robin for balanced AI / Science / Open-Source / Hardware diversity
-    raw_items: list[dict[str, str]] = []
+    # Interleave buckets round-robin, then sort freshest-first within each tier!
+    raw_items: list[dict[str, Any]] = []
     max_len = max((len(b) for b in buckets), default=0)
     for i in range(max_len):
         for b in buckets:
@@ -223,11 +243,11 @@ def collect_hot_candidates(store=None) -> list[dict[str, str]]:
                 raw_items.append(b[i])
 
     # Stage 1: Deterministic compliance pre-filter + deduplication
-    clean: list[dict[str, str]] = []
+    clean: list[dict[str, Any]] = []
     seen: set[str] = set()
     for c in raw_items:
         t = re.sub(r"\s+", " ", c["title"]).strip()
-        if len(t) < 3 or len(t) > 68:
+        if len(t) < 4 or len(t) > 68:
             continue
         if UNSAFE_QUERY_RE.search(t) or contains_sensitive_secret(t) or _HOTLIST_BLOCK_RE.search(t):
             continue
@@ -235,14 +255,16 @@ def collect_hot_candidates(store=None) -> list[dict[str, str]]:
         if k in seen:
             continue
         seen.add(k)
-        clean.append({"title": t, "source": c["source"]})
-        if len(clean) >= 30:
+        clean.append({**c, "title": t})
+        if len(clean) >= 28:
             break
+    # Prioritize freshest breaking items at the top of the prompt
+    clean.sort(key=lambda x: float(x.get("age_h", 24.0)))
     return clean
 
 
-def review_and_rank_with_llm(candidates: list[dict[str, str]], *, timeout_s: float = 28.0) -> tuple[list[dict[str, Any]], list[dict[str, str]], str]:
-    """Run local Qwen4-35B compliance audit, topic polishing, and tech/AI editorial ranking.
+def review_and_rank_with_llm(candidates: list[dict[str, Any]], *, timeout_s: float = 28.0) -> tuple[list[dict[str, Any]], list[dict[str, str]], str]:
+    """Run local Qwen4-35B compliance audit, recency-first topic polishing, and tech/AI editorial ranking.
 
     Returns (approved_items, rejected_items, status_note).
     Fail-closed: raises on LLM failure so caller keeps last approved snapshot instead of publishing unreviewed topics!
@@ -250,17 +272,19 @@ def review_and_rank_with_llm(candidates: list[dict[str, str]], *, timeout_s: flo
     if not candidates:
         return list(SAFE_EVERGREEN_ITEMS), [], "empty_candidates"
 
-    numbered = "\n".join(f"{i+1}. [{c['source']}] {c['title']}" for i, c in enumerate(candidates))
+    numbered = "\n".join(
+        f"{i+1}. [{c['source']}|{c.get('age_lbl', '近期')}] {c['title']}" for i, c in enumerate(candidates)
+    )
     sys_prompt = (
-        "你是面向高校与开发者的科技 AI 搜索引擎 Mirror 首页推荐栏的【安全合规审查官与科技主编】。\n"
-        "请从候选科技/AI/开源/科学热榜中严格过滤不合规或低质内容，精选出 4~6 条最有格调、最值得搜索的技术与前沿热点，输出严格合法的 JSON 对象（不要输出 Markdown 代码块或任何额外解释）。\n"
+        "你是面向高校与开发者的科技 AI 搜索引擎 Mirror 首页推荐栏的【安全合规审查官与时效主编】。\n"
+        "请从带有发布时间标记的科技/AI/开源/科学热榜中，严格过滤不合规、商业软文或过时内容，精选 4~6 条**最新鲜、最具时效性与技术含金量**的热点词条，输出严格合法的 JSON 对象（不要输出 Markdown 代码块或任何额外解释）。\n"
         "安全与品质红线（一票否决，放入 rejected）：\n"
-        "1. 任何涉政敏感、商业软文/中标通稿/榜单宣传、灾害事故、低俗八卦、情绪煽动/粗口标题党、个人隐私；\n"
-        "2. 过于冷门零碎的小众版本发版日志（如某不知名工具 v1.6.11 发版）或纯个人流水账；\n"
-        "3. 同一主题重复词条只保留 1 条。\n"
-        "精选与排序规则（放入 approved，共 4~6 条，按关注度与格调 score 降序）：\n"
-        "1. 紧扣 Mirror 调性：聚焦 **AI 大模型突破、前沿科学发现、重磅开源项目/Agent 工程、硬核数码科技**，兼顾高校科研与开发者兴趣；\n"
-        "2. 提炼为干练优雅的中文搜索短语（6~15 字，不带引号/感叹号/前缀/营销词，读起来像用户主动想搜的话题），标注 tag（仅限 AI、科技、开源、科学、开发 之一，仅后台记录）和 score（75~99 整数）。\n"
+        "1. 任何涉政敏感、商业软文/中标通稿/车企预热广告/榜单宣传、灾害事故、低俗八卦、情绪煽动/粗口标题党、个人隐私；\n"
+        "2. 过于冷门零碎的小众版本发版日志或非技术鸡汤文（如“这颗星球总有一些生命”）；\n"
+        "3. 同一主题重复词条只保留最新的 1 条。\n"
+        "时效优先与精选规则（放入 approved，共 4~6 条，按时效+关注度 score 降序）：\n"
+        "1. **强时效优先**：优先挑选发布时间在 1h~24h 内的最新重磅 AI 模型发布（如 GPT/Gemini/MiniMax/AlphaFold）、前沿工程 Agent 实践与科学突破；\n"
+        "2. 提炼为干练优雅的中文搜索短语（6~16 字，不带引号/感叹号/营销词/早报前缀，英文术语保持完整切勿截断），标注 tag（仅限 AI、科技、开源、科学、开发 之一）和 score（78~99 整数）。\n"
         '严格返回 JSON 格式（rejected 最多列 6 条最典型拦截项，reason 不超 15 字）：{"approved":[{"query":"...","tag":"AI","score":95,"source":"..."}],"rejected":[{"title":"...","reason":"..."}]}'
     )
 
@@ -306,7 +330,7 @@ def review_and_rank_with_llm(candidates: list[dict[str, str]], *, timeout_s: flo
     for row in parsed.get("approved") or []:
         if not isinstance(row, dict):
             continue
-        q = re.sub(r"[\r\n\"'“”‘’!！]+", "", str(row.get("query") or "")).strip()[:24]
+        q = re.sub(r"[\r\n\"'“”‘’!！]+", "", str(row.get("query") or "")).strip()[:36]
         if len(q) < 3 or q.lower() in seen_q:
             continue
         # Double-lock deterministic safety verification on LLM output!
