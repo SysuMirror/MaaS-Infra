@@ -223,3 +223,6 @@ deploy/infra-alert-rules.json
 /platform/gateway/runtime/*.out.log
 /platform/gateway/runtime/*.jsonl
 /platform/console/agent/node_modules
+platform/search/plugins_local/
+deploy/search-local.env
+platform/search/web/node_modules

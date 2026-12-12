@@ -1,6 +1,7 @@
-"""Pluggable Multi-Engine Search Providers with per-provider Token Bucket & Circuit Breaker."""
+"""Pluggable Multi-Engine Search Providers with Token Bucket, Circuit Breaker & Live Autocomplete."""
 from __future__ import annotations
 
+import gzip
 import html
 import json
 import os
@@ -10,9 +11,18 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
-from typing import Any
+from typing import Any, Callable
 
-from .safety import UNSAFE_HOST_RE, UNSAFE_QUERY_RE, USER_AGENT
+from .safety import UNSAFE_HOST_RE, UNSAFE_QUERY_RE, USER_AGENT, contains_sensitive_secret, is_public_web_url
+
+MOBILE_UA = (
+    "Mozilla/5.0 (iPhone; CPU iPhone OS 17_4 like Mac OS X) "
+    "AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.4 Mobile/15E148 Safari/604.1"
+)
+DESKTOP_UA = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+    "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
+)
 
 
 def _clean_text(s: str, max_len: int = 360) -> str:
@@ -32,17 +42,22 @@ def _host_of(url: str) -> str:
 
 
 def _safe_result(title: str, url: str, snippet: str, provider: str, *, published: str = "", extra: dict | None = None) -> dict[str, Any] | None:
-    host = _host_of(url)
-    if not host:
+    u_clean = str(url or "").strip()
+    if not is_public_web_url(u_clean):
         return None
-    if UNSAFE_HOST_RE.search(host) or UNSAFE_QUERY_RE.search(title):
+    host = _host_of(u_clean)
+    if not host or UNSAFE_HOST_RE.search(host):
+        return None
+    clean_title = _clean_text(title, 180) or u_clean
+    clean_snip = _clean_text(snippet, 360)
+    if UNSAFE_QUERY_RE.search(clean_title) or contains_sensitive_secret(clean_title) or contains_sensitive_secret(clean_snip) or contains_sensitive_secret(u_clean):
         return None
     out: dict[str, Any] = {
-        "title": _clean_text(title, 180) or url,
-        "url": url.strip(),
+        "title": clean_title,
+        "url": u_clean,
         "source": host,
         "provider": provider,
-        "snippet": _clean_text(snippet, 360),
+        "snippet": clean_snip,
     }
     if published:
         out["published"] = published[:48]
@@ -51,18 +66,62 @@ def _safe_result(title: str, url: str, snippet: str, provider: str, *, published
     return out
 
 
+# Lightweight TTL cache for live query autocomplete suggestions
+_SUG_LOCK = threading.Lock()
+_SUG_CACHE: dict[str, tuple[float, list[str]]] = {}
+
+
+def fetch_live_suggestions(prefix: str, limit: int = 6) -> list[str]:
+    """Fetch real-time Chinese/English autocomplete suggestions via 360 Suggest (fast 700ms timeout, 10m cache)."""
+    p = re.sub(r"\s+", " ", (prefix or "").strip())
+    if len(p) < 2 or len(p) > 60 or UNSAFE_QUERY_RE.search(p):
+        return []
+    key = p.lower()
+    now = time.monotonic()
+    with _SUG_LOCK:
+        cached = _SUG_CACHE.get(key)
+        if cached and (now - cached[0]) < 600.0:
+            return cached[1][:limit]
+    words: list[str] = []
+    try:
+        url = "https://sug.so.360.cn/suggest?" + urllib.parse.urlencode(
+            {"encodein": "utf-8", "encodeout": "utf-8", "format": "json", "word": p}
+        )
+        req = urllib.request.Request(url, headers={"User-Agent": DESKTOP_UA, "Accept-Language": "zh-CN,zh;q=0.9"})
+        with urllib.request.urlopen(req, timeout=0.75) as r:
+            data = json.loads(r.read(16000).decode("utf-8", "replace"))
+        for row in data.get("result") or []:
+            w = str(row.get("word") or "").strip()
+            if w and w.lower() != key and not UNSAFE_QUERY_RE.search(w):
+                words.append(w[:80])
+            if len(words) >= 8:
+                break
+    except Exception:
+        words = []
+    with _SUG_LOCK:
+        if len(_SUG_CACHE) > 256:
+            oldest = sorted(_SUG_CACHE.items(), key=lambda kv: kv[1][0])[:64]
+            for k, _ in oldest:
+                _SUG_CACHE.pop(k, None)
+        _SUG_CACHE[key] = (now, words)
+    return words[:limit]
+
+
 class SearchProvider:
     """Base provider with independent token-bucket rate limiter, circuit breaker, and EWMA telemetry."""
 
     name: str = "base"
     label: str = "Base"
-    category: str = "general"  # general | code | academic | package
+    category: str = "general"  # general | code | academic | package | encyclopedia | model_hub
     weight: float = 1.0
     rate_per_sec: float = 2.0
     burst: float = 4.0
     fail_threshold: int = 3
     cooldown_s: float = 60.0
-    timeout_s: float = 8.0
+    timeout_s: float = 6.0
+    requires_global_net: bool = False
+    global_optional: bool = False
+    uses_api_query: bool = False
 
     def __init__(self) -> None:
         self._lock = threading.Lock()
@@ -70,6 +129,7 @@ class SearchProvider:
         self._last_refill = time.monotonic()
         self._consecutive_fails = 0
         self._open_until = 0.0
+        self.transport_resolver: Callable[[str, str, bool], urllib.request.OpenerDirector | None] | None = None
         self.requests = 0
         self.successes = 0
         self.failures = 0
@@ -79,6 +139,15 @@ class SearchProvider:
         self.last_ok_at = 0.0
 
     def enabled(self) -> bool:
+        if self.global_optional:
+            if os.environ.get("SYSUMIRROR_SEARCH_ENABLE_GLOBAL", "").strip() in ("1", "true", "yes"):
+                return True
+            if self.transport_resolver is not None:
+                try:
+                    return self.transport_resolver(self.name, "https://example.com", True) is not None
+                except Exception:
+                    return False
+            return False
         return True
 
     def circuit_state(self) -> str:
@@ -122,17 +191,19 @@ class SearchProvider:
             self._consecutive_fails += 1
             self.last_error = str(err)[:160]
             if trip_immediately or self._consecutive_fails >= self.fail_threshold:
-                # Exponential backoff capped at 300s
                 mult = min(5, max(1, self._consecutive_fails - self.fail_threshold + 1))
                 self._open_until = time.monotonic() + min(300.0, self.cooldown_s * mult)
 
-    def execute(self, query: str, count: int = 5) -> list[dict[str, Any]]:
+    def execute(self, query: str, count: int = 5, page: int = 1) -> list[dict[str, Any]]:
         ok, reason = self.can_call()
         if not ok:
             raise RuntimeError(f"{self.name}: {reason}")
         t0 = time.monotonic()
         try:
-            items = self._search_impl(query, count)
+            try:
+                items = self._search_impl(query, count, page=max(1, int(page or 1)))
+            except TypeError:
+                items = self._search_impl(query, count) if page <= 1 else []
             self.record_success((time.monotonic() - t0) * 1000.0)
             return items
         except urllib.error.HTTPError as he:
@@ -143,20 +214,42 @@ class SearchProvider:
             self.record_failure(str(e))
             raise
 
-    def _search_impl(self, query: str, count: int) -> list[dict[str, Any]]:
+    def _search_impl(self, query: str, count: int, page: int = 1) -> list[dict[str, Any]]:
         raise NotImplementedError
 
-    def _http_get(self, url: str, headers: dict[str, str] | None = None, max_bytes: int = 400_000) -> str:
+    def _http_req(
+        self,
+        url: str,
+        *,
+        data: bytes | None = None,
+        headers: dict[str, str] | None = None,
+        max_bytes: int = 480_000,
+    ) -> str:
         hdrs = {
             "User-Agent": USER_AGENT,
             "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8",
         }
         if headers:
             hdrs.update(headers)
-        req = urllib.request.Request(url, headers=hdrs)
-        with urllib.request.urlopen(req, timeout=self.timeout_s) as r:
+        req = urllib.request.Request(url, data=data, headers=hdrs)
+        opener = None
+        if self.transport_resolver is not None:
+            try:
+                opener = self.transport_resolver(self.name, url, self.requires_global_net)
+            except Exception:
+                opener = None
+        ctx = opener.open(req, timeout=self.timeout_s) if opener is not None else urllib.request.urlopen(req, timeout=self.timeout_s)
+        with ctx as r:
             raw = r.read(max_bytes)
+            if (r.headers.get("Content-Encoding") or "").lower() == "gzip" or raw[:2] == b"\x1f\x8b":
+                try:
+                    raw = gzip.decompress(raw)
+                except Exception:
+                    pass
             return raw.decode("utf-8", "replace")
+
+    def _http_get(self, url: str, headers: dict[str, str] | None = None, max_bytes: int = 480_000) -> str:
+        return self._http_req(url, data=None, headers=headers, max_bytes=max_bytes)
 
     def stats(self) -> dict[str, Any]:
         with self._lock:
@@ -179,17 +272,223 @@ class SearchProvider:
             }
 
 
-class BingRssProvider(SearchProvider):
-    name = "bing_rss"
-    label = "Bing 综合检索"
+class So360Provider(SearchProvider):
+    """360 Mobile & Web Search (m.so.com/s + ajax pagination): high-relevance Chinese/bilingual primary web engine."""
+
+    name = "so360"
+    label = "360 综合检索"
     category = "general"
+    weight = 1.45
+    rate_per_sec = 8.0
+    burst = 16.0
+    timeout_s = 6.0
+
+    _INTERNAL_SKIP = ("so.com", "360.cn", "360kan.com", "360.com")
+    _SKIP_TITLES = frozenset({"相关搜索", "其他人还在搜", "大家还在搜", "为您推荐", "其他人还搜了", "猜您关注"})
+
+    def _parse_mobile_html(self, body: str, count: int) -> list[dict[str, Any]]:
+        out: list[dict[str, Any]] = []
+        seen: set[str] = set()
+        for m in re.finditer(r"(?is)<h3[^>]*>(.*?)</h3>", body):
+            title = _clean_text(m.group(1), 180)
+            if not title or len(title) < 4 or title in self._SKIP_TITLES:
+                continue
+            if title.endswith(("_360图片", "- 360文库", "的相关推荐", "_猜您关注", "_相关机构")):
+                continue
+            ctx = body[max(0, m.start() - 420) : m.end() + 720]
+            real_url = ""
+            jm = re.search(r'm\.so\.com/jump\?[^"\'<>]*\bu=([^&"\'<>]+)', ctx)
+            if jm:
+                real_url = urllib.parse.unquote(jm.group(1)).strip()
+            else:
+                dm = re.search(r'data-(?:pcurl|mdurl|url)="(https?://[^"]+)"', ctx)
+                if dm:
+                    real_url = html.unescape(dm.group(1)).strip()
+            if not real_url.startswith(("http://", "https://")):
+                continue
+            host = _host_of(real_url)
+            if not host or any(host == bad or host.endswith("." + bad) for bad in self._INTERNAL_SKIP):
+                continue
+            if real_url in seen:
+                continue
+            seen.add(real_url)
+
+            # Extract crisp organic snippet right after the <h3> heading
+            after = body[m.end() : m.end() + 1100]
+            pm = re.search(
+                r'(?is)<(?:p|div)[^>]*class="[^"]*(?:g-ellipsis|summary|desc|res-desc|p-line|content|abstract)[^"]*"[^>]*>(.*?)</(?:p|div)>',
+                after,
+            )
+            snip = _clean_text(pm.group(1), 360) if pm else ""
+            item = _safe_result(title, real_url, snip, self.name)
+            if item:
+                out.append(item)
+            if len(out) >= count:
+                break
+        return out
+
+    def _parse_desktop_html(self, d_body: str, count: int) -> list[dict[str, Any]]:
+        out: list[dict[str, Any]] = []
+        seen: set[str] = set()
+        for blk in re.split(r'(?is)<li\s+class="res-list', d_body)[1:]:
+            h3 = re.search(r"(?is)<h3[^>]*>(.*?)</h3>", blk)
+            md = re.search(r'data-mdurl="(https?://[^"]+)"', blk)
+            if not (h3 and md):
+                continue
+            href = html.unescape(md.group(1)).strip()
+            if href in seen:
+                continue
+            host = _host_of(href)
+            if not host or any(host == bad or host.endswith("." + bad) for bad in self._INTERNAL_SKIP):
+                continue
+            seen.add(href)
+            desc_m = re.search(r'(?is)<p[^>]*class="[^"]*res-desc[^"]*"[^>]*>(.*?)</p>', blk)
+            snip = _clean_text(desc_m.group(1), 360) if desc_m else ""
+            item = _safe_result(h3.group(1), href, snip, self.name)
+            if item:
+                out.append(item)
+            if len(out) >= count:
+                break
+        return out
+
+    def _search_impl(self, query: str, count: int, page: int = 1) -> list[dict[str, Any]]:
+        pg = max(1, int(page or 1))
+        # Page 2+: desktop www.so.com/s?pn={pg} reliably returns fresh organic pages
+        if pg > 1:
+            d_url = "https://www.so.com/s?" + urllib.parse.urlencode({"q": query, "src": "srp", "pn": pg})
+            d_body = self._http_get(d_url, headers={"User-Agent": DESKTOP_UA, "Accept": "text/html"}, max_bytes=520_000)
+            items = self._parse_desktop_html(d_body, count)
+            if not items and len(d_body) < 30_000 and any(k in d_body.lower() for k in ("captcha", "antispider", "安全验证")):
+                raise RuntimeError("360 triggered verification gate")
+            return items
+
+        # Page 1: mobile m.so.com/s yields richest Chinese organic results + real snippets
+        url = "https://m.so.com/s?" + urllib.parse.urlencode({"q": query})
+        body = self._http_get(
+            url,
+            headers={
+                "User-Agent": MOBILE_UA,
+                "Accept": "text/html,application/xhtml+xml,*/*;q=0.8",
+            },
+            max_bytes=560_000,
+        )
+        items = self._parse_mobile_html(body, count)
+        if items:
+            return items
+
+        # Fallback to desktop www.so.com/s if mobile layout yielded empty
+        d_url = "https://www.so.com/s?" + urllib.parse.urlencode({"q": query, "src": "srp", "pn": 1})
+        d_body = self._http_get(d_url, headers={"User-Agent": DESKTOP_UA, "Accept": "text/html"}, max_bytes=520_000)
+        items = self._parse_desktop_html(d_body, count)
+        if not items and len(body) < 30_000 and any(k in body.lower() for k in ("captcha", "antispider", "安全验证")):
+            raise RuntimeError("360 triggered verification gate")
+        return items
+
+
+class JuejinProvider(SearchProvider):
+    """Official Juejin Chinese Developer Article Search API — fast, clean JSON, high engineering signal."""
+
+    name = "juejin"
+    label = "掘金技术专栏"
+    category = "code"
     weight = 1.15
     rate_per_sec = 3.0
     burst = 6.0
-    timeout_s = 9.0
+    timeout_s = 5.0
+    uses_api_query = True
 
-    def _search_impl(self, query: str, count: int) -> list[dict[str, Any]]:
-        url = "https://cn.bing.com/search?" + urllib.parse.urlencode({"q": query, "format": "rss", "adlt": "strict"})
+    def _search_impl(self, query: str, count: int, page: int = 1) -> list[dict[str, Any]]:
+        cursor = str((max(1, page) - 1) * min(8, count))
+        payload = json.dumps({
+            "key_word": query,
+            "id_type": 2,
+            "cursor": cursor,
+            "limit": min(8, count),
+            "search_type": 0,
+            "sort_type": 0,
+            "version": 1,
+        }).encode("utf-8")
+        raw = self._http_req(
+            "https://api.juejin.cn/search_api/v1/search",
+            data=payload,
+            headers={
+                "User-Agent": DESKTOP_UA,
+                "Content-Type": "application/json",
+                "Accept": "application/json",
+            },
+            max_bytes=200_000,
+        )
+        data = json.loads(raw)
+        out: list[dict[str, Any]] = []
+        for row in data.get("data") or []:
+            rm = row.get("result_model") or {}
+            info = rm.get("article_info") or {}
+            aid = str(info.get("article_id") or "").strip()
+            if not aid:
+                continue
+            title = info.get("title") or ""
+            brief = info.get("brief_content") or ""
+            digg = int(info.get("digg_count") or 0)
+            views = int(info.get("view_count") or 0)
+            prefix = f"[👍 {digg} · {views} 阅读] " if (digg or views) else ""
+            item = _safe_result(title, f"https://juejin.cn/post/{aid}", prefix + brief, self.name)
+            if item:
+                out.append(item)
+            if len(out) >= count:
+                break
+        return out
+
+
+class BaiduBaikeProvider(SearchProvider):
+    """Baidu Baike Official Lemma Card API — instant authoritative Chinese encyclopedia lookup for clean entities."""
+
+    name = "baike"
+    label = "百度百科"
+    category = "encyclopedia"
+    weight = 0.98
+    rate_per_sec = 2.0
+    burst = 4.0
+    timeout_s = 3.5
+    uses_api_query = True
+
+    _QUESTION_RE = re.compile(r"(怎么|如何|为什么|为啥|推荐|好玩|好吃|攻略|教程|解决|报错|连不上|不够|天气|电影|\?|？)", re.I)
+
+    def _search_impl(self, query: str, count: int, page: int = 1) -> list[dict[str, Any]]:
+        if page > 1:
+            return []
+        key = re.sub(r"\s+", "", (query or "").strip())
+        # Only look up concise entity/concept queries (skip conversational/troubleshooting questions)
+        if not (2 <= len(key) <= 16) or self._QUESTION_RE.search(key):
+            return []
+        url = "https://baike.baidu.com/api/openapi/BaikeLemmaCardApi?" + urllib.parse.urlencode(
+            {"scope": 103, "format": "json", "appid": 379020, "bk_key": key, "bk_length": 400}
+        )
+        raw = self._http_get(url, headers={"User-Agent": DESKTOP_UA, "Accept": "application/json"}, max_bytes=60_000)
+        data = json.loads(raw)
+        if not isinstance(data, dict) or not data.get("title") or not data.get("url"):
+            return []
+        title = str(data.get("title") or "")
+        desc = str(data.get("desc") or "")
+        full_title = f"{title}（{desc}）_百度百科" if desc else f"{title}_百度百科"
+        abst = str(data.get("abstract") or "")
+        item = _safe_result(full_title, str(data["url"]), abst, self.name)
+        return [item] if item else []
+
+
+class BingRssProvider(SearchProvider):
+    """Bing RSS search — strong for English/global tech queries; relevance-gated for Chinese queries."""
+
+    name = "bing_rss"
+    label = "Bing 检索"
+    category = "general"
+    weight = 0.72
+    rate_per_sec = 3.0
+    burst = 6.0
+    timeout_s = 5.5
+
+    def _search_impl(self, query: str, count: int, page: int = 1) -> list[dict[str, Any]]:
+        first = (max(1, page) - 1) * 10 + 1
+        url = "https://cn.bing.com/search?" + urllib.parse.urlencode({"q": query, "format": "rss", "adlt": "strict", "first": first})
         xml = self._http_get(url, headers={"Accept": "application/rss+xml, application/xml, text/xml"})
         out: list[dict[str, Any]] = []
         for m in re.finditer(r"(?is)<item>(.*?)</item>", xml):
@@ -210,69 +509,24 @@ class BingRssProvider(SearchProvider):
         return out
 
 
-class So360Provider(SearchProvider):
-    """360 搜索 (so.com) general CN/EN web fallback — verified zero-CAPTCHA on campus network."""
-
-    name = "so360"
-    label = "360 网页检索"
-    category = "general"
-    weight = 0.92
-    rate_per_sec = 1.5
-    burst = 3.0
-    timeout_s = 8.0
-
-    def _search_impl(self, query: str, count: int) -> list[dict[str, Any]]:
-        url = "https://www.so.com/s?" + urllib.parse.urlencode({"q": query, "src": "srp"})
-        body = self._http_get(
-            url,
-            headers={
-                "User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0 Safari/537.36",
-                "Accept": "text/html,application/xhtml+xml",
-            },
-            max_bytes=500_000,
-        )
-        if any(k in body.lower() for k in ("captcha", "antispider", "安全验证")):
-            raise RuntimeError("360 triggered verification gate")
-        out: list[dict[str, Any]] = []
-        for m in re.finditer(r'(?is)<li[^>]*class="[^"]*res-list[^"]*"[^>]*>(.*?)</li>', body):
-            blk = m.group(1)
-            link_m = re.search(r'(?is)<h3[^>]*>.*?<a[^>]+href="(https?://[^"]+)"[^>]*>(.*?)</a>', blk)
-            if not link_m:
-                continue
-            href = html.unescape(link_m.group(1))
-            # Prefer real direct URL from data-mdurl when so.com wraps link
-            md_m = re.search(r'data-mdurl="(https?://[^"]+)"', blk)
-            if md_m:
-                href = html.unescape(md_m.group(1))
-            if "so.com/link" in href:
-                continue
-            title = _clean_text(link_m.group(2), 180)
-            desc_m = re.search(r'(?is)<p[^>]*class="[^"]*res-desc[^"]*"[^>]*>(.*?)</p>', blk)
-            snip = _clean_text(desc_m.group(1), 360) if desc_m else ""
-            item = _safe_result(title, href, snip, self.name)
-            if item:
-                out.append(item)
-            if len(out) >= count:
-                break
-        return out
-
-
 class GithubRepoProvider(SearchProvider):
     name = "github_repo"
     label = "GitHub 开源仓库"
     category = "code"
     weight = 1.2
-    rate_per_sec = 0.4  # GitHub unauth search limit ~10 req/min
+    rate_per_sec = 0.4
     burst = 3.0
-    timeout_s = 8.0
+    timeout_s = 5.5
+    requires_global_net = True
+    uses_api_query = True
 
-    def _search_impl(self, query: str, count: int) -> list[dict[str, Any]]:
+    def _search_impl(self, query: str, count: int, page: int = 1) -> list[dict[str, Any]]:
         hdrs = {"Accept": "application/vnd.github+json"}
         gh_tok = os.environ.get("GITHUB_TOKEN", "").strip()
         if gh_tok:
             hdrs["Authorization"] = f"Bearer {gh_tok}"
         url = "https://api.github.com/search/repositories?" + urllib.parse.urlencode(
-            {"q": query, "per_page": min(8, count), "sort": "stars"}
+            {"q": query, "per_page": min(10, count), "page": max(1, page), "sort": "stars"}
         )
         data = json.loads(self._http_get(url, headers=hdrs))
         out: list[dict[str, Any]] = []
@@ -289,19 +543,21 @@ class GithubRepoProvider(SearchProvider):
 
 class GithubIssueProvider(SearchProvider):
     name = "github_issue"
-    label = "GitHub Issues / 排障"
+    label = "GitHub Issues"
     category = "code"
     weight = 1.15
     rate_per_sec = 0.4
     burst = 3.0
-    timeout_s = 8.0
+    timeout_s = 5.5
+    requires_global_net = True
+    uses_api_query = True
 
-    def _search_impl(self, query: str, count: int) -> list[dict[str, Any]]:
+    def _search_impl(self, query: str, count: int, page: int = 1) -> list[dict[str, Any]]:
         hdrs = {"Accept": "application/vnd.github+json"}
         gh_tok = os.environ.get("GITHUB_TOKEN", "").strip()
         if gh_tok:
             hdrs["Authorization"] = f"Bearer {gh_tok}"
-        url = "https://api.github.com/search/issues?" + urllib.parse.urlencode({"q": query, "per_page": min(8, count)})
+        url = "https://api.github.com/search/issues?" + urllib.parse.urlencode({"q": query, "per_page": min(10, count), "page": max(1, page)})
         data = json.loads(self._http_get(url, headers=hdrs))
         out: list[dict[str, Any]] = []
         for r in data.get("items") or []:
@@ -322,13 +578,15 @@ class ArxivProvider(SearchProvider):
     weight = 1.25
     rate_per_sec = 0.5
     burst = 2.0
-    timeout_s = 10.0
+    timeout_s = 6.0
+    requires_global_net = True
+    uses_api_query = True
 
-    def _search_impl(self, query: str, count: int) -> list[dict[str, Any]]:
-        # Strip CJK filler words if mixed with English paper title for sharper arXiv matching
+    def _search_impl(self, query: str, count: int, page: int = 1) -> list[dict[str, Any]]:
         q_clean = re.sub(r"[，。？！、；：]+", " ", query).strip()
+        start = (max(1, page) - 1) * min(8, count)
         url = "https://export.arxiv.org/api/query?" + urllib.parse.urlencode(
-            {"search_query": f"all:{q_clean}", "start": 0, "max_results": min(8, count)}
+            {"search_query": f"all:{q_clean}", "start": start, "max_results": min(8, count)}
         )
         xml = self._http_get(url, headers={"Accept": "application/atom+xml"})
         out: list[dict[str, Any]] = []
@@ -351,12 +609,14 @@ class ArxivProvider(SearchProvider):
 
 class OpenAlexProvider(SearchProvider):
     name = "openalex"
-    label = "OpenAlex 学术引擎"
+    label = "OpenAlex 学术"
     category = "academic"
     weight = 1.1
     rate_per_sec = 2.0
     burst = 4.0
-    timeout_s = 9.0
+    timeout_s = 5.5
+    requires_global_net = True
+    uses_api_query = True
 
     @staticmethod
     def _reconstruct_abstract(inv: dict | None) -> str:
@@ -370,8 +630,8 @@ class OpenAlexProvider(SearchProvider):
         pos_words.sort(key=lambda x: x[0])
         return " ".join(w for _, w in pos_words)
 
-    def _search_impl(self, query: str, count: int) -> list[dict[str, Any]]:
-        url = "https://api.openalex.org/works?" + urllib.parse.urlencode({"search": query, "per-page": min(6, count)})
+    def _search_impl(self, query: str, count: int, page: int = 1) -> list[dict[str, Any]]:
+        url = "https://api.openalex.org/works?" + urllib.parse.urlencode({"search": query, "per-page": min(8, count), "page": max(1, page)})
         data = json.loads(self._http_get(url, headers={"Accept": "application/json"}))
         out: list[dict[str, Any]] = []
         for w in data.get("results") or []:
@@ -396,10 +656,12 @@ class NpmMirrorProvider(SearchProvider):
     weight = 1.0
     rate_per_sec = 2.0
     burst = 4.0
-    timeout_s = 7.0
+    timeout_s = 5.0
+    uses_api_query = True
 
-    def _search_impl(self, query: str, count: int) -> list[dict[str, Any]]:
-        url = "https://registry.npmmirror.com/-/v1/search?" + urllib.parse.urlencode({"text": query, "size": min(6, count)})
+    def _search_impl(self, query: str, count: int, page: int = 1) -> list[dict[str, Any]]:
+        offset = (max(1, page) - 1) * min(8, count)
+        url = "https://registry.npmmirror.com/-/v1/search?" + urllib.parse.urlencode({"text": query, "size": min(8, count), "from": offset})
         data = json.loads(self._http_get(url, headers={"Accept": "application/json"}))
         out: list[dict[str, Any]] = []
         for obj in data.get("objects") or []:
@@ -416,22 +678,20 @@ class NpmMirrorProvider(SearchProvider):
 
 
 class SearxngProvider(SearchProvider):
-    """Optional self-hosted SearXNG metasearch instance (auto-enabled when SEARCH_SEARXNG_URL is set)."""
-
     name = "searxng"
     label = "SearXNG 聚合"
     category = "general"
-    weight = 1.3
+    weight = 1.35
     rate_per_sec = 5.0
     burst = 10.0
-    timeout_s = 8.0
+    timeout_s = 6.0
 
     def enabled(self) -> bool:
         return bool(os.environ.get("SEARCH_SEARXNG_URL", "").strip())
 
-    def _search_impl(self, query: str, count: int) -> list[dict[str, Any]]:
+    def _search_impl(self, query: str, count: int, page: int = 1) -> list[dict[str, Any]]:
         base = os.environ.get("SEARCH_SEARXNG_URL", "").strip().rstrip("/")
-        url = f"{base}/search?" + urllib.parse.urlencode({"q": query, "format": "json", "safesearch": "2"})
+        url = f"{base}/search?" + urllib.parse.urlencode({"q": query, "format": "json", "safesearch": "2", "pageno": max(1, page)})
         data = json.loads(self._http_get(url, headers={"Accept": "application/json"}))
         out: list[dict[str, Any]] = []
         for r in (data.get("results") or [])[:count]:
@@ -442,30 +702,24 @@ class SearxngProvider(SearchProvider):
 
 
 class TavilyProvider(SearchProvider):
-    """Optional Tavily AI Search API (auto-enabled when TAVILY_API_KEY is set)."""
-
     name = "tavily"
     label = "Tavily AI 搜索"
     category = "general"
-    weight = 1.35
+    weight = 1.4
     rate_per_sec = 2.0
     burst = 5.0
-    timeout_s = 10.0
+    timeout_s = 8.0
 
     def enabled(self) -> bool:
         return bool(os.environ.get("TAVILY_API_KEY", "").strip())
 
-    def _search_impl(self, query: str, count: int) -> list[dict[str, Any]]:
+    def _search_impl(self, query: str, count: int, page: int = 1) -> list[dict[str, Any]]:
+        if page > 1:
+            return []
         key = os.environ.get("TAVILY_API_KEY", "").strip()
         payload = json.dumps({"api_key": key, "query": query, "max_results": min(8, count), "search_depth": "basic"}).encode()
-        req = urllib.request.Request(
-            "https://api.tavily.com/search",
-            data=payload,
-            headers={"Content-Type": "application/json", "User-Agent": USER_AGENT},
-            method="POST",
-        )
-        with urllib.request.urlopen(req, timeout=self.timeout_s) as r:
-            data = json.loads(r.read(400_000).decode("utf-8", "replace"))
+        raw = self._http_req("https://api.tavily.com/search", data=payload, headers={"Content-Type": "application/json"})
+        data = json.loads(raw)
         out: list[dict[str, Any]] = []
         for r in data.get("results") or []:
             item = _safe_result(r.get("title", ""), r.get("url", ""), r.get("content", ""), self.name)
@@ -474,15 +728,140 @@ class TavilyProvider(SearchProvider):
         return out
 
 
+class WikipediaProvider(SearchProvider):
+    name = "wikipedia"
+    label = "Wikipedia 百科"
+    category = "encyclopedia"
+    weight = 1.05
+    rate_per_sec = 3.0
+    burst = 6.0
+    timeout_s = 5.5
+    requires_global_net = True
+    global_optional = True
+    uses_api_query = True
+
+    def _search_impl(self, query: str, count: int, page: int = 1) -> list[dict[str, Any]]:
+        has_cjk = any("\u4e00" <= ch <= "\u9fff" for ch in query)
+        lang = "zh" if has_cjk else "en"
+        offset = (max(1, page) - 1) * min(6, count)
+        url = f"https://{lang}.wikipedia.org/w/api.php?" + urllib.parse.urlencode(
+            {"action": "query", "list": "search", "srsearch": query, "format": "json", "srlimit": min(6, count), "sroffset": offset}
+        )
+        data = json.loads(self._http_get(url, headers={"Accept": "application/json"}))
+        out: list[dict[str, Any]] = []
+        for r in (data.get("query") or {}).get("search") or []:
+            title = r.get("title") or ""
+            link = f"https://{lang}.wikipedia.org/wiki/{urllib.parse.quote(title.replace(' ', '_'))}"
+            item = _safe_result(title, link, r.get("snippet") or "", self.name, published=(r.get("timestamp") or "")[:10])
+            if item:
+                out.append(item)
+        return out
+
+
+class HackerNewsProvider(SearchProvider):
+    name = "hackernews"
+    label = "Hacker News 社区"
+    category = "code"
+    weight = 1.0
+    rate_per_sec = 3.0
+    burst = 6.0
+    timeout_s = 5.5
+    requires_global_net = True
+    global_optional = True
+    uses_api_query = True
+
+    def _search_impl(self, query: str, count: int, page: int = 1) -> list[dict[str, Any]]:
+        url = "https://hn.algolia.com/api/v1/search?" + urllib.parse.urlencode({"query": query, "hitsPerPage": min(6, count), "page": max(0, page - 1)})
+        data = json.loads(self._http_get(url, headers={"Accept": "application/json"}))
+        out: list[dict[str, Any]] = []
+        for h in data.get("hits") or []:
+            title = h.get("title") or h.get("story_title") or ""
+            link = h.get("url") or f"https://news.ycombinator.com/item?id={h.get('objectID')}"
+            pts = h.get("points") or 0
+            cmts = h.get("num_comments") or 0
+            snip = f"[HN {pts} pts · {cmts} 评论] {_clean_text(h.get('story_text') or h.get('comment_text') or title, 260)}"
+            item = _safe_result(title, link, snip, self.name, published=(h.get("created_at") or "")[:10])
+            if item:
+                out.append(item)
+        return out
+
+
+class StackOverflowProvider(SearchProvider):
+    name = "stackoverflow"
+    label = "StackOverflow 问答"
+    category = "code"
+    weight = 1.15
+    rate_per_sec = 2.0
+    burst = 4.0
+    timeout_s = 6.0
+    requires_global_net = True
+    global_optional = True
+    uses_api_query = True
+
+    def _search_impl(self, query: str, count: int, page: int = 1) -> list[dict[str, Any]]:
+        url = "https://api.stackexchange.com/2.3/search/advanced?" + urllib.parse.urlencode(
+            {"order": "desc", "sort": "relevance", "q": query, "site": "stackoverflow", "pagesize": min(6, count), "page": max(1, page)}
+        )
+        data = json.loads(self._http_get(url, headers={"Accept": "application/json"}))
+        out: list[dict[str, Any]] = []
+        for r in data.get("items") or []:
+            tags = ", ".join((r.get("tags") or [])[:4])
+            ans = r.get("answer_count") or 0
+            sc = r.get("score") or 0
+            snip = f"[Score {sc} · {ans} 回答" + (" · 已采纳" if r.get("is_answered") else "") + f"] Tags: {tags}"
+            item = _safe_result(r.get("title") or "", r.get("link") or "", snip, self.name)
+            if item:
+                out.append(item)
+        return out
+
+
+class HuggingFaceProvider(SearchProvider):
+    name = "huggingface"
+    label = "HuggingFace 模型库"
+    category = "model_hub"
+    weight = 1.15
+    rate_per_sec = 2.0
+    burst = 4.0
+    timeout_s = 6.0
+    requires_global_net = True
+    global_optional = True
+    uses_api_query = True
+
+    def _search_impl(self, query: str, count: int, page: int = 1) -> list[dict[str, Any]]:
+        if page > 1:
+            return []
+        url = "https://huggingface.co/api/models?" + urllib.parse.urlencode({"search": query, "limit": min(6, count), "sort": "downloads", "direction": -1})
+        data = json.loads(self._http_get(url, headers={"Accept": "application/json"}))
+        out: list[dict[str, Any]] = []
+        for m in data if isinstance(data, list) else []:
+            mid = m.get("id") or m.get("modelId") or ""
+            if not mid:
+                continue
+            dl = m.get("downloads") or 0
+            likes = m.get("likes") or 0
+            pipe = m.get("pipeline_tag") or ""
+            snip = f"↓ {dl:,} 下载 · ♥ {likes}" + (f" · {pipe}" if pipe else "")
+            item = _safe_result(mid, f"https://huggingface.co/{mid}", snip, self.name)
+            if item:
+                out.append(item)
+        return out
+
+
 def build_default_providers() -> dict[str, SearchProvider]:
     provs: list[SearchProvider] = [
-        BingRssProvider(),
         So360Provider(),
+        JuejinProvider(),
+        BaiduBaikeProvider(),
+        BingRssProvider(),
         GithubRepoProvider(),
         GithubIssueProvider(),
         ArxivProvider(),
         OpenAlexProvider(),
         NpmMirrorProvider(),
+        WikipediaProvider(),
+        HackerNewsProvider(),
+        StackOverflowProvider(),
+        HuggingFaceProvider(),
         SearxngProvider(),
         TavilyProvider(),
     ]

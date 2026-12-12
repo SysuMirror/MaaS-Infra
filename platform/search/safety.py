@@ -1,15 +1,17 @@
-"""Security, SSRF, XSS stripping, URL canonicalization, and compliance guards for platform/search."""
+"""Security, SSRF, XSS stripping, secret redaction, URL canonicalization, and compliance guards for platform/search."""
 from __future__ import annotations
 
+import gzip
 import html
 import ipaddress
 import re
 import socket
 import urllib.parse
 import urllib.request
+import zlib
 from typing import Any
 
-USER_AGENT = "Mozilla/5.0 (compatible; SysuMirror-Search/1.0; +https://ai.ssemarket.cn/infra)"
+USER_AGENT = "Mozilla/5.0 (compatible; SysuMirror-Search/1.0; +https://ai.ssemarket.cn/search)"
 MAX_RAW_BYTES = 1_500_000
 MAX_REDIRECTS = 4
 
@@ -44,10 +46,72 @@ UNSAFE_HOST_RE = re.compile(
     re.I,
 )
 
+# Public search pool secret / internal-leakage detector (never index or serve credentials/internal notes)
+SENSITIVE_CONTENT_RE = re.compile(
+    r"(?:"
+    r"\bsk-[a-zA-Z0-9_-]{12,}\b|"
+    r"\bghp_[a-zA-Z0-9]{20,}\b|"
+    r"\bglpat-[a-zA-Z0-9_-]{16,}\b|"
+    r"\bxox[baprs]-[a-zA-Z0-9-]{12,}\b|"
+    r"\bAIza[0-9A-Za-z_-]{25,}\b|"
+    r"Authorization\s*:\s*Bearer\s+(?!<|YOUR_|xxx|\$\{)[a-zA-Z0-9._-]{8,}|"
+    r"-----BEGIN\s+(?:RSA\s+|EC\s+|OPENSSH\s+)?PRIVATE\s+KEY-----|"
+    r"/home/cloud/|"
+    r"\bdoc://|"
+    r"\bssemarket\.cn/v1/chat/completions"
+    r")",
+    re.I,
+)
+
+INTERNAL_HOST_BLOCKSET = frozenset({
+    "localhost",
+    "127.0.0.1",
+    "0.0.0.0",
+    "local",
+    "local-docs",
+    "notes",
+    "book",
+    "plans",
+    "deployment",
+    "references",
+    "metadata.google.internal",
+})
+
 TRACKING_QUERY_KEYS = {
     "utm_source", "utm_medium", "utm_campaign", "utm_term", "utm_content", "utm_id",
     "spm", "from", "fbclid", "gclid", "msclkid", "ref", "ref_src", "share_source",
 }
+
+
+def contains_sensitive_secret(text: str) -> bool:
+    """Return True if text appears to contain API keys, Bearer tokens, private keys, or internal host paths."""
+    if not text:
+        return False
+    return bool(SENSITIVE_CONTENT_RE.search(text))
+
+
+def is_public_web_url(url: str) -> bool:
+    """Fast lexical check that a URL is an external public http(s) URL (no doc://, file://, or internal hosts)."""
+    try:
+        u = urllib.parse.urlsplit(str(url or "").strip())
+        if u.scheme not in ("http", "https") or not u.hostname:
+            return False
+        host = u.hostname.lower().rstrip(".")
+        if not host or "." not in host or host in INTERNAL_HOST_BLOCKSET:
+            return False
+        if any(host.endswith(suf) for suf in FORBIDDEN_HOST_SUFFIXES):
+            return False
+        if UNSAFE_HOST_RE.search(host):
+            return False
+        try:
+            ipaddress.ip_address(host.strip("[]"))
+            if is_private_ip(host):
+                return False
+        except ValueError:
+            pass
+        return True
+    except Exception:
+        return False
 
 
 def assert_safe_query(query: str) -> str:
@@ -55,7 +119,7 @@ def assert_safe_query(query: str) -> str:
     if not q:
         raise ValueError("搜索关键词不能为空")
     if UNSAFE_QUERY_RE.search(q):
-        raise ValueError("该搜索内容不符合平台安全与合规规范，已被拦截（仅支持技术、学术与运维相关检索）")
+        raise ValueError("该搜索内容不符合平台安全与合规规范，已被拦截")
     return q[:240]
 
 
@@ -71,7 +135,6 @@ def is_private_ip(raw_ip: str) -> bool:
     if ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_multicast or ip.is_reserved or ip.is_unspecified:
         return True
     if isinstance(ip, ipaddress.IPv4Address):
-        # CGNAT 100.64.0.0/10
         if ip in ipaddress.ip_network("100.64.0.0/10"):
             return True
     return False
@@ -86,7 +149,7 @@ def assert_safe_public_url(raw_url: str) -> str:
     if u.username or u.password:
         raise ValueError("拒绝访问包含凭据信息的 URL")
     host = u.hostname.lower().rstrip(".")
-    if not host or host in ("localhost", "metadata.google.internal"):
+    if not host or host in INTERNAL_HOST_BLOCKSET:
         raise ValueError("拒绝访问本地或内网地址")
     if any(host.endswith(suf) for suf in FORBIDDEN_HOST_SUFFIXES):
         raise ValueError("拒绝访问内部集群或本地域名")
@@ -95,7 +158,6 @@ def assert_safe_public_url(raw_url: str) -> str:
     if u.port is not None and u.port not in (80, 443):
         raise ValueError("仅允许访问标准网页端口 (80/443)")
 
-    # Direct IP literal check
     try:
         ipaddress.ip_address(host.strip("[]"))
         if is_private_ip(host):
@@ -105,7 +167,6 @@ def assert_safe_public_url(raw_url: str) -> str:
         if "拒绝访问" in str(e):
             raise
 
-    # Resolve ALL DNS A/AAAA records
     try:
         infos = socket.getaddrinfo(host, None)
     except Exception as e:
@@ -225,6 +286,7 @@ def safe_http_fetch_text(raw_url: str, *, max_chars: int = 8000, timeout: float 
 
     try:
         ctype_raw = resp.headers.get("Content-Type", "text/plain")
+        cenc = (resp.headers.get("Content-Encoding") or "").strip().lower()
         ctype = ctype_raw.split(";")[0].strip().lower()
         if not ALLOWED_TEXT_MIME_RE.match(ctype):
             raise ValueError(f"为安全起见，仅支持抓取纯文本/网页内容（拒绝类型: {ctype or 'unknown'}）")
@@ -235,10 +297,30 @@ def safe_http_fetch_text(raw_url: str, *, max_chars: int = 8000, timeout: float 
         except Exception:
             pass
 
+    # Decompress gzip / deflate responses (some sites like Bilibili send gzip even without Accept-Encoding)
+    if cenc == "gzip" or raw_bytes[:2] == b"\x1f\x8b":
+        try:
+            raw_bytes = gzip.decompress(raw_bytes)[:MAX_RAW_BYTES]
+        except Exception:
+            pass
+    elif cenc == "deflate":
+        try:
+            raw_bytes = zlib.decompress(raw_bytes)[:MAX_RAW_BYTES]
+        except Exception:
+            try:
+                raw_bytes = zlib.decompress(raw_bytes, -zlib.MAX_WBITS)[:MAX_RAW_BYTES]
+            except Exception:
+                pass
+
     enc = "utf-8"
     mc = re.search(r"charset=([\w-]+)", ctype_raw, re.I)
     if mc:
         enc = mc.group(1)
+    else:
+        # Sniff HTML <meta charset=...> for GBK/GB18030 Chinese pages
+        mm = re.search(rb'charset=["\']?\s*([a-zA-Z0-9_-]+)', raw_bytes[:2048], re.I)
+        if mm:
+            enc = mm.group(1).decode("ascii", "ignore") or "utf-8"
     try:
         decoded = raw_bytes.decode(enc, "replace")
     except LookupError:

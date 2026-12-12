@@ -34,6 +34,7 @@ export const infraApi = {
     ),
   inferRequestDetail: (id) => request(`/api/infra/infer/requests/${encodeURIComponent(id)}`),
   routing: () => request("/api/infra/routing"),
+  searchAudit: (channel = "", q = "", limit = 50) => apiFetch(`/api/infra/search/audit?channel=${encodeURIComponent(channel)}&q=${encodeURIComponent(q)}&limit=${limit}`),
   searchStats: () => request("/api/infra/search/stats"),
   searchIngestUrl: (url) =>
     request("/api/infra/search/ingest", { method: "POST", body: JSON.stringify({ url }) }),

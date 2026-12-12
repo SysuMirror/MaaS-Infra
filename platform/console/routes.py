@@ -551,9 +551,26 @@ def handle_infra_request(
                 queries = body.get("queries")
                 if isinstance(queries, list) and queries:
                     data = eng.search_batch(queries, count_per_query=cnt, mode=mode)
+                    q_log = " ; ".join(str(x) for x in queries[:3])
                 else:
                     provs = body.get("providers") if isinstance(body.get("providers"), list) else None
-                    data = eng.search(str(body.get("query") or ""), count=cnt, mode=mode, providers=provs)
+                    q_log = str(body.get("query") or "")
+                    data = eng.search(q_log, count=cnt, mode=mode, providers=provs)
+                try:
+                    eng.store.log_audit(
+                        channel="infra_agent",
+                        method="query",
+                        tool_name="web_search",
+                        client_name="infra-console",
+                        user_agent=str(handler.headers.get("User-Agent") or ""),
+                        caller_ip=(handler.headers.get("X-Forwarded-For") or "").split(",")[0].strip() or (getattr(handler, "client_address", ("",))[0]),
+                        query_text=q_log,
+                        result_count=int(data.get("count") or 0),
+                        status="ok",
+                        latency_ms=int(data.get("elapsed_ms") or 0),
+                    )
+                except Exception:
+                    pass
                 _send_json(handler, 200, {"ok": True, "data": data})
                 return True
             if path == "/api/infra/search/fetch" and method == "POST":
@@ -562,19 +579,37 @@ def handle_infra_request(
                 urls = body.get("urls")
                 if isinstance(urls, list) and urls:
                     data = eng.fetch_batch(urls, max_chars_per_page=max_c)
+                    u_log = " ; ".join(str(x) for x in urls[:3])
                 else:
-                    data = eng.fetch_url(str(body.get("url") or ""), max_chars=max_c, force_refresh=bool(body.get("force_refresh")))
+                    u_log = str(body.get("url") or "")
+                    data = eng.fetch_url(u_log, max_chars=max_c, force_refresh=bool(body.get("force_refresh")))
+                try:
+                    eng.store.log_audit(
+                        channel="infra_agent",
+                        method="fetch",
+                        tool_name="web_fetch",
+                        client_name="infra-console",
+                        user_agent=str(handler.headers.get("User-Agent") or ""),
+                        caller_ip=(handler.headers.get("X-Forwarded-For") or "").split(",")[0].strip() or (getattr(handler, "client_address", ("",))[0]),
+                        query_text=u_log,
+                        result_count=1,
+                        status="ok",
+                    )
+                except Exception:
+                    pass
                 _send_json(handler, 200, {"ok": True, "data": data})
                 return True
             if not is_admin:
                 _send_json(handler, 403, {"ok": False, "error": "Admin permission required"})
                 return True
+            if path == "/api/infra/search/audit" and method == "GET":
+                ch = (qs.get("channel") or [""])[0]
+                qf = (qs.get("q") or [""])[0]
+                lim = min(200, max(1, int((qs.get("limit") or ["60"])[0])))
+                _send_json(handler, 200, {"ok": True, "data": eng.store.query_audit(channel=ch, q=qf, limit=lim)})
+                return True
             if path == "/api/infra/search/ingest" and method == "POST":
                 body = _read_json_body(handler)
-                if body.get("action") == "index_docs":
-                    res = eng.index_local_docs("/home/cloud/docs")
-                    _send_json(handler, 200, {"ok": True, "data": res})
-                    return True
                 res = eng.ingest_url(str(body.get("url") or ""))
                 _send_json(handler, 200, {"ok": True, "data": res})
                 return True
