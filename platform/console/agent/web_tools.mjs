@@ -83,6 +83,22 @@ const FORBIDDEN_HOST_SUFFIXES = [
   ".cluster.local",
 ];
 
+// Compliance & campus-network safety guard (blocks NSFW/porn/gambling/illegal queries & domains)
+const UNSAFE_QUERY_RE =
+  /(色情|涩情|情色|黄文|小黄文|肉文|成人小说|成人影视|成人视频|成人网站|毛片|片源|av女优|约炮|嫖娼|裸聊|porn|hentai|erotic|nsfw|xxx\b|xvideos|pornhub|onlyfans|nude|sex\s*story|博彩|赌博|六合彩|时时彩|线上赌场|外挂破解|木马病毒|ddos攻击|sql注入教程)/i;
+
+const UNSAFE_HOST_RE =
+  /(porn|xvideos|xnxx|xhamster|redtube|youporn|hentai|nhentai|rule34|onlyfans|chaturbate|jav|91porn|sis001|caoliu|t66y|sex\.com|erotic)/i;
+
+export function assertSafeQuery(q) {
+  const s = String(q || "").trim();
+  if (!s) throw new Error("搜索关键词不能为空");
+  if (UNSAFE_QUERY_RE.test(s)) {
+    throw new Error("该搜索内容不符合平台安全与合规规范，已被拦截（仅支持技术、学术与运维相关检索）");
+  }
+  return s;
+}
+
 function combineSignals(userSignal, timeoutMs = 15000) {
   const tSig = AbortSignal.timeout(timeoutMs);
   if (!userSignal) return tSig;
@@ -155,6 +171,9 @@ export async function assertSafePublicUrl(rawUrl) {
   }
   if (FORBIDDEN_HOST_SUFFIXES.some((suf) => host.endsWith(suf))) {
     throw new Error("拒绝访问内部集群或本地域名");
+  }
+  if (UNSAFE_HOST_RE.test(host) || UNSAFE_QUERY_RE.test(u.pathname + u.search)) {
+    throw new Error("目标网址不符合平台内容合规规范，已被安全策略拦截");
   }
   if (u.port && u.port !== "80" && u.port !== "443") {
     throw new Error("仅允许访问标准网页端口 (80/443)");
@@ -297,10 +316,9 @@ async function readBoundedText(res, maxBytes = MAX_RAW_BYTES) {
   return Buffer.concat(chunks).toString("utf-8");
 }
 
-/** Public web search via Bing CN RSS (pure XML -> sanitized plain-text results, zero JS execution). */
+/** Public web search via Bing CN RSS (SafeSearch strict, pure XML -> sanitized plain-text results, zero JS execution). */
 export async function webSearch(query, count = 5, signal = null) {
-  const q = String(query || "").trim().slice(0, 240);
-  if (!q) throw new Error("搜索关键词不能为空");
+  const q = assertSafeQuery(String(query || "").trim().slice(0, 240));
   const limit = Math.min(8, Math.max(1, Number(count) || 5));
 
   const cacheKey = `${q.toLowerCase()}::${limit}`;
@@ -318,7 +336,7 @@ export async function webSearch(query, count = 5, signal = null) {
   const runSearch = async () => {
     const release = await acquireOutboundSlot(signal);
     try {
-      const searchUrl = `https://cn.bing.com/search?${new URLSearchParams({ q, format: "rss" }).toString()}`;
+      const searchUrl = `https://cn.bing.com/search?${new URLSearchParams({ q, format: "rss", adlt: "strict" }).toString()}`;
       const res = await fetch(searchUrl, {
         method: "GET",
         redirect: "follow",
@@ -357,6 +375,7 @@ export async function webSearch(query, count = 5, signal = null) {
         } catch {
           continue;
         }
+        if (UNSAFE_HOST_RE.test(host) || UNSAFE_QUERY_RE.test(title)) continue;
         results.push({ title, url: link, source: host, snippet, ...(published ? { published } : {}) });
       }
 

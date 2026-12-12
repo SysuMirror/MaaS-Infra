@@ -6,7 +6,7 @@ import path from "node:path";
 import { SessionStore, buildTranscriptItems, computeContextBreakdown, sanitizeContextMessages } from "./session_store.mjs";
 import { GUEST_ALLOWED_TOOLS } from "./config.mjs";
 import { createOpsTools, describeConfirmation, requiresConfirmation } from "./tools.mjs";
-import { assertSafePublicUrl, extractSafePlainText, isPrivateIp, webFetchBatch } from "./web_tools.mjs";
+import { assertSafePublicUrl, assertSafeQuery, extractSafePlainText, isPrivateIp, webFetchBatch } from "./web_tools.mjs";
 
 const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "infra-agent-test-"));
 try {
@@ -277,11 +277,24 @@ try {
   assert.equal(batchRes.succeeded, 0);
   assert.ok(batchRes.pages.every((p) => p.ok === false && p.error));
 
+  // 16. Content compliance guard blocks NSFW / illegal queries & adult domains before touching network
+  for (const badQ of ["涩情小故事", "成人影视推荐", "erotic fiction", "在线博彩网站"]) {
+    let blocked = false;
+    try { assertSafeQuery(badQ); } catch { blocked = true; }
+    assert.ok(blocked, `Compliance guard failed to block query: ${badQ}`);
+  }
+  assert.equal(assertSafeQuery("SGLang PagedExperts 架构原理"), "SGLang PagedExperts 架构原理");
+  for (const badHostUrl of ["https://www.pornhub.com/video", "https://example.com/erotic-story"]) {
+    let blocked = false;
+    try { await assertSafePublicUrl(badHostUrl); } catch { blocked = true; }
+    assert.ok(blocked, `Compliance guard failed to block URL: ${badHostUrl}`);
+  }
+
   store2.remove(rAdm.id);
   store2.remove(rGA.id);
   store2.remove(rec.id);
   assert.equal(store2.get(rec.id), null);
-  console.log("[PASS] infra-agent unit & safety tests passed (15/15)");
+  console.log("[PASS] infra-agent unit & safety tests passed (16/16)");
 } finally {
   fs.rmSync(tmpDir, { recursive: true, force: true });
 }
