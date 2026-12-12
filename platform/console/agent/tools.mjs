@@ -323,18 +323,20 @@ export function createOpsTools(role = "admin") {
     {
       name: "web_search",
       label: "联网搜索",
-      description: "并发联网检索公网技术资料、论文、开源项目文档与报错排查线索（纯文本结果，不执行任何外部 JS）。支持单条 query 或并发传入 queries（最多 5 组关键词并行检索并自动去重）。",
+      description: "通过自建混合搜索中台（本地 SQLite FTS5 知识库 + 多引擎并发意图路由 Bing/360/GitHub/arXiv/OpenAlex + RRF 融合 + 限频熔断）检索技术资料、论文与报错排查线索（纯文本、零外部 JS）。支持单条 query 或并发 queries（最多 5 组），mode 可选 hybrid（默认先查本地再联网融合）/ local_only（仅查本地库）/ live（强制刷新外网）。",
       parameters: Type.Object({
         query: Type.Optional(Type.String({ description: "单条搜索关键词（中英文均可）" })),
         queries: Type.Optional(Type.Array(Type.String(), { description: "并发多组搜索关键词（最多 5 个，同时并行检索）" })),
         count: Type.Optional(Type.Number({ description: "每组返回条数，默认 5（并发时默认 4，最大 8）" })),
+        mode: Type.Optional(Type.Union([Type.Literal("hybrid"), Type.Literal("local_only"), Type.Literal("live")], { description: "检索模式：hybrid（默认混合）/ local_only（仅本地索引）/ live（强制实时外网）" })),
       }),
       async execute(_id, params, signal) {
+        const mode = params.mode || "hybrid";
         if (Array.isArray(params.queries) && params.queries.length > 0) {
-          const data = await webSearchBatch(params.queries, params.count ?? 4, signal);
+          const data = await webSearchBatch(params.queries, params.count ?? 4, signal, mode);
           return textResult(data, 12000);
         }
-        const data = await webSearch(params.query, params.count ?? 5, signal);
+        const data = await webSearch(params.query, params.count ?? 5, signal, mode);
         return textResult(data, 10000);
       },
     },

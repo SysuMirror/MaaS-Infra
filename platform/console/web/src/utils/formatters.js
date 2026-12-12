@@ -195,10 +195,12 @@ export function summarizeToolOutput(toolName, rawText) {
   }
 
   if (toolName === "web_search" && Array.isArray(d.results)) {
+    const provStr = Array.isArray(d.providers_used) && d.providers_used.length ? ` · 源: ${d.providers_used.join("+")}` : "";
+    const cacheTag = d.cache_hit && d.cache_hit !== "miss" ? ` · 命中 ${d.cache_hit}` : "";
     if (d.batch && Array.isArray(d.queries)) {
-      lines.push({ k: "并发检索", v: `${d.queries.length} 组关键词 · 去重后 ${d.results.length} 条${d.elapsed_ms ? ` · ${d.elapsed_ms}ms` : ""}` });
+      lines.push({ k: "并发检索", v: `${d.queries.length} 组关键词 · 去重 ${d.results.length} 条${d.elapsed_ms ? ` · ${d.elapsed_ms}ms` : ""}${provStr}` });
     } else {
-      lines.push({ k: "搜索词", v: `${d.query || "-"}（返回 ${d.results.length} 条）` });
+      lines.push({ k: d.intent ? `混合检索 (${d.intent})` : "混合检索", v: `${d.query || "-"} · ${d.results.length} 条${provStr}${cacheTag}` });
     }
     for (const r of d.results.slice(0, 5)) {
       lines.push({

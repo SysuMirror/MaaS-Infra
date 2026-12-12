@@ -30,10 +30,41 @@ def safe_url(url: str) -> str:
     return url
 
 
+def _try_platform_search():
+    try:
+        import sys as _sys
+        from pathlib import Path as _Path
+        _plat = str(_Path(__file__).resolve().parents[2] / "platform")
+        if _plat not in _sys.path:
+            _sys.path.insert(0, _plat)
+        from search.engine import get_search_engine
+        return get_search_engine()
+    except Exception:
+        return None
+
+
 def bing_rss_search(q: str, n: int = 5, timeout: float = 15.0) -> dict[str, Any]:
     q = (q or "").strip()
     if not q:
         raise ValueError("empty query")
+    eng = _try_platform_search()
+    if eng is not None:
+        try:
+            res = eng.search(q, count=n, mode="hybrid")
+            return {
+                "query": q,
+                "intent": res.get("intent"),
+                "cache_hit": res.get("cache_hit"),
+                "providers_used": res.get("providers_used"),
+                "results": [
+                    {"title": r.get("title", ""), "url": r.get("url", ""), "snippet": r.get("snippet", "")}
+                    for r in (res.get("results") or [])[:n]
+                ],
+            }
+        except ValueError:
+            raise
+        except Exception:
+            pass
     url = "https://cn.bing.com/search?" + urllib.parse.urlencode({"q": q, "format": "rss"})
     req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0 (compatible; strata-hub)"})
     with urllib.request.urlopen(req, timeout=timeout) as r:
