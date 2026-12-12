@@ -113,110 +113,100 @@ class _SimpleResp2Redis:
         return self._exec("SETEX", key, str(int(ttl_s)), val) == "OK"
 
 
-def _fetch_json(url: str, timeout: float = 4.5, headers: dict[str, str] | None = None, max_bytes: int = 260_000) -> Any:
+def _fetch_text(url: str, timeout: float = 4.5, headers: dict[str, str] | None = None, max_bytes: int = 200_000) -> str:
     hdrs = {
         "User-Agent": DESKTOP_UA,
-        "Accept": "application/json, text/plain, */*",
+        "Accept": "application/json, application/rss+xml, application/xml, text/xml, */*",
         "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8",
     }
     if headers:
         hdrs.update(headers)
     req = urllib.request.Request(url, headers=hdrs)
     with urllib.request.urlopen(req, timeout=timeout) as r:
-        return json.loads(r.read(max_bytes).decode("utf-8", "replace"))
+        return r.read(max_bytes).decode("utf-8", "replace")
+
+
+def _parse_rss_titles(xml_text: str, limit: int = 10) -> list[str]:
+    out: list[str] = []
+    for m in re.finditer(r"(?is)<item[^>]*>.*?<title[^>]*>(.*?)</title>", xml_text):
+        val = re.sub(r"(?is)^<!\[CDATA\[(.*?)\]\]>$", r"\1", m.group(1).strip())
+        val = re.sub(r"<[^>]+>", "", val)
+        val = re.sub(r"\s+", " ", val).strip()
+        if val:
+            out.append(val[:64])
+        if len(out) >= limit:
+            break
+    return out
 
 
 def collect_hot_candidates(store=None) -> list[dict[str, str]]:
-    """Collect balanced mainstream hot search topics across Weibo, Baidu, Toutiao, Bilibili, 360, and Juejin."""
+    """Collect real-time AI, Frontier Science, Open-Source & Tech hot topics from verified tech feeds."""
     buckets: list[list[dict[str, str]]] = []
 
-    # 1. Baidu Realtime Hot Search
+    # 1. QbitAI (量子位 — Frontier AI & LLM News)
     try:
-        j = _fetch_json("https://top.baidu.com/api/board?platform=wise&tab=realtime", timeout=4.0)
-        b_list: list[dict[str, str]] = []
-        for card in ((j.get("data") or {}).get("cards") or [])[:1]:
-            for grp in card.get("content") or []:
-                for item in (grp.get("content") or [])[:12]:
-                    word = str(item.get("word") or item.get("query") or "").strip()
-                    if word:
-                        b_list.append({"title": word[:50], "source": "baidu_hot"})
-        if b_list:
-            buckets.append(b_list)
+        raw = _fetch_text("https://www.qbitai.com/feed", timeout=4.5)
+        q_list = [{"title": t, "source": "qbitai"} for t in _parse_rss_titles(raw, 10)]
+        if q_list:
+            buckets.append(q_list)
     except Exception:
         pass
 
-    # 2. Weibo Hot Search
+    # 2. Juejin AI Hot Board (掘金 AI 热榜)
     try:
-        j = _fetch_json("https://weibo.com/ajax/side/hotSearch", timeout=4.0, headers={"Referer": "https://weibo.com/"})
-        w_list: list[dict[str, str]] = []
-        for item in ((j.get("data") or {}).get("realtime") or [])[:12]:
-            word = str(item.get("word") or item.get("note") or "").strip()
-            if word and not item.get("is_ad"):
-                w_list.append({"title": word[:50], "source": "weibo_hot"})
-        if w_list:
-            buckets.append(w_list)
-    except Exception:
-        pass
-
-    # 3. Toutiao Hot Board
-    try:
-        j = _fetch_json("https://www.toutiao.com/hot-event/hot-board/?origin=toutiao_pc", timeout=4.0)
-        t_list: list[dict[str, str]] = []
-        for item in (j.get("data") or [])[:12]:
-            t = str(item.get("Title") or "").strip()
-            if t:
-                t_list.append({"title": t[:50], "source": "toutiao_hot"})
-        if t_list:
-            buckets.append(t_list)
-    except Exception:
-        pass
-
-    # 4. Bilibili Hot Search Keywords
-    try:
-        j = _fetch_json("https://s.search.bilibili.com/main/hotword", timeout=4.0)
-        bl_list: list[dict[str, str]] = []
-        for item in (j.get("list") or [])[:10]:
-            t = str(item.get("show_name") or item.get("keyword") or "").strip()
-            if t:
-                bl_list.append({"title": t[:50], "source": "bili_hot"})
-        if bl_list:
-            buckets.append(bl_list)
-    except Exception:
-        pass
-
-    # 5. 360 Hot News
-    try:
-        j = _fetch_json("https://ranks.hao.360.com/mbsug-api/hotnewsquery?type=news&realhot_limit=12", timeout=4.0)
-        if isinstance(j, list):
-            s_list = [
-                {"title": str(it.get("title") or it.get("long_title") or "").strip()[:50], "source": "so360_hot"}
-                for it in j[:8]
-                if str(it.get("title") or it.get("long_title") or "").strip()
-            ]
-            if s_list:
-                buckets.append(s_list)
-    except Exception:
-        pass
-
-    # 6. Juejin Tech/AI Hot (capped to 4 items so developer posts never monopolize the general hotlist!)
-    try:
-        j = _fetch_json("https://api.juejin.cn/content_api/v1/content/article_rank?category_id=1&type=hot", timeout=4.0)
-        j_list = [
-            {"title": str(((row.get("content") or {}).get("title")) or "").strip()[:55], "source": "juejin_hot"}
-            for row in (j.get("data") or [])[:4]
+        j = json.loads(_fetch_text("https://api.juejin.cn/content_api/v1/content/article_rank?category_id=6809637773935378440&type=hot", timeout=4.0))
+        ja_list = [
+            {"title": str(((row.get("content") or {}).get("title")) or "").strip()[:60], "source": "juejin_ai"}
+            for row in (j.get("data") or [])[:10]
             if str(((row.get("content") or {}).get("title")) or "").strip()
         ]
-        if j_list:
-            buckets.append(j_list)
+        if ja_list:
+            buckets.append(ja_list)
     except Exception:
         pass
 
-    # 7. Anonymized multi-user frequent queries (count >= 3 only — NEVER leaks single-user private history)
+    # 3. ITHome RSS (IT之家 — Tech, Science & Hardware)
+    try:
+        raw = _fetch_text("https://www.ithome.com/rss/", timeout=4.5)
+        it_list = [{"title": t, "source": "ithome"} for t in _parse_rss_titles(raw, 10)]
+        if it_list:
+            buckets.append(it_list)
+    except Exception:
+        pass
+
+    # 4. OSChina News RSS (开源中国 — Open Source & Infrastructure)
+    try:
+        raw = _fetch_text("https://www.oschina.net/news/rss", timeout=4.5)
+        os_list = [{"title": t, "source": "oschina"} for t in _parse_rss_titles(raw, 8)]
+        if os_list:
+            buckets.append(os_list)
+    except Exception:
+        pass
+
+    # 5. Sspai Hot (少数派 — High-Taste Digital Tools, Academic & Productivity)
+    try:
+        j = json.loads(
+            _fetch_text(
+                "https://sspai.com/api/v1/article/tag/page/get?limit=8&offset=0&tag=%E7%83%AD%E9%97%A8%E6%96%87%E7%AB%A0&released=false",
+                timeout=4.0,
+            )
+        )
+        sp_list = [
+            {"title": str(row.get("title") or "").strip()[:60], "source": "sspai"}
+            for row in (j.get("data") or [])[:6]
+            if str(row.get("title") or "").strip()
+        ]
+        if sp_list:
+            buckets.append(sp_list)
+    except Exception:
+        pass
+
+    # 6. Anonymized multi-user frequent queries (count >= 3 only — NEVER leaks single-user private history)
     if store is not None:
         try:
             with store._lock:
                 rows = store._conn.execute(
-                    "SELECT display_query, count FROM search_queries WHERE count >= 3 ORDER BY count DESC, last_at DESC LIMIT 6"
+                    "SELECT display_query, count FROM search_queries WHERE count >= 3 ORDER BY count DESC, last_at DESC LIMIT 4"
                 ).fetchall()
             f_list = [{"title": str(r["display_query"] or "").strip()[:50], "source": "freq_trend"} for r in rows if r["display_query"]]
             if f_list:
@@ -224,20 +214,20 @@ def collect_hot_candidates(store=None) -> list[dict[str, str]]:
         except Exception:
             pass
 
-    # Interleave buckets round-robin so every mainstream platform is evenly represented!
-    raw: list[dict[str, str]] = []
+    # Interleave buckets round-robin for balanced AI / Science / Open-Source / Hardware diversity
+    raw_items: list[dict[str, str]] = []
     max_len = max((len(b) for b in buckets), default=0)
     for i in range(max_len):
         for b in buckets:
             if i < len(b):
-                raw.append(b[i])
+                raw_items.append(b[i])
 
     # Stage 1: Deterministic compliance pre-filter + deduplication
     clean: list[dict[str, str]] = []
     seen: set[str] = set()
-    for c in raw:
+    for c in raw_items:
         t = re.sub(r"\s+", " ", c["title"]).strip()
-        if len(t) < 3 or len(t) > 64:
+        if len(t) < 3 or len(t) > 68:
             continue
         if UNSAFE_QUERY_RE.search(t) or contains_sensitive_secret(t) or _HOTLIST_BLOCK_RE.search(t):
             continue
@@ -246,13 +236,13 @@ def collect_hot_candidates(store=None) -> list[dict[str, str]]:
             continue
         seen.add(k)
         clean.append({"title": t, "source": c["source"]})
-        if len(clean) >= 32:
+        if len(clean) >= 30:
             break
     return clean
 
 
 def review_and_rank_with_llm(candidates: list[dict[str, str]], *, timeout_s: float = 18.0) -> tuple[list[dict[str, Any]], list[dict[str, str]], str]:
-    """Run local Qwen4-35B compliance audit, topic polishing, and balanced mainstream ranking.
+    """Run local Qwen4-35B compliance audit, topic polishing, and tech/AI editorial ranking.
 
     Returns (approved_items, rejected_items, status_note).
     Fail-closed: raises on LLM failure so caller keeps last approved snapshot instead of publishing unreviewed topics!
@@ -262,16 +252,16 @@ def review_and_rank_with_llm(candidates: list[dict[str, str]], *, timeout_s: flo
 
     numbered = "\n".join(f"{i+1}. [{c['source']}] {c['title']}" for i, c in enumerate(candidates))
     sys_prompt = (
-        "你是大众通用搜索引擎 Mirror 首页热搜榜的【安全合规审查官与热榜主编】。\n"
-        "请从来自百度、微博、头条、B站、360、掘金的真实热搜候选中，严格过滤敏感不合规内容，选出 6~8 条当下最值得普通用户搜索的热点词条，输出严格合法的 JSON 对象（不要输出 Markdown 代码块或任何额外解释）。\n"
-        "安全审查红线（一票否决，放入 rejected）：\n"
-        "1. 任何涉政敏感、官员落马/反腐、军事冲突、灾害爆炸/人员伤亡、恶性案件、低俗色情、赌博诈骗；\n"
-        "2. 明星隐私八卦/饭圈撕逼、低俗情绪煽动/带粗口的标题党、个人隐私信息；\n"
-        "3. 同一事件重复词条只保留最具代表性的 1 条，其余淘汰。\n"
-        "热榜精选与均衡排序规则（放入 approved，共 6~8 条，按热度与大众关注度 score 降序）：\n"
-        "1. 面向大众通用用户，必须保持领域均衡：涵盖民生消费/出行新规/经济趋势（2~3 条）、数码科技/AI/新能源（1~2 条）、体育赛事/校园考试/文旅生活（2~3 条）；不要全部选程序员技术文章；\n"
-        "2. 将词条润色为自然简洁、一看就想点开搜的热搜短语（5~15 字，不带引号/感叹号/前缀），标注 tag（仅限 热点、科技、生活、体育、AI 之一，仅后台记录用）和 score（70~99 整数）。\n"
-        '严格返回 JSON 格式：{"approved":[{"query":"...","tag":"热点","score":95,"source":"..."}],"rejected":[{"title":"...","reason":"..."}]}'
+        "你是面向高校与开发者的科技 AI 搜索引擎 Mirror 首页推荐栏的【安全合规审查官与科技主编】。\n"
+        "请从候选科技/AI/开源/科学热榜中严格过滤不合规或低质内容，精选出 4~6 条最有格调、最值得搜索的技术与前沿热点，输出严格合法的 JSON 对象（不要输出 Markdown 代码块或任何额外解释）。\n"
+        "安全与品质红线（一票否决，放入 rejected）：\n"
+        "1. 任何涉政敏感、商业软文/中标通稿/榜单宣传、灾害事故、低俗八卦、情绪煽动/粗口标题党、个人隐私；\n"
+        "2. 过于冷门零碎的小众版本发版日志（如某不知名工具 v1.6.11 发版）或纯个人流水账；\n"
+        "3. 同一主题重复词条只保留 1 条。\n"
+        "精选与排序规则（放入 approved，共 4~6 条，按关注度与格调 score 降序）：\n"
+        "1. 紧扣 Mirror 调性：聚焦 **AI 大模型突破、前沿科学发现、重磅开源项目/Agent 工程、硬核数码科技**，兼顾高校科研与开发者兴趣；\n"
+        "2. 提炼为干练优雅的中文搜索短语（6~15 字，不带引号/感叹号/前缀/营销词，读起来像用户主动想搜的话题），标注 tag（仅限 AI、科技、开源、科学、开发 之一，仅后台记录）和 score（75~99 整数）。\n"
+        '严格返回 JSON 格式：{"approved":[{"query":"...","tag":"AI","score":95,"source":"..."}],"rejected":[{"title":"...","reason":"..."}]}'
     )
 
     payload = json.dumps({
