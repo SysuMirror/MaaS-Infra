@@ -9,6 +9,8 @@ const loadingRoute = ref(false);
 const searchStats = ref(null);
 const loadingSearch = ref(false);
 const searchAudit = ref(null);
+const searchHotlist = ref(null);
+const refreshingHotlist = ref(false);
 const auditChannel = ref('all');
 const auditFilter = ref('');
 const seedUrl = ref("");
@@ -19,7 +21,22 @@ async function loadSearchStats() {
   const r = await infraApi.searchStats();
   loadingSearch.value = false;
   if (r.ok) searchStats.value = r.data;
-  if (store.isAdmin) loadSearchAudit();
+  if (store.isAdmin) { loadSearchAudit(); loadSearchHotlist(); }
+}
+
+async function loadSearchHotlist() {
+  if (!store.isAdmin) return;
+  const r = await infraApi.searchHotlist();
+  if (r.ok) searchHotlist.value = r.data;
+}
+
+async function doRefreshHotlist() {
+  refreshingHotlist.value = true;
+  const r = await infraApi.searchHotlistRefresh();
+  refreshingHotlist.value = false;
+  if (!r.ok) return showToast("热榜审查刷新失败: " + r.error);
+  searchHotlist.value = r.data;
+  showToast(`热榜已完成 AI 审查重排：通过 ${r.data?.approved_count ?? 0} 条，拦截 ${r.data?.rejected_count ?? 0} 条`);
 }
 
 async function loadSearchAudit() {
@@ -354,6 +371,28 @@ onMounted(() => {
               </tr>
             </tbody>
           </table>
+        </div>
+      </div>
+
+      <div v-if="store.isAdmin" style="margin-top:16px;padding-top:14px;border-top:1px solid var(--line-soft, #e5e7eb)">
+        <div class="card-h" style="margin-bottom:8px;padding:0">
+          <h3 style="font-size:13.5px;margin:0">首页推荐热榜（AI 安全审查 & 排序）</h3>
+          <div class="btn-row">
+            <span v-if="searchHotlist" class="pill info mono">
+              存储 {{ searchHotlist.backend || "-" }} · 通过 {{ (searchHotlist.items || []).length }} · 拦截 {{ (searchHotlist.rejected || []).length }}
+            </span>
+            <button class="btn sm primary" :disabled="refreshingHotlist" @click="doRefreshHotlist">
+              {{ refreshingHotlist ? "AI 审查中…" : "立即审查刷新" }}
+            </button>
+          </div>
+        </div>
+        <div v-if="searchHotlist?.items?.length" class="btn-row" style="flex-wrap:wrap;gap:6px;margin-bottom:8px">
+          <span v-for="(it, idx) in searchHotlist.items" :key="it.query" class="pill ok">
+            #{{ idx + 1 }} [{{ it.tag }}] {{ it.query }} ({{ it.score }})
+          </span>
+        </div>
+        <div v-if="searchHotlist?.rejected?.length" class="muted" style="font-size:11.5px">
+          最近拦截：{{ searchHotlist.rejected.slice(0, 4).map((x) => `${x.title}（${x.reason}）`).join("；") }}
         </div>
       </div>
 

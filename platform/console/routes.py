@@ -602,6 +602,12 @@ def handle_infra_request(
             if not is_admin:
                 _send_json(handler, 403, {"ok": False, "error": "Admin permission required"})
                 return True
+            if path == "/api/infra/search/hotlist" and method == "GET":
+                _send_json(handler, 200, {"ok": True, "data": eng.hotlist.get_admin_state()})
+                return True
+            if path == "/api/infra/search/hotlist/refresh" and method == "POST":
+                _send_json(handler, 200, {"ok": True, "data": eng.hotlist.refresh_now(use_llm=True)})
+                return True
             if path == "/api/infra/search/audit" and method == "GET":
                 ch = (qs.get("channel") or [""])[0]
                 qf = (qs.get("q") or [""])[0]

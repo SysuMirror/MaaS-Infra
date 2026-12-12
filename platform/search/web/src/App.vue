@@ -9,12 +9,24 @@ const TABS = [
   { id: "code", label: "代码", apiTab: "code", ai: false },
 ];
 
-const QUICK_CHIPS = [
-  "SGLang PagedExperts 原理与架构",
-  "Fate 跨层门控 MoE 论文",
-  "vLLM CUDA OOM 排查与显存优化",
-  "FlashAttention-3 核心改进",
+const DEFAULT_CHIPS = [
+  { query: "SGLang PagedExperts 架构", tag: "AI" },
+  { query: "vLLM 显存优化与部署", tag: "AI" },
+  { query: "MCP 协议开发实践", tag: "开发" },
+  { query: "Docker 国内镜像加速方案", tag: "实用" },
 ];
+
+const hotChips = ref([...DEFAULT_CHIPS]);
+
+async function loadHotlist() {
+  try {
+    const r = await fetch("/api/search/hotlist?limit=6");
+    const j = await r.json();
+    if (j.ok && Array.isArray(j.data?.items) && j.data.items.length) {
+      hotChips.value = j.data.items;
+    }
+  } catch {}
+}
 
 const queryInput = ref("");
 const activeQuery = ref("");
@@ -535,6 +547,7 @@ async function openReader(item) {
 }
 
 onMounted(() => {
+  loadHotlist();
   const params = new URLSearchParams(window.location.search);
   const q = params.get("q");
   const tab = params.get("tab");
@@ -704,10 +717,17 @@ onMounted(() => {
         </div>
       </div>
 
-      <!-- Quiet Curated Suggestions -->
+      <!-- Curated, Compliance-Audited & Ranked Hotlist Recommendations -->
       <div class="sr-hero-chips">
-        <button v-for="c in QUICK_CHIPS" :key="c" type="button" class="sr-chip" @click="submitSearch(c)">
-          {{ c }}
+        <button
+          v-for="c in hotChips"
+          :key="c.query"
+          type="button"
+          class="sr-chip"
+          @click="submitSearch(c.query)"
+        >
+          <span v-if="c.tag" class="sr-chip-tag">{{ c.tag }}</span>
+          <span>{{ c.query }}</span>
         </button>
       </div>
 

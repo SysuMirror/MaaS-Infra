@@ -12,6 +12,7 @@ import time
 from pathlib import Path
 from typing import Any
 
+from .hotlist import HotlistManager
 from .plugins import PluginRegistry
 from .providers import SearchProvider, build_default_providers, fetch_live_suggestions
 from .query_planner import (
@@ -234,6 +235,7 @@ class SearchEngine:
         self.store = SearchStore(db_path=db_path)
         self.plugins = PluginRegistry()
         self._custom_providers = providers is not None
+        self.hotlist = HotlistManager(self.store, start_scheduler=(not self._custom_providers))
         self.providers = providers if providers is not None else build_default_providers()
         self._enable_llm_rewrite = (not self._custom_providers) if enable_llm_rewrite is None else bool(enable_llm_rewrite)
         if load_plugins:
