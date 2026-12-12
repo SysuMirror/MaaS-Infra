@@ -73,6 +73,7 @@ from gateway import tts_routes as _gw_tts
 from gateway.http_server import RagHTTPServer
 from gateway.static_cache import StaticAssetCache
 from console.routes import handle_infra_request as _handle_infra_request, is_infra_path as _is_infra_path, start_console_telemetry as _start_console_telemetry
+from search.routes import handle_search_web_request as _handle_search_web_request, is_search_web_path as _is_search_web_path
 from rag import chunking as _rag_chunking
 from rag import context_engine as _rag_ctx
 from rag import window_guard as _rag_wg
@@ -1299,6 +1300,9 @@ class Handler(BaseHTTPRequestHandler):
     def do_HEAD(self):
         self._rec = None
         self._inflight_held = False
+        if _is_search_web_path(self.path):
+            _handle_search_web_request(self, "HEAD", self.path)
+            return
         if _is_infra_path(self.path):
             _handle_infra_request(self, "HEAD", self.path, gw_snapshot_fn=health, oauth_session_fn=self._session, concurrency_fn=concurrency, gov_control={"get": _infra_gov_get, "update": _infra_gov_update})
             return
@@ -1352,6 +1356,9 @@ class Handler(BaseHTTPRequestHandler):
         # 不在这里清掉，上一条对话的记录会被后面的（比如 /metrics）继续写进去。必须按请求复位。
         self._rec = None
         self._inflight_held = False
+        if _is_search_web_path(self.path):
+            _handle_search_web_request(self, "GET", self.path)
+            return
         if _is_infra_path(self.path):
             _handle_infra_request(self, "GET", self.path, gw_snapshot_fn=health, oauth_session_fn=self._session, concurrency_fn=concurrency, gov_control={"get": _infra_gov_get, "update": _infra_gov_update})
             return
@@ -1489,6 +1496,9 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         self._rec = None                      # 见 do_GET 里的说明：连接复用时要按请求复位
         self._inflight_held = False
+        if _is_search_web_path(self.path):
+            _handle_search_web_request(self, "POST", self.path)
+            return
         if _is_infra_path(self.path):
             _handle_infra_request(self, "POST", self.path, gw_snapshot_fn=health, oauth_session_fn=self._session, concurrency_fn=concurrency, gov_control={"get": _infra_gov_get, "update": _infra_gov_update})
             return

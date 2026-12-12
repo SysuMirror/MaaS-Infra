@@ -523,6 +523,24 @@ def handle_infra_request(
         from search.engine import get_search_engine
         eng = get_search_engine()
         try:
+            if path.startswith("/api/infra/search/go/") and method in ("GET", "HEAD"):
+                doc_id = path[len("/api/infra/search/go/"):].strip()
+                hit = eng.resolve_click(doc_id)
+                if not hit:
+                    _send_json(handler, 404, {"ok": False, "error": "Unknown or unregistered redirect ID"})
+                    return True
+                _send_bytes(
+                    handler,
+                    302,
+                    "text/plain; charset=utf-8",
+                    b"",
+                    extra_headers={
+                        "Location": hit["url"],
+                        "Referrer-Policy": "no-referrer",
+                    },
+                    cache_control="no-store",
+                )
+                return True
             if path == "/api/infra/search/stats" and method == "GET":
                 _send_json(handler, 200, {"ok": True, "data": eng.get_stats(public=not is_admin)})
                 return True

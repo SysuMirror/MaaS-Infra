@@ -279,9 +279,9 @@ onMounted(() => {
           <div class="sk-s">总抓取 {{ searchStats.runtime?.total_fetches ?? 0 }} · 省出网 {{ searchStats.runtime?.l2_page_hits ?? 0 }} 次</div>
         </div>
         <div class="sk-card">
-          <div class="sk-l">并发在途合并</div>
-          <div class="sk-v mono">{{ searchStats.runtime?.coalesced_hits ?? 0 }}</div>
-          <div class="sk-s">本地直出 {{ searchStats.runtime?.local_fastpath_hits ?? 0 }} · 总查询 {{ searchStats.runtime?.total_queries ?? 0 }}</div>
+          <div class="sk-l">302 外链点击统计</div>
+          <div class="sk-v mono">{{ searchStats.index?.total_outbound_clicks ?? 0 }}</div>
+          <div class="sk-s">在途合并 {{ searchStats.runtime?.coalesced_hits ?? 0 }} · 本地直出 {{ searchStats.runtime?.local_fastpath_hits ?? 0 }}</div>
         </div>
       </div>
 
@@ -318,6 +318,27 @@ onMounted(() => {
             </tr>
           </tbody>
         </table>
+      </div>
+
+      <div v-if="searchStats?.index?.top_clicked_docs?.length" style="margin-top:12px">
+        <div class="muted" style="font-size:11.5px;margin-bottom:6px">热门外链点击排行（经由受控 302 跳转统计）</div>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr><th>标题</th><th>目标域名</th><th>跳转 ID</th><th>点击次数</th></tr>
+            </thead>
+            <tbody>
+              <tr v-for="c in searchStats.index.top_clicked_docs" :key="c.doc_id">
+                <td>
+                  <a :href="c.redirect_url" target="_blank" rel="noopener noreferrer nofollow ugc" class="md-link">{{ c.title }}</a>
+                </td>
+                <td class="mono muted">{{ c.host }}</td>
+                <td class="mono muted">{{ c.doc_id }}</td>
+                <td class="mono"><strong>{{ c.clicks }}</strong></td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
       </div>
     </div>
 

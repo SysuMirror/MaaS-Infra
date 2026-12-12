@@ -230,6 +230,42 @@ class TestConsoleRoutesAndSafety(unittest.TestCase):
                 self.assertIn("frame-src 'none'", csp)
                 self.assertEqual(h.resp_headers.get("Referrer-Policy"), "no-referrer")
 
+    def test_search_302_anti_open_redirect(self):
+        from unittest import mock
+        from search.engine import SearchEngine
+        from search.store import make_doc_id
+        with tempfile.TemporaryDirectory() as td:
+            auth = ConsoleAuth(token_file=Path(td) / "tok.txt", admins_file=Path(td) / "admins.json", env_token="tok-xyz")
+            ops = ConsoleOps()
+            eng = SearchEngine(db_path=Path(td) / "s.db", providers={})
+            canon = eng.store.upsert_page(
+                "https://github.com/sgl-project/sglang",
+                title="SGLang",
+                snippet="fast serving",
+                source="github_repo",
+            )
+            did = make_doc_id(canon)
+            with mock.patch("search.engine.get_search_engine", return_value=eng):
+                # Valid registered doc_id -> 302 Found + exact Location + no-store + no-referrer + click count=1
+                h_ok = _MockHandler("GET")
+                handle_infra_request(h_ok, "GET", f"/api/infra/search/go/{did}", oauth_session_fn=lambda: None, auth=auth, ops=ops)
+                self.assertEqual(h_ok.status, 302)
+                self.assertEqual(h_ok.resp_headers.get("Location"), canon)
+                self.assertEqual(h_ok.resp_headers.get("Cache-Control"), "no-store")
+                self.assertEqual(h_ok.resp_headers.get("Referrer-Policy"), "no-referrer")
+                self.assertEqual(eng.get_stats()["index"]["total_outbound_clicks"], 1)
+
+                # Unregistered / forged / arbitrary URL -> 404 (prevents Open Redirect abuse!)
+                for bad_path in (
+                    "/api/infra/search/go/00000000000000",
+                    "/api/infra/search/go/https://evil.example/?url=https://evil.example",
+                    "/api/infra/search/go/abc?url=https://evil.example",
+                ):
+                    h_bad = _MockHandler("GET")
+                    handle_infra_request(h_bad, "GET", bad_path, oauth_session_fn=lambda: None, auth=auth, ops=ops)
+                    self.assertEqual(h_bad.status, 404, f"expected 404 for {bad_path}")
+            eng.store.close()
+
     def test_guest_agent_proxy_scope(self):
         from unittest import mock
         import console.routes as rmod

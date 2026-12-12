@@ -253,6 +253,8 @@ try {
       `[bad2](data:text/html,<script>alert(1)</script>)`,
       `[bad3](//evil.example/x)`,
       `![tracker](https://evil.example/pixel.png)`,
+      `[bad4](/api/infra/logout)`,
+      `[SafeGo](/api/infra/search/go/0123456789abcd)`,
       `[SGLang](https://github.com/sgl-project/sglang?a=1&b=2)`,
     ].join("\n");
     const rendered = renderMarkdown(xssMd);
@@ -262,6 +264,8 @@ try {
     assert.ok(!/href="javascript:/i.test(rendered), "javascript: href must be blocked");
     assert.ok(!/href="data:/i.test(rendered), "data: href must be blocked");
     assert.ok(!/href="\/\//i.test(rendered), "protocol-relative // href must be blocked");
+    assert.ok(!/href="\/api\/infra\/logout"/i.test(rendered), "arbitrary internal path href must be blocked");
+    assert.ok(rendered.includes('href="/api/infra/search/go/0123456789abcd"'), "DB-bound 302 search redirect link must be allowed");
     assert.ok(rendered.includes('href="https://github.com/sgl-project/sglang?a=1&amp;b=2"'), "safe https link with query must render cleanly without double escaping");
     assert.ok(rendered.includes('rel="noopener noreferrer nofollow ugc"'), "external links must include strict rel attributes");
   }

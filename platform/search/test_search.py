@@ -184,6 +184,27 @@ class TestHybridSearchPlatform(unittest.TestCase):
             self.assertEqual(p_fail.circuit_state(), "open")
             st = eng.get_stats()
             self.assertGreaterEqual(st["index"]["total_indexed_docs"], 2)
+
+            # Anti-Open-Redirect DB-bound doc_id click tracking
+            r_item = r_l1["results"][0]
+            self.assertRegex(r_item["doc_id"], r"^[a-f0-9]{14}$")
+            self.assertEqual(r_item["redirect_url"], f"/api/infra/search/go/{r_item['doc_id']}")
+            hit1 = eng.resolve_click(r_item["doc_id"])
+            hit2 = eng.resolve_click(r_item["doc_id"])
+            self.assertIsNotNone(hit1)
+            self.assertEqual(hit1["url"], r_item["url"])
+            self.assertEqual(hit2["clicks"], 2)
+            # Unknown / forged / non-hex IDs MUST be rejected (None -> 404)
+            self.assertIsNone(eng.resolve_click("00000000000000"))
+            self.assertIsNone(eng.resolve_click("https://evil.com"))
+            self.assertIsNone(eng.resolve_click("../etc/passwd"))
+            # Internal doc:// entries MUST NEVER redirect externally
+            eng.store.upsert_page("doc://INTERNAL.md", title="Internal", body="internal doc", source="local_docs", is_full_page=True)
+            doc_hits = eng.store.search_local_fts("internal doc")
+            self.assertIsNone(eng.resolve_click(doc_hits[0]["doc_id"]))
+            st2 = eng.get_stats()
+            self.assertEqual(st2["index"]["total_outbound_clicks"], 2)
+            self.assertEqual(st2["index"]["top_clicked_docs"][0]["clicks"], 2)
             eng.store.close()
 
 
