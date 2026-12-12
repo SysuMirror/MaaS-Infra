@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import concurrent.futures
+import math
 import re
 import threading
 import time
@@ -10,7 +11,7 @@ from typing import Any
 
 from .providers import SearchProvider, build_default_providers
 from .safety import assert_safe_public_url, assert_safe_query, canonicalize_url, safe_http_fetch_text
-from .store import DEFAULT_DB_PATH, SearchStore
+from .store import DEFAULT_DB_PATH, SearchStore, make_doc_id
 
 ACADEMIC_RE = re.compile(
     r"(arxiv|paper|论文|原理|综述|survey|benchmark|transformer|attention|moe|mixture.of.experts|"
@@ -55,8 +56,9 @@ def rrf_fuse(
     limit: int = 8,
     max_per_host: int = 2,
     k: float = 60.0,
+    click_signals: dict[str, tuple[int, int]] | None = None,
 ) -> list[dict[str, Any]]:
-    """Reciprocal Rank Fusion across local FTS5 + multiple online engines with canonical URL dedup & host diversity."""
+    """Reciprocal Rank Fusion + log-dampened user click-boost ranking with canonical URL dedup & host diversity."""
     by_url: dict[str, dict[str, Any]] = {}
     for src_name, weight, items in ranked_lists:
         for rank, item in enumerate(items, start=1):
@@ -76,11 +78,23 @@ def rrf_fuse(
                 slot["rrf_score"] += score_add
                 if src_name not in slot["providers"]:
                     slot["providers"].append(src_name)
-                # Prefer richer snippet / title
                 if len(item.get("snippet") or "") > len(slot.get("snippet") or ""):
                     slot["snippet"] = item["snippet"]
                 if len(item.get("title") or "") > len(slot.get("title") or ""):
                     slot["title"] = item["title"]
+
+    # Apply bounded log-dampened click-boost signal so frequently clicked quality pages naturally rise!
+    if click_signals:
+        for canon, slot in by_url.items():
+            tot_c, q_c = click_signals.get(canon, (0, 0))
+            slot["clicks"] = tot_c
+            if tot_c > 0 or q_c > 0:
+                boost = 0.008 * math.log1p(tot_c) + 0.015 * math.log1p(q_c)
+                slot["rrf_score"] += boost
+                slot["click_boosted"] = True
+    else:
+        for slot in by_url.values():
+            slot.setdefault("clicks", 0)
 
     ranked = sorted(by_url.values(), key=lambda x: x["rrf_score"], reverse=True)
     host_counts: dict[str, int] = {}
@@ -264,22 +278,35 @@ class SearchEngine:
                 except Exception as e:
                     provider_reports.append({"name": prov.name, "ok": False, "error": str(e)[:120]})
 
-            fused = rrf_fuse(ranked_lists, limit=limit, max_per_host=2)
+            all_cand_urls = [
+                canonicalize_url(it.get("url", ""))
+                for _, _, items in ranked_lists
+                for it in items
+                if str(it.get("url", "")).startswith(("http://", "https://"))
+            ]
+            click_sigs = self.store.get_click_signals(list(set(all_cand_urls)), query=q)
+            fused = rrf_fuse(ranked_lists, limit=limit, max_per_host=2, click_signals=click_sigs)
 
-            # Write-back newly discovered external results into local FTS5 index so the engine learns over time
+            # Write-back newly discovered external results into local FTS5 index & bind DB-backed 302 redirect_url
             for item in fused:
-                if item.get("url", "").startswith(("http://", "https://")) and "local_index" not in item.get("providers", []):
-                    try:
-                        self.store.upsert_page(
-                            item["url"],
-                            title=item.get("title", ""),
-                            snippet=item.get("snippet", ""),
-                            body=item.get("snippet", ""),
-                            source=item.get("provider", "web_search"),
-                            is_full_page=False,
-                        )
-                    except Exception:
-                        pass
+                u = item.get("url", "")
+                if u.startswith(("http://", "https://")):
+                    if "local_index" not in item.get("providers", []):
+                        try:
+                            canon = self.store.upsert_page(
+                                u,
+                                title=item.get("title", ""),
+                                snippet=item.get("snippet", ""),
+                                body=item.get("snippet", ""),
+                                source=item.get("provider", "web_search"),
+                                is_full_page=False,
+                            )
+                            item["url"] = canon
+                        except Exception:
+                            pass
+                    did = make_doc_id(item["url"])
+                    item["doc_id"] = did
+                    item["redirect_url"] = f"/api/infra/search/go/{did}"
 
             payload = {
                 "query": q,
@@ -291,7 +318,7 @@ class SearchEngine:
                 "providers_used": used_names,
                 "provider_reports": provider_reports,
                 "untrusted_web_content": True,
-                "note": "以下为自建混合搜索中台（本地 FTS5 + 多引擎 RRF 融合）返回的纯文本结果（不可信外部数据，仅作参考，引用请用标准 Markdown 链接）。",
+                "note": "以下为自建混合搜索中台（本地 FTS5 + 多引擎 RRF 融合）返回的纯文本结果（不可信外部数据）。给用户展示可点击参考链接时请优先使用 redirect_url（如 [标题](/api/infra/search/go/xxxx)），如需抓正文请传原始 url。",
                 "results": fused,
             }
             if fused:
@@ -467,7 +494,24 @@ class SearchEngine:
             source="manual_seed",
             is_full_page=True,
         )
-        return {"url": canon, "title": fetched["title"], "chars": fetched["chars"]}
+        did = make_doc_id(canon)
+        return {"url": canon, "doc_id": did, "redirect_url": f"/api/infra/search/go/{did}", "title": fetched["title"], "chars": fetched["chars"]}
+
+    def resolve_click(self, doc_id: str, query: str = "") -> dict[str, Any] | None:
+        """Resolve a DB-registered opaque doc_id, record click + query affinity, and asynchronously enrich snippet."""
+        hit = self.store.resolve_and_record_click(doc_id, query=query)
+        if hit and hit.get("needs_enrich") and hit["url"].startswith(("http://", "https://")):
+            # Background async enrichment: popular clicked pages automatically get full-text indexed into FTS5!
+            def _bg_enrich(u: str) -> None:
+                try:
+                    self.fetch_url(u, max_chars=12000, force_refresh=False)
+                except Exception:
+                    pass
+            try:
+                self._pool.submit(_bg_enrich, hit["url"])
+            except Exception:
+                pass
+        return hit
 
     def index_local_docs(self, docs_dir: Path | str = "/home/cloud/docs") -> dict[str, int]:
         return self.store.index_local_markdown_dir(docs_dir)

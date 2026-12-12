@@ -12,9 +12,15 @@ import urllib.parse
 from pathlib import Path
 from typing import Any
 
-from .safety import canonicalize_url
+from .safety import UNSAFE_HOST_RE, canonicalize_url
 
 DEFAULT_DB_PATH = Path(os.environ.get("SYSUMIRROR_SEARCH_DB", "/home/cloud/logs/search_index.db"))
+DOC_ID_RE = re.compile(r"^[a-f0-9]{14}$")
+
+
+def make_doc_id(canonical_url: str) -> str:
+    """Deterministic 14-hex DB-bound opaque ID for a canonical URL."""
+    return hashlib.sha256(("sysumirror-go:" + str(canonical_url)).encode("utf-8")).hexdigest()[:14]
 
 # Tokenize text for SQLite FTS5 unicode61: preserves ASCII words/numbers AND emits CJK character bigrams
 _TOKEN_CHUNK_RE = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9_.-]{1,}|[\u4e00-\u9fff]+")
@@ -93,6 +99,7 @@ class SearchStore:
 
                 CREATE TABLE IF NOT EXISTS pages (
                     url TEXT PRIMARY KEY,
+                    doc_id TEXT UNIQUE,
                     host TEXT NOT NULL,
                     title TEXT NOT NULL DEFAULT '',
                     snippet TEXT NOT NULL DEFAULT '',
@@ -101,10 +108,20 @@ class SearchStore:
                     source TEXT NOT NULL DEFAULT 'web_search',
                     fetched_at REAL NOT NULL,
                     updated_at REAL NOT NULL,
-                    hits INTEGER NOT NULL DEFAULT 0
+                    hits INTEGER NOT NULL DEFAULT 0,
+                    clicks INTEGER NOT NULL DEFAULT 0,
+                    last_click_at REAL NOT NULL DEFAULT 0
                 );
                 CREATE INDEX IF NOT EXISTS idx_pages_source ON pages(source);
                 CREATE INDEX IF NOT EXISTS idx_pages_updated ON pages(updated_at DESC);
+
+                CREATE TABLE IF NOT EXISTS search_clicks (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    query_norm TEXT NOT NULL DEFAULT '',
+                    doc_id TEXT NOT NULL,
+                    clicked_at REAL NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_sclicks_q ON search_clicks(query_norm, doc_id);
 
                 CREATE VIRTUAL TABLE IF NOT EXISTS docs_fts USING fts5(
                     url UNINDEXED,
@@ -116,6 +133,19 @@ class SearchStore:
                 );
                 """
             )
+            # Safe idempotent migration for pre-existing search_index.db tables
+            cols = {r[1] for r in self._conn.execute("PRAGMA table_info(pages)").fetchall()}
+            if "doc_id" not in cols:
+                self._conn.execute("ALTER TABLE pages ADD COLUMN doc_id TEXT")
+            if "clicks" not in cols:
+                self._conn.execute("ALTER TABLE pages ADD COLUMN clicks INTEGER NOT NULL DEFAULT 0")
+            if "last_click_at" not in cols:
+                self._conn.execute("ALTER TABLE pages ADD COLUMN last_click_at REAL NOT NULL DEFAULT 0")
+            # Backfill doc_id for any pre-existing rows
+            missing = self._conn.execute("SELECT url FROM pages WHERE doc_id IS NULL OR doc_id = ''").fetchall()
+            for row in missing:
+                self._conn.execute("UPDATE pages SET doc_id = ? WHERE url = ?", (make_doc_id(row["url"]), row["url"]))
+            self._conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_pages_doc_id ON pages(doc_id)")
             self._conn.commit()
 
     def close(self) -> None:
@@ -191,6 +221,7 @@ class SearchStore:
         is_full_page: bool = False,
     ) -> str:
         canon = canonicalize_url(url) if url.startswith(("http://", "https://")) else url
+        doc_id = make_doc_id(canon)
         host = urllib.parse.urlsplit(canon).hostname or ("local-docs" if canon.startswith("doc://") else "local")
         now = time.time()
         clean_title = (title or "")[:240]
@@ -217,9 +248,10 @@ class SearchStore:
 
             self._conn.execute(
                 """
-                INSERT INTO pages(url, host, title, snippet, body, content_hash, source, fetched_at, updated_at, hits)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0)
+                INSERT INTO pages(url, doc_id, host, title, snippet, body, content_hash, source, fetched_at, updated_at, hits)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0)
                 ON CONFLICT(url) DO UPDATE SET
+                    doc_id=COALESCE(pages.doc_id, excluded.doc_id),
                     host=excluded.host,
                     title=excluded.title,
                     snippet=excluded.snippet,
@@ -229,7 +261,7 @@ class SearchStore:
                     fetched_at=CASE WHEN ? THEN excluded.fetched_at ELSE pages.fetched_at END,
                     updated_at=excluded.updated_at
                 """,
-                (canon, host, merged_title, merged_snip, merged_body, content_hash, merged_src, now, now, 1 if is_full_page else 0),
+                (canon, doc_id, host, merged_title, merged_snip, merged_body, content_hash, merged_src, now, now, 1 if is_full_page else 0),
             )
             # Refresh FTS5 inverted entry
             self._conn.execute("DELETE FROM docs_fts WHERE url = ?", (canon,))
@@ -245,6 +277,72 @@ class SearchStore:
             )
             self._conn.commit()
         return canon
+
+    def resolve_and_record_click(self, doc_id: str, query: str = "") -> dict[str, Any] | None:
+        """Closed-whitelist redirect lookup: ONLY redirects IDs registered in our pages DB (prevents Open Redirect)."""
+        did = str(doc_id or "").strip().lower()
+        if not DOC_ID_RE.match(did):
+            return None
+        now = time.time()
+        q_norm = re.sub(r"\s+", " ", (query or "").strip().lower())[:160]
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT url, host, title, source, clicks, length(body) AS blen FROM pages WHERE doc_id = ?",
+                (did,),
+            ).fetchone()
+            if not row:
+                return None
+            url = str(row["url"] or "")
+            host = str(row["host"] or "")
+            # Strict double-lock: never redirect internal doc:// entries or non-http(s) or blocked hosts
+            if not url.startswith(("http://", "https://")) or UNSAFE_HOST_RE.search(host):
+                return None
+            new_clicks = int(row["clicks"] or 0) + 1
+            self._conn.execute(
+                "UPDATE pages SET clicks = ?, last_click_at = ? WHERE doc_id = ?",
+                (new_clicks, now, did),
+            )
+            self._conn.execute(
+                "INSERT INTO search_clicks(query_norm, doc_id, clicked_at) VALUES (?, ?, ?)",
+                (q_norm, did, now),
+            )
+            self._conn.commit()
+            needs_enrich = row["source"] not in ("web_fetch", "manual_seed", "local_docs") or int(row["blen"] or 0) < 400
+            return {
+                "doc_id": did,
+                "url": url,
+                "host": host,
+                "title": row["title"],
+                "clicks": new_clicks,
+                "needs_enrich": needs_enrich,
+            }
+
+    def get_click_signals(self, urls: list[str], query: str = "") -> dict[str, tuple[int, int]]:
+        """Batch-fetch (total_clicks, query_specific_clicks) for click-boosted ranking."""
+        if not urls:
+            return {}
+        q_norm = re.sub(r"\s+", " ", (query or "").strip().lower())[:160]
+        placeholders = ",".join("?" for _ in urls)
+        out: dict[str, tuple[int, int]] = {}
+        with self._lock:
+            rows = self._conn.execute(
+                f"SELECT url, doc_id, clicks FROM pages WHERE url IN ({placeholders})",
+                urls,
+            ).fetchall()
+            did_to_url = {r["doc_id"]: r["url"] for r in rows if r["doc_id"]}
+            for r in rows:
+                out[r["url"]] = (int(r["clicks"] or 0), 0)
+            if q_norm and did_to_url:
+                d_ph = ",".join("?" for _ in did_to_url)
+                qrows = self._conn.execute(
+                    f"SELECT doc_id, COUNT(*) AS cnt FROM search_clicks WHERE query_norm = ? AND doc_id IN ({d_ph}) GROUP BY doc_id",
+                    [q_norm, *did_to_url.keys()],
+                ).fetchall()
+                for qr in qrows:
+                    u = did_to_url.get(qr["doc_id"])
+                    if u and u in out:
+                        out[u] = (out[u][0], int(qr["cnt"] or 0))
+        return out
 
     def get_page(self, url: str, *, max_age_s: float = 21600.0) -> dict[str, Any] | None:
         canon = canonicalize_url(url) if url.startswith(("http://", "https://")) else url
@@ -285,6 +383,7 @@ class SearchStore:
                     """
                     SELECT
                         f.url,
+                        p.doc_id,
                         p.host,
                         p.title,
                         p.snippet,
@@ -314,19 +413,22 @@ class SearchStore:
             if overlap < 0.25 and len(q_terms) >= 2:
                 continue
             snip = (r["snippet"] or r["body"][:280] or "").strip()
-            results.append(
-                {
-                    "title": r["title"] or r["url"],
-                    "url": r["url"],
-                    "source": r["host"],
-                    "provider": "local_index",
-                    "origin_source": r["source"],
-                    "snippet": snip[:360],
-                    "local_overlap": round(overlap, 3),
-                    "bm25": round(float(r["score"]), 4),
-                    "age_s": int(age_s),
-                }
-            )
+            did = r["doc_id"] or make_doc_id(r["url"])
+            item_out = {
+                "title": r["title"] or r["url"],
+                "url": r["url"],
+                "doc_id": did,
+                "source": r["host"],
+                "provider": "local_index",
+                "origin_source": r["source"],
+                "snippet": snip[:360],
+                "local_overlap": round(overlap, 3),
+                "bm25": round(float(r["score"]), 4),
+                "age_s": int(age_s),
+            }
+            if str(r["url"]).startswith(("http://", "https://")):
+                item_out["redirect_url"] = f"/api/infra/search/go/{did}"
+            results.append(item_out)
             if len(results) >= limit:
                 break
         return results
@@ -381,12 +483,16 @@ class SearchStore:
             )
             local_docs = int(self._conn.execute("SELECT COUNT(*) FROM pages WHERE source = 'local_docs'").fetchone()[0])
             page_hits = int(self._conn.execute("SELECT COALESCE(SUM(hits),0) FROM pages").fetchone()[0])
+            total_clicks = int(self._conn.execute("SELECT COALESCE(SUM(clicks),0) FROM pages").fetchone()[0])
             active_qcache = int(
                 self._conn.execute("SELECT COUNT(*) FROM query_cache WHERE expires_at > ?", (now,)).fetchone()[0]
             )
             qcache_hits = int(self._conn.execute("SELECT COALESCE(SUM(hits),0) FROM query_cache").fetchone()[0])
             recent_rows = self._conn.execute(
-                "SELECT url, host, title, source, updated_at, hits FROM pages ORDER BY updated_at DESC LIMIT 8"
+                "SELECT url, doc_id, host, title, source, updated_at, hits, clicks FROM pages ORDER BY updated_at DESC LIMIT 8"
+            ).fetchall()
+            top_click_rows = self._conn.execute(
+                "SELECT url, doc_id, host, title, clicks, last_click_at FROM pages WHERE clicks > 0 AND url LIKE 'http%' ORDER BY clicks DESC, last_click_at DESC LIMIT 8"
             ).fetchall()
         db_size_kb = round(self.db_path.stat().st_size / 1024.0, 1) if self.db_path.exists() else 0.0
         return {
@@ -395,15 +501,28 @@ class SearchStore:
             "full_pages_cached": full_pages,
             "local_docs_indexed": local_docs,
             "page_cache_hits": page_hits,
+            "total_outbound_clicks": total_clicks,
             "active_query_cache": active_qcache,
             "query_cache_hits": qcache_hits,
+            "top_clicked_docs": [
+                {
+                    "doc_id": r["doc_id"],
+                    "redirect_url": f"/api/infra/search/go/{r['doc_id']}",
+                    "host": r["host"],
+                    "title": r["title"] or r["url"],
+                    "clicks": r["clicks"],
+                }
+                for r in top_click_rows
+            ],
             "recent_docs": [
                 {
                     "url": r["url"],
+                    "doc_id": r["doc_id"],
                     "host": r["host"],
                     "title": r["title"],
                     "source": r["source"],
                     "hits": r["hits"],
+                    "clicks": r["clicks"],
                     "age_s": int(max(0, now - float(r["updated_at"]))),
                 }
                 for r in recent_rows

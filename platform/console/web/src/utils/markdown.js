@@ -22,6 +22,8 @@ function safeHref(escapedUrl) {
   // Explicitly reject protocol-relative URLs (//evil.com), javascript:, data:, vbscript:, file:, etc.
   if (u.startsWith("//")) return "";
   if (u.startsWith("#")) return esc(u);
+  // Allow ONLY DB-bound search click-tracking 302 redirect paths (blocks arbitrary internal routes)
+  if (/^\/api\/infra\/search\/go\/[a-f0-9]{14}$/.test(u)) return u;
   try {
     const parsed = new URL(u);
     if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return "";
