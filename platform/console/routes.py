@@ -202,6 +202,7 @@ _PUBLIC_READONLY_GET_PATHS = {
     "/api/infra/benchmarks",
     "/api/infra/storage",
     "/api/infra/releases",
+    "/api/infra/search/stats",
 }
 
 
@@ -514,6 +515,63 @@ def handle_infra_request(
                 role="guest", owner=guest_owner, extra_set_cookie=set_ck,
             )
         return True
+
+    # Standalone Hybrid Search Mid-Platform API (/api/infra/search/*)
+    # - /stats (GET), /query (POST), /fetch (POST): available to both Admin and Guest/Agent (SSRF + SafeSearch locked)
+    # - /ingest (POST), /cache/clear (POST): strictly Admin-only
+    if path.startswith("/api/infra/search/"):
+        from search.engine import get_search_engine
+        eng = get_search_engine()
+        try:
+            if path == "/api/infra/search/stats" and method == "GET":
+                _send_json(handler, 200, {"ok": True, "data": eng.get_stats(public=not is_admin)})
+                return True
+            if path == "/api/infra/search/query" and method == "POST":
+                body = _read_json_body(handler)
+                mode = str(body.get("mode") or "hybrid")
+                cnt = int(body.get("count") or 5)
+                queries = body.get("queries")
+                if isinstance(queries, list) and queries:
+                    data = eng.search_batch(queries, count_per_query=cnt, mode=mode)
+                else:
+                    provs = body.get("providers") if isinstance(body.get("providers"), list) else None
+                    data = eng.search(str(body.get("query") or ""), count=cnt, mode=mode, providers=provs)
+                _send_json(handler, 200, {"ok": True, "data": data})
+                return True
+            if path == "/api/infra/search/fetch" and method == "POST":
+                body = _read_json_body(handler)
+                max_c = int(body.get("max_chars") or 6000)
+                urls = body.get("urls")
+                if isinstance(urls, list) and urls:
+                    data = eng.fetch_batch(urls, max_chars_per_page=max_c)
+                else:
+                    data = eng.fetch_url(str(body.get("url") or ""), max_chars=max_c, force_refresh=bool(body.get("force_refresh")))
+                _send_json(handler, 200, {"ok": True, "data": data})
+                return True
+            if not is_admin:
+                _send_json(handler, 403, {"ok": False, "error": "Admin permission required"})
+                return True
+            if path == "/api/infra/search/ingest" and method == "POST":
+                body = _read_json_body(handler)
+                if body.get("action") == "index_docs":
+                    res = eng.index_local_docs("/home/cloud/docs")
+                    _send_json(handler, 200, {"ok": True, "data": res})
+                    return True
+                res = eng.ingest_url(str(body.get("url") or ""))
+                _send_json(handler, 200, {"ok": True, "data": res})
+                return True
+            if path == "/api/infra/search/cache/clear" and method == "POST":
+                cleared = eng.store.clear_query_cache()
+                _send_json(handler, 200, {"ok": True, "data": {"cleared": cleared}})
+                return True
+            _send_json(handler, 404, {"ok": False, "error": f"Unknown search endpoint: {path}"})
+            return True
+        except ValueError as ve:
+            _send_json(handler, 400, {"ok": False, "error": str(ve)})
+            return True
+        except Exception as e:
+            _send_json(handler, 502, {"ok": False, "error": str(e)})
+            return True
 
     if not is_admin and not _is_public_readonly_get(method, path):
         _send_json(handler, 403, {"ok": False, "error": "Admin permission required"})

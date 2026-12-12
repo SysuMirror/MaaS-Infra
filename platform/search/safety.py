@@ -1,0 +1,257 @@
+"""Security, SSRF, XSS stripping, URL canonicalization, and compliance guards for platform/search."""
+from __future__ import annotations
+
+import html
+import ipaddress
+import re
+import socket
+import urllib.parse
+import urllib.request
+from typing import Any
+
+USER_AGENT = "Mozilla/5.0 (compatible; SysuMirror-Search/1.0; +https://ai.ssemarket.cn/infra)"
+MAX_RAW_BYTES = 1_500_000
+MAX_REDIRECTS = 4
+
+ALLOWED_TEXT_MIME_RE = re.compile(
+    r"^(text/(html|plain|markdown|xml|csv)|application/(json|xml|xhtml\+xml|rss\+xml|atom\+xml))",
+    re.I,
+)
+
+FORBIDDEN_HOST_SUFFIXES = (
+    ".local",
+    ".localhost",
+    ".internal",
+    ".lan",
+    ".home",
+    ".corp",
+    ".arpa",
+    ".svc",
+    ".cluster.local",
+)
+
+# Campus-network & public compliance guardrail
+UNSAFE_QUERY_RE = re.compile(
+    r"(色情|涩情|情色|黄文|小黄文|肉文|成人小说|成人影视|成人视频|成人网站|毛片|片源|av女优|约炮|嫖娼|裸聊|"
+    r"porn|hentai|erotic|nsfw|\bxxx\b|xvideos|pornhub|onlyfans|nude|sex\s*story|"
+    r"博彩|赌博|六合彩|时时彩|线上赌场|外挂破解|木马病毒|ddos攻击|sql注入教程)",
+    re.I,
+)
+
+UNSAFE_HOST_RE = re.compile(
+    r"(porn|xvideos|xnxx|xhamster|redtube|youporn|hentai|nhentai|rule34|onlyfans|chaturbate|"
+    r"91porn|sis001|caoliu|t66y|sex\.com|erotic)",
+    re.I,
+)
+
+TRACKING_QUERY_KEYS = {
+    "utm_source", "utm_medium", "utm_campaign", "utm_term", "utm_content", "utm_id",
+    "spm", "from", "fbclid", "gclid", "msclkid", "ref", "ref_src", "share_source",
+}
+
+
+def assert_safe_query(query: str) -> str:
+    q = (query or "").strip()
+    if not q:
+        raise ValueError("搜索关键词不能为空")
+    if UNSAFE_QUERY_RE.search(q):
+        raise ValueError("该搜索内容不符合平台安全与合规规范，已被拦截（仅支持技术、学术与运维相关检索）")
+    return q[:240]
+
+
+def is_private_ip(raw_ip: str) -> bool:
+    """Return True if IPv4/IPv6/IPv4-mapped-IPv6 address is non-public (fail-closed)."""
+    s = (raw_ip or "").strip().strip("[]").split("%")[0]
+    try:
+        ip = ipaddress.ip_address(s)
+    except ValueError:
+        return True
+    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+        ip = ip.ipv4_mapped
+    if ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_multicast or ip.is_reserved or ip.is_unspecified:
+        return True
+    if isinstance(ip, ipaddress.IPv4Address):
+        # CGNAT 100.64.0.0/10
+        if ip in ipaddress.ip_network("100.64.0.0/10"):
+            return True
+    return False
+
+
+def assert_safe_public_url(raw_url: str) -> str:
+    """Strict SSRF + compliance URL validator (scheme, credentials, hostname, port, DNS A/AAAA)."""
+    u_str = (raw_url or "").strip()
+    u = urllib.parse.urlsplit(u_str)
+    if u.scheme not in ("http", "https") or not u.hostname:
+        raise ValueError("仅允许访问 http:// 或 https:// 公网网页地址")
+    if u.username or u.password:
+        raise ValueError("拒绝访问包含凭据信息的 URL")
+    host = u.hostname.lower().rstrip(".")
+    if not host or host in ("localhost", "metadata.google.internal"):
+        raise ValueError("拒绝访问本地或内网地址")
+    if any(host.endswith(suf) for suf in FORBIDDEN_HOST_SUFFIXES):
+        raise ValueError("拒绝访问内部集群或本地域名")
+    if UNSAFE_HOST_RE.search(host) or UNSAFE_QUERY_RE.search((u.path or "") + "?" + (u.query or "")):
+        raise ValueError("目标网址不符合平台内容合规规范，已被安全策略拦截")
+    if u.port is not None and u.port not in (80, 443):
+        raise ValueError("仅允许访问标准网页端口 (80/443)")
+
+    # Direct IP literal check
+    try:
+        ipaddress.ip_address(host.strip("[]"))
+        if is_private_ip(host):
+            raise ValueError("拒绝访问内网/回环 IP 地址")
+        return u_str
+    except ValueError as e:
+        if "拒绝访问" in str(e):
+            raise
+
+    # Resolve ALL DNS A/AAAA records
+    try:
+        infos = socket.getaddrinfo(host, None)
+    except Exception as e:
+        raise ValueError(f"域名解析失败: {e}") from e
+    if not infos:
+        raise ValueError("域名未解析到有效公网地址")
+    for info in infos:
+        addr = info[4][0]
+        if is_private_ip(addr):
+            raise ValueError("拒绝访问解析到内网/回环地址的域名")
+    return u_str
+
+
+def canonicalize_url(raw_url: str) -> str:
+    """Normalize URL for cache/dedup keys (drop fragments, tracking query params, trailing slash noise)."""
+    try:
+        u = urllib.parse.urlsplit((raw_url or "").strip())
+        if u.scheme not in ("http", "https") or not u.hostname:
+            return (raw_url or "").strip()
+        scheme = u.scheme.lower()
+        host = u.hostname.lower()
+        port = f":{u.port}" if u.port and ((scheme == "http" and u.port != 80) or (scheme == "https" and u.port != 443)) else ""
+        path = re.sub(r"/{2,}", "/", u.path or "/")
+        if len(path) > 1 and path.endswith("/"):
+            path = path[:-1]
+        q_pairs = [
+            (k, v)
+            for k, v in urllib.parse.parse_qsl(u.query, keep_blank_values=False)
+            if k.lower() not in TRACKING_QUERY_KEYS and not k.lower().startswith("utm_")
+        ]
+        q_pairs.sort()
+        query = urllib.parse.urlencode(q_pairs)
+        return urllib.parse.urlunsplit((scheme, host + port, path, query, ""))
+    except Exception:
+        return (raw_url or "").strip()
+
+
+def extract_safe_plain_text(raw_body: str, content_type: str = "text/html", max_chars: int = 8000) -> dict[str, Any]:
+    """Strip all scripts, styles, iframes, SVGs, comments, and HTML tags; return pure safe plain text."""
+    cap = max(500, min(16000, int(max_chars or 8000)))
+    raw = str(raw_body or "")
+    is_plain = bool(re.match(r"^(text/(plain|markdown|csv)|application/json)", content_type or "", re.I))
+
+    title = ""
+    if is_plain:
+        text = raw
+    else:
+        mt = re.search(r"(?is)<title[^>]*>(.*?)</title>", raw)
+        if mt:
+            title = html.unescape(re.sub(r"<[^>]+>", " ", mt.group(1)))
+            title = re.sub(r"[\x00-\x1f\x7f]+", " ", title)
+            title = re.sub(r"\s+", " ", title).strip()[:200]
+
+        cleaned = re.sub(r"<!--[\s\S]*?-->", " ", raw)
+        cleaned = re.sub(
+            r"(?is)<\s*(script|style|noscript|template|iframe|frame|frameset|object|embed|svg|math|canvas|head|audio|video|form|nav|footer)[^>]*>[\s\S]*?<\s*/\s*\1\s*>",
+            " ",
+            cleaned,
+        )
+        cleaned = re.sub(r"(?is)<\s*/?\s*(script|style|iframe|object|embed|svg|link|meta|base)[^>]*>", " ", cleaned)
+        cleaned = re.sub(r"(?is)<\s*/?\s*(p|div|br|li|tr|h[1-6]|section|article|blockquote|pre)[^>]*>", "\n", cleaned)
+        cleaned = re.sub(r"(?s)<[^>]+>", " ", cleaned)
+        text = html.unescape(cleaned)
+
+    text = re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f\u200b-\u200f\ufeff]", "", text)
+    text = re.sub(r"[ \t]+\n", "\n", text)
+    text = re.sub(r"\n{3,}", "\n\n", text)
+    text = re.sub(r"[ \t]{2,}", " ", text).strip()
+    return {
+        "title": title,
+        "chars": len(text),
+        "truncated": len(text) > cap,
+        "text": text[:cap],
+    }
+
+
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+_NO_REDIRECT_OPENER = urllib.request.build_opener(_NoRedirectHandler())
+
+
+def safe_http_fetch_text(raw_url: str, *, max_chars: int = 8000, timeout: float = 15.0) -> dict[str, Any]:
+    """SSRF-validated, manual-redirect, zero-JS bounded HTTP fetch -> pure plain text."""
+    current = assert_safe_public_url(raw_url)
+    resp = None
+    for hop in range(MAX_REDIRECTS + 1):
+        req = urllib.request.Request(
+            current,
+            headers={
+                "User-Agent": USER_AGENT,
+                "Accept": "text/html, text/plain, text/markdown, application/json;q=0.8",
+                "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8",
+            },
+        )
+        try:
+            resp = _NO_REDIRECT_OPENER.open(req, timeout=timeout)
+            break
+        except urllib.error.HTTPError as he:
+            if 300 <= he.code < 400:
+                loc = he.headers.get("Location")
+                he.close()
+                if not loc:
+                    raise ValueError(f"HTTP {he.code} 重定向缺少 Location")
+                if hop == MAX_REDIRECTS:
+                    raise ValueError("网页重定向次数过多")
+                next_url = urllib.parse.urljoin(current, loc)
+                current = assert_safe_public_url(next_url)
+                continue
+            he.close()
+            raise ValueError(f"目标网页返回 HTTP {he.code}") from he
+
+    if resp is None:
+        raise ValueError("网页抓取失败")
+
+    try:
+        ctype_raw = resp.headers.get("Content-Type", "text/plain")
+        ctype = ctype_raw.split(";")[0].strip().lower()
+        if not ALLOWED_TEXT_MIME_RE.match(ctype):
+            raise ValueError(f"为安全起见，仅支持抓取纯文本/网页内容（拒绝类型: {ctype or 'unknown'}）")
+        raw_bytes = resp.read(MAX_RAW_BYTES)
+    finally:
+        try:
+            resp.close()
+        except Exception:
+            pass
+
+    enc = "utf-8"
+    mc = re.search(r"charset=([\w-]+)", ctype_raw, re.I)
+    if mc:
+        enc = mc.group(1)
+    try:
+        decoded = raw_bytes.decode(enc, "replace")
+    except LookupError:
+        decoded = raw_bytes.decode("utf-8", "replace")
+
+    extracted = extract_safe_plain_text(decoded, ctype, max_chars=max_chars)
+    return {
+        "url": raw_url,
+        "final_url": current,
+        "canonical_url": canonicalize_url(current),
+        "content_type": ctype,
+        "title": extracted["title"],
+        "chars": extracted["chars"],
+        "truncated": extracted["truncated"],
+        "text": extracted["text"],
+    }

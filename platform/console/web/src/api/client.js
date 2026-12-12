@@ -34,6 +34,13 @@ export const infraApi = {
     ),
   inferRequestDetail: (id) => request(`/api/infra/infer/requests/${encodeURIComponent(id)}`),
   routing: () => request("/api/infra/routing"),
+  searchStats: () => request("/api/infra/search/stats"),
+  searchIngestUrl: (url) =>
+    request("/api/infra/search/ingest", { method: "POST", body: JSON.stringify({ url }) }),
+  searchIndexDocs: () =>
+    request("/api/infra/search/ingest", { method: "POST", body: JSON.stringify({ action: "index_docs" }) }),
+  searchClearCache: () =>
+    request("/api/infra/search/cache/clear", { method: "POST", body: "{}" }),
   storage: (force = false) => request(`/api/infra/storage?force=${force ? "1" : "0"}`),
   releases: () => request("/api/infra/releases"),
   config: () => request("/api/infra/config"),

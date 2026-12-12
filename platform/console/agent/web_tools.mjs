@@ -316,10 +316,41 @@ async function readBoundedText(res, maxBytes = MAX_RAW_BYTES) {
   return Buffer.concat(chunks).toString("utf-8");
 }
 
-/** Public web search via Bing CN RSS (SafeSearch strict, pure XML -> sanitized plain-text results, zero JS execution). */
-export async function webSearch(query, count = 5, signal = null) {
+const SEARCH_API_BASE = process.env.INFRA_SEARCH_URL || "http://127.0.0.1:8080/api/infra/search";
+
+async function callSearchMidPlatform(endpoint, bodyObj, signal = null, timeoutMs = 16000) {
+  const res = await fetch(`${SEARCH_API_BASE}${endpoint}`, {
+    method: "POST",
+    signal: combineSignals(signal, timeoutMs),
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(bodyObj),
+  });
+  const txt = await res.text();
+  let parsed = null;
+  try {
+    parsed = JSON.parse(txt);
+  } catch {}
+  if (!res.ok || !parsed?.ok) {
+    const errMsg = parsed?.error || `HTTP ${res.status}`;
+    const err = new Error(errMsg);
+    err.httpStatus = res.status;
+    throw err;
+  }
+  return parsed.data;
+}
+
+/** Public web search via standalone platform/search mid-platform (with direct Bing RSS fallback). */
+export async function webSearch(query, count = 5, signal = null, mode = "hybrid") {
   const q = assertSafeQuery(String(query || "").trim().slice(0, 240));
   const limit = Math.min(8, Math.max(1, Number(count) || 5));
+
+  // Primary path: standalone platform/search hybrid engine (FTS5 local index + multi-engine intent routing + RRF + circuit breaker)
+  try {
+    return await callSearchMidPlatform("/query", { query: q, count: limit, mode }, signal, 16000);
+  } catch (err) {
+    if (err.httpStatus === 400 || err.httpStatus === 403 || signal?.aborted) throw err;
+    // Fallback to direct Bing RSS only if gateway search endpoint is unreachable during restart
+  }
 
   const cacheKey = `${q.toLowerCase()}::${limit}`;
   const cached = searchCache.get(cacheKey);
@@ -407,11 +438,18 @@ export async function webSearch(query, count = 5, signal = null) {
   }
 }
 
-/** Concurrent batch web search: runs up to 5 queries in parallel with URL deduplication. */
-export async function webSearchBatch(queries, countPerQuery = 4, signal = null) {
+/** Concurrent batch web search: delegates to platform/search hybrid engine (up to 5 parallel queries + RRF + local FTS5). */
+export async function webSearchBatch(queries, countPerQuery = 4, signal = null, mode = "hybrid") {
   const list = [...new Set((Array.isArray(queries) ? queries : []).map((x) => String(x || "").trim().slice(0, 240)).filter(Boolean))].slice(0, 5);
   if (!list.length) throw new Error("搜索关键词列表不能为空");
-  if (list.length === 1) return await webSearch(list[0], countPerQuery, signal);
+  for (const q of list) assertSafeQuery(q);
+  if (list.length === 1) return await webSearch(list[0], countPerQuery, signal, mode);
+
+  try {
+    return await callSearchMidPlatform("/query", { queries: list, count: Math.min(6, Math.max(1, Number(countPerQuery) || 4)), mode }, signal, 20000);
+  } catch (err) {
+    if (err.httpStatus === 400 || err.httpStatus === 403 || signal?.aborted) throw err;
+  }
 
   const startedAt = Date.now();
   const limit = Math.min(6, Math.max(1, Number(countPerQuery) || 4));
@@ -449,8 +487,16 @@ export async function webSearchBatch(queries, countPerQuery = 4, signal = null) 
   };
 }
 
-/** SSRF-hardened, zero-JS plain-text web page fetch with manual redirect verification. */
+/** SSRF-hardened, zero-JS plain-text web page fetch (uses L2 Page Store cache + auto-FTS5 indexing via platform/search). */
 export async function webFetch(rawUrl, maxChars = 6000, signal = null) {
+  if (!String(rawUrl || "").startsWith("doc://")) {
+    await assertSafePublicUrl(rawUrl);
+  }
+  try {
+    return await callSearchMidPlatform("/fetch", { url: String(rawUrl), max_chars: maxChars }, signal, 18000);
+  } catch (err) {
+    if (err.httpStatus === 400 || err.httpStatus === 403 || signal?.aborted || String(rawUrl || "").startsWith("doc://")) throw err;
+  }
   let current = await assertSafePublicUrl(rawUrl);
   const release = await acquireOutboundSlot(signal);
   try {

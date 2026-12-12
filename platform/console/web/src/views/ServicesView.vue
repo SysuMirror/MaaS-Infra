@@ -6,6 +6,45 @@ import { confirmAction, jumpToLog, showToast, store, watchJob } from "../stores/
 const releases = ref(null);
 const routing = ref(null);
 const loadingRoute = ref(false);
+const searchStats = ref(null);
+const loadingSearch = ref(false);
+const seedUrl = ref("");
+const seeding = ref(false);
+
+async function loadSearchStats() {
+  loadingSearch.value = true;
+  const r = await infraApi.searchStats();
+  loadingSearch.value = false;
+  if (r.ok) searchStats.value = r.data;
+}
+
+async function doIndexDocs() {
+  seeding.value = true;
+  const r = await infraApi.searchIndexDocs();
+  seeding.value = false;
+  if (!r.ok) return showToast("索引失败: " + r.error);
+  showToast(`已索引本地文档 ${r.data?.indexed ?? 0} 篇`);
+  loadSearchStats();
+}
+
+async function doSeedUrl() {
+  const u = seedUrl.value.trim();
+  if (!u) return;
+  seeding.value = true;
+  const r = await infraApi.searchIngestUrl(u);
+  seeding.value = false;
+  if (!r.ok) return showToast("抓取失败: " + r.error);
+  seedUrl.value = "";
+  showToast(`已入库: ${r.data?.title || r.data?.url}`);
+  loadSearchStats();
+}
+
+async function doClearSearchCache() {
+  const r = await infraApi.searchClearCache();
+  if (!r.ok) return showToast("清理失败: " + r.error);
+  showToast(`已清空 L1 查询缓存 (${r.data?.cleared ?? 0} 条)`);
+  loadSearchStats();
+}
 
 const procs = computed(() => {
   const sup = store.overview?.supervisor;
@@ -79,6 +118,7 @@ async function runDiag(kind) {
 onMounted(() => {
   loadReleases();
   loadRouting();
+  loadSearchStats();
 });
 </script>
 
@@ -199,6 +239,85 @@ onMounted(() => {
           <button class="btn sm primary" @click="runDiag('contract')">20/20 契约门禁</button>
           <button class="btn sm warn" @click="runDiag('quick_bench')">并发压测 (N=1/4)</button>
         </div>
+      </div>
+    </div>
+
+
+    <!-- Standalone Hybrid Search Engine Mid-Platform -->
+    <div class="card sec-gap">
+      <div class="card-h">
+        <h2>自建混合搜索中台</h2>
+        <div class="btn-row">
+          <span v-if="searchStats" class="pill info mono">
+            本地索引 {{ searchStats.index?.total_indexed_docs ?? 0 }} 篇 · {{ searchStats.index?.db_size_kb ?? 0 }} KB
+          </span>
+          <span v-if="searchStats" class="pill ok mono">
+            缓存命中 {{ searchStats.runtime?.query_cache_hit_pct ?? 0 }}%
+          </span>
+          <button class="btn sm" :disabled="loadingSearch" @click="loadSearchStats">
+            {{ loadingSearch ? "刷新中…" : "刷新" }}
+          </button>
+          <button v-if="store.isAdmin" class="btn sm" :disabled="seeding" @click="doIndexDocs">索引本地文档</button>
+          <button v-if="store.isAdmin" class="btn sm" @click="doClearSearchCache">清 L1 缓存</button>
+        </div>
+      </div>
+
+      <div v-if="searchStats" class="search-kpi-grid" style="margin-bottom:12px">
+        <div class="sk-card">
+          <div class="sk-l">本地 FTS5 文档库</div>
+          <div class="sk-v mono">{{ searchStats.index?.total_indexed_docs ?? 0 }}</div>
+          <div class="sk-s">完整网页 {{ searchStats.index?.full_pages_cached ?? 0 }} · 本地文档 {{ searchStats.index?.local_docs_indexed ?? 0 }}</div>
+        </div>
+        <div class="sk-card">
+          <div class="sk-l">L1 查询缓存</div>
+          <div class="sk-v mono">{{ searchStats.index?.active_query_cache ?? 0 }}</div>
+          <div class="sk-s">累计命中 {{ searchStats.index?.query_cache_hits ?? 0 }} 次</div>
+        </div>
+        <div class="sk-card">
+          <div class="sk-l">网页正文命中</div>
+          <div class="sk-v mono">{{ searchStats.runtime?.page_cache_hit_pct ?? 0 }}%</div>
+          <div class="sk-s">总抓取 {{ searchStats.runtime?.total_fetches ?? 0 }} · 省出网 {{ searchStats.runtime?.l2_page_hits ?? 0 }} 次</div>
+        </div>
+        <div class="sk-card">
+          <div class="sk-l">并发在途合并</div>
+          <div class="sk-v mono">{{ searchStats.runtime?.coalesced_hits ?? 0 }}</div>
+          <div class="sk-s">本地直出 {{ searchStats.runtime?.local_fastpath_hits ?? 0 }} · 总查询 {{ searchStats.runtime?.total_queries ?? 0 }}</div>
+        </div>
+      </div>
+
+      <div v-if="store.isAdmin" class="search-seed-row">
+        <input
+          v-model="seedUrl"
+          type="url"
+          class="input mono"
+          placeholder="投喂公网技术文档 URL 抓取入库（自动去脚本并写入 FTS5 索引），如 https://www.sglang.io/"
+          @keydown.enter.prevent="doSeedUrl"
+        />
+        <button class="btn sm primary" :disabled="seeding || !seedUrl.trim()" @click="doSeedUrl">
+          {{ seeding ? "抓取中…" : "抓入本地库" }}
+        </button>
+      </div>
+
+      <div class="table-wrap" style="margin-top:10px">
+        <table>
+          <thead>
+            <tr><th>搜索源</th><th>路由分类</th><th>熔断状态</th><th>请求 / 成功 / 失败</th><th>平均耗时</th></tr>
+          </thead>
+          <tbody>
+            <tr v-if="!searchStats?.providers?.length"><td colspan="5" class="muted">加载中…</td></tr>
+            <tr v-for="p in searchStats?.providers || []" :key="p.name">
+              <td><strong>{{ p.label }}</strong> <span class="mono muted" style="font-size:11px">({{ p.name }})</span></td>
+              <td><span class="pill">{{ p.category }}</span></td>
+              <td>
+                <span class="pill" :class="p.circuit === 'closed' ? 'ok' : p.circuit === 'open' ? 'err' : 'warn'">
+                  {{ p.circuit === "closed" ? "正常" : p.circuit === "open" ? `熔断 (${p.cooldown_rem_s}s)` : "半开探测" }}
+                </span>
+              </td>
+              <td class="mono">{{ p.requests }} / {{ p.successes }} / {{ p.failures }}</td>
+              <td class="mono muted">{{ p.ewma_ms ? `${p.ewma_ms}ms` : "-" }}</td>
+            </tr>
+          </tbody>
+        </table>
       </div>
     </div>
 
