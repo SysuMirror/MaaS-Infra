@@ -105,6 +105,10 @@ class SearchPlatformTests(unittest.TestCase):
                 st.close()
 
     def test_relevance_garbage_gate_and_pagination(self):
+        career_plan = plan_query("字节跳动 后端 实习 面经")
+        self.assertEqual(career_plan.intent, "career")
+        self.assertIn("nowcoder", career_plan.providers)
+
         plan = plan_query("怎么把pdf转成word免费")
         mult_bad, drop_bad = score_result_relevance(
             {"title": "怎么（汉语词语）_百度百科", "snippet": "怎么，汉语词语", "url": "https://baike.baidu.com/item/怎么", "provider": "bing_rss"},
