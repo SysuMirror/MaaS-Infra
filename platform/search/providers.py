@@ -222,6 +222,7 @@ class SearchProvider:
         url: str,
         *,
         data: bytes | None = None,
+        method: str | None = None,
         headers: dict[str, str] | None = None,
         max_bytes: int = 480_000,
     ) -> str:
@@ -231,7 +232,7 @@ class SearchProvider:
         }
         if headers:
             hdrs.update(headers)
-        req = urllib.request.Request(url, data=data, headers=hdrs)
+        req = urllib.request.Request(url, data=data, headers=hdrs, method=method)
         opener = None
         if self.transport_resolver is not None:
             try:
@@ -661,10 +662,24 @@ class ArxivProvider(SearchProvider):
             pm = re.search(r"(?is)<published>([^<]+)</published>", blk)
             if not (tm and im):
                 continue
-            authors = [_clean_text(a, 40) for a in re.findall(r"(?is)<author>\s*<name>(.*?)</name>", blk)[:3]]
+            authors = [_clean_text(a, 40) for a in re.findall(r"(?is)<author>\s*<name>(.*?)</name>", blk)[:4]]
             pub = (pm.group(1)[:10] if pm else "")
-            prefix = f"[arXiv {pub}" + (f" · {', '.join(authors)}" if authors else "") + "] "
-            item = _safe_result(tm.group(1), im.group(1).strip(), prefix + (sm.group(1) if sm else ""), self.name, published=pub)
+            link = im.group(1).strip()
+            title_c = _clean_text(tm.group(1), 180)
+            prefix = f"[arXiv {pub}" + (f" · {', '.join(authors[:3])}" if authors else "") + "] "
+            from .academic import _make_academic_meta, extract_arxiv_id
+            aid = extract_arxiv_id(link)
+            meta = _make_academic_meta(
+                title=title_c,
+                url=link,
+                kind="paper",
+                authors=authors,
+                year=pub[:4],
+                venue="arXiv",
+                arxiv_id=aid,
+                pdf_url=(f"https://arxiv.org/pdf/{aid}.pdf" if aid else ""),
+            )
+            item = _safe_result(title_c, link, prefix + (sm.group(1) if sm else ""), self.name, published=pub, extra={"academic": meta})
             if item:
                 out.append(item)
         return out
@@ -706,7 +721,26 @@ class OpenAlexProvider(SearchProvider):
             cites = w.get("cited_by_count") or 0
             abst = self._reconstruct_abstract(w.get("abstract_inverted_index"))
             snip = f"[{year} · 被引 {cites}] {abst}"
-            item = _safe_result(title, link, snip, self.name, published=str(year))
+            from .academic import _make_academic_meta
+            authors = [
+                ((a.get("author") or {}).get("display_name") or "")
+                for a in (w.get("authorships") or [])[:4]
+                if isinstance(a, dict)
+            ]
+            venue = ((w.get("primary_location") or {}).get("source") or {}).get("display_name") or ""
+            pdf_url = ((w.get("best_oa_location") or {}).get("pdf_url") or (w.get("open_access") or {}).get("oa_url") or "")
+            meta = _make_academic_meta(
+                title=title,
+                url=link,
+                kind="paper",
+                authors=authors,
+                year=str(year),
+                venue=venue,
+                citations=int(cites) if isinstance(cites, int) else None,
+                doi=str(w.get("doi") or ""),
+                pdf_url=str(pdf_url or ""),
+            )
+            item = _safe_result(title, link, snip, self.name, published=str(year), extra={"academic": meta})
             if item:
                 out.append(item)
         return out
@@ -911,6 +945,8 @@ class HuggingFaceProvider(SearchProvider):
 
 
 def build_default_providers() -> dict[str, SearchProvider]:
+    from .academic import build_academic_providers
+
     provs: list[SearchProvider] = [
         So360Provider(),
         JuejinProvider(),
@@ -921,6 +957,7 @@ def build_default_providers() -> dict[str, SearchProvider]:
         GithubIssueProvider(),
         ArxivProvider(),
         OpenAlexProvider(),
+        *build_academic_providers(),
         NpmMirrorProvider(),
         WikipediaProvider(),
         HackerNewsProvider(),

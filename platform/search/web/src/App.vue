@@ -9,6 +9,16 @@ const TABS = [
   { id: "code", label: "代码", apiTab: "code", ai: false },
 ];
 
+const ACADEMIC_DOMAINS = [
+  { id: "all", label: "全部科研" },
+  { id: "ai_cs", label: "AI / 计算机" },
+  { id: "models_data", label: "模型与数据集" },
+  { id: "bio_med", label: "生物与医学" },
+  { id: "physics_chem", label: "物理与化学" },
+  { id: "open_repo", label: "开放仓储" },
+  { id: "scholars", label: "学者" },
+];
+
 const DEFAULT_CHIPS = [
   { query: "SGLang PagedExperts 架构", tag: "AI" },
   { query: "vLLM 显存优化与部署", tag: "AI" },
@@ -31,7 +41,10 @@ async function loadHotlist() {
 const queryInput = ref("");
 const activeQuery = ref("");
 const activeTab = ref("ai");
+const academicDomain = ref("all");
 const thinkingOn = ref(false);
+const copiedBibUrl = ref("");
+const enrichState = ref({}); // url -> { loading, oaPdfUrl, citations, notFound }
 const darkTheme = ref(typeof document !== "undefined" && document.documentElement.getAttribute("data-theme") === "dark");
 
 const HISTORY_KEY = "mirror_search_history_v1";
@@ -247,7 +260,81 @@ function syncUrl(q, tab) {
   else url.searchParams.delete("q");
   if (tab && tab !== "ai") url.searchParams.set("tab", tab);
   else url.searchParams.delete("tab");
+  if (tab === "academic" && academicDomain.value && academicDomain.value !== "all") {
+    url.searchParams.set("domain", academicDomain.value);
+  } else {
+    url.searchParams.delete("domain");
+  }
   window.history.replaceState({}, "", url.pathname + url.search);
+}
+
+async function copyBibtex(item) {
+  const key = item.url || item.doc_id;
+  let bib = item.academic?.bibtex || "";
+  if (!bib && (item.academic?.doi || item.academic?.arxiv_id)) {
+    try {
+      const r = await fetch("/api/search/academic/enrich", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ doi: item.academic?.doi || "", arxiv_id: item.academic?.arxiv_id || "", url: item.url, title: item.title }),
+      });
+      const j = await r.json();
+      if (j.ok && j.data?.bibtex) {
+        bib = j.data.bibtex;
+        if (item.academic) item.academic.bibtex = bib;
+      }
+    } catch {}
+  }
+  if (!bib) return;
+  try {
+    await navigator.clipboard.writeText(bib);
+    copiedBibUrl.value = key;
+    setTimeout(() => {
+      if (copiedBibUrl.value === key) copiedBibUrl.value = "";
+    }, 1800);
+  } catch {}
+}
+
+async function lookupFreePdf(item) {
+  const key = item.url || item.doc_id;
+  const cur = enrichState.value[key];
+  if (cur?.loading) return;
+  if (cur?.oaPdfUrl) {
+    window.open(cur.oaPdfUrl, "_blank", "noopener,noreferrer");
+    return;
+  }
+  enrichState.value = { ...enrichState.value, [key]: { loading: true, oaPdfUrl: "", notFound: false } };
+  try {
+    const r = await fetch("/api/search/academic/enrich", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        doi: item.academic?.doi || "",
+        arxiv_id: item.academic?.arxiv_id || "",
+        url: item.url || "",
+        title: item.title || "",
+      }),
+    });
+    const j = await r.json();
+    const pdf = j.ok ? (j.data?.oa_pdf_url || "") : "";
+    if (j.ok && j.data?.bibtex && item.academic) item.academic.bibtex = j.data.bibtex;
+    enrichState.value = {
+      ...enrichState.value,
+      [key]: { loading: false, oaPdfUrl: pdf, notFound: !pdf },
+    };
+    if (pdf && item.academic) item.academic.pdf_url = pdf;
+  } catch {
+    enrichState.value = { ...enrichState.value, [key]: { loading: false, oaPdfUrl: "", notFound: true } };
+  }
+}
+
+async function selectAcademicDomain(domId) {
+  if (academicDomain.value === domId) return;
+  academicDomain.value = domId;
+  if (activeQuery.value) {
+    syncUrl(activeQuery.value, "academic");
+    await runClassicSearch(activeQuery.value, "academic", 1);
+  }
 }
 
 async function runClassicSearch(q, apiTab, page = 1) {
@@ -264,7 +351,14 @@ async function runClassicSearch(q, apiTab, page = 1) {
     const r = await fetch("/api/search/query", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ query: q, tab: apiTab, count: 10, page, exclude_urls: excludeUrls }),
+      body: JSON.stringify({
+        query: q,
+        tab: apiTab,
+        domain: apiTab === "academic" ? academicDomain.value : "all",
+        count: 10,
+        page,
+        exclude_urls: excludeUrls,
+      }),
     });
     const j = await r.json();
     if (!r.ok || !j.ok) {
@@ -551,7 +645,9 @@ onMounted(() => {
   const params = new URLSearchParams(window.location.search);
   const q = params.get("q");
   const tab = params.get("tab");
+  const dom = params.get("domain");
   if (tab && TABS.some((t) => t.id === tab)) activeTab.value = tab;
+  if (dom && ACADEMIC_DOMAINS.some((d) => d.id === dom)) academicDomain.value = dom;
   if (q && q.trim()) submitSearch(q.trim(), activeTab.value);
 });
 </script>
@@ -653,6 +749,18 @@ onMounted(() => {
             深度思考
           </button>
         </div>
+        <div v-if="activeTab === 'academic'" class="sr-acad-domains">
+          <button
+            v-for="d in ACADEMIC_DOMAINS"
+            :key="d.id"
+            type="button"
+            class="sr-acad-dom"
+            :class="{ active: academicDomain === d.id }"
+            @click="selectAcademicDomain(d.id)"
+          >
+            {{ d.label }}
+          </button>
+        </div>
       </div>
     </header>
 
@@ -681,6 +789,15 @@ onMounted(() => {
             @keydown="onInputKeydown"
           />
           <button v-if="queryInput" type="button" class="sr-clear" aria-label="清空" @click="queryInput = ''">×</button>
+          <button
+            type="button"
+            class="sr-ai-switch"
+            :class="{ on: activeTab === 'academic' }"
+            title="切换科研学术检索模式"
+            @click="activeTab = activeTab === 'academic' ? 'ai' : 'academic'"
+          >
+            <span>学术</span>
+          </button>
           <button
             type="button"
             class="sr-ai-switch"
@@ -882,6 +999,61 @@ onMounted(() => {
             <span v-if="item.published" class="sr-date">{{ item.published.slice(0, 10) }} — </span>
             <span v-html="highlightSnippet(item.snippet)"></span>
           </p>
+
+          <!-- Row 4: Structured Scholarly Metadata & Actions (Only on Academic / Model / Dataset Hits) -->
+          <div v-if="item.academic" class="sr-acad-bar">
+            <span v-if="item.academic.venue" class="sr-acad-pill venue">{{ item.academic.venue }}</span>
+            <span v-if="item.academic.year" class="sr-acad-meta">{{ item.academic.year }}</span>
+            <span v-if="item.academic.authors?.length" class="sr-acad-meta authors">
+              {{ item.academic.authors.slice(0, 2).join(", ") }}{{ item.academic.authors.length > 2 ? " et al." : "" }}
+            </span>
+            <span v-if="typeof item.academic.citations === 'number'" class="sr-acad-meta">
+              被引 {{ item.academic.citations.toLocaleString() }}
+            </span>
+            <span class="sr-acad-actions">
+              <a
+                v-if="item.academic.pdf_url"
+                :href="item.academic.pdf_url"
+                target="_blank"
+                rel="noopener noreferrer nofollow ugc"
+                class="sr-acad-btn"
+              >
+                PDF ↗
+              </a>
+              <button
+                v-else-if="item.academic.doi"
+                type="button"
+                class="sr-acad-btn"
+                :disabled="enrichState[item.url || item.doc_id]?.loading"
+                @click="lookupFreePdf(item)"
+              >
+                {{
+                  enrichState[item.url || item.doc_id]?.loading
+                    ? "查找中…"
+                    : enrichState[item.url || item.doc_id]?.notFound
+                      ? "暂无免费 OA"
+                      : "找免费 PDF"
+                }}
+              </button>
+              <a
+                v-if="item.academic.code_url"
+                :href="item.academic.code_url"
+                target="_blank"
+                rel="noopener noreferrer nofollow ugc"
+                class="sr-acad-btn"
+              >
+                代码 ↗
+              </a>
+              <button
+                v-if="item.academic.bibtex || item.academic.doi || item.academic.arxiv_id"
+                type="button"
+                class="sr-acad-btn"
+                @click="copyBibtex(item)"
+              >
+                {{ copiedBibUrl === (item.url || item.doc_id) ? "已复制 ✓" : "BibTeX" }}
+              </button>
+            </span>
+          </div>
         </article>
 
         <!-- Automatic Infinite-Scroll Pagination Sentinel + Manual Load More -->
@@ -949,6 +1121,14 @@ onMounted(() => {
             <div class="sr-mcp-tool">
               <code>web_search</code>
               <span>中英文网页检索，支持翻页与 <code>site:</code> / <code>"短语"</code> / <code>-排除</code> 语法</span>
+            </div>
+            <div class="sr-mcp-tool">
+              <code>academic_search</code>
+              <span>20 个官方科研库聚合检索（论文 / 模型 / 数据集 / 蛋白 / 化学 / 物理 / 学者）</span>
+            </div>
+            <div class="sr-mcp-tool">
+              <code>paper_enrich</code>
+              <span>按 DOI / arXiv ID 查免费 OA PDF（Unpaywall）、引文（OpenCitations）与 BibTeX</span>
             </div>
             <div class="sr-mcp-tool">
               <code>web_fetch</code>

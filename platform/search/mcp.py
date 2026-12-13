@@ -13,6 +13,7 @@ import time
 import urllib.parse
 from typing import Any
 
+from .academic import ACADEMIC_DOMAIN_PROVIDERS, enrich_paper_metadata
 from .engine import get_search_engine
 
 MCP_PROTOCOL_VERSION = "2025-03-26"
@@ -66,6 +67,47 @@ MCP_TOOLS: list[dict[str, Any]] = [
                 "max_chars": {"type": "integer", "minimum": 500, "maximum": 12000, "default": 6000, "description": "Max characters to return."},
             },
             "required": ["url"],
+        },
+    },
+    {
+        "name": "academic_search",
+        "description": (
+            "Search scholarly papers, open-source AI models, benchmark datasets, protein structures, chemical compounds, "
+            "research artifacts, and scholar profiles across 20 official academic repositories "
+            "(arXiv, OpenReview, HF-Mirror Papers/Models/Datasets, ModelScope, Crossref, OpenAlex, PubMed, Zenodo, DataCite, "
+            "DOAJ, INSPIRE-HEP, HAL, OSF, RCSB PDB, PubChem, ORCID, Papers.cool). Returns structured metadata including DOI, "
+            "arXiv ID, venue, year, citations, PDF/code links, and ready-to-paste BibTeX."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "query": {"type": "string", "description": "Scholarly search query, paper title, model/dataset name, DOI, or arXiv ID."},
+                "domain": {
+                    "type": "string",
+                    "enum": ["all", "ai_cs", "models_data", "bio_med", "physics_chem", "open_repo", "scholars"],
+                    "default": "all",
+                    "description": "Research discipline/domain filter.",
+                },
+                "count": {"type": "integer", "minimum": 1, "maximum": 12, "default": 8, "description": "Number of results (1-12)."},
+                "page": {"type": "integer", "minimum": 1, "maximum": 5, "default": 1, "description": "Page number (1-5)."},
+            },
+            "required": ["query"],
+        },
+    },
+    {
+        "name": "paper_enrich",
+        "description": (
+            "Enrich a paper by DOI, arXiv ID, or paper URL: resolves legal free Open Access PDF (Unpaywall), "
+            "open citation counts & citing DOIs (OpenCitations), bibliographic venue/authors (Crossref), "
+            "ar5iv clean HTML URL, and ready-to-paste BibTeX."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "doi": {"type": "string", "description": "Paper DOI (e.g. 10.1038/s41586-021-03819-2)."},
+                "arxiv_id": {"type": "string", "description": "arXiv ID (e.g. 2309.06180)."},
+                "url": {"type": "string", "description": "Paper URL containing a DOI or arXiv ID."},
+            },
         },
     },
     {
@@ -131,10 +173,11 @@ def _rpc_err(req_id: Any, code: int, message: str) -> dict[str, Any]:
     return {"jsonrpc": "2.0", "id": req_id, "error": {"code": code, "message": message}}
 
 
-def _scope_to_providers(scope: str) -> list[str] | None:
+def _scope_to_providers(scope: str, domain: str = "all") -> list[str] | None:
     s = (scope or "auto").strip().lower()
     if s == "academic":
-        return ["arxiv", "openalex", "so360", "bing_rss"]
+        d = (domain or "all").strip().lower()
+        return list(ACADEMIC_DOMAIN_PROVIDERS.get(d) or ACADEMIC_DOMAIN_PROVIDERS["all"])
     if s == "code":
         return ["so360", "juejin", "github_repo", "github_issue", "bing_rss"]
     if s == "general":
@@ -344,6 +387,98 @@ def handle_mcp_jsonrpc(
                         "truncated": bool(fetched.get("truncated")),
                         "text": fetched.get("text") or "",
                     },
+                    "isError": False,
+                }), extra_headers
+
+            if tool_name == "academic_search":
+                q = str(args.get("query") or "").strip()
+                dom = str(args.get("domain") or "all").strip().lower()
+                cnt = min(12, max(1, int(args.get("count") or 8)))
+                pg = min(5, max(1, int(args.get("page") or 1)))
+                provs = list(ACADEMIC_DOMAIN_PROVIDERS.get(dom) or ACADEMIC_DOMAIN_PROVIDERS["all"])
+                data = eng.search(q, count=cnt, page=pg, mode="hybrid", providers=provs)
+                raw_res = data.get("results") or []
+                q_enc = urllib.parse.urlencode({"q": q[:120]})
+                clean_items = []
+                for it in raw_res:
+                    did = it.get("doc_id") or ""
+                    go_path = f"/api/search/go/{did}?{q_enc}" if did else ""
+                    row = {
+                        "title": it.get("title") or it.get("url"),
+                        "url": it.get("url") or "",
+                        "host": it.get("source") or "",
+                        "snippet": it.get("snippet") or "",
+                        "published": it.get("published") or "",
+                        "go_path": go_path,
+                        "go_url": (f"{base_origin}{go_path}" if go_path else it.get("url") or ""),
+                    }
+                    if isinstance(it.get("academic"), dict):
+                        row["academic"] = it["academic"]
+                    clean_items.append(row)
+                summary_urls = " | ".join(f"{r['title'][:36]} ({r['host']})" for r in clean_items[:4])
+                eng.store.log_audit(
+                    channel="mcp",
+                    method="tools/call",
+                    tool_name="academic_search",
+                    session_id=session_id,
+                    client_name=client_name,
+                    user_agent=user_agent,
+                    caller_ip=caller_ip,
+                    query_text=q,
+                    args_obj=args,
+                    result_count=len(clean_items),
+                    result_summary=summary_urls,
+                    status="ok",
+                    latency_ms=int((time.monotonic() - t0) * 1000),
+                )
+                md_text = _format_search_markdown(q, clean_items, base_origin)
+                return 200, _rpc_ok(req_id, {
+                    "content": [{"type": "text", "text": md_text}],
+                    "structuredContent": {
+                        "query": q,
+                        "domain": dom,
+                        "page": pg,
+                        "has_more": bool(data.get("has_more")),
+                        "count": len(clean_items),
+                        "results": clean_items,
+                    },
+                    "isError": False,
+                }), extra_headers
+
+            if tool_name == "paper_enrich":
+                doi = str(args.get("doi") or "").strip()
+                aid = str(args.get("arxiv_id") or "").strip()
+                u = str(args.get("url") or "").strip()
+                enriched = enrich_paper_metadata(doi=doi, arxiv_id=aid, url=u)
+                eng.store.log_audit(
+                    channel="mcp",
+                    method="tools/call",
+                    tool_name="paper_enrich",
+                    session_id=session_id,
+                    client_name=client_name,
+                    user_agent=user_agent,
+                    caller_ip=caller_ip,
+                    query_text=doi or aid or u,
+                    args_obj=args,
+                    result_count=1,
+                    result_summary=str(enriched.get("oa_pdf_url") or enriched.get("title") or "")[:100],
+                    status="ok",
+                    latency_ms=int((time.monotonic() - t0) * 1000),
+                )
+                lines = [f"# {enriched.get('title') or enriched.get('doi') or enriched.get('arxiv_id')}"]
+                if enriched.get("venue") or enriched.get("year"):
+                    lines.append(f"Venue: {enriched.get('venue', '')} ({enriched.get('year', '')})")
+                if enriched.get("oa_pdf_url"):
+                    lines.append(f"Free OA PDF: {enriched['oa_pdf_url']}")
+                if enriched.get("ar5iv_url"):
+                    lines.append(f"ar5iv HTML: {enriched['ar5iv_url']}")
+                if enriched.get("opencitations_count") is not None:
+                    lines.append(f"OpenCitations count: {enriched['opencitations_count']}")
+                if enriched.get("bibtex"):
+                    lines.append(f"\n```bibtex\n{enriched['bibtex']}\n```")
+                return 200, _rpc_ok(req_id, {
+                    "content": [{"type": "text", "text": "\n".join(lines)}],
+                    "structuredContent": enriched,
                     "isError": False,
                 }), extra_headers
 

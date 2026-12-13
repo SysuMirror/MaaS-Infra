@@ -55,9 +55,22 @@ _GENERIC_TRAP_RE = re.compile(
 
 ACADEMIC_RE = re.compile(
     r"(arxiv|paper|论文|综述|survey|benchmark|transformer|attention|moe|mixture.of.experts|"
-    r"speculative|kv.?cache|paged.?attention|paged.?experts|flash.?attention|quantiz|distill|diffusion|openreview)",
+    r"speculative|kv.?cache|paged.?attention|paged.?experts|flash.?attention|quantiz|distill|diffusion|"
+    r"openreview|iclr|icml|neurips|cvpr|iccv|eccv|acl|emnlp|osdi|sosp|mlsys|doi|bibtex|preprint|"
+    r"顶会|期刊|文献|引文|学术|zenodo|crossref|doaj|papers\.cool|10\.\d{4,9}/\S+|\b\d{4}\.\d{4,5}(?:v\d+)?\b)",
     re.I,
 )
+BIO_MED_RE = re.compile(
+    r"(alphafold|protein|pdb|pubmed|biorxiv|medrxiv|crispr|mrna|genome|clinical|cancer|oncology|cell|"
+    r"蛋白质|蛋白结构|基因|临床|药物|医学|生命科学|生物信息)",
+    re.I,
+)
+PHYSICS_CHEM_RE = re.compile(
+    r"(dark.?matter|higgs|quantum.?field|hep-?th|hep-?ph|cern|inspire|lhc|pubchem|compound|molecule|smiles|aspirin|catalyst|"
+    r"高能物理|量子场论|天体物理|暗物质|粒子物理|化合物|分子式|化学式)",
+    re.I,
+)
+SCHOLAR_RE = re.compile(r"(orcid|学者主页|教授论文|作者发表)", re.I)
 CODE_DEBUG_RE = re.compile(
     r"(github|issue|repo|pr\b|commit|error|exception|traceback|segfault|oom|cuda|nccl|triton|"
     r"sglang|vllm|llama\.cpp|pytorch|docker|k8s|kubernetes|nginx|supervisord|linux|python|rust|golang|redis|mysql|sqlite|"
@@ -69,7 +82,10 @@ CAREER_RE = re.compile(
     r"一面|二面|三面|hr面|算法岗|后端岗|前端岗|测开|开发岗|暑期实习|日常实习)",
     re.I,
 )
-MODEL_HUB_RE = re.compile(r"(huggingface|gguf|safetensors|checkpoint|qwen|deepseek|llama-?3|mistral|modelscope|ollama)", re.I)
+MODEL_HUB_RE = re.compile(
+    r"(huggingface|hf-mirror|gguf|safetensors|checkpoint|qwen|deepseek|llama-?3|mistral|modelscope|魔搭|ollama|数据集|dataset|gsm8k|mmlu|openml)",
+    re.I,
+)
 PACKAGE_RE = re.compile(r"(npm|node_modules|package\.json|vite|vue|pi-agent|typescript|pnpm|yarn)", re.I)
 REALTIME_RE = re.compile(r"(最新|今天|今日|刚刚|本周|天气|上映|热映|2026|2027|latest|release|changelog|news|版本发布)", re.I)
 
@@ -78,7 +94,22 @@ AUTHORITATIVE_DOMAINS: dict[str, float] = {
     "arxiv.org": 0.0040,
     "github.com": 0.0038,
     "huggingface.co": 0.0032,
-    "openreview.net": 0.0032,
+    "hf-mirror.com": 0.0036,
+    "modelscope.cn": 0.0034,
+    "openreview.net": 0.0038,
+    "doi.org": 0.0034,
+    "pubmed.ncbi.nlm.nih.gov": 0.0038,
+    "pmc.ncbi.nlm.nih.gov": 0.0036,
+    "zenodo.org": 0.0032,
+    "inspirehep.net": 0.0035,
+    "www.rcsb.org": 0.0035,
+    "pubchem.ncbi.nlm.nih.gov": 0.0034,
+    "hal.science": 0.0030,
+    "doaj.org": 0.0030,
+    "papers.cool": 0.0032,
+    "orcid.org": 0.0030,
+    "osf.io": 0.0028,
+    "www.openml.org": 0.0028,
     "pytorch.org": 0.0032,
     "docs.nvidia.com": 0.0035,
     "developer.nvidia.com": 0.0032,
@@ -267,14 +298,20 @@ def plan_query(raw_query: str) -> QueryPlan:
         intent, provs = "career", ["nowcoder", "so360", "juejin", "bing_rss"]
     elif PACKAGE_RE.search(clean_query):
         intent, provs = "package", ["npm_mirror", "so360", "juejin", "github_repo"]
+    elif SCHOLAR_RE.search(clean_query):
+        intent, provs = "academic", ["orcid", "openalex", "openreview", "arxiv", "so360"]
+    elif BIO_MED_RE.search(clean_query):
+        intent, provs = "academic", ["pubmed", "rcsb_pdb", "crossref", "arxiv", "so360"]
+    elif PHYSICS_CHEM_RE.search(clean_query):
+        intent, provs = "academic", ["inspirehep", "pubchem", "arxiv", "crossref", "so360"]
     elif MODEL_HUB_RE.search(clean_query):
-        intent, provs = "model_hub", ["so360", "juejin", "github_repo", "bing_rss", "huggingface"]
+        intent, provs = "model_hub", ["hf_models", "modelscope", "hf_datasets", "github_repo", "so360"]
     elif CODE_DEBUG_RE.search(clean_query) and ACADEMIC_RE.search(clean_query):
-        intent, provs = "tech_research", ["so360", "juejin", "arxiv", "github_repo", "bing_rss"]
+        intent, provs = "tech_research", ["hf_papers", "openreview", "arxiv", "github_repo", "so360"]
     elif CODE_DEBUG_RE.search(clean_query):
         intent, provs = "code_debug", ["so360", "juejin", "github_issue", "github_repo", "bing_rss", "stackoverflow"]
     elif ACADEMIC_RE.search(clean_query):
-        intent, provs = "academic", ["arxiv", "openalex", "so360", "bing_rss"]
+        intent, provs = "academic", ["openreview", "hf_papers", "arxiv", "crossref", "openalex"]
     elif has_cjk:
         # Chinese general / local-life / fuzzy queries: 360 mobile is drastically more accurate than Bing CN!
         intent, provs = "general", ["so360", "baike", "bing_rss", "wikipedia"]
@@ -361,20 +398,29 @@ def score_result_relevance(item: dict[str, Any], plan: QueryPlan) -> tuple[float
     coverage = full_hits / base_n
     title_cov = title_hits / base_n
 
+    # Structured academic/scholarly providers return authoritative cross-lingual results (e.g., Chinese query -> English paper)
+    is_academic_hit = isinstance(item.get("academic"), dict)
+
     # High-signal ASCII anchor check: if query mentions specific tech/format words (e.g. "pdf" + "word", or "wifi" + "internet"),
     # a page that matches ZERO of those anchors (like "笔记本电脑报价" or "怎么（汉语词语）") is pure garbage!
     if ascii_anchors:
         ascii_matched = sum(1 for a in ascii_anchors if a in full_l)
         if ascii_matched == 0 and rewrite_hits < 2:
+            if is_academic_hit and (item.get("academic") or {}).get("kind") in ("structure", "compound", "scholar"):
+                return 0.65, False
             return 0.05, True
 
     # Long CJK multi-concept query check (e.g., "中山大学珠海校区食堂推荐" has >= 4 CJK bigrams):
     # If a page only matches 1 bigram (like "中山" in "中山市人民政府"), drop it!
     if len(cjk_terms) >= 4 and full_hits <= 1 and rewrite_hits < 2:
+        if is_academic_hit:
+            return 0.65, False
         return 0.06, True
 
     # Zero-match garbage gate
     if full_hits == 0 and rewrite_hits == 0:
+        if is_academic_hit:
+            return 0.60, False
         return 0.04, True
 
     # Compute smooth relevance multiplier in [0.35, 1.90]

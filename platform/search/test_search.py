@@ -230,6 +230,58 @@ class SearchPlatformTests(unittest.TestCase):
             finally:
                 st.close()
 
+    def test_academic_module_routing_and_mcp(self):
+        from search.academic import (
+            ACADEMIC_DOMAIN_PROVIDERS,
+            build_bibtex,
+            extract_arxiv_id,
+            extract_doi,
+            merge_academic_meta,
+        )
+        from search.mcp import MCP_TOOLS
+        from search.providers import build_default_providers
+
+        self.assertEqual(extract_arxiv_id("https://arxiv.org/abs/2309.06180v1"), "2309.06180v1")
+        self.assertEqual(extract_arxiv_id("https://hf-mirror.com/papers/2309.06180"), "2309.06180")
+        self.assertEqual(extract_arxiv_id("2309.06180"), "2309.06180")
+        self.assertEqual(extract_doi("https://doi.org/10.1038/s41586-021-03819-2."), "10.1038/s41586-021-03819-2")
+
+        bib = build_bibtex({
+            "title": "Efficient Memory Management for LLM Serving with PagedAttention",
+            "authors": ["Woosuk Kwon", "Zhuohan Li"],
+            "year": "2023",
+            "venue": "SOSP 2023",
+            "arxiv_id": "2309.06180",
+        })
+        self.assertIn("@inproceedings{kwon2023efficient", bib)
+        self.assertIn("eprint = {2309.06180}", bib)
+
+        merged = merge_academic_meta(
+            {"kind": "paper", "venue": "arXiv", "arxiv_id": "2309.06180", "authors": ["W. Kwon"]},
+            {"kind": "paper", "venue": "SOSP 2023", "citations": 980, "code_url": "https://github.com/vllm-project/vllm"},
+        )
+        self.assertEqual(merged["venue"], "SOSP 2023")
+        self.assertEqual(merged["citations"], 980)
+        self.assertEqual(merged["code_url"], "https://github.com/vllm-project/vllm")
+
+        provs = build_default_providers()
+        for expected in (
+            "openreview", "hf_papers", "papers_cool", "crossref", "doaj", "hal", "osf",
+            "hf_models", "hf_datasets", "modelscope", "zenodo", "datacite", "openml",
+            "pubmed", "inspirehep", "rcsb_pdb", "pubchem", "orcid",
+        ):
+            self.assertIn(expected, provs, f"Missing provider: {expected}")
+
+        self.assertIn("openreview", plan_query("PagedAttention 论文").providers)
+        self.assertIn("modelscope", plan_query("Qwen3 模型权重").providers)
+        self.assertIn("pubmed", plan_query("AlphaFold 蛋白结构").providers)
+        self.assertIn("inspirehep", plan_query("dark matter hep-ph").providers)
+        self.assertIn("bio_med", ACADEMIC_DOMAIN_PROVIDERS)
+
+        tool_names = {t["name"] for t in MCP_TOOLS}
+        self.assertIn("academic_search", tool_names)
+        self.assertIn("paper_enrich", tool_names)
+
 
 if __name__ == "__main__":
     unittest.main()

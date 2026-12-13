@@ -12,6 +12,7 @@ import time
 from pathlib import Path
 from typing import Any
 
+from .academic import merge_academic_meta
 from .hotlist import HotlistManager
 from .plugins import PluginRegistry
 from .providers import SearchProvider, build_default_providers, fetch_live_suggestions
@@ -161,6 +162,8 @@ def rrf_fuse(
                     slot["snippet"] = item["snippet"]
                 if len(item.get("title") or "") > len(slot.get("title") or ""):
                     slot["title"] = item["title"]
+                if item.get("academic") or slot.get("academic"):
+                    slot["academic"] = merge_academic_meta(slot.get("academic"), item.get("academic"))
 
     # Apply relevance verification gate, domain quality priors, and log-dampened click boosts
     survivors: list[dict[str, Any]] = []
@@ -277,7 +280,7 @@ class SearchEngine:
                     selected.append(p)
                     if len(selected) >= 2:
                         break
-        return selected[:4]
+        return selected[:5]
 
     def suggest(self, prefix: str, *, limit: int = 8) -> list[dict[str, Any]]:
         """Blend local popular/indexed suggestions with live 360 autocomplete suggestions."""
@@ -373,7 +376,7 @@ class SearchEngine:
                 "results": local_hits,
             }
 
-        cache_key = f"v2::{q.lower()}::{limit}::p{pg}::{','.join(sorted(providers or []))}::{mode_norm}"
+        cache_key = f"v3::{q.lower()}::{limit}::p{pg}::{','.join(sorted(providers or []))}::{mode_norm}"
         if mode_norm != "live":
             cached, is_stale = self.store.get_cached_query_with_swr(cache_key)
             if cached is not None:
@@ -470,7 +473,10 @@ class SearchEngine:
                     pass
 
             ranked_lists: list[tuple[str, float, list[dict[str, Any]]]] = []
-            if local_hits:
+            all_explicit_scholarly = bool(
+                providers and selected and all(p.category in ("academic", "model_hub") for p in selected)
+            )
+            if local_hits and not all_explicit_scholarly:
                 ranked_lists.append(("local_index", 0.95, local_hits))
 
             provider_reports: list[dict[str, Any]] = []

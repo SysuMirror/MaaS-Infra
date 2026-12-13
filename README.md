@@ -21,7 +21,7 @@ MaaS-Infra/
 │   ├── gateway/     #   高并发网关（RagHTTPServer 256 连接池 / TCP_NODELAY / RAM 静态缓存 / 断流零放大 / OAuth SSO）
 │   ├── rag/         #   窗口守卫、结构化分块、增量语义检索与精排
 │   ├── monitor/     #   跨节点 / NVML / cgroup 实时采集
-│   ├── search/      #   自建混合搜索中台（SQLite FTS5+BM25 / 多引擎意图路由与熔断 / RRF+点击加权 / 防开放重定向 302 / 本地插件系统 / `/search` AI 搜索门户）
+│   ├── search/      #   自建混合搜索与科研检索中台（SQLite FTS5+BM25 / 20+ 官方科研与网页源智能意图路由 / RRF+点击加权 / ar5iv 论文全文速览 + Unpaywall OA PDF + OpenCitations + BibTeX / 标准 MCP Streamable HTTP 留痕 / `/search` AI 搜索门户）
 │   └── console/     #   /infra AI Infra 运维控制台（Vue 3 + Vite 磨砂玻璃 SPA + RBAC 分级鉴权 + Pi 运维Agent Sidecar）
 ├── apps/            # 上层应用模块（Chat / Agent / KB / Tools / Workspace）
 ├── deploy/          # 启动脚本与 Supervisord 脱敏配置模板
