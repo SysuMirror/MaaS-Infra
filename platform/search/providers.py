@@ -439,6 +439,69 @@ class JuejinProvider(SearchProvider):
         return out
 
 
+class NowcoderProvider(SearchProvider):
+    """Official Nowcoder (牛客网) public PC search JSON API — zero-CAPTCHA, high-signal Chinese interview/career/CS content."""
+
+    name = "nowcoder"
+    label = "牛客网"
+    category = "career"
+    weight = 1.24
+    rate_per_sec = 2.0
+    burst = 5.0
+    timeout_s = 5.5
+    uses_api_query = True
+
+    def _search_impl(self, query: str, count: int, page: int = 1) -> list[dict[str, Any]]:
+        payload = json.dumps({
+            "type": "all",
+            "query": query,
+            "page": max(1, int(page or 1)),
+            "tag": [],
+            "order": "",
+        }).encode("utf-8")
+        raw = self._http_req(
+            "https://gw-c.nowcoder.com/api/sparta/pc/search",
+            data=payload,
+            headers={
+                "User-Agent": DESKTOP_UA,
+                "Content-Type": "application/json",
+                "Accept": "application/json",
+                "Origin": "https://www.nowcoder.com",
+                "Referer": "https://www.nowcoder.com/",
+            },
+            max_bytes=220_000,
+        )
+        data = json.loads(raw)
+        out: list[dict[str, Any]] = []
+        seen: set[str] = set()
+        for rec in ((data.get("data") or {}).get("records")) or []:
+            d = rec.get("data") or {}
+            m = d.get("momentData") or d.get("contentData") or {}
+            title = _clean_text(m.get("title") or "", 160)
+            content = _clean_text(m.get("content") or "", 340)
+            if not title and content:
+                title = content[:48]
+            if not title:
+                continue
+            uuid = str(m.get("uuid") or "").strip()
+            cid = str(d.get("contentId") or m.get("id") or rec.get("entityDataId") or "").strip()
+            if uuid:
+                link = f"https://www.nowcoder.com/feed/main/detail/{uuid}"
+            elif cid:
+                link = f"https://www.nowcoder.com/discuss/{cid}"
+            else:
+                continue
+            if link in seen:
+                continue
+            seen.add(link)
+            item = _safe_result(title, link, content or title, self.name)
+            if item:
+                out.append(item)
+            if len(out) >= count:
+                break
+        return out
+
+
 class BaiduBaikeProvider(SearchProvider):
     """Baidu Baike Official Lemma Card API — instant authoritative Chinese encyclopedia lookup for clean entities."""
 
@@ -851,6 +914,7 @@ def build_default_providers() -> dict[str, SearchProvider]:
     provs: list[SearchProvider] = [
         So360Provider(),
         JuejinProvider(),
+        NowcoderProvider(),
         BaiduBaikeProvider(),
         BingRssProvider(),
         GithubRepoProvider(),

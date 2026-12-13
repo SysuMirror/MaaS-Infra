@@ -64,6 +64,11 @@ CODE_DEBUG_RE = re.compile(
     r"报错|崩溃|源码|仓库|stackoverflow|端口占用|镜像拉取|部署|编译|显存|内核|接口)",
     re.I,
 )
+CAREER_RE = re.compile(
+    r"(面经|面试|实习|秋招|春招|校招|笔试|八股|牛客|nowcoder|offer|薪资|内推|简历|"
+    r"一面|二面|三面|hr面|算法岗|后端岗|前端岗|测开|开发岗|暑期实习|日常实习)",
+    re.I,
+)
 MODEL_HUB_RE = re.compile(r"(huggingface|gguf|safetensors|checkpoint|qwen|deepseek|llama-?3|mistral|modelscope|ollama)", re.I)
 PACKAGE_RE = re.compile(r"(npm|node_modules|package\.json|vite|vue|pi-agent|typescript|pnpm|yarn)", re.I)
 REALTIME_RE = re.compile(r"(最新|今天|今日|刚刚|本周|天气|上映|热映|2026|2027|latest|release|changelog|news|版本发布)", re.I)
@@ -88,6 +93,8 @@ AUTHORITATIVE_DOMAINS: dict[str, float] = {
     "docs.python.org": 0.0035,
     "developer.mozilla.org": 0.0035,
     "juejin.cn": 0.0028,
+    "nowcoder.com": 0.0028,
+    "www.nowcoder.com": 0.0028,
     "zhihu.com": 0.0022,
     "zhuanlan.zhihu.com": 0.0026,
     "cnblogs.com": 0.0020,
@@ -248,12 +255,16 @@ def plan_query(raw_query: str) -> QueryPlan:
             intent, provs = "code_debug", ["github_repo", "github_issue", "so360", "bing_rss"]
         elif "juejin.cn" in site:
             intent, provs = "code_debug", ["juejin", "so360"]
+        elif "nowcoder.com" in site:
+            intent, provs = "career", ["nowcoder", "so360"]
         elif "wikipedia.org" in site:
             intent, provs = "encyclopedia", ["wikipedia", "so360", "bing_rss"]
         elif "stackoverflow.com" in site:
             intent, provs = "code_debug", ["stackoverflow", "so360", "bing_rss"]
         else:
             intent, provs = "site_scoped", ["so360", "bing_rss"]
+    elif CAREER_RE.search(clean_query):
+        intent, provs = "career", ["nowcoder", "so360", "juejin", "bing_rss"]
     elif PACKAGE_RE.search(clean_query):
         intent, provs = "package", ["npm_mirror", "so360", "juejin", "github_repo"]
     elif MODEL_HUB_RE.search(clean_query):
