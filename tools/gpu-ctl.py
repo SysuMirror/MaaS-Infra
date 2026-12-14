@@ -376,6 +376,8 @@ def set_llm_gpus(gpus: list[int], dry_run: bool = False, actor: str = "cli", log
             env["STRATA_PIPED_MTP"] = "0"
             env["STRATA_SPLIT_OVERLAP"] = "0"
             env["STRATA_BATCH_SELF_COMMIT"] = "0"
+            env["STRATA_PIPED_CONCURRENT"] = "0"
+            env["STRATA_HANDOFF_PIPE"] = "0"
         elif len(gpus_target) == 2:
             args = _set_kv(args, "--layer-split", "20" if use_df2 else "22")
             args = _set_kv(args, "--batch-groups", "2" if use_df2 else "4")
@@ -384,7 +386,12 @@ def set_llm_gpus(gpus: list[int], dry_run: bool = False, actor: str = "cli", log
                 args.append("--no-prefill-borrow")
             env["STRATA_SPLIT_OVERLAP"] = "1"
             env["STRATA_PREFILL_STREAM_MIN"] = "64"
-            env["STRATA_PIPED_CONCURRENT"] = "0"
+            env["STRATA_PIPED_CONCURRENT"] = "1"
+            env["STRATA_PIPED_CONCURRENT_MIN"] = "512"
+            env["STRATA_HANDOFF_PIPE"] = "4"
+            env["STRATA_SIDE_MIXER"] = "2"
+            env["STRATA_ATTN_V3"] = "1"
+            env["STRATA_GRAPH_PRIO"] = "1"
             if use_df2:
                 env["STRATA_PIPED_MTP"] = "0"
                 env["STRATA_BATCH_SELF_COMMIT"] = "1"
