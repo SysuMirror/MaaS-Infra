@@ -7437,9 +7437,23 @@ int main(int argc, char** argv) {
         constexpr int kPenaltyWindowCap = 4096;
         // (the widest window the run can have: a batch of more than kVerifyNarrowT slots is one way to a wider one, a
         // prompt-lookup window longer than that (--lookup-max-t) the other)
+        const int pdf2_rpg = [&]() -> int {
+            if (!piped_df2) return (int) strata::kernels::kVerifyNarrowT;
+            const int gs = std::max(1, o.batch / std::max(o.batch_groups, 1));
+            int cap = std::min<int>((int) strata::kernels::kVerifyMaxT, gs * (int) strata::kernels::kVerifyNarrowT);
+            if (const char* e = std::getenv("STRATA_PIPED_DF2_RPG"); e && e[0]) {
+                const int v = std::atoi(e);
+                if (v >= (int) strata::kernels::kVerifyNarrowT && v <= (int) strata::kernels::kVerifyMaxT) cap = v;
+            }
+            return std::max<int>((int) strata::kernels::kVerifyNarrowT, cap);
+        }();
+        auto ver_max_t = [&]() -> int {
+            return piped_df2 ? std::max(batch_max_t(), pdf2_rpg) : batch_max_t();
+        };
         const size_t kHistSlots = (size_t) kPenaltyWindowCap *
             (size_t) (o.lookup_max_t > (int) strata::kernels::kVerifyNarrowT ? strata::kernels::kVerifyLongT
-                      : o.batch > strata::kernels::kVerifyNarrowT ? strata::kernels::kVerifyMaxT : strata::kernels::kVerifyNarrowT);
+                      : (o.batch > strata::kernels::kVerifyNarrowT || pdf2_rpg > (int) strata::kernels::kVerifyNarrowT) ? strata::kernels::kVerifyMaxT
+                      : strata::kernels::kVerifyNarrowT);
         int32_t* d_hist = nullptr;
         std::vector<int32_t> hist_stage(kHistSlots, -1);
         const int hist_dev = last_st ? last_st->dev : -1;   // with the head: the last stage's device
@@ -7517,7 +7531,7 @@ int main(int argc, char** argv) {
             // wide build holds more only for a batch of more than that: the buffer is not made larger for a run that
             // never forms a window of 9..16 rows)
             // (STRATA_PIPED_MTP: per slot its token and up to pm_drafts proposals)
-            const int hrows = piped_df2 ? std::max<int>(strata::kernels::kVerifyNarrowT, o.batch_groups * (int) strata::kernels::kVerifyNarrowT)
+            const int hrows = piped_df2 ? std::max<int>(strata::kernels::kVerifyNarrowT, o.batch_groups * pdf2_rpg)
                             : piped_mtp ? std::max<int>(strata::kernels::kVerifyNarrowT, (1 + pm_drafts) * o.batch)
                             : !batch_mtp && o.batch_groups > 1 ? std::max<int>(strata::kernels::kVerifyNarrowT, o.batch)
                             : !batch_mtp ? std::max<int>(strata::kernels::kVerifyNarrowT,
@@ -7596,7 +7610,7 @@ int main(int argc, char** argv) {
                     if (batch_mtp) gs.ver.set_batch_graph_limit(64);
                     // (STRATA_PIPED_MTP: a group's window is its one slot's token and proposals, at most --spec rows,
                     // so the stage keeps the windows it has without --batch-mtp - the solo path's too)
-                    ok_s = gs.ver.init(gs.wt, g, gs.ss, vs, gs.head.loaded() ? &gs.head : nullptr, batch_max_t(), err);
+                    ok_s = gs.ver.init(gs.wt, g, gs.ss, vs, gs.head.loaded() ? &gs.head : nullptr, ver_max_t(), err);
                     split_drive.cache_base[st] = gs.cache.device_slot(0);
                     split_drive.cache_slot_off[st] = gs.cache.slot_offsets();
                     split_drive.pcie_num[st] = pcie_num_of(gs.pcie_frac);
@@ -7680,7 +7694,7 @@ int main(int argc, char** argv) {
         if (batch_df2 || fixed_df2 || piped_df2) ver.set_batch_taps(true);
 #endif
         if (!ver.init(wt, g, ss, vh, native_head.loaded() || prefill_head_alias_bound ? &native_head : nullptr,
-                      batch_max_t(), err) ||
+                      ver_max_t(), err) ||
             (use_mtp && !prefill_head_alias_bound && !mtp.bind(last_st && !mtp_first ? last_st->wt : wt, last_st ? &last_st->head : &native_head,
                                   pipe ? pl_mtp_R : ver.final_R_all(), err))) {
             std::fprintf(stderr, "strata serve: %s\n", err.c_str());
@@ -7905,7 +7919,7 @@ int main(int argc, char** argv) {
                 // STRATA_PIPED_MTP / STRATA_PIPED_DF2: the rows a group's commit replays after the verdict, one hand-off row each
                 if ((piped_mtp || piped_df2) && bslot_ss.size() > 1 &&
                     !vk.init_deferred_commit(piped_df2
-                        ? std::max<int>(strata::kernels::kVerifyNarrowT, o.batch_groups * (int) strata::kernels::kVerifyNarrowT)
+                        ? std::max<int>(strata::kernels::kVerifyNarrowT, o.batch_groups * pdf2_rpg)
                         : std::max<int>(strata::kernels::kVerifyNarrowT, (1 + pm_drafts) * o.batch), err)) {
                     std::fprintf(stderr, "strata serve: %s, stage %zu: %s\n",
                                  piped_df2 ? "STRATA_PIPED_DF2" : "STRATA_PIPED_MTP", k + 1, err.c_str());
@@ -11191,7 +11205,7 @@ int main(int argc, char** argv) {
         const bool pspec = pmtp || pdf2;
         if (pdf2)
             std::fprintf(stderr, "strata serve: STRATA_PIPED_DF2 active (%d pipelined groups of %d slots, up to %d rows/group, fixed-shape spare DFlash2 drafts)\n",
-                         o.batch_groups, GS, (int) strata::kernels::kVerifyNarrowT);
+                         o.batch_groups, GS, pdf2_rpg);
         if (piped && batch_mtp && !pmtp)   // #1413: said, not silent
             std::fprintf(stderr,
                          "strata generate: WARNING: --batch-groups %d runs the pipelined path, which builds one row per slot: "
@@ -11598,14 +11612,14 @@ int main(int argc, char** argv) {
                     rr = pick + 1;
                     PGroup& G = pg[(size_t) pick];
                     G.S = 0;
-                    if (pdf2) {   // STRATA_PIPED_DF2: fixed-shape spare-row distribution across active slots in this group (<= 8 rows/group)
-                        G.hbase = (int) strata::kernels::kVerifyNarrowT * pick;
+                    if (pdf2) {   // STRATA_PIPED_DF2: fixed-shape spare-row distribution across active slots in this group (<= pdf2_rpg rows/group)
+                        G.hbase = pdf2_rpg * pick;
                         G.S = 0;
                         G.active = 0;
                         int g_act[64] = {}, nact = 0;
                         for (int t = 0; t < GS; ++t) if (bs[(size_t) (pick * GS + t)].active) g_act[nact++] = pick * GS + t;
                         if (nact == 0) { G.inflight = false; continue; }
-                        const int spare = std::max(0, (int) strata::kernels::kVerifyNarrowT - nact);
+                        const int spare = std::max(0, pdf2_rpg - nact);
                         for (int ai = 0; ai < nact; ++ai) {
                             const int b = g_act[ai];
                             const BSlot& sl = bs[(size_t) b];
@@ -11681,7 +11695,7 @@ int main(int argc, char** argv) {
                 if (batch_telemetry_enabled) stage_in_flight.launch(k, Clock::now());
                 if (k == 0) {   // the penalised slots' reply tails for the group's rows (the last stage draws them)
                     int grows[strata::kernels::kVerifyMaxT] = {};
-                    for (int t = 0; t < G.S && t < (int) strata::kernels::kVerifyMaxT; ++t) grows[t] = pmtp ? G.rows[t] : pick * GS + t;
+                    for (int t = 0; t < G.S && t < (int) strata::kernels::kVerifyMaxT; ++t) grows[t] = pspec ? G.rows[t] : pick * GS + t;
                     for (int t = 0; t < G.S && t < (int) strata::kernels::kVerifyMaxT; ++t) {
                         const BSlot& ps = bs[(size_t) grows[t]];
                         if (ps.pen_n <= 0 || (t > 0 && grows[t - 1] == grows[t])) continue;
@@ -11725,7 +11739,7 @@ int main(int argc, char** argv) {
                     // window launches: correlate with the "prefill" dumps (same st? same pool blocks? block-0 bytes?)
                     if (std::getenv("STRATA_PAGED_DEBUG") != nullptr) {
                         for (int t = 0; t < G.S; ++t) {
-                            const int slot = pmtp ? G.rows[t] : pick * GS + t;
+                            const int slot = pspec ? G.rows[t] : pick * GS + t;
                             if (!bs[(size_t) slot].active) continue;
                             for (size_t kk = 0; kk < bslot_ss.size(); ++kk) {
                                 const strata::core::OnDevice on_k(kk == 0 ? 0 : stages[kk - 1]->dev);
