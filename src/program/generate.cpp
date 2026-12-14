@@ -11768,7 +11768,7 @@ int main(int argc, char** argv) {
             }
             if (drive.d.failed) { std::printf("ERR %s\n", drive.d.fail ? drive.d.fail : "the expert pool failed"); return false; }
             if (pa_due() && !pipe_inflight()) {   // STRATA_PIPE_ADAPT_EVERY: the pipeline is empty - one round, as batch_step
-                if (pmtp && !pmtp_settle()) return false;   // STRATA_PIPED_MTP: the queued commits and draft chains are done first
+                if (pspec && !pmtp_settle()) return false;   // STRATA_PIPED_MTP / STRATA_PIPED_DF2: the queued commits and draft chains are done first
                 const Clock::time_point ta = Clock::now();
                 pa_last = pa_windows;
                 if (!adapt()) {
@@ -11790,7 +11790,7 @@ int main(int argc, char** argv) {
                 }
             }
             // every slot done: the last commits have run before anything reads a slot (between windows nothing does)
-            if (pmtp && !pipe_inflight() && !batch_on() && !pmtp_settle()) return false;
+            if (pspec && !pipe_inflight() && !batch_on() && !pmtp_settle()) return false;
             if (!pipe_inflight() && !batch_on() && bt_windows > 0) {   // all idle: the timing line, as batch_step
                 const double w = (double) bt_windows, wall = std::chrono::duration<double, std::milli>(Clock::now() - bt_start).count();
                 p4.span_end(wall);
