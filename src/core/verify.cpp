@@ -850,6 +850,10 @@ bool Verifier::gather_taps(float* landing, int landing_device, int row0, int row
                 if (ce != cudaSuccess) { err = std::string("verify: the tap gather copy: ") + cudaGetErrorString(ce); return false; }
             }
             if (cudaEventRecord(v->tap_ev_, v->tap_cs_) != cudaSuccess) { err = "verify: the tap gather event"; return false; }
+            if (v->tap_batch_ && v->cs_ != nullptr && cudaStreamWaitEvent(v->cs_, v->tap_ev_, 0) != cudaSuccess) {
+                err = "verify: stage stream cannot wait on batch tap gather";
+                return false;
+            }
             const OnDevice on_dst(landing_device);
             if (cudaStreamWaitEvent(wait_stream, v->tap_ev_, 0) != cudaSuccess) { err = "verify: the drafter stream cannot wait on a stage's taps"; return false; }
         }
