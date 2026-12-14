@@ -28,6 +28,61 @@ bool kv_paged_enabled() {
 
 namespace {
 HostBlockPool g_host_pool;
+
+// [SSE Phase 7] Pinned portable staging ring for non-blocking host_block[] H2D updates.
+// Using cudaMemcpyAsync from pinned host memory onto the caller's CUDA stream guarantees:
+//   1) strict FIFO ordering before subsequent graph launches on that stream,
+//   2) ZERO legacy-stream-0 device sync and ZERO pageable-memory stream sync.
+struct PinnedH2DRing {
+    static constexpr size_t kCap = 1048576;   // 4 MiB = 1M int32 entries
+    std::mutex mu;
+    int32_t* buf = nullptr;
+    size_t pos = 0;
+    bool init_tried = false;
+
+    void upload(int32_t* dev_dst, const int32_t* src, size_t count, void* stream) {
+        if (count == 0) return;
+        int prevdev = -1;
+        cudaGetDevice(&prevdev);
+        cudaPointerAttributes attr{};
+        cudaPointerGetAttributes(&attr, dev_dst);
+        const int pdev = attr.device;
+        const bool same_dev = (pdev < 0 || pdev == prevdev);
+        if (pdev >= 0 && pdev != prevdev) cudaSetDevice(pdev);
+        if (same_dev && stream != nullptr && count <= kCap / 2) {
+            int32_t* dst_pin = nullptr;
+            bool wrapped = false;
+            {
+                std::lock_guard<std::mutex> lk(mu);
+                if (!init_tried) {
+                    init_tried = true;
+                    if (cudaHostAlloc((void**) &buf, kCap * sizeof(int32_t), cudaHostAllocPortable) != cudaSuccess)
+                        buf = nullptr;
+                }
+                if (buf != nullptr) {
+                    if (pos + count > kCap) {
+                        pos = 0;
+                        wrapped = true;
+                    }
+                    dst_pin = buf + pos;
+                    pos += count;
+                }
+            }
+            if (dst_pin != nullptr) {
+                if (wrapped) cudaStreamSynchronize((cudaStream_t) stream);
+                std::memcpy(dst_pin, src, count * sizeof(int32_t));
+                if (cudaMemcpyAsync(dev_dst, dst_pin, count * sizeof(int32_t), cudaMemcpyHostToDevice, (cudaStream_t) stream) == cudaSuccess) {
+                    if (pdev >= 0 && pdev != prevdev) cudaSetDevice(prevdev);
+                    return;
+                }
+                (void) cudaGetLastError();
+            }
+        }
+        cudaMemcpy(dev_dst, src, count * sizeof(int32_t), cudaMemcpyHostToDevice);
+        if (pdev >= 0 && pdev != prevdev) cudaSetDevice(prevdev);
+    }
+};
+PinnedH2DRing g_h2d_ring;
 int64_t g_pool_block_bytes = 0;
 
 inline strata::core::prefix_share::PrefixShare& prefix_idx(int stage) {
@@ -332,12 +387,7 @@ bool qsa_kv_paged_ensure(const QsaState& st, const ModelGeometry& g, int64_t pos
             }
         }
         if (!cow_slice.empty()) {
-            int prevdev = -1; cudaGetDevice(&prevdev);
-            cudaPointerAttributes attr{}; cudaPointerGetAttributes(&attr, st.map.host_block);
-            const int pdev = attr.device;
-            if (pdev >= 0 && pdev != prevdev) cudaSetDevice(pdev);
-            cudaMemcpy(st.map.host_block + cow_mod_lo, cow_slice.data(), cow_slice.size() * sizeof(int32_t), cudaMemcpyHostToDevice);
-            if (pdev >= 0 && pdev != prevdev) cudaSetDevice(prevdev);
+            g_h2d_ring.upload(st.map.host_block + cow_mod_lo, cow_slice.data(), cow_slice.size(), stream);
             if (allocated_out) *allocated_out = true;
         }
     }
@@ -371,12 +421,7 @@ bool qsa_kv_paged_ensure(const QsaState& st, const ModelGeometry& g, int64_t pos
         }
     }
     if (!vals.empty()) {
-        int prevdev = -1; cudaGetDevice(&prevdev);
-        cudaPointerAttributes attr{}; cudaPointerGetAttributes(&attr, st.map.host_block);
-        const int pdev = attr.device;
-        if (pdev >= 0 && pdev != prevdev) cudaSetDevice(pdev);
-        cudaMemcpy(st.map.host_block + blo, vals.data(), vals.size() * 4, cudaMemcpyHostToDevice);
-        if (pdev >= 0 && pdev != prevdev) cudaSetDevice(prevdev);
+        g_h2d_ring.upload(st.map.host_block + blo, vals.data(), vals.size(), stream);
         if (allocated_out) *allocated_out = true;
     }
     st.paged_frontier = blo + (int64_t) vals.size() - 1;

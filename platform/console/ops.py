@@ -93,6 +93,15 @@ ALLOWED_ENV_KEYS = {
     "STRATA_DF2_HEAD": {"native", "pruned"},
     "STRATA_DF2_STAGE": {"first", "last"},
     "CUDA_MODULE_LOADING": {"LAZY", "EAGER"},
+    "STRATA_PIPED_DF2_SUFFIX": {"0", "1"},
+    "STRATA_PIPED_DF2_MAX_DRAFTS": None,
+    "STRATA_GU_SWIGLU": {"0", "1"},
+    "STRATA_BATCH_ATTN_ROWS": {"0", "1"},
+    "STRATA_SOLO_MERGE_FIRST": {"0", "1"},
+    "STRATA_TURN_CKPT_MIN": None,
+    "STRATA_KV_PAGED_LOOKAHEAD": None,
+    "STRATA_SHORT_READ_W16": {"0", "1"},
+    "STRATA_NATIVE_ROUTER_256": {"0", "1"},
 }
 
 BENCH_NAME_RE = re.compile(r"^[A-Za-z0-9._-]+\.json$")

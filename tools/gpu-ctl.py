@@ -401,9 +401,19 @@ def set_llm_gpus(gpus: list[int], dry_run: bool = False, actor: str = "cli", log
             env["STRATA_VERIFY_QDEDUP"] = "1"
             env["STRATA_KV_FREE_IDLE_MIN_TOKENS"] = "16384"
             if use_df2:
+                args = _set_kv(args, "--short-read", "16")
+                args = _set_kv(args, "--conversation-cache-min-tokens", "512")
                 env["STRATA_PIPED_MTP"] = "0"
                 env["STRATA_PIPED_DF2"] = "1"
                 env["STRATA_PIPED_DF2_RPG"] = "8"
+                env["STRATA_DF2_STAGE"] = "first"
+                env["STRATA_PIPED_DF2_SUFFIX"] = "1"
+                env["STRATA_GU_SWIGLU"] = "1"
+                env["STRATA_BATCH_ATTN_ROWS"] = "1"
+                env["STRATA_ADMIT_MERGE_FIRST"] = "1"
+                env["STRATA_SOLO_MERGE_FIRST"] = "1"
+                env["STRATA_TURN_CKPT_MIN"] = "256"
+                env["STRATA_NATIVE_ROUTER_256"] = "0"
                 env["STRATA_BATCH_SELF_COMMIT"] = "0"
                 env["CUDA_MODULE_LOADING"] = "LAZY"
         else:

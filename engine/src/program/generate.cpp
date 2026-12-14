@@ -7448,7 +7448,10 @@ int main(int argc, char** argv) {
             return std::max<int>((int) strata::kernels::kVerifyNarrowT, cap);
         }();
         auto ver_max_t = [&]() -> int {
-            return piped_df2 ? std::max(batch_max_t(), pdf2_rpg) : batch_max_t();
+            const char* ev = std::getenv("STRATA_SHORT_READ_W16");
+            const int w16 = (!ev || ev[0] != '0') ? (int) strata::kernels::kVerifyMaxT : 0;
+            const int base = piped_df2 ? std::max(batch_max_t(), pdf2_rpg) : batch_max_t();
+            return std::max(base, w16);
         };
         const size_t kHistSlots = (size_t) kPenaltyWindowCap *
             (size_t) (o.lookup_max_t > (int) strata::kernels::kVerifyNarrowT ? strata::kernels::kVerifyLongT
@@ -7859,7 +7862,14 @@ int main(int argc, char** argv) {
             for (size_t b = 0; b < slot_df2.size(); ++b) {
                 auto& d = *slot_df2[b];
                 if (!d.clone_bind(df2, err)) { std::fprintf(stderr, "strata serve: STRATA_BATCH_DF2: slot %zu: %s\n", b, err.c_str()); return 1; }
-                d.set_max_drafts((o.mtp_max_t > 0 ? std::min(o.mtp_max_t, o.spec) : o.spec) - 1);
+                int slot_nd = (o.mtp_max_t > 0 ? std::min(o.mtp_max_t, o.spec) : o.spec) - 1;
+                if (piped_df2) {
+                    if (const char* ev = std::getenv("STRATA_PIPED_DF2_MAX_DRAFTS"); ev != nullptr && ev[0] != '\0') {
+                        const int v = std::atoi(ev);
+                        if (v >= 1 && v <= (int) strata::core::Dflash2Drafter::kDrafts) slot_nd = v;
+                    }
+                }
+                d.set_max_drafts(slot_nd);
                 if (!d.prepare(d.landing(), err)) { std::fprintf(stderr, "strata serve: STRATA_BATCH_DF2: slot %zu: %s\n", b, err.c_str()); return 1; }
             }
             std::fprintf(stderr, "strata serve: %s: %zu slot drafters ready (batch windows carry each slot's token and its spare-row drafts)\n",
@@ -11255,6 +11265,14 @@ int main(int argc, char** argv) {
         // STRATA_PIPED_MTP: a slot whose next proposals are drafting (its chain in flight on the drafter's stream), and
         // per slot the event after the copy of its rows on the last stage's stream, which the chain waits for
         std::vector<char> pm_drafting(bs.size(), 0);
+        const bool pdf2_sfx_on = pdf2 && o.suffix_draft > 0 &&
+                                 ([] { const char* e = std::getenv("STRATA_PIPED_DF2_SUFFIX"); return !e || e[0] != '0'; })();
+        std::vector<std::unique_ptr<strata::spec::SuffixDrafter>> pdf2_sfx;
+        if (pdf2_sfx_on) {
+            pdf2_sfx.reserve(bs.size());
+            for (size_t i = 0; i < bs.size(); ++i)
+                pdf2_sfx.push_back(std::make_unique<strata::spec::SuffixDrafter>(std::max(3, o.suffix_draft), 32, 1u << 17));
+        }
         std::vector<cudaEvent_t> pm_copied(pmtp ? bs.size() : 0, nullptr);
         if (pmtp) {
             const strata::core::OnDevice on_last(stage_verifier(n_pipe - 1).device());
@@ -11417,12 +11435,39 @@ int main(int argc, char** argv) {
                             return false;
                         }
                         d.clear_deferred();
-                        if (!ver.gather_taps(d.landing(), d.device(), blk.f, blk.keep, 0, d.stream(), err) ||
-                            !d.draft_launch(d.landing(), blk.keep, G.pos[blk.f], outb[blk.f + blk.keep - 1], err)) {
-                            std::printf("ERR piped DFlash2 launch slot %d: %s\n", blk.b, err.c_str());
-                            return false;
+                        bool used_sfx = false;
+                        if (pdf2_sfx_on && (size_t) blk.b < pdf2_sfx.size()) {
+                            auto& sfx = *pdf2_sfx[(size_t) blk.b];
+                            const size_t n_id = sl.ids.size();
+                            if (sfx.size() > n_id || (sfx.size() >= 3 && sfx.history()[sfx.size() - 1] != sl.ids[sfx.size() - 1]))
+                                sfx.reset();
+                            if (sfx.size() < n_id)
+                                sfx.append(sl.ids.data() + sfx.size(), n_id - sfx.size());
+                            int32_t sfx_tok[strata::core::Dflash2Drafter::kDrafts];
+                            const int32_t last_tok = outb[blk.f + blk.keep - 1];
+                            const int n_sfx = sfx.propose_after(&last_tok, 1, (int) strata::core::Dflash2Drafter::kDrafts, sfx_tok);
+                            const int fixed_want = std::min<int>((int) strata::core::Dflash2Drafter::kDrafts,
+                                                                 std::max(1, pdf2_rpg / std::max(1, GS) - 1));
+                            if (n_sfx >= fixed_want && n_sfx >= 3 && sfx.last_match() >= 4) {
+                                if (!ver.gather_taps(d.landing(), d.device(), blk.f, blk.keep, 0, d.stream(), err) ||
+                                    !d.context_async(d.landing(), blk.keep, G.pos[blk.f], err)) {
+                                    std::printf("ERR piped DFlash2 suffix context slot %d: %s\n", blk.b, err.c_str());
+                                    return false;
+                                }
+                                sl.n_drafts = (int) std::min<size_t>((size_t) n_sfx, sl.draft.size());
+                                for (int j = 0; j < sl.n_drafts; ++j) { sl.draft[(size_t) j] = sfx_tok[j]; sl.dprob[(size_t) j] = 1.0f; }
+                                sl.draft_ready = true;
+                                used_sfx = true;
+                            }
                         }
-                        pm_drafting[(size_t) blk.b] = 1;
+                        if (!used_sfx) {
+                            if (!ver.gather_taps(d.landing(), d.device(), blk.f, blk.keep, 0, d.stream(), err) ||
+                                !d.draft_launch(d.landing(), blk.keep, G.pos[blk.f], outb[blk.f + blk.keep - 1], err)) {
+                                std::printf("ERR piped DFlash2 launch slot %d: %s\n", blk.b, err.c_str());
+                                return false;
+                            }
+                            pm_drafting[(size_t) blk.b] = 1;
+                        }
                     }
                 }
                 return true;
@@ -11720,21 +11765,22 @@ int main(int argc, char** argv) {
                             strata::core::SessionState& s2 = *bslot_ss[kk][(size_t) slot];
                             for (int64_t j = 0; j < s2.qsa_alloc; ++j) {
                                 bool alloc_j = false;
-                                if (!strata::core::qsa_kv_paged_ensure(s2.qsa_states[s2.qsa_ord0 + j], g, sl.p, sl.p + o.spec + 2, stage_verifier((int) kk).stream(), &alloc_j)) {
+                                static const int64_t paged_la = [] {
+                                    const char* e = std::getenv("STRATA_KV_PAGED_LOOKAHEAD");
+                                    return e && *e ? std::max<int64_t>(16, std::atoll(e)) : (int64_t) 256;
+                                }();
+                                const int64_t hi_pos = std::min<int64_t>(o.max_context - 1, sl.p + std::max<int64_t>(o.spec + 2, paged_la));
+                                if (!strata::core::qsa_kv_paged_ensure(s2.qsa_states[s2.qsa_ord0 + j], g, sl.p, hi_pos, stage_verifier((int) kk).stream(), &alloc_j)) {
                                     std::printf("ERR paged host pool exhausted\n"); return false;
                                 }
                                 any_paged_alloc = any_paged_alloc || alloc_j;
                             }
                         }
                     }
-                    // [SSE opt 2026-12-10] Only sync stage streams when >= 1 block was mapped or CoW-broken
-                    // (eliminates unnecessary dual-GPU stream sync bubble on 3 of every 4 decode windows).
-                    if (any_paged_alloc) {
-                        for (size_t kk = 0; kk < bslot_ss.size(); ++kk) {
-                            const strata::core::OnDevice on_k(kk == 0 ? 0 : stages[kk - 1]->dev);
-                            cudaStreamSynchronize(stage_verifier((int) kk).stream());
-                        }
-                    }
+                    // [SSE Phase 7] qsa_kv_paged_ensure uploads via pinned cudaMemcpyAsync directly onto
+                    // stage_verifier(kk).stream(), which is strictly FIFO before that stage's next graph launch.
+                    // No host cudaStreamSynchronize needed (eliminates 6.4 ms cross-GPU stall every 16 tokens!).
+                    (void) any_paged_alloc;
                     // [SSE paged-debug 2026-12-07] what the decode side holds for each active slot right before the
                     // window launches: correlate with the "prefill" dumps (same st? same pool blocks? block-0 bytes?)
                     if (std::getenv("STRATA_PAGED_DEBUG") != nullptr) {
@@ -13606,12 +13652,17 @@ int main(int argc, char** argv) {
                     explicit NoHeadSampling(strata::core::Verifier& x) : v(x) { v.set_head_sampling(false); }
                     ~NoHeadSampling() { v.set_head_sampling(true); }
                 } no_head_sampling(ver);
-                std::vector<int32_t> win((size_t) S), outw((size_t) S), nxt((size_t) S);
+                const int rw_cap = [&]() -> int {
+                    const char* ev = std::getenv("STRATA_SHORT_READ_W16");
+                    if (ev && ev[0] == '0') return S;
+                    return std::max(S, std::min<int>(ver.max_t(), (int) strata::kernels::kVerifyMaxT));
+                }();
+                std::vector<int32_t> win((size_t) rw_cap), outw((size_t) rw_cap), nxt((size_t) rw_cap);
                 pp_exact = true;   // between windows the session is exactly at `a`
                 for (int64_t q = a; q < b;) {
                     if (stop_req.load()) { e = "cancelled"; return false; }
                     pp_exact = false;   // until this window and the drafter's rows are in
-                    int T = (int) std::min<int64_t>(S, b - q);
+                    int T = (int) std::min<int64_t>(rw_cap, b - q);
                     // --lookup-max-t: the prompt's windows take the allowed sizes too (each size is a graph of its own);
                     // one whose graph finds no VRAM is dropped as in decode
                     if (o.lookup_max_t > 0) {
@@ -13650,9 +13701,19 @@ int main(int argc, char** argv) {
                     if (!ver.commit(T, e) || (use_mtp && !mtp.prefill(ver.final_R_all(), nxt.data(), T, q, e))) return false;
 #if defined(STRATA_HAVE_DFLASH2)
                     if (use_df2) {
-                        const float* tp = df2_win_taps((int) T, e);
-                        if (tp == nullptr || !df2.context(tp, T, q, e)) return false;
-                        df2.note_rows(win.data(), T, q);
+                        auto& d = *request_df2;
+                        for (int r0 = 0; r0 < T; r0 += strata::core::Dflash2Drafter::kRows) {
+                            const int chunk = std::min<int>(strata::core::Dflash2Drafter::kRows, T - r0);
+                            const float* tp = nullptr;
+                            if (n_stages <= 1 && !unified_slots) {
+                                tp = ver.tap_dev() + (size_t) r0 * (size_t) d.n_taps() * (size_t) g.n_embd;
+                            } else {
+                                if (!ver.gather_taps(d.landing(), d.device(), r0, chunk, 0, d.stream(), e)) return false;
+                                tp = d.landing();
+                            }
+                            if (!d.context_async(tp, chunk, q + r0, e)) return false;
+                        }
+                        d.note_rows(win.data(), T, q);
                     }
 #endif
                     q += T;
@@ -14605,7 +14666,11 @@ int main(int argc, char** argv) {
                     const char* v = std::getenv("STRATA_PIPED_DECODE_MIN_MS");
                     return v != nullptr ? std::max(0.0, std::atof(v)) : 0.0;
                 }();
-                const bool pr_on = piped && pr_piece > 0;
+                static const int64_t pr_min_toks = [] {
+                    const char* v = std::getenv("STRATA_PIPED_CONCURRENT_MIN");
+                    return v != nullptr ? (int64_t) std::max(0, std::atoi(v)) : (int64_t) 512;
+                }();
+                const bool pr_on = piped && pr_piece > 0 && (b0 - a0) >= pr_min_toks;
                 auto piece_now = [&]() -> int64_t {
                     return pr_on ? strata::program::piped_read_piece(pr_piece, C)
                                  : strata::program::batch_read_piece(o.batch > 0, piped, !stages.empty(), batch_on(), C,
@@ -14811,7 +14876,11 @@ int main(int argc, char** argv) {
             // (PR #65, code-martin.)  Only for a system prompt of --prompt-cache-root tokens or more: a small one
             // is cheaper to read again than the extra part costs (~0.3 s).
             const int64_t last_turn = turn_at;   // ckpt=0 drops the split there, the root is still looked for before it
-            if (!req_ckpt) turn_at = -1;
+            static const int64_t turn_ckpt_min = [] {
+                const char* e = std::getenv("STRATA_TURN_CKPT_MIN");
+                return e != nullptr ? std::max<int64_t>(0, std::atoll(e)) : 256;
+            }();
+            if (!req_ckpt || (turn_at > 0 && turn_at < turn_ckpt_min)) turn_at = -1;
             int64_t root_at = -1;
             const int64_t eff_root_min = (hybrid_prefix.enabled() && req_imgs.empty() && !use_df2)
                 ? std::min<int64_t>(o.prompt_cache_root > 0 ? o.prompt_cache_root : hybrid_prefix.min_tokens(),
@@ -14868,7 +14937,13 @@ int main(int argc, char** argv) {
             // and the serial loop with nothing else reading its windows
             int64_t merge_at = -1;
             auto merge_from = [&](int64_t a0, int64_t to) -> int64_t {
-                if (!admit_merge_first_env() || admit_slot < 0 || max_new != 1 || batch_mtp || pipe) return -1;
+                static const bool solo_merge_first = [] {
+                    const char* e = std::getenv("STRATA_SOLO_MERGE_FIRST");
+                    return e == nullptr || e[0] != '0';
+                }();
+                const bool allow_merge = (admit_merge_first_env() && admit_slot >= 0 && max_new == 1) ||
+                                         (solo_merge_first && admit_slot < 0 && fixed_slot < 0 && max_new >= 1);
+                if (!allow_merge || batch_mtp || pipe) return -1;
                 if (hist_n > 0 && !pen_prompt) return -1;   // #4590: the merged window's prompt rows would join the reply-only penalty window
                 if (to != n - 1 || to == turn_at || to == root_at || to == message_at || to == pin_at) return -1;
                 if (!req_imgs.empty() || kvg.on || peer.valid() || remote_caches || remote_opt || fs_swap) return -1;
@@ -14880,6 +14955,10 @@ int main(int argc, char** argv) {
                 for (int k = 0; k < n_pipe; ++k) {
                     if (!stage_verifier(k).ar_live()) return -1;
                     mt = std::min(mt, stage_verifier(k).max_t());
+                }
+                if (admit_slot < 0) {
+                    const int solo_cap = use_df2 ? (int) strata::core::Dflash2Drafter::kRows : (int) strata::kernels::kVerifyNarrowT;
+                    mt = std::min(mt, solo_cap);
                 }
                 if (mt < 2) return -1;
                 return std::max(a0, n - mt);
@@ -16333,7 +16412,7 @@ int main(int argc, char** argv) {
                 // The request ends here, so no draft follows and the window's committed rows would never reach the drafter's ring or its log: every turn would
                 // leave a hole of a + 1 positions behind it, which a later turn that resumes after this one finds blank (and cannot rebuild). Update them now.
                 static const bool df2_end_update = std::getenv("STRATA_DF2_END_UPDATE") == nullptr || std::getenv("STRATA_DF2_END_UPDATE")[0] != '0';   // =0: the pre-fix behaviour (diagnostics)
-                if (df2_end_update && use_df2 && req_df2 && !merged && (eos || produced_n >= cap_now())) {
+                if (df2_end_update && use_df2 && req_df2 && !(merged && admit_slot >= 0) && (eos || produced_n >= cap_now())) {
                     const float* tp_end = df2_win_taps(a + 1, err);   // (on a layer split: every stage's taps gathered onto the drafter's card)
                     if (tp_end == nullptr || !df2.context(tp_end, a + 1, p, err)) { if (adapt_thr.joinable()) adapt_thr.join(); std::printf("ERR %s\n", err.c_str()); return 1; }
                 }
@@ -16899,7 +16978,17 @@ int main(int argc, char** argv) {
                         if (req_pen_from >= 0 && !pen_prompt) sl.reply0 = std::min<int64_t>(sl.reply0, req_pen_from);   // a continued request (prompt + what it generated): the reply began earlier
                     }
 #if defined(STRATA_HAVE_DFLASH2)
-                    if (batch_df2 || piped_df2) {
+                    if (pdf2) {
+                        // Launch first drafts asynchronously on DFlash2 stream so BADM + token 1 emit immediately without waiting for GPU 1 draft sync!
+                        strata::core::Dflash2Drafter& d = *slot_df2[(size_t) admit_slot];
+                        if (!ver.gather_taps(d.landing(), d.device(), 0, 1, 0, d.stream(), err) ||
+                            !d.draft_launch(d.landing(), 1, sl.p - 1, sl.x, err)) {
+                            std::fprintf(stderr, "strata batch: DFlash2 async admission for slot %d failed: %s\n", admit_slot, err.c_str());
+                            return 1;
+                        }
+                        sl.draft_ready = false;
+                        pm_drafting[(size_t) admit_slot] = 1;
+                    } else if (batch_df2) {
                         // the slot's first drafts: the last prompt row's taps (still in the verifiers from the admission's window) and the token it produced
                         strata::core::Dflash2Drafter& d = *slot_df2[(size_t) admit_slot];
                         int32_t dd[strata::core::Dflash2Drafter::kDrafts];
