@@ -1,4 +1,5 @@
 #include "strata/core/conversation_snapshot.hpp"
+#include "strata/core/kv_host_pool.hpp"
 #include "conversation_checked.hpp"
 #include "conversation_copy.hpp"
 #include "conversation_trace.hpp"
@@ -549,7 +550,7 @@ bool conversation_snapshot_save(SavedConversation& image, const ConversationView
     auto ms = [](std::chrono::steady_clock::time_point a, std::chrono::steady_clock::time_point b) {
         return std::chrono::duration<double, std::milli>(b - a).count(); };
     const auto pj = now();
-    conversation_checkpoint_join(nullptr);   // the last turn checkpoint's DMA (STRATA_CKPT_ASYNC)
+    { int d = 0; (void) cudaGetDevice(&d); conversation_checkpoint_join_dev(d, nullptr); }   // this device's last turn checkpoint DMA
     conversation_park_join();                // the previous park's K/V DMA
     const auto p0 = now();
     size_t estimate = 0;
@@ -602,7 +603,7 @@ bool conversation_snapshot_save(SavedConversation& image, const ConversationView
     size_t kv_need = 0;
     for (size_t j = 0; j < layers; ++j) kv_need += conversation_kv_bytes(owned(ss, j), g, upto, true);
     if (draft) kv_need += conversation_kv_bytes(*draft, g, upto, false);
-    const bool staged = conversation_park_async_begin(kv_need);
+    const bool staged = (qsa_kv_paged_on() && draft == nullptr) ? false : conversation_park_async_begin(kv_need);
     const auto p4 = now();
     struct Abandon { bool on; ~Abandon() { if (on) conversation_park_async_abandon(); } } abandon{staged};
     double kv_max = 0, kv_sum = 0;   // (STRATA_PARK_TRACE: the per-layer save time)
