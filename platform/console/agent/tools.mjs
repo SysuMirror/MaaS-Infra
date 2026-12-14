@@ -408,7 +408,7 @@ export function createOpsTools(role = "admin") {
         if (!allowedRoots.some((p) => rel === p || rel.startsWith(p))) {
           throw new Error("仅允许读取 platform/maas/apps/tools/deploy/docs 或根规范文档");
         }
-        const forbidden = [".session-secret", "token", "secret", ".key", ".env", "config.json", "admins.json", "qwen4-iq3-2gpu.json", "hy4-deploy-brief"];
+        const forbidden = [".session-secret", "token", "secret", ".key", ".env", "config.json", "admins.json", "qwen4-iq3-2gpu.json", "qwen4-uncensored", "maas/llm/profiles/", "hy4-deploy-brief"];
         if (forbidden.some((f) => rel.toLowerCase().includes(f))) {
           throw new Error("禁止读取含敏感凭据的文件");
         }

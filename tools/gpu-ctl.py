@@ -27,7 +27,41 @@ from typing import Any
 HOME = Path("/home/cloud")
 SUP_CONF = HOME / "deploy" / "supervisord.conf"
 SUP_CTL = HOME / ".local" / "bin" / "supervisorctl"
-LLM_PROFILE = HOME / "maas" / "llm" / "profiles" / "qwen4-iq3-2gpu.json"
+ACTIVE_A_ENV = HOME / "deploy" / "engines" / "active-a.env"
+DEFAULT_LLM_PROFILE = HOME / "maas" / "llm" / "profiles" / "qwen4-uncensored.json"
+
+
+def get_active_llm_profile() -> Path:
+    """Resolve the active LLM profile JSON from active-a.env (fallback: qwen4-uncensored.json)."""
+    try:
+        if ACTIVE_A_ENV.exists():
+            for line in ACTIVE_A_ENV.read_text(encoding="utf-8").splitlines():
+                line = line.strip()
+                if not line or line.startswith("#") or "=" not in line:
+                    continue
+                k, v = line.split("=", 1)
+                if k.strip() == "CONFIG":
+                    cand = Path(v.strip().strip('"').strip("'"))
+                    if cand.exists():
+                        return cand
+    except Exception:
+        pass
+    return DEFAULT_LLM_PROFILE
+
+
+def get_active_llm_log() -> Path:
+    """Resolve the active LLM engine log path from the active profile JSON."""
+    prof = get_active_llm_profile()
+    try:
+        lp = json.loads(prof.read_text(encoding="utf-8")).get("log")
+        if lp:
+            return Path(str(lp))
+    except Exception:
+        pass
+    return HOME / "data" / "strata" / "models" / "Qwen4-35B-A3B-unc" / "logs" / "qwen4-uncensored.log"
+
+
+LLM_PROFILE = get_active_llm_profile()
 RELEASES_DIR = HOME / "maas" / "llm" / "releases"
 FACE_ENV_FILE = HOME / "deploy" / "face-gpu.env"
 SWITCH_LOCK = HOME / "deploy" / "engines" / "switch.lock"
@@ -147,7 +181,7 @@ def query_nvidia_gpus() -> list[dict[str, Any]]:
 
 def read_llm_gpus() -> list[int]:
     try:
-        cfg = json.loads(LLM_PROFILE.read_text(encoding="utf-8"))
+        cfg = json.loads(get_active_llm_profile().read_text(encoding="utf-8"))
         g = cfg.get("gpu", [])
         if isinstance(g, int):
             return [g]
@@ -187,6 +221,9 @@ def wait_health(url: str, timeout_s: float = 90.0, log_fn=None) -> bool:
         if ok:
             try:
                 d = json.loads(body)
+                if d.get("loaded") is False:
+                    time.sleep(2.0)
+                    continue
                 if d.get("status") in ("ok", "ready", "healthy") or d.get("ok") is True:
                     if log_fn:
                         log_fn(f"Health ready ({url}): HTTP {code}")
@@ -309,29 +346,88 @@ def set_llm_gpus(gpus: list[int], dry_run: bool = False, actor: str = "cli", log
     if not clean:
         raise ValueError("At least 1 GPU is required for strata-llm (use unload to free all GPUs)")
 
+    def _adapt_profile_for_gpus(cfg: dict[str, Any], gpus_target: list[int]) -> dict[str, Any]:
+        """Auto-adapt layer-split / batch-groups / prefill-borrow / env for 1-GPU vs multi-GPU."""
+        args = list(cfg.get("args") or [])
+        env = dict(cfg.get("env") or {})
+        use_df2 = "--draft" in args and "dflash2" in args
+
+        def _strip_flag(a_list: list[str], flag: str, has_val: bool) -> list[str]:
+            out_a: list[str] = []
+            idx = 0
+            while idx < len(a_list):
+                if a_list[idx] == flag:
+                    idx += 2 if has_val else 1
+                else:
+                    out_a.append(a_list[idx])
+                    idx += 1
+            return out_a
+
+        def _set_kv(a_list: list[str], flag: str, val: str) -> list[str]:
+            a_list = _strip_flag(a_list, flag, True)
+            a_list.extend([flag, val])
+            return a_list
+
+        if len(gpus_target) == 1:
+            args = _strip_flag(args, "--layer-split", True)
+            args = _strip_flag(args, "--batch-groups", True)
+            args = _strip_flag(args, "--no-prefill-borrow", False)
+            args = _set_kv(args, "--prefill", "2048")
+            env["STRATA_PIPED_MTP"] = "0"
+            env["STRATA_SPLIT_OVERLAP"] = "0"
+            env["STRATA_BATCH_SELF_COMMIT"] = "0"
+        elif len(gpus_target) == 2:
+            args = _set_kv(args, "--layer-split", "20" if use_df2 else "22")
+            args = _set_kv(args, "--batch-groups", "2" if use_df2 else "4")
+            args = _set_kv(args, "--prefill", "1024")
+            if "--no-prefill-borrow" not in args:
+                args.append("--no-prefill-borrow")
+            env["STRATA_SPLIT_OVERLAP"] = "1"
+            env["STRATA_PREFILL_STREAM_MIN"] = "64"
+            env["STRATA_PIPED_CONCURRENT"] = "0"
+            if use_df2:
+                env["STRATA_PIPED_MTP"] = "0"
+                env["STRATA_BATCH_SELF_COMMIT"] = "1"
+        else:
+            args = _set_kv(args, "--layer-split", "auto")
+            args = _set_kv(args, "--batch-groups", "auto")
+            args = _set_kv(args, "--prefill", "1024")
+            if "--no-prefill-borrow" not in args:
+                args.append("--no-prefill-borrow")
+            env["STRATA_SPLIT_OVERLAP"] = "1"
+            env["STRATA_PREFILL_STREAM_MIN"] = "64"
+            env["STRATA_PIPED_CONCURRENT"] = "0"
+
+        cfg["gpu"] = gpus_target
+        cfg["args"] = args
+        cfg["env"] = env
+        return cfg
+
+    prof = get_active_llm_profile()
     prev = read_llm_gpus()
     if dry_run:
-        return {"ok": True, "dry_run": True, "prev": prev, "target": clean}
+        mode = "single-gpu" if len(clean) == 1 else f"{len(clean)}-gpu-split"
+        return {"ok": True, "dry_run": True, "prev": prev, "target": clean, "profile": str(prof), "adapted_mode": mode}
 
     SWITCH_LOCK.parent.mkdir(parents=True, exist_ok=True)
     with open(SWITCH_LOCK, "w") as lf:
         fcntl.flock(lf, fcntl.LOCK_EX)
-        cfg = json.loads(LLM_PROFILE.read_text(encoding="utf-8"))
+        cfg = json.loads(prof.read_text(encoding="utf-8"))
         BACKUP_DIR.mkdir(parents=True, exist_ok=True)
-        bak = BACKUP_DIR / f"qwen4-iq3-2gpu.json.{int(time.time())}"
-        shutil.copy2(LLM_PROFILE, bak)
-        cfg["gpu"] = clean
-        tmp = LLM_PROFILE.with_suffix(".json.tmp")
+        bak = BACKUP_DIR / f"{prof.name}.{int(time.time())}"
+        shutil.copy2(prof, bak)
+        cfg = _adapt_profile_for_gpus(cfg, clean)
+        tmp = prof.with_suffix(".json.tmp")
         tmp.write_text(json.dumps(cfg, ensure_ascii=False, indent=1) + "\n", encoding="utf-8")
-        os.replace(tmp, LLM_PROFILE)
+        os.replace(tmp, prof)
         if log_fn:
-            log_fn(f"Updated {LLM_PROFILE.name}: gpu {prev} -> {clean} (backup: {bak.name})")
+            log_fn(f"Updated {prof.name}: gpu {prev} -> {clean} (backup: {bak.name})")
 
         def _do():
             rc, out, err = sup_ctl("restart", LLM_SUP_NAME, timeout=45.0)
             if log_fn:
                 log_fn(f"supervisorctl restart {LLM_SUP_NAME}: rc={rc} {out} {err}")
-            healthy = wait_health(LLM_HEALTH_URL, timeout_s=120.0, log_fn=log_fn)
+            healthy = wait_health(LLM_HEALTH_URL, timeout_s=300.0, log_fn=log_fn)
             return rc, out, err, healthy
 
         rc, out, err, healthy = _with_watchdog_paused(_do, log_fn=log_fn)
@@ -412,7 +508,7 @@ def switch_release(version: str, dry_run: bool = False, actor: str = "cli", log_
             rc, out, err = sup_ctl("restart", LLM_SUP_NAME, timeout=45.0)
             if log_fn:
                 log_fn(f"supervisorctl restart {LLM_SUP_NAME}: rc={rc} {out} {err}")
-            healthy = wait_health(LLM_HEALTH_URL, timeout_s=120.0, log_fn=log_fn)
+            healthy = wait_health(LLM_HEALTH_URL, timeout_s=300.0, log_fn=log_fn)
             return rc, out, err, healthy
 
         rc, out, err, healthy = _with_watchdog_paused(_do, log_fn=log_fn)
