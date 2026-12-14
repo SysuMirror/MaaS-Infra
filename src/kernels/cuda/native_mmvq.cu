@@ -1356,8 +1356,10 @@ int dev_class() {   // 1 = gfx12, 2 = sm_86, 0 = the rest; per device
 #else
         int major = 0, minor = 0;
         if (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
-            cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev) == cudaSuccess && major == 8 && minor == 6)
-            c = 2;
+            cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev) == cudaSuccess) {
+            if (major == 8 && minor == 6) c = 2;
+            else if (major == 8 && minor == 9) c = 3;
+        }
 #endif
         (void) cudaGetLastError();
         cls[dev] = c + 1;
@@ -1376,7 +1378,7 @@ bool q8_0_rows1(int n_in, int n_out) {
         }();
         if (env == 0) return false;
         const int c = dev_class();
-        return (c == 1 && n_in <= 4096 && n_out >= 4096) || (c == 2 && n_out >= 2048);
+        return (c == 1 && n_in <= 4096 && n_out >= 4096) || (c == 2 && n_out >= 2048) || (c == 3 && n_out >= 256);
     }
 }
 
