@@ -88,6 +88,11 @@ ALLOWED_ENV_KEYS = {
     "STRATA_KV_POOL_RELEASE": {"0", "1"},
     "STRATA_KV_FREE_IDLE": {"0", "1"},
     "STRATA_HYBRID_PREFIX_MIB": None,
+    "STRATA_PIPED_DF2": {"0", "1"},
+    "STRATA_PIPED_DF2_RPG": None,
+    "STRATA_DF2_HEAD": {"native", "pruned"},
+    "STRATA_DF2_STAGE": {"first", "last"},
+    "CUDA_MODULE_LOADING": {"LAZY", "EAGER"},
 }
 
 BENCH_NAME_RE = re.compile(r"^[A-Za-z0-9._-]+\.json$")

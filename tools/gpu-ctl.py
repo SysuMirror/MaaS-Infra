@@ -374,13 +374,16 @@ def set_llm_gpus(gpus: list[int], dry_run: bool = False, actor: str = "cli", log
             args = _strip_flag(args, "--no-prefill-borrow", False)
             args = _set_kv(args, "--prefill", "2048")
             env["STRATA_PIPED_MTP"] = "0"
+            env["STRATA_PIPED_DF2"] = "0"
             env["STRATA_SPLIT_OVERLAP"] = "0"
             env["STRATA_BATCH_SELF_COMMIT"] = "0"
             env["STRATA_PIPED_CONCURRENT"] = "0"
             env["STRATA_HANDOFF_PIPE"] = "0"
         elif len(gpus_target) == 2:
-            args = _set_kv(args, "--layer-split", "20" if use_df2 else "22")
-            args = _set_kv(args, "--batch-groups", "2" if use_df2 else "4")
+            args = _set_kv(args, "--layer-split", "19" if use_df2 else "22")
+            if use_df2:
+                args = _set_kv(args, "--batch", "6")
+            args = _set_kv(args, "--batch-groups", "3" if use_df2 else "4")
             args = _set_kv(args, "--prefill", "1024")
             if "--no-prefill-borrow" not in args:
                 args.append("--no-prefill-borrow")
@@ -399,7 +402,10 @@ def set_llm_gpus(gpus: list[int], dry_run: bool = False, actor: str = "cli", log
             env["STRATA_KV_FREE_IDLE_MIN_TOKENS"] = "16384"
             if use_df2:
                 env["STRATA_PIPED_MTP"] = "0"
-                env["STRATA_BATCH_SELF_COMMIT"] = "1"
+                env["STRATA_PIPED_DF2"] = "1"
+                env["STRATA_PIPED_DF2_RPG"] = "8"
+                env["STRATA_BATCH_SELF_COMMIT"] = "0"
+                env["CUDA_MODULE_LOADING"] = "LAZY"
         else:
             args = _set_kv(args, "--layer-split", "auto")
             args = _set_kv(args, "--batch-groups", "auto")

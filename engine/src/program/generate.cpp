@@ -3721,10 +3721,23 @@ int main(int argc, char** argv) {
     std::vector<std::unique_ptr<strata::core::Dflash2Drafter>> slot_df2;   // STRATA_BATCH_DF2: one drafter per batch slot (shared pack, own ring)
     bool batch_df2 = false;             // the slots draft with DFlash2 (set once the slot drafters are allocated)
     bool fixed_df2 = false;             // every fixed owner has a drafter, even when batch proposals are disabled
+    bool piped_df2 = false;             // STRATA_PIPED_DF2=1: pipelined groups (--batch-groups > 1) draft with DFlash2
+    const bool piped_df2_wanted = [&] {
+        const char* e = std::getenv("STRATA_PIPED_DF2");
+        if (!(e != nullptr && e[0] != '0' && e[0] != '\0')) return false;
+        const char* sc = std::getenv("STRATA_BATCH_SELF_COMMIT");
+        if (sc != nullptr && sc[0] == '1') {
+            std::fprintf(stderr, "strata generate: WARNING: STRATA_PIPED_DF2 requires STRATA_BATCH_SELF_COMMIT=0\n");
+            return false;
+        }
+        return o.draft == "dflash2" && o.batch >= 2 && o.batch_groups > 1 && !stages.empty() && o.serve && !split_same && !remote_caches;
+    }();
 #else
     constexpr bool use_df2 = false;
     constexpr bool batch_df2 = false;
     constexpr bool fixed_df2 = false;
+    constexpr bool piped_df2 = false;
+    constexpr bool piped_df2_wanted = false;
 #endif
     // the draft layer's geometry (the canonical model's MTP head), `static` because MtpDrafter keeps a reference; the batch
     // slots' draft-KV copies use this one too
@@ -3894,7 +3907,19 @@ int main(int argc, char** argv) {
             // DFlash2 did not start: the MTP drafts, with its own window (the wider --spec was DFlash2's), when --draft-mtp-spec names it
             if (!use_df2 && o.draft_mtp_spec_set && o.spec > o.draft_mtp_spec) o.spec = o.draft_mtp_spec;
         }
-        if ((batch_df2_wanted && batch_mtp) || (unified_slots && use_df2)) {   // reserve every physical owner's ring before sizing the cache
+        bool piped_df2_ok = piped_df2_wanted && use_df2;
+        if (piped_df2_ok) {
+            const int last_lb = split_at.empty() ? 0 : split_at.back();
+            for (int tl : df2.tap_layers()) {
+                if (tl < last_lb) {
+                    std::fprintf(stderr, "strata generate: WARNING: STRATA_PIPED_DF2 is off: tap layer %d is below last stage start %d (set --layer-split <= %d)\n",
+                                 tl, last_lb, tl);
+                    piped_df2_ok = false;
+                    break;
+                }
+            }
+        }
+        if ((batch_df2_wanted && batch_mtp) || (unified_slots && use_df2) || piped_df2_ok) {   // reserve every physical owner's ring before sizing the cache
             if (use_df2) {
                 std::string e2;
                 for (int b = 0; b < o.batch; ++b) {
@@ -3907,10 +3932,12 @@ int main(int argc, char** argv) {
                 }
                 batch_df2 = batch_df2_wanted && batch_mtp;
                 fixed_df2 = unified_slots;
+                piped_df2 = piped_df2_ok;
                 size_t fb = 0, tb = 0;
                 cudaMemGetInfo(&fb, &tb);
-                std::fprintf(stderr, "strata generate: STRATA_BATCH_DF2: %d slot drafters on CUDA%d (%.0f MiB of private K/V ring and buffers each, sharing the "
-                                     "solo drafter's pack); %.2f GiB free there\n", (int) slot_df2.size(), df2.device(),
+                std::fprintf(stderr, "strata generate: %s: %d slot drafters on CUDA%d (%.0f MiB of private K/V ring and buffers each, sharing the "
+                                     "solo drafter's pack); %.2f GiB free there\n",
+                             piped_df2 ? "STRATA_PIPED_DF2" : "STRATA_BATCH_DF2", (int) slot_df2.size(), df2.device(),
                              (double) slot_df2.front()->vram_bytes() / 1048576.0, (double) fb / 1073741824.0);
             } else {
                 std::fprintf(stderr, "strata generate: WARNING: STRATA_BATCH_DF2 is off: DFlash2 is not running\n");
@@ -7410,9 +7437,23 @@ int main(int argc, char** argv) {
         constexpr int kPenaltyWindowCap = 4096;
         // (the widest window the run can have: a batch of more than kVerifyNarrowT slots is one way to a wider one, a
         // prompt-lookup window longer than that (--lookup-max-t) the other)
+        const int pdf2_rpg = [&]() -> int {
+            if (!piped_df2) return (int) strata::kernels::kVerifyNarrowT;
+            const int gs = std::max(1, o.batch / std::max(o.batch_groups, 1));
+            int cap = std::min<int>((int) strata::kernels::kVerifyMaxT, gs * (int) strata::kernels::kVerifyNarrowT);
+            if (const char* e = std::getenv("STRATA_PIPED_DF2_RPG"); e && e[0]) {
+                const int v = std::atoi(e);
+                if (v >= (int) strata::kernels::kVerifyNarrowT && v <= (int) strata::kernels::kVerifyMaxT) cap = v;
+            }
+            return std::max<int>((int) strata::kernels::kVerifyNarrowT, cap);
+        }();
+        auto ver_max_t = [&]() -> int {
+            return piped_df2 ? std::max(batch_max_t(), pdf2_rpg) : batch_max_t();
+        };
         const size_t kHistSlots = (size_t) kPenaltyWindowCap *
             (size_t) (o.lookup_max_t > (int) strata::kernels::kVerifyNarrowT ? strata::kernels::kVerifyLongT
-                      : o.batch > strata::kernels::kVerifyNarrowT ? strata::kernels::kVerifyMaxT : strata::kernels::kVerifyNarrowT);
+                      : (o.batch > strata::kernels::kVerifyNarrowT || pdf2_rpg > (int) strata::kernels::kVerifyNarrowT) ? strata::kernels::kVerifyMaxT
+                      : strata::kernels::kVerifyNarrowT);
         int32_t* d_hist = nullptr;
         std::vector<int32_t> hist_stage(kHistSlots, -1);
         const int hist_dev = last_st ? last_st->dev : -1;   // with the head: the last stage's device
@@ -7490,7 +7531,8 @@ int main(int argc, char** argv) {
             // wide build holds more only for a batch of more than that: the buffer is not made larger for a run that
             // never forms a window of 9..16 rows)
             // (STRATA_PIPED_MTP: per slot its token and up to pm_drafts proposals)
-            const int hrows = piped_mtp ? std::max<int>(strata::kernels::kVerifyNarrowT, (1 + pm_drafts) * o.batch)
+            const int hrows = piped_df2 ? std::max<int>(strata::kernels::kVerifyNarrowT, o.batch_groups * pdf2_rpg)
+                            : piped_mtp ? std::max<int>(strata::kernels::kVerifyNarrowT, (1 + pm_drafts) * o.batch)
                             : !batch_mtp && o.batch_groups > 1 ? std::max<int>(strata::kernels::kVerifyNarrowT, o.batch)
                             : !batch_mtp ? std::max<int>(strata::kernels::kVerifyNarrowT,
                                                          std::min<int>(o.batch, strata::kernels::kVerifyMaxT))
@@ -7536,7 +7578,7 @@ int main(int argc, char** argv) {
                 if (hrows > strata::kernels::kVerifyNarrowT) stage_ver(st).set_handoff_rows(hrows);
 #if defined(STRATA_HAVE_DFLASH2)
                 if (use_df2 && st > 0) stage_ver(st).set_taps(df2.tap_layers());   // (stage 0 gets its taps below, as on one card)
-                if (batch_df2 && st > 0) stage_ver(st).set_batch_taps(true);
+                if ((batch_df2 || piped_df2) && st > 0) stage_ver(st).set_batch_taps(true);
 #endif
                 if (overlap)
                     stage_ver(st).set_handoff_flags(st == 0 ? nullptr : hflag_h[(size_t) st - 1],
@@ -7565,10 +7607,10 @@ int main(int argc, char** argv) {
                     gs.ver.set_remote_expert_opt(remote_opt.get());
                     // --batch-mtp: every stage runs the same 2-rows-per-slot windows as the first (up to kVerifyMaxT
                     // rows, the hand-off's size) and bounds its captured batch layouts like the first (below)
-                    if (batch_mtp) gs.ver.set_batch_graph_limit(64);
+                    if (batch_mtp || piped_df2) gs.ver.set_batch_graph_limit(piped_df2 ? 32 : 64);
                     // (STRATA_PIPED_MTP: a group's window is its one slot's token and proposals, at most --spec rows,
                     // so the stage keeps the windows it has without --batch-mtp - the solo path's too)
-                    ok_s = gs.ver.init(gs.wt, g, gs.ss, vs, gs.head.loaded() ? &gs.head : nullptr, batch_max_t(), err);
+                    ok_s = gs.ver.init(gs.wt, g, gs.ss, vs, gs.head.loaded() ? &gs.head : nullptr, ver_max_t(), err);
                     split_drive.cache_base[st] = gs.cache.device_slot(0);
                     split_drive.cache_slot_off[st] = gs.cache.slot_offsets();
                     split_drive.pcie_num[st] = pcie_num_of(gs.pcie_frac);
@@ -7646,13 +7688,13 @@ int main(int argc, char** argv) {
         }
         ver.set_remote_expert_opt(remote_opt.get());
         if (pcie_balance() && n_stages == 1) ver.set_pcie_balance(&drive.d.pcie_model);
-        if (batch_mtp || unified_slots) ver.set_batch_graph_limit(64);   // rotating physical slots can produce many layouts
+        if (batch_mtp || unified_slots || piped_df2) ver.set_batch_graph_limit(piped_df2 ? 32 : 64);   // rotating physical slots can produce many layouts
 #if defined(STRATA_HAVE_DFLASH2)
         if (use_df2) ver.set_taps(df2.tap_layers());
-        if (batch_df2 || fixed_df2) ver.set_batch_taps(true);
+        if (batch_df2 || fixed_df2 || piped_df2) ver.set_batch_taps(true);
 #endif
         if (!ver.init(wt, g, ss, vh, native_head.loaded() || prefill_head_alias_bound ? &native_head : nullptr,
-                      batch_max_t(), err) ||
+                      ver_max_t(), err) ||
             (use_mtp && !prefill_head_alias_bound && !mtp.bind(last_st && !mtp_first ? last_st->wt : wt, last_st ? &last_st->head : &native_head,
                                   pipe ? pl_mtp_R : ver.final_R_all(), err))) {
             std::fprintf(stderr, "strata serve: %s\n", err.c_str());
@@ -7813,17 +7855,19 @@ int main(int argc, char** argv) {
             }
             return ok;
         };
-        if ((batch_df2 || fixed_df2) && use_df2) {   // each owner captures on its own permanent landing
+        if ((batch_df2 || fixed_df2 || piped_df2) && use_df2) {   // each owner captures on its own permanent landing
             for (size_t b = 0; b < slot_df2.size(); ++b) {
                 auto& d = *slot_df2[b];
                 if (!d.clone_bind(df2, err)) { std::fprintf(stderr, "strata serve: STRATA_BATCH_DF2: slot %zu: %s\n", b, err.c_str()); return 1; }
                 d.set_max_drafts((o.mtp_max_t > 0 ? std::min(o.mtp_max_t, o.spec) : o.spec) - 1);
                 if (!d.prepare(d.landing(), err)) { std::fprintf(stderr, "strata serve: STRATA_BATCH_DF2: slot %zu: %s\n", b, err.c_str()); return 1; }
             }
-            std::fprintf(stderr, "strata serve: STRATA_BATCH_DF2: %zu slot drafters ready (batch windows carry each slot's token and its spare-row drafts)\n", slot_df2.size());
-        } else if (batch_df2 || fixed_df2) {   // the solo drafter did not start (a fallback is loaded): the slots decode without drafts
+            std::fprintf(stderr, "strata serve: %s: %zu slot drafters ready (batch windows carry each slot's token and its spare-row drafts)\n",
+                         piped_df2 ? "STRATA_PIPED_DF2" : "STRATA_BATCH_DF2", slot_df2.size());
+        } else if (batch_df2 || fixed_df2 || piped_df2) {   // the solo drafter did not start (a fallback is loaded): the slots decode without drafts
             std::fprintf(stderr, "strata serve: STRATA_BATCH_DF2 is off: DFlash2 did not start\n");
             batch_df2 = false;
+            piped_df2 = false;
             batch_mtp = false;
         }
 #endif
@@ -7872,10 +7916,13 @@ int main(int argc, char** argv) {
                     std::fprintf(stderr, "strata serve: --batch, stage %zu: %s\n", k + 1, err.c_str());
                     return 1;
                 }
-                // STRATA_PIPED_MTP: the rows a group's commit replays after the verdict, one hand-off row each
-                if (piped_mtp && bslot_ss.size() > 1 &&
-                    !vk.init_deferred_commit(std::max<int>(strata::kernels::kVerifyNarrowT, (1 + pm_drafts) * o.batch), err)) {
-                    std::fprintf(stderr, "strata serve: STRATA_PIPED_MTP, stage %zu: %s\n", k + 1, err.c_str());
+                // STRATA_PIPED_MTP / STRATA_PIPED_DF2: the rows a group's commit replays after the verdict, one hand-off row each
+                if ((piped_mtp || piped_df2) && bslot_ss.size() > 1 &&
+                    !vk.init_deferred_commit(piped_df2
+                        ? std::max<int>(strata::kernels::kVerifyNarrowT, o.batch_groups * pdf2_rpg)
+                        : std::max<int>(strata::kernels::kVerifyNarrowT, (1 + pm_drafts) * o.batch), err)) {
+                    std::fprintf(stderr, "strata serve: %s, stage %zu: %s\n",
+                                 piped_df2 ? "STRATA_PIPED_DF2" : "STRATA_PIPED_MTP", k + 1, err.c_str());
                     return 1;
                 }
             }
@@ -10476,10 +10523,10 @@ int main(int argc, char** argv) {
 #if defined(STRATA_GPU_METAL)
             return strata::metal_engine::window_slot_copy_main(true, b, upto, false, e);
 #endif
-            const bool copy_mtp_here = !(batch_df2 || fixed_df2) && batch_mtp;
+            const bool copy_mtp_here = !(batch_df2 || fixed_df2 || piped_df2) && batch_mtp;
             auto ctx = make_slot_ctx(b, copy_mtp_here, ss, mtp);
             if (!strata::program::serve::engine::CopyMainToSlot(ctx, ids, e)) return false;
-            if (batch_df2 || fixed_df2) {
+            if (batch_df2 || fixed_df2 || piped_df2) {
 #if defined(STRATA_HAVE_DFLASH2)
                 if (!slot_df2[(size_t) b]->copy_state_from(df2, e)) return false;
 #endif
@@ -10495,10 +10542,10 @@ int main(int argc, char** argv) {
             if (!strata::metal_engine::window_slot_copy_main(false, b, upto, at != nullptr, e)) return false;
             return at == nullptr || strata::core::conversation_checkpoint_restore(*at, ss_cur, g, e);
 #endif
-            const bool copy_mtp_here = !(batch_df2 || fixed_df2) && slot_drafts;
+            const bool copy_mtp_here = !(batch_df2 || fixed_df2 || piped_df2) && slot_drafts;
             auto ctx = make_slot_ctx(b, copy_mtp_here, ss_cur, mtp_cur);
             if (!strata::program::serve::engine::CopySlotToMain(ctx, b, bs[(size_t) b].ids, at, e)) return false;
-            if (batch_df2 || fixed_df2) {
+            if (batch_df2 || fixed_df2 || piped_df2) {
 #if defined(STRATA_HAVE_DFLASH2)
                 auto& from = *slot_df2[(size_t) b];
                 if (unified_slots && !from.catch_up(upto, e)) return false;
@@ -10556,7 +10603,7 @@ int main(int argc, char** argv) {
                 return;
             }
             std::string why;
-            if (slot_drafts && !batch_df2 && !fixed_df2 && !slot_mtp[(size_t) b]->idle(why)) {
+            if (slot_drafts && !batch_df2 && !fixed_df2 && !piped_df2 && !slot_mtp[(size_t) b]->idle(why)) {
                 std::fprintf(stderr, "strata serve: conversation cache: slot %d not parked before its overwrite (%s)\n",
                              b, why.c_str());
                 return;
@@ -10564,8 +10611,8 @@ int main(int argc, char** argv) {
             const size_t n_st = stages.size();
             static const std::vector<ImgKey> no_imgs;
             ParkSource src{sl.ids, no_imgs, sl.checks, sl.cvec, *bslot_ss[0][(size_t) b], {},
-                           (n_st > 0 && !mtp_first) || !slot_drafts || batch_df2 || fixed_df2 ? nullptr : &slot_mtp[(size_t) b]->kv_state(),
-                           slot_drafts && !batch_df2 && !fixed_df2 && !mtp_first && n_st > 0 ? &slot_mtp[(size_t) b]->kv_state() : nullptr, false,
+                           (n_st > 0 && !mtp_first) || !slot_drafts || batch_df2 || fixed_df2 || piped_df2 ? nullptr : &slot_mtp[(size_t) b]->kv_state(),
+                           slot_drafts && !batch_df2 && !fixed_df2 && !piped_df2 && !mtp_first && n_st > 0 ? &slot_mtp[(size_t) b]->kv_state() : nullptr, false,
                            " from slot " + std::to_string(b)};
             for (size_t k = 1; k < bslot_ss.size(); ++k) src.stage_sessions.push_back(bslot_ss[k][(size_t) b].get());
             try {
@@ -11154,6 +11201,11 @@ int main(int argc, char** argv) {
         const int pmtp_rows_per_group = GS * pmtp_rows_per_slot;    // the group's slots
         const bool pmtp = piped && piped_mtp && ver.deferred_commit_on() &&
                           pmtp_rows_per_group <= batch_max_t();
+        const bool pdf2 = piped && piped_df2 && ver.deferred_commit_on() && !pmtp && !slot_df2.empty();
+        const bool pspec = pmtp || pdf2;
+        if (pdf2)
+            std::fprintf(stderr, "strata serve: STRATA_PIPED_DF2 active (%d pipelined groups of %d slots, up to %d rows/group, fixed-shape spare DFlash2 drafts)\n",
+                         o.batch_groups, GS, pdf2_rpg);
         if (piped && batch_mtp && !pmtp)   // #1413: said, not silent
             std::fprintf(stderr,
                          "strata generate: WARNING: --batch-groups %d runs the pipelined path, which builds one row per slot: "
@@ -11212,9 +11264,31 @@ int main(int argc, char** argv) {
                     return 1;
                 }
         }
-        // the chain of slot b has landed: its proposals are the slot's next drafts (1), still drafting (0), or an error (-1)
+        // the chain (MTP) or DFlash2 block-diffusion draft of slot b has landed (1), still drafting (0), or error (-1)
         auto pmtp_poll_draft = [&](int b, bool wait) -> int {
             if (!pm_drafting[(size_t) b]) return 1;
+#if defined(STRATA_HAVE_DFLASH2)
+            if (pdf2) {
+                auto& d = *slot_df2[(size_t) b];
+                if (!wait) {
+                    const strata::core::OnDevice on_d(d.device());
+                    const cudaError_t q = cudaStreamQuery(d.stream());
+                    if (q == cudaErrorNotReady) return 0;
+                }
+                int32_t dd[strata::core::Dflash2Drafter::kDrafts];
+                float pp[strata::core::Dflash2Drafter::kDrafts];
+                if (!d.draft_finish(dd, pp, err)) {
+                    std::printf("ERR piped DFlash2 slot %d: %s\n", b, err.c_str());
+                    return -1;
+                }
+                pm_drafting[(size_t) b] = 0;
+                BSlot& sl = bs[(size_t) b];
+                sl.n_drafts = (int) std::min<size_t>((size_t) strata::core::Dflash2Drafter::kDrafts, sl.draft.size());
+                for (int j = 0; j < sl.n_drafts; ++j) { sl.draft[(size_t) j] = dd[j]; sl.dprob[(size_t) j] = pp[j]; }
+                sl.draft_ready = true;
+                return 1;
+            }
+#endif
             for (;;) {
                 const int r = slot_mtp[(size_t) b]->chain_poll(err);
                 if (r < 0) { std::printf("ERR batch MTP slot %d: %s\n", b, err.c_str()); return -1; }
@@ -11322,6 +11396,38 @@ int main(int argc, char** argv) {
             // rows - the last stage's final residuals - are copied on THAT stage's stream, so its next window, which
             // rewrites them, runs after the copy; the chain waits for the copy.
             const size_t stride = (size_t) g.hc * (size_t) g.n_embd;
+#if defined(STRATA_HAVE_DFLASH2)
+            if (pdf2) {
+                for (const Blk& blk : blks) {
+                    BSlot& sl = bs[(size_t) blk.b];
+                    auto& d = *slot_df2[(size_t) blk.b];
+                    d.note_rows(G.tok + blk.f, blk.keep, G.pos[blk.f]);
+                    sl.draft_ready = false;
+                    if (!sl.active) {
+                        if (!d.catch_up(G.pos[blk.f], err) ||
+                            !ver.gather_taps(d.landing(), d.device(), blk.f, blk.keep, 0, d.stream(), err) ||
+                            !d.context(d.landing(), blk.keep, G.pos[blk.f], err)) {
+                            std::printf("ERR piped DFlash2 finish slot %d: %s\n", blk.b, err.c_str());
+                            return false;
+                        }
+                        d.clear_deferred();
+                    } else {
+                        if (d.has_deferred() && !d.catch_up(G.pos[blk.f], err)) {
+                            std::printf("ERR piped DFlash2 catch_up slot %d: %s\n", blk.b, err.c_str());
+                            return false;
+                        }
+                        d.clear_deferred();
+                        if (!ver.gather_taps(d.landing(), d.device(), blk.f, blk.keep, 0, d.stream(), err) ||
+                            !d.draft_launch(d.landing(), blk.keep, G.pos[blk.f], outb[blk.f + blk.keep - 1], err)) {
+                            std::printf("ERR piped DFlash2 launch slot %d: %s\n", blk.b, err.c_str());
+                            return false;
+                        }
+                        pm_drafting[(size_t) blk.b] = 1;
+                    }
+                }
+                return true;
+            }
+#endif
             for (const Blk& blk : blks) {
                 BSlot& sl = bs[(size_t) blk.b];
                 if (!sl.active) continue;   // it ended: no more drafts for it
@@ -11342,10 +11448,10 @@ int main(int argc, char** argv) {
             }
             return true;
         };
-        // STRATA_PIPED_MTP: the commits queued after the verdicts have run on every stage, so whatever reads a slot's
+        // STRATA_PIPED_MTP / STRATA_PIPED_DF2: the commits queued after the verdicts have run on every stage, so whatever reads a slot's
         // sessions next (an admission, a parked conversation, the solo path taking a slot back) sees its final state
         auto pmtp_settle = [&]() -> bool {
-            if (!pmtp) return true;
+            if (!pspec) return true;
             for (int b = 0; b < (int) bs.size(); ++b)   // (a chain in flight would refuse the drafter's next use)
                 if (pmtp_poll_draft(b, true) < 0) return false;
             for (int k = 0; k < n_pipe; ++k) {
@@ -11422,9 +11528,9 @@ int main(int argc, char** argv) {
                 if (k + 1 < n_pipe) { G.stage = k + 1; G.since = pipe_tick; continue; }
                 // the last stage: the group's picks
                 const int32_t* outb = vk.batch_out();
-                if (pmtp && !pmtp_verdict(G, vk, outb)) return false;
+                if (pspec && !pmtp_verdict(G, vk, outb)) return false;
                 const strata::program::PipeProbe::VerdictScope p4_verdict(p4);
-                for (int t = 0; t < G.S && !pmtp; ++t) {
+                for (int t = 0; t < G.S && !pspec; ++t) {
                     BSlot& sl = bs[(size_t) (gi * GS + t)];
                     if (!sl.active) continue;
                     if (vk.nonfinite_in(t)) {   // #879: the slot ends, nothing emitted
@@ -11491,7 +11597,7 @@ int main(int argc, char** argv) {
                     for (int j = 0; j < (int) pg.size() && pick < 0; ++j) {
                         const int gi = (int) ((rr + j) % (int64_t) pg.size());
                         if (pg[(size_t) gi].inflight || !group_active(gi)) continue;
-                        if (pmtp) {   // its slots' proposal chains still running: another group goes first
+                        if (pspec) {   // its slots' proposal chains/DFlash2 still running: another group goes first
                             bool ready = true;
                             for (int t = 0; t < GS; ++t) {
                                 const int dr = pmtp_poll_draft(gi * GS + t, false);
@@ -11506,7 +11612,36 @@ int main(int argc, char** argv) {
                     rr = pick + 1;
                     PGroup& G = pg[(size_t) pick];
                     G.S = 0;
-                    if (pmtp) {   // the group's slots: each its token, then its own proposals - as many as could be emitted
+                    if (pdf2) {   // STRATA_PIPED_DF2: fixed-shape spare-row distribution across active slots in this group (<= pdf2_rpg rows/group)
+                        G.hbase = pdf2_rpg * pick;
+                        G.S = 0;
+                        G.active = 0;
+                        int g_act[64] = {}, nact = 0;
+                        for (int t = 0; t < GS; ++t) if (bs[(size_t) (pick * GS + t)].active) g_act[nact++] = pick * GS + t;
+                        if (nact == 0) { G.inflight = false; continue; }
+                        const int spare = std::max(0, pdf2_rpg - nact);
+                        for (int ai = 0; ai < nact; ++ai) {
+                            const int b = g_act[ai];
+                            const BSlot& sl = bs[(size_t) b];
+                            ++G.active;
+                            G.rows[G.S] = b;
+                            G.tok[G.S] = sl.x;
+                            G.pos[G.S] = sl.p;
+                            ++G.S;
+                            int want = spare / nact + (ai < spare % nact ? 1 : 0);
+                            int nd = sl.draft_ready && !sl.stop ? std::min(want, sl.n_drafts) : 0;
+                            nd = (int) std::min<int64_t>(nd, std::min<int64_t>(strata::core::slot_cap(sl.max_new, sl.hold) - sl.produced - 1,
+                                                                                o.max_context - sl.p - 2));
+                            nd = std::max(0, nd);
+                            for (int j = 0; j < nd; ++j) {
+                                G.rows[G.S] = b;
+                                G.tok[G.S] = sl.draft[(size_t) j];
+                                G.pos[G.S] = sl.p + 1 + j;
+                                ++G.S;
+                            }
+                        }
+                        if (G.S == 0) { G.inflight = false; continue; }
+                    } else if (pmtp) {   // the group's slots: each its token, then its own proposals - as many as could be emitted
                         G.hbase = pmtp_rows_per_group * pick;
                         G.S = 0;
                         G.active = 0;
@@ -11560,7 +11695,7 @@ int main(int argc, char** argv) {
                 if (batch_telemetry_enabled) stage_in_flight.launch(k, Clock::now());
                 if (k == 0) {   // the penalised slots' reply tails for the group's rows (the last stage draws them)
                     int grows[strata::kernels::kVerifyMaxT] = {};
-                    for (int t = 0; t < G.S && t < (int) strata::kernels::kVerifyMaxT; ++t) grows[t] = pmtp ? G.rows[t] : pick * GS + t;
+                    for (int t = 0; t < G.S && t < (int) strata::kernels::kVerifyMaxT; ++t) grows[t] = pspec ? G.rows[t] : pick * GS + t;
                     for (int t = 0; t < G.S && t < (int) strata::kernels::kVerifyMaxT; ++t) {
                         const BSlot& ps = bs[(size_t) grows[t]];
                         if (ps.pen_n <= 0 || (t > 0 && grows[t - 1] == grows[t])) continue;
@@ -11577,7 +11712,7 @@ int main(int argc, char** argv) {
                     // corruption in the dual-card piped path.  Use stage kk's own device + stream, and sync each.
                     bool any_paged_alloc = false;
                     for (int t = 0; t < G.S; ++t) {
-                        const int slot = pmtp ? G.rows[t] : pick * GS + t;
+                        const int slot = pspec ? G.rows[t] : pick * GS + t;
                         const BSlot& sl = bs[(size_t) slot];
                         if (!sl.active) continue;
                         for (size_t kk = 0; kk < bslot_ss.size(); ++kk) {
@@ -11604,7 +11739,7 @@ int main(int argc, char** argv) {
                     // window launches: correlate with the "prefill" dumps (same st? same pool blocks? block-0 bytes?)
                     if (std::getenv("STRATA_PAGED_DEBUG") != nullptr) {
                         for (int t = 0; t < G.S; ++t) {
-                            const int slot = pmtp ? G.rows[t] : pick * GS + t;
+                            const int slot = pspec ? G.rows[t] : pick * GS + t;
                             if (!bs[(size_t) slot].active) continue;
                             for (size_t kk = 0; kk < bslot_ss.size(); ++kk) {
                                 const strata::core::OnDevice on_k(kk == 0 ? 0 : stages[kk - 1]->dev);
@@ -11616,7 +11751,7 @@ int main(int argc, char** argv) {
                     }
                 }
                 const auto p4_l0 = p4.now();
-                if (!(pmtp ? stage_verifier(k).batch_launch_rows(G.rows, G.S, G.hbase, G.tok, G.pos, err)
+                if (!(pspec ? stage_verifier(k).batch_launch_rows(G.rows, G.S, G.hbase, G.tok, G.pos, err)
                            : stage_verifier(k).batch_launch(pick * GS, G.S, G.tok, G.pos, err))) {
                     std::printf("ERR %s\n", err.c_str());
                     return false;
@@ -11633,7 +11768,7 @@ int main(int argc, char** argv) {
             }
             if (drive.d.failed) { std::printf("ERR %s\n", drive.d.fail ? drive.d.fail : "the expert pool failed"); return false; }
             if (pa_due() && !pipe_inflight()) {   // STRATA_PIPE_ADAPT_EVERY: the pipeline is empty - one round, as batch_step
-                if (pmtp && !pmtp_settle()) return false;   // STRATA_PIPED_MTP: the queued commits and draft chains are done first
+                if (pspec && !pmtp_settle()) return false;   // STRATA_PIPED_MTP / STRATA_PIPED_DF2: the queued commits and draft chains are done first
                 const Clock::time_point ta = Clock::now();
                 pa_last = pa_windows;
                 if (!adapt()) {
@@ -11655,7 +11790,7 @@ int main(int argc, char** argv) {
                 }
             }
             // every slot done: the last commits have run before anything reads a slot (between windows nothing does)
-            if (pmtp && !pipe_inflight() && !batch_on() && !pmtp_settle()) return false;
+            if (pspec && !pipe_inflight() && !batch_on() && !pmtp_settle()) return false;
             if (!pipe_inflight() && !batch_on() && bt_windows > 0) {   // all idle: the timing line, as batch_step
                 const double w = (double) bt_windows, wall = std::chrono::duration<double, std::milli>(Clock::now() - bt_start).count();
                 p4.span_end(wall);
@@ -11667,8 +11802,9 @@ int main(int argc, char** argv) {
                 std::fprintf(stderr, "strata batch (pipelined, %d groups of %d): %lld group-steps, %lld rows in %.0f ms = "
                                      "%.1f rows/s (admissions included)%s", o.batch_groups, GS, (long long) bt_windows,
                              (long long) bt_rows, wall, 1000.0 * bt_rows / std::max(wall, 1e-9), pa_txt);
-                if (pmtp)
-                    std::fprintf(stderr, " (%lld of %lld MTP proposals kept)", (long long) bt_accepted, (long long) bt_tokens);
+                if (pspec)
+                    std::fprintf(stderr, " (%lld of %lld %s proposals kept)", (long long) bt_accepted, (long long) bt_tokens,
+                                 pdf2 ? "DFlash2" : "MTP");
                 std::fprintf(stderr, "\n");
                 p4.flush();
                 pa_rounds = pa_swaps = 0;
@@ -16763,7 +16899,7 @@ int main(int argc, char** argv) {
                         if (req_pen_from >= 0 && !pen_prompt) sl.reply0 = std::min<int64_t>(sl.reply0, req_pen_from);   // a continued request (prompt + what it generated): the reply began earlier
                     }
 #if defined(STRATA_HAVE_DFLASH2)
-                    if (batch_df2) {
+                    if (batch_df2 || piped_df2) {
                         // the slot's first drafts: the last prompt row's taps (still in the verifiers from the admission's window) and the token it produced
                         strata::core::Dflash2Drafter& d = *slot_df2[(size_t) admit_slot];
                         int32_t dd[strata::core::Dflash2Drafter::kDrafts];
@@ -16773,7 +16909,8 @@ int main(int argc, char** argv) {
                             std::fprintf(stderr, "strata batch: DFlash2 admission for slot %d failed: %s\n", admit_slot, err.c_str());
                             return 1;
                         }
-                        for (int j = 0; j < strata::core::Dflash2Drafter::kDrafts && j < (int) sl.draft.size(); ++j) { sl.draft[(size_t) j] = dd[j]; sl.dprob[(size_t) j] = pp[j]; }
+                        sl.n_drafts = (int) std::min<size_t>((size_t) strata::core::Dflash2Drafter::kDrafts, sl.draft.size());
+                        for (int j = 0; j < sl.n_drafts; ++j) { sl.draft[(size_t) j] = dd[j]; sl.dprob[(size_t) j] = pp[j]; }
                         sl.draft_ready = true;
                     } else
 #endif
