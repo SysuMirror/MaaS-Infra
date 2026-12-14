@@ -267,11 +267,21 @@ class StrataEngine:
         self.ended = False                              # READY: alive from here (restart() set it True, #344)
         # the engine's stdout on a thread, so a request can wait with a timeout (heartbeats, cancel checks)
         self.lines: queue.Queue = queue.Queue()
-        # --batch: concurrent requests in the engine's batch slots (see generate_batched)
-        self.batch = int(args[args.index("--batch") + 1]) if "--batch" in args else 0
-        groups = int(args[args.index("--batch-groups") + 1]) if "--batch-groups" in args else 1
+        # --batch: prefer engine-reported INFO batch_slots/batch_groups so --batch-groups auto spreads across GPUs!
+        cli_batch = int(args[args.index("--batch") + 1]) if "--batch" in args else 0
+        info_batch = self.info.get("batch_slots")
+        self.batch = int(info_batch) if isinstance(info_batch, int) and info_batch > 0 else cli_batch
+        cli_groups = 1
+        if "--batch-groups" in args:
+            raw_g = str(args[args.index("--batch-groups") + 1]).strip()
+            if raw_g.isdigit():
+                cli_groups = int(raw_g)
+        info_groups = self.info.get("batch_groups")
+        groups = int(info_groups) if isinstance(info_groups, int) and info_groups > 0 else cli_groups
         groups = groups if self.batch and groups > 0 and self.batch % groups == 0 else 1
-        gs = self.batch // groups if self.batch else 0
+        self.batch_groups = groups
+        self.group_size = self.batch // groups if self.batch else 0
+        gs = self.group_size
         # slots in the order that spreads requests over the pipeline's groups first: 0, gs, 2gs, .., 1, gs+1, ..
         self.slot_order = [g * gs + t for t in range(gs) for g in range(groups)]
         self.slot_q = [queue.Queue() for _ in range(self.batch)]
@@ -362,6 +372,30 @@ class StrataEngine:
             reserved = getattr(self, "_kv_reserved", None) or {}
             used += sum(int(v) for v in reserved.values())
         return used
+
+    def _pick_slot_locked(self, skip: set[int], now: float) -> int | None:
+        """Pick a free slot balancing pipeline groups (fewest busy slots, then fewest active tokens)."""
+        cands = [b for b in self.slot_order if not self.slot_busy[b] and b not in skip
+                 and self.slot_retry_after.get(b, 0.0) <= now]
+        if not cands:
+            return None
+        groups = getattr(self, "batch_groups", 1)
+        gs = getattr(self, "group_size", 0)
+        if groups <= 1 or gs <= 0:
+            return cands[0]
+        g_busy = [0] * groups
+        g_toks = [0] * groups
+        for b, busy in enumerate(self.slot_busy):
+            if not busy:
+                continue
+            g = b // gs
+            if g < groups:
+                g_busy[g] += 1
+                inf = self.slot_info[b] if b < len(self.slot_info) else None
+                if isinstance(inf, dict):
+                    g_toks[g] += int(inf.get("prompt_tokens") or 0) + int(inf.get("generated") or 0)
+        order_idx = {b: idx for idx, b in enumerate(self.slot_order)}
+        return min(cands, key=lambda b: (g_busy[b // gs], g_toks[b // gs], order_idx.get(b, b)))
 
     def _kv_budget_allows_locked(self, incoming_tokens: int, *, exclude_ticket: int | None = None) -> bool:
         budget = int(getattr(self, "kv_budget_tokens", 0) or 0)
@@ -836,8 +870,7 @@ class StrataEngine:
                 with self.slot_cv:
                     while True:
                         now = time.monotonic()
-                        slot = next((b for b in self.slot_order if not self.slot_busy[b] and b not in skip
-                                     and self.slot_retry_after.get(b, 0.0) <= now), None)
+                        slot = self._pick_slot_locked(skip, now)
                         if slot is not None and self._kv_budget_allows_locked(len(prompt), exclude_ticket=kv_ticket):
                             self.slot_busy[slot] = True
                             self.slot_info[slot] = {"request": rid, "started": time.time(),

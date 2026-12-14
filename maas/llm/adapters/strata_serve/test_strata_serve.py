@@ -361,5 +361,49 @@ class TestStrataServeAdapter(unittest.TestCase):
         self.assertEqual(results["B"]["reused"], 5161)
 
 
+
+    def test_env_truthy_btrace_zero_is_false(self):
+        import os
+        from maas.llm.adapters.strata_serve.env_helpers import _env_truthy
+        orig = os.environ.get("STRATA_TEST_TRUTHY_FLAG")
+        try:
+            for false_v in ("", "0", "false", "False", "no", "off"):
+                os.environ["STRATA_TEST_TRUTHY_FLAG"] = false_v
+                self.assertFalse(_env_truthy("STRATA_TEST_TRUTHY_FLAG"), f"Expected False for {false_v!r}")
+            for true_v in ("1", "true", "yes", "2"):
+                os.environ["STRATA_TEST_TRUTHY_FLAG"] = true_v
+                self.assertTrue(_env_truthy("STRATA_TEST_TRUTHY_FLAG"), f"Expected True for {true_v!r}")
+        finally:
+            if orig is None:
+                os.environ.pop("STRATA_TEST_TRUTHY_FLAG", None)
+            else:
+                os.environ["STRATA_TEST_TRUTHY_FLAG"] = orig
+
+    def test_pick_slot_balances_groups_and_isolates_long_context(self):
+        import time
+        eng = StrataEngine.__new__(StrataEngine)
+        eng.batch = 8
+        eng.batch_groups = 4
+        eng.group_size = 2
+        eng.slot_order = [g * 2 + t for t in range(2) for g in range(4)]  # [0,2,4,6,1,3,5,7]
+        eng.slot_busy = [False] * 8
+        eng.slot_info = [None] * 8
+        eng.slot_retry_after = {}
+        now = time.monotonic()
+
+        # First 4 arrivals spread across all 4 groups (0, 2, 4, 6)
+        picked = []
+        for i in range(4):
+            s = eng._pick_slot_locked(set(), now)
+            picked.append(s)
+            eng.slot_busy[s] = True
+            eng.slot_info[s] = {"prompt_tokens": 100000 if i == 0 else 500, "generated": 0}
+        self.assertEqual(picked, [0, 2, 4, 6])
+
+        # 5th arrival avoids Group 0 (which holds 100K tokens!) and picks lighter Group 1 (slot 3)
+        s5 = eng._pick_slot_locked(set(), now)
+        self.assertEqual(s5, 3)
+
+
 if __name__ == "__main__":
     unittest.main()

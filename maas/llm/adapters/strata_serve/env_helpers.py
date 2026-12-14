@@ -175,7 +175,14 @@ def narrate_start(log_path: str, offset: int, args: list, done: threading.Event,
             print(f"[strata] still starting ({time.time() - t0:.0f} s) - please wait ...", flush=True)
 
 
-_BTRACE = bool(os.environ.get("STRATA_BATCH_TRACE"))
+def _env_truthy(name: str, default: bool = False) -> bool:
+    raw = os.environ.get(name)
+    if raw is None:
+        return default
+    return raw.strip().lower() not in ("", "0", "false", "no", "off")
+
+
+_BTRACE = _env_truthy("STRATA_BATCH_TRACE", False)
 
 
 def btrace(*a):
