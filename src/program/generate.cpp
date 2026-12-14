@@ -7607,7 +7607,7 @@ int main(int argc, char** argv) {
                     gs.ver.set_remote_expert_opt(remote_opt.get());
                     // --batch-mtp: every stage runs the same 2-rows-per-slot windows as the first (up to kVerifyMaxT
                     // rows, the hand-off's size) and bounds its captured batch layouts like the first (below)
-                    if (batch_mtp) gs.ver.set_batch_graph_limit(64);
+                    if (batch_mtp || piped_df2) gs.ver.set_batch_graph_limit(piped_df2 ? 32 : 64);
                     // (STRATA_PIPED_MTP: a group's window is its one slot's token and proposals, at most --spec rows,
                     // so the stage keeps the windows it has without --batch-mtp - the solo path's too)
                     ok_s = gs.ver.init(gs.wt, g, gs.ss, vs, gs.head.loaded() ? &gs.head : nullptr, ver_max_t(), err);
@@ -7688,7 +7688,7 @@ int main(int argc, char** argv) {
         }
         ver.set_remote_expert_opt(remote_opt.get());
         if (pcie_balance() && n_stages == 1) ver.set_pcie_balance(&drive.d.pcie_model);
-        if (batch_mtp || unified_slots) ver.set_batch_graph_limit(64);   // rotating physical slots can produce many layouts
+        if (batch_mtp || unified_slots || piped_df2) ver.set_batch_graph_limit(piped_df2 ? 32 : 64);   // rotating physical slots can produce many layouts
 #if defined(STRATA_HAVE_DFLASH2)
         if (use_df2) ver.set_taps(df2.tap_layers());
         if (batch_df2 || fixed_df2 || piped_df2) ver.set_batch_taps(true);
