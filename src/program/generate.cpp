@@ -14095,7 +14095,7 @@ int main(int argc, char** argv) {
                     const char* v = std::getenv("STRATA_PIPED_CONCURRENT_MIN");
                     return v != nullptr ? (int64_t) std::max(0LL, std::atoll(v)) : (int64_t) 0;
                 }();
-                if (piped && pr_conc && req_imgs.empty() && (b0 - a0) >= pr_conc_min) {   // (with no slot decoding it only watches for a BYIELD)
+                if (piped && pr_conc && req_imgs.empty() && (b0 - a0) >= pr_conc_min && (batch_on() || (b0 - a0) >= 4096)) {   // skip thread overhead on <4K prompts when idle
                     // the drafter's prompt pass captures its graphs and grows its records at first use, and the
                     // prompt path's pinned upload slots grow at their first larger upload: done here, with nothing in
                     // flight (on the reader's thread a capture, an allocation or a free takes the driver's lock and
