@@ -263,7 +263,7 @@ __global__ void __launch_bounds__(64) router_top10_wave_kernel(const float* __re
 }
 #endif  // STRATA_HIP_GFX906
 
-#if defined(__HIPCC__)
+#if defined(__HIPCC__) || defined(__CUDACC__)
 // ---- S6, AMD: the same router, BIT-IDENTICAL, without its serial parts. Measured on RDNA4 (gfx1201) the kernel
 // above took 39 us per call in decode (16% of the GPU's decode time): the ascending double sum is 512 dependent FP64
 // adds (~50 cycles each there), the ten selection passes are 20 block barriers, and the renormalisation re-reads its
@@ -407,7 +407,7 @@ void launch_generic(const float* logits, int n_tokens, int n_expert, int k, int*
 
 bool router_top10_variant(const float* logits, int n_tokens, int n_expert, int k, int* ids, float* weights,
                           void* stream, int variant) {
-#if defined(__HIPCC__)
+#if defined(__HIPCC__) || defined(__CUDACC__)
     if (n_tokens <= 0 || n_expert <= 64 || n_expert > 512 || k <= 0 || k > 32) return false;
     if (variant < 0 || variant > 2) return false;
     launch_generic(logits, n_tokens, n_expert, k, ids, weights, stream, variant);
@@ -421,7 +421,7 @@ bool router_top10_variant(const float* logits, int n_tokens, int n_expert, int k
 
 void router_top10(const float* logits, int n_tokens, int n_expert, int k, int* ids, float* weights,
                   void* stream) {
-#if defined(__HIPCC__)
+#if defined(__HIPCC__) || defined(__CUDACC__)
     {
 #if defined(STRATA_HIP_GFX906)
         // gfx906 (wave64): the one-wavefront kernel below stays the default; the S6 kernel is wave32-shaped and only

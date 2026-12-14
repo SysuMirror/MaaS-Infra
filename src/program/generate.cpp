@@ -10493,10 +10493,14 @@ int main(int argc, char** argv) {
         // so idle slots do not pin pool capacity (the 1M-exhaustion cause).  sl.cached=false makes slot_source skip the
         // freed slot, routing the next turn to the parked cache image.  Default off: keeps the legacy retained-slot path.
         static const bool free_idle_env = [] { const char* v = std::getenv("STRATA_KV_FREE_IDLE"); return v && v[0] == '1'; }();
+        static const size_t free_idle_min_tok = [] {
+            const char* v = std::getenv("STRATA_KV_FREE_IDLE_MIN_TOKENS");
+            return v && v[0] != '\0' ? (size_t) std::max(0LL, std::atoll(v)) : (size_t) 16384;
+        }();
         auto free_idle_slot = [&](int b) {
             if (!free_idle_env || !kv_paged_host_env()) return;
             BSlot& sl = bs[(size_t) b];
-            if (sl.active || sl.ids.empty()) return;
+            if (sl.active || sl.ids.empty() || sl.ids.size() < free_idle_min_tok) return;
             park_slot(b);   // preserve the conversation in the cache before dropping its blocks
             for (size_t k = 0; k < bslot_ss.size(); ++k) {
                 strata::core::SessionState& s0 = *bslot_ss[k][(size_t) b];
