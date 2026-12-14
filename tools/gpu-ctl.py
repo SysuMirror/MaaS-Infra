@@ -392,6 +392,11 @@ def set_llm_gpus(gpus: list[int], dry_run: bool = False, actor: str = "cli", log
             env["STRATA_SIDE_MIXER"] = "2"
             env["STRATA_ATTN_V3"] = "1"
             env["STRATA_GRAPH_PRIO"] = "1"
+            env["STRATA_LFUSE"] = "1"
+            env["STRATA_QFUSE"] = "1"
+            env["STRATA_DF_PLE"] = "1"
+            env["STRATA_VERIFY_QDEDUP"] = "1"
+            env["STRATA_KV_FREE_IDLE_MIN_TOKENS"] = "16384"
             if use_df2:
                 env["STRATA_PIPED_MTP"] = "0"
                 env["STRATA_BATCH_SELF_COMMIT"] = "1"

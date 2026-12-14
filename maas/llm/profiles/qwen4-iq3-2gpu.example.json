@@ -107,7 +107,12 @@
     "STRATA_GRAPH_PRIO": "1",
     "STRATA_ATTN_V3": "1",
     "STRATA_HANDOFF_PIPE": "4",
-    "STRATA_PF_W16_CACHE_MIB": "auto"
+    "STRATA_PF_W16_CACHE_MIB": "auto",
+    "STRATA_LFUSE": "1",
+    "STRATA_QFUSE": "1",
+    "STRATA_DF_PLE": "1",
+    "STRATA_VERIFY_QDEDUP": "1",
+    "STRATA_KV_FREE_IDLE_MIN_TOKENS": "16384"
   },
   "vision": {
     "exe": "/path/to/maas/llm/releases/current/strata-vision",
