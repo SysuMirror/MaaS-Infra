@@ -848,17 +848,20 @@ class Handler(BaseHTTPRequestHandler):
     def _proxy(self, method: str, path: str, body: bytes | None, extra_headers: dict | None = None,
                stream_back: bool = True, new_body: bytes | None = None, up: str | None = None,
                fitted: bool = False, model: str | None = None, entry: dict | None = None,
-               failover: bool = True):
+               failover: bool = True, est_tokens: int | None = None):
         # [SSE long-context admission] cap concurrent LONG prompts so their KV fits VRAM residency
         # (--kv-resident). Uncapped concurrent long contexts exceed residency -> PCIe KV streaming thrash ->
         # decode stalls (0 rows/s) and everyone queues ("long time no response"). Short prompts bypass the gate.
         if method == "POST" and path.split("?")[0] in _INFER_PATHS and LONG_SEM is not None:
-            b = new_body if new_body is not None else body
-            est = 0
-            try:
-                est = est_prompt_tokens((json.loads(b) or {}).get("messages") or [])
-            except Exception:
+            if est_tokens is not None:
+                est = int(est_tokens)
+            else:
+                b = new_body if new_body is not None else body
                 est = 0
+                try:
+                    est = est_prompt_tokens((json.loads(b) or {}).get("messages") or [])
+                except Exception:
+                    est = 0
             if est > LONG_CTX_TOKENS:
                 global _LONG_QUEUED
                 acquired = LONG_SEM.acquire(blocking=False)
@@ -1720,11 +1723,14 @@ class Handler(BaseHTTPRequestHandler):
             COUNTERS["no_rag"] += 1
             infer_store.note_route(rec, mode=(doc_info or {}).get("mode", "no_rag"))
             send_body = json.dumps(req, ensure_ascii=False).encode("utf-8") if body_changed else None
+            est_for_proxy: int | None = None
             if is_strata_backend:
                 window, slack = lane_window(up), CFG["ctx_slack"]
-                extra = {"system": req.get("system"), "tools": req.get("tools")}
-                extra_text = str(req.get("system") or "") + json.dumps(req.get("tools") or [], ensure_ascii=False)
+                tools_v = req.get("tools")
+                extra = {"system": req.get("system"), "tools": tools_v}
+                extra_text = str(req.get("system") or "") + (json.dumps(tools_v, ensure_ascii=False) if tools_v else "")
                 est = est_prompt_tokens(messages, extra_text)
+                est_for_proxy = est
                 if est + count_margin(est) > window - slack:
                     dialect = "openai" if self.path.split("?")[0].startswith("/v1/chat/completions") else "anthropic"
                     n = count_tokens(messages, extra, up, dialect)
@@ -1746,7 +1752,8 @@ class Handler(BaseHTTPRequestHandler):
                     else:
                         log("窗口预检(no_rag): 精确计数不可用，按原样透传（残差由引擎 400 改写网兜底）")
             self._proxy("POST", self.path, body, new_body=send_body, up=up,
-                        model=req_model or req.get("model"), failover=is_strata_backend)
+                        model=req_model or req.get("model"), failover=is_strata_backend,
+                        est_tokens=est_for_proxy)
             return
         gen_reserve = min(int(req.get("max_tokens") or CFG["gen_reserve_default"]), CFG["gen_reserve_max"])
         window = lane_window(up)                              # [SSE 2026-11-23] 按道取窗口（RAG 组装路径同口径）

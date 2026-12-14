@@ -1,4 +1,5 @@
 #include "strata/core/conversation_snapshot.hpp"
+#include "strata/core/kv_host_pool.hpp"
 #include "conversation_checked.hpp"
 #include "conversation_copy.hpp"
 #include "conversation_trace.hpp"
@@ -180,11 +181,15 @@ struct CkptAsync {
     size_t cap = 0;
     int dev = -1;
 };
-CkptAsync& ckpt_async() { static CkptAsync a; return a; }
+constexpr int kMaxCkptDevices = 16;
+CkptAsync& ckpt_async_for(int dev) {
+    static CkptAsync a[kMaxCkptDevices];
+    return a[(dev >= 0 && dev < kMaxCkptDevices) ? dev : 0];
+}
 // STRATA_CKPT_VRAM_SLOTS=N (with STRATA_CKPT_ASYNC): the last N saved GDN states stay in VRAM (allocated only while
 // more than 1.5 GB stays free); a restore of a checkpoint whose tag a slot holds copies device to device.
 struct VramSlot { void* p = nullptr; size_t n = 0; uint64_t tag = 0, used = 0; int dev = -1; };
-struct VramSlots { std::vector<VramSlot> s; uint64_t clock = 0, next_tag = 0; };
+struct VramSlots { std::mutex mu; std::vector<VramSlot> s; uint64_t clock = 0, next_tag = 0; };
 VramSlots& vram_slots() { static VramSlots v; return v; }
 int vram_slots_n() {
     static const int n = [] { const char* v = std::getenv("STRATA_CKPT_VRAM_SLOTS"); return v ? std::max(0, std::min(16, std::atoi(v))) : 0; }();
@@ -221,7 +226,10 @@ bool ckpt_async_on() {
 // instead of 37.  The same bytes in the same places.  One set of buffers: the mutex serializes the saves a layer
 // split runs on one thread per stage (STRATA_CKPT_THREADS), which otherwise gather through the same buffer.
 struct CkptGather { std::mutex mu; void* stage = nullptr; void* host = nullptr; size_t cap = 0; int dev = -1; };
-CkptGather& ckpt_gather() { static CkptGather a; return a; }
+CkptGather& ckpt_gather_for(int dev) {
+    static CkptGather a[kMaxCkptDevices];
+    return a[(dev >= 0 && dev < kMaxCkptDevices) ? dev : 0];
+}
 bool ckpt_gather_on() {
 #if defined(STRATA_USE_HIP) || defined(STRATA_HIP_GFX906) || defined(STRATA_GPU_METAL)
     return false;
@@ -236,10 +244,10 @@ int ckpt_gather_small(ConversationCheckpoint& c, const SessionState& ss, const C
     const size_t ple = c.ple.size(), tails = c.tails.size(), dead = c.dead.size(), block_pos = c.block_pos.size();
     const size_t total = ple + tails + dead + block_pos;
     if (total == 0) return 1;
-    CkptGather& a = ckpt_gather();
-    std::lock_guard<std::mutex> lk(a.mu);
     int dev = 0;
     (void) cudaGetDevice(&dev);
+    CkptGather& a = ckpt_gather_for(dev);
+    std::lock_guard<std::mutex> lk(a.mu);
     if (a.stage != nullptr && (a.cap < total || a.dev != dev)) {
         const int cur = dev;
         (void) cudaSetDevice(a.dev); (void) cudaFree(a.stage); (void) cudaFreeHost(a.host); (void) cudaSetDevice(cur);
@@ -270,13 +278,19 @@ int ckpt_gather_small(ConversationCheckpoint& c, const SessionState& ss, const C
 }
 }  // namespace
 
-void conversation_checkpoint_join(const void* only) {
-    CkptAsync& a = ckpt_async();
+namespace {
+void conversation_checkpoint_join_dev(int dev, const void* only) {
+    CkptAsync& a = ckpt_async_for(dev);
     std::lock_guard<std::mutex> lk(a.mu);
     if (a.pending.valid() && (only == nullptr || only == a.dst)) {
         const cudaError_t e = a.pending.get();
         if (e != cudaSuccess) std::fprintf(stderr, "strata: STRATA_CKPT_ASYNC: a checkpoint copy failed (%s)\n", cudaGetErrorString(e));
     }
+}
+}  // namespace
+
+void conversation_checkpoint_join(const void* only) {
+    for (int d = 0; d < kMaxCkptDevices; ++d) conversation_checkpoint_join_dev(d, only);
 }
 
 namespace {
@@ -285,8 +299,10 @@ namespace {
 bool checkpoint_save(ConversationCheckpoint& c, const SessionState& ss, const ModelGeometry& g, std::string& error,
                      bool& staged) {
     staged = false;
+    int cur_dev = 0;
+    (void) cudaGetDevice(&cur_dev);
     const auto j0 = std::chrono::steady_clock::now();
-    conversation_checkpoint_join(nullptr);   // (the staging buffer is reused)
+    conversation_checkpoint_join_dev(cur_dev, nullptr);   // (this device staging buffer is reused)
     if (std::getenv("STRATA_PARK_TRACE")) std::fprintf(stderr, "strata parktrace: save join %.2f ms\n",
         std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - j0).count());
 #if defined(STRATA_GPU_METAL)
@@ -306,9 +322,8 @@ bool checkpoint_save(ConversationCheckpoint& c, const SessionState& ss, const Mo
         std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - r0).count(),
         conversation_trace::thread_minflt() - rf0, c.gdn.size() >> 20, (const void*) c.gdn.data(), conversation_trace::where(c.gdn.data()));
     if (ckpt_async_on() && c.gdn.size() >= ((size_t) 1 << 20)) {
-        CkptAsync& a = ckpt_async();
-        int dev = 0;
-        (void) cudaGetDevice(&dev);
+        int dev = cur_dev;
+        CkptAsync& a = ckpt_async_for(dev);
         if (a.stage != nullptr && (a.cap < c.gdn.size() || a.dev != dev)) {
             const int cur = dev;
             (void) cudaSetDevice(a.dev); (void) cudaFree(a.stage); (void) cudaFreeHost(a.host);
@@ -322,14 +337,19 @@ bool checkpoint_save(ConversationCheckpoint& c, const SessionState& ss, const Mo
         }
         (void) cudaGetLastError();
         const auto q0 = std::chrono::steady_clock::now();
-        VramSlot* slot = vram_slots_n() > 0 ? vram_slot_for(c.gdn.size(), dev) : nullptr;
-        if (slot != nullptr) slot->tag = 0;   // (being rewritten)
+        VramSlot* slot = nullptr;
+        if (vram_slots_n() > 0) {
+            std::lock_guard<std::mutex> vlk(vram_slots().mu);
+            slot = vram_slot_for(c.gdn.size(), dev);
+            if (slot != nullptr) slot->tag = 0;   // (being rewritten)
+        }
         void* dsrc = slot != nullptr ? slot->p : a.stage;
         c.dev_tag = 0;
         if (dsrc != nullptr && copy(dsrc, ss.gdn_state, c.gdn.size(), error)) {   // device to device: fast
             const auto q1 = std::chrono::steady_clock::now();
             if (slot != nullptr) {
                 VramSlots& v = vram_slots();
+                std::lock_guard<std::mutex> vlk(v.mu);
                 slot->tag = c.dev_tag = ++v.next_tag;
                 slot->used = ++v.clock;
             }
@@ -398,6 +418,7 @@ bool conversation_checkpoint_restore(const ConversationCheckpoint& c, SessionSta
     if (c.dev_tag != 0) {
         int dev = 0;
         (void) cudaGetDevice(&dev);
+        std::lock_guard<std::mutex> vlk(vram_slots().mu);
         for (VramSlot& x : vram_slots().s)
             if (x.tag == c.dev_tag && x.dev == dev && x.n == c.gdn.size()) { x.used = ++vram_slots().clock; hit = &x; }
     }
@@ -529,7 +550,7 @@ bool conversation_snapshot_save(SavedConversation& image, const ConversationView
     auto ms = [](std::chrono::steady_clock::time_point a, std::chrono::steady_clock::time_point b) {
         return std::chrono::duration<double, std::milli>(b - a).count(); };
     const auto pj = now();
-    conversation_checkpoint_join(nullptr);   // the last turn checkpoint's DMA (STRATA_CKPT_ASYNC)
+    { int d = 0; (void) cudaGetDevice(&d); conversation_checkpoint_join_dev(d, nullptr); }   // this device's last turn checkpoint DMA
     conversation_park_join();                // the previous park's K/V DMA
     const auto p0 = now();
     size_t estimate = 0;
@@ -582,7 +603,7 @@ bool conversation_snapshot_save(SavedConversation& image, const ConversationView
     size_t kv_need = 0;
     for (size_t j = 0; j < layers; ++j) kv_need += conversation_kv_bytes(owned(ss, j), g, upto, true);
     if (draft) kv_need += conversation_kv_bytes(*draft, g, upto, false);
-    const bool staged = conversation_park_async_begin(kv_need);
+    const bool staged = (qsa_kv_paged_on() && draft == nullptr) ? false : conversation_park_async_begin(kv_need);
     const auto p4 = now();
     struct Abandon { bool on; ~Abandon() { if (on) conversation_park_async_abandon(); } } abandon{staged};
     double kv_max = 0, kv_sum = 0;   // (STRATA_PARK_TRACE: the per-layer save time)

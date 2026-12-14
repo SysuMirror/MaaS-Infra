@@ -8,11 +8,13 @@
 #include "strata/kernels/kv_q4.hpp"
 #include <cuda_runtime.h>
 #include <cstdio>
+#include <cstring>
 #include <cstdlib>
 #include <map>
 #include <mutex>
 #include <string>
 #include <algorithm>
+#include <atomic>
 #include <thread>
 #include <vector>
 
@@ -126,49 +128,84 @@ static bool qsa_kv_paged_move(const QsaState& st, const ModelGeometry& g, int64_
     const bool cpu_direct = hp.ready && hp.host[0] && hp.host[1] && hp.host[2] && hp.host[3];
     cudaStream_t ms = (!cpu_direct && paged_move_async_on()) ? paged_move_stream_for_cur_device() : nullptr;
     const bool async = ms != nullptr;
-    int64_t nruns = 0, nspans = 0;
-    bool copy_ok = true;
-    for (size_t a = 0; a < runs.size() && a < 4; ++a) {
-        if (buf[a] == nullptr) continue;
-        const int64_t bb = runs[a].bb;
-        const uint8_t* base_ptr = cpu_direct ? hp.host[a] : runs[a].p;
-        int64_t b = b0;
-        while (b < nb) {
-            if (hb[(size_t) b] < 0) { ++b; continue; }
-            int64_t b2 = b + 1;
-            while (b2 < nb && hb[(size_t) b2] == hb[(size_t) (b2-1)] + 1) ++b2;
-            const int64_t nblk = b2 - b;
-            const uint8_t* pool = base_ptr + (int64_t) hb[(size_t) b] * bb;
-            const size_t bytes = (size_t)(nblk * bb);
-            const size_t run0 = (size_t)(b * bb);
-            bool ok;
-            ++nruns;
-            if (to_image) {
-                ok = buf[a]->visit(run0, bytes, [&](uint8_t* p, size_t n, size_t at) {
-                    ++nspans;
-                    if (cpu_direct) { std::memcpy(p, pool + (at - run0), n); return true; }
-                    const cudaError_t ce = async ? cudaMemcpyAsync(p, pool + (at - run0), n, cudaMemcpyDeviceToHost, ms)
-                                                 : cudaMemcpy(p, pool + (at - run0), n, cudaMemcpyDeviceToHost);
-                    if (ce != cudaSuccess) { copy_ok = false; return false; }
-                    return true; });
-            } else {
-                ok = buf[a]->visit(run0, bytes, [&](const uint8_t* p, size_t n, size_t at) {
-                    ++nspans;
-                    if (cpu_direct) { std::memcpy((void*)(pool + (at - run0)), p, n); return true; }
-                    const cudaError_t ce = async ? cudaMemcpyAsync((void*)(pool + (at - run0)), p, n, cudaMemcpyHostToDevice, ms)
-                                                 : cudaMemcpy((void*)(pool + (at - run0)), p, n, cudaMemcpyHostToDevice);
-                    if (ce != cudaSuccess) { copy_ok = false; return false; }
-                    return true; });
+    std::atomic<int64_t> nruns{0}, nspans{0};
+    std::atomic<bool> copy_ok{true};
+    const bool dbg = std::getenv("STRATA_PAGED_DEBUG") != nullptr;
+    auto move_range = [&](int64_t lo, int64_t hi) {
+        int64_t lr = 0, ls = 0;
+        for (size_t a = 0; a < runs.size() && a < 4; ++a) {
+            if (buf[a] == nullptr) continue;
+            const int64_t bb = runs[a].bb;
+            const uint8_t* base_ptr = cpu_direct ? hp.host[a] : runs[a].p;
+            int64_t b = lo;
+            while (b < hi) {
+                if (hb[(size_t) b] < 0) {
+                    if (to_image && cpu_direct) {
+                        buf[a]->visit((size_t)(b * bb), (size_t) bb, [](uint8_t* p, size_t n, size_t) {
+                            std::memset(p, 0, n); return true;
+                        });
+                    }
+                    ++b;
+                    continue;
+                }
+                int64_t b2 = b + 1;
+                while (b2 < hi && hb[(size_t) b2] == hb[(size_t) (b2-1)] + 1) ++b2;
+                const int64_t nblk = b2 - b;
+                const uint8_t* pool = base_ptr + (int64_t) hb[(size_t) b] * bb;
+                const size_t bytes = (size_t)(nblk * bb);
+                const size_t run0 = (size_t)(b * bb);
+                bool ok;
+                ++lr;
+                if (to_image) {
+                    ok = buf[a]->visit(run0, bytes, [&](uint8_t* p, size_t n, size_t at) {
+                        ++ls;
+                        if (cpu_direct) { std::memcpy(p, pool + (at - run0), n); return true; }
+                        const cudaError_t ce = async ? cudaMemcpyAsync(p, pool + (at - run0), n, cudaMemcpyDeviceToHost, ms)
+                                                     : cudaMemcpy(p, pool + (at - run0), n, cudaMemcpyDeviceToHost);
+                        if (ce != cudaSuccess) { copy_ok.store(false, std::memory_order_relaxed); return false; }
+                        return true; });
+                } else {
+                    ok = buf[a]->visit(run0, bytes, [&](const uint8_t* p, size_t n, size_t at) {
+                        ++ls;
+                        if (cpu_direct) { std::memcpy((void*)(pool + (at - run0)), p, n); return true; }
+                        const cudaError_t ce = async ? cudaMemcpyAsync((void*)(pool + (at - run0)), p, n, cudaMemcpyHostToDevice, ms)
+                                                     : cudaMemcpy((void*)(pool + (at - run0)), p, n, cudaMemcpyHostToDevice);
+                        if (ce != cudaSuccess) { copy_ok.store(false, std::memory_order_relaxed); return false; }
+                        return true; });
+                }
+                if (!ok || !copy_ok.load(std::memory_order_relaxed)) {
+                    copy_ok.store(false, std::memory_order_relaxed);
+                    return;
+                }
+                b = b2;
             }
-            if (!ok || !copy_ok) { e = "paged move: image visit failed"; return false; }
-            b = b2;
         }
+        if (dbg) { nruns.fetch_add(lr, std::memory_order_relaxed); nspans.fetch_add(ls, std::memory_order_relaxed); }
+    };
+    // [SSE opt 2026-12-14] Parallelize cpu_direct paged gather/scatter across CPU threads for >= 4K tokens (256 blocks).
+    const int hw = (int) std::thread::hardware_concurrency();
+    const int64_t span = nb - b0;
+    const int n_threads = (cpu_direct && span >= 256 && hw > 1) ? std::min<int>(8, std::max<int>(2, hw / 2)) : 1;
+    if (n_threads <= 1) {
+        move_range(b0, nb);
+    } else {
+        std::vector<std::thread> workers;
+        workers.reserve((size_t) n_threads - 1);
+        const int64_t stride = (span + n_threads - 1) / n_threads;
+        for (int t = 1; t < n_threads; ++t) {
+            const int64_t lo = b0 + t * stride;
+            const int64_t hi = std::min<int64_t>(nb, lo + stride);
+            if (lo < hi) workers.emplace_back(move_range, lo, hi);
+        }
+        move_range(b0, std::min<int64_t>(nb, b0 + stride));
+        for (auto& w : workers) w.join();
     }
+    if (!copy_ok.load(std::memory_order_relaxed)) { e = "paged move: image visit failed"; return false; }
     if (async && cudaStreamSynchronize(ms) != cudaSuccess) { e = "paged move: stream sync failed"; return false; }
     if (std::getenv("STRATA_PAGED_DEBUG"))
         std::fprintf(stderr, "[paged-move %s async=%d] upto=%lld blocks=%lld runs=%lld spans=%lld\n",
                      to_image ? "save" : "restore", (int)async, (long long)upto, (long long)nb,
-                     (long long)nruns, (long long)nspans);
+                     (long long)nruns.load(), (long long)nspans.load());
     return true;
 }
 bool qsa_kv_paged_gather(const QsaState& st, const ModelGeometry& g, int64_t upto, ConversationBuffer* const* buf, std::string& e, int64_t start_block) {

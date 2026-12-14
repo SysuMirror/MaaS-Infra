@@ -324,7 +324,7 @@ bool conversation_kv_save(ConversationKv& image, const QsaState& st, const Model
             if (keep[i] > buf[i]->size()) { error = "conversation snapshot: missing reusable prefix"; return false; }
         }
         if (keep[4] > image.pooled.size()) { error = "conversation snapshot: missing reusable prefix"; return false; }
-        for (int a = 0; a < 4; ++a) buf[a]->resize(sizes[a]);
+        for (int a = 0; a < 4; ++a) buf[a]->resize_for_overwrite(sizes[a]);
         if (upto > 0 && !qsa_kv_paged_gather(st, g, upto, buf, error, start_block)) return false;
         image.pooled.resize(sizes[4]);
         if (index && sizes[4] > keep[4]) {

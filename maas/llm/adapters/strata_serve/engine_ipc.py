@@ -32,6 +32,14 @@ from maas.llm.adapters.strata_serve.env_helpers import (
     start_log_tail,
 )
 
+def _ids_csv(ids) -> str:
+    """Format token IDs as comma-separated ASCII, reusing cached _csv when available."""
+    cached = getattr(ids, "_csv", None)
+    if cached is not None:
+        return cached
+    return ",".join(map(str, ids))
+
+
 class Engine(Protocol):
     max_context: int
     def generate(self, ids: list[int], max_new: int, sampling: dict, cancel: threading.Event) -> Iterator[int]: ...
@@ -828,10 +836,10 @@ class StrataEngine:
         try:
             with self.slot_cv:
                 alone = not any(self.slot_busy) and self.waiting == 0
-            prompt, left = list(ids), int(max_new)
+            prompt, left = ids, int(max_new)
             if alone and left > 1:
                 head = f"GENI {left}{keys} {embeddings}" if embeddings else f"GEN {left}{keys}"
-                self._send(f"{head} {','.join(str(int(t)) for t in prompt)}", epoch=epoch0)
+                self._send(f"{head} {_ids_csv(prompt)}", epoch=epoch0)
                 phase = "solo"
                 self._ctl_mode, self._ctl_result = "solo", None
                 if self.ctl_holder is not None:          # [SSE 2026-11-30] /slots: the solo request is on the control lines
@@ -892,7 +900,7 @@ class StrataEngine:
                 while not sq.empty():
                     sq.get_nowait()
                 head = f"BGENI {slot} {left}{keys} {embeddings}" if embeddings else f"BGEN {slot} {left}{keys}"
-                self._send(f"{head} {','.join(str(int(t)) for t in prompt)}", epoch=epoch0)
+                self._send(f"{head} {_ids_csv(prompt)}", epoch=epoch0)
                 phase = "admit"
                 self._ctl_mode, self._ctl_result = "batch", None
                 if self.ctl_holder is not None:          # [SSE 2026-11-30] /slots: admission on the control lines
@@ -1040,7 +1048,7 @@ class StrataEngine:
         head = f"GENI {int(max_new)}{self.sampling_keys(sampling or {})} {embeddings}" if embeddings else \
             f"GEN {int(max_new)}{self.sampling_keys(sampling or {})}"
         try:
-            self.proc.stdin.write(f"{head} {','.join(str(int(t)) for t in ids)}\n")
+            self.proc.stdin.write(f"{head} {_ids_csv(ids)}\n")
             self.proc.stdin.flush()
         except OSError:                                  # the pipe is gone: the engine died (not the client)
             raise EngineDied(f"the engine stopped unexpectedly (exit code {self.exit_code()})") from None

@@ -31,7 +31,7 @@ class RagHTTPServer(ThreadingHTTPServer):
     """accept() 遇到 fd 耗尽时退避重试，使用预热线程池 + 最大并发连接硬上限防突发洪峰打爆网关。"""
 
     daemon_threads = True
-    request_queue_size = 256
+    request_queue_size = 2048
     _FD_ERRS = frozenset(
         getattr(errno, n) for n in ("EMFILE", "ENFILE", "ENOBUFS", "ENOMEM") if hasattr(errno, n)
     )
@@ -100,7 +100,8 @@ class RagHTTPServer(ThreadingHTTPServer):
             if rej in (1, 5, 20) or rej % 100 == 0:
                 self._log_fn(f"connection cap reached ({self.max_connections}): fast-503 rejected #{rej}")
             try:
-                request.settimeout(1.0)
+                request.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                request.settimeout(0.05)
                 request.sendall(_OVERLOAD_503)
             except OSError:
                 pass
