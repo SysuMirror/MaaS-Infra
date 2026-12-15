@@ -79,7 +79,11 @@ module can be built/linked on its own.
 
 Other engine libraries already separate: `strata_core`, `strata_kernels`, `strata_kernels_cpu`,
 `strata_prefill`, `strata_spec`, `strata_model_qwen4`, `strata_core_generic`, `strata_engine`
-(INTERFACE), `strata_qwen35` (model plugin + path), `strata_artifact`, `strata_plan`.
+(INTERFACE), `strata_qwen35` (model plugin + path), `strata_artifact`, `strata_plan`.  The main
+subsystem libraries also have whole-archive smoke binaries `strata-mod-engine_<name>` (core,
+kernels, kernels_cpu, prefill, spec, model_qwen4, artifact, plan; target
+`strata-engine-modules`).  Together with the 34 serve module targets there are 42 standalone
+module binaries.
 
 Build:
 
