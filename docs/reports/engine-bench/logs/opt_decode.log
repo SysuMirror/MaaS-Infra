@@ -1,0 +1,6 @@
+[decode n=1] wall=2.585 ok=1/1 agg=198.1 tok/s per_req_avg=226.4 min=226.4 ttft_p50/p95=0.319/0.319
+[decode n=2] wall=4.397 ok=2/2 agg=232.9 tok/s per_req_avg=142.7 min=120.7 ttft_p50/p95=1.09/1.09
+[decode n=4] wall=6.648 ok=4/4 agg=308.0 tok/s per_req_avg=84.1 min=81.8 ttft_p50/p95=0.387/0.552
+[decode n=6] wall=7.396 ok=6/6 agg=415.4 tok/s per_req_avg=78.1 min=75.4 ttft_p50/p95=0.389/0.595
+[decode n=8] wall=7.938 ok=8/8 agg=516.0 tok/s per_req_avg=73.4 min=68.4 ttft_p50/p95=0.495/0.872
+[saved] /home/cloud/wt/decouple-serve-engine/prod-bench-20261215/opt_20261215/decode.json

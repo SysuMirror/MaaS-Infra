@@ -6,6 +6,7 @@
 ## 基线
 - 生产：`releases/current -> qwen4-opt-kvpreempt-20261215`（sha `9c867f2b`，strata 0.1.61，分支 `feat/decouple-serve-engine` @ `6f5cbfe5a`（基于 `d0f75a3f6`）；2026-12-15 22:55 CST 无流量窗口切换，verify_contract 20/20；回滚 `qwen4-dec-d0f75a3f6` sha `d268a3b1` / `qwen4-opt-p7` sha `091df444`）；profile `maas/llm/profiles/qwen4-uncensored.json`（已调：cache 32768MiB/64槽/min1024，batch 8/groups 4）
 - 生产代码：`/home/cloud/maas/llm/engines/strata/dev`，分支 `feat/layer-split-concurrent-admit` @ `c9db8e20e`（当前线上 release 来自 `wt/decouple-serve-engine` 分支；Python adapter 改动在主仓工作区 `engine_ipc.py` 未提交，备份在 `wt/decouple-serve-engine/prod-bench-20261215/engine_ipc.py.before-preempt-20261215`）
+- 对比记录存档（机器可读，供后续做图）：`docs/reports/engine-bench/`（`README.md` 数据字典、`releases.csv`、`metrics_long.csv`、`compare_20261215_*.csv/.md`、`raw/` 原始 JSON、`manifest.json`；MinIO `qwen-3.8-flash/engine-bench-20261215/`）
 - DSV：`/home/cloud/engine-dsv41-dev`，分支 `feat/dsv41-1214` @ `ed88d3765`（未上线）
 - 勿动：`/home/cloud/engine-baseline-*`（另一会话基线构建）、生产进程
 

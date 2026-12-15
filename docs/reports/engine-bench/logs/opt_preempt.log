@@ -1,0 +1,7 @@
+[solo solo 32K] long_ttft=3.073s needle=True short_ttfts=[0.174] correct=[True] wall=3.176 errs=[]
+[solo solo 64K] long_ttft=7.001s needle=True short_ttfts=[0.906] correct=[True] wall=7.086 errs=[]
+[admit admit 32K] long_ttft=2.813s needle=True short_ttfts=[0.214] correct=[True] wall=2.903 errs=[]
+[admit admit 64K] long_ttft=5.47s needle=True short_ttfts=[1.492] correct=[True] wall=5.545 errs=[]
+[burst burst 32K] long_ttft=3.87s needle=True short_ttfts=[1.745, 0.94, 1.649] correct=[True, True, True] wall=3.917 errs=[]
+[burst burst 64K] long_ttft=5.376s needle=True short_ttfts=[1.667, 1.752, 1.823] correct=[True, True, True] wall=5.448 errs=[]
+[saved] opt_20261215/preempt_final.json

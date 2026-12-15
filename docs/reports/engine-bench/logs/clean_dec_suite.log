@@ -1,0 +1,53 @@
+=== clean suite new_qwen4-dec-d0f75a3f6 start 2026-12-15T13:26:30Z ===
+env recorded d268a3b11b502541e07e46369fee05a3728e634762fe9734399166baf54672e6 strata-qwen4-0.1.61-sha.d268a3b1
+[saved] /home/cloud/wt/decouple-serve-engine/prod-bench-20261215/clean_new/observe.json
+[saved] /home/cloud/wt/decouple-serve-engine/prod-bench-20261215/clean_new/quality.json
+[saved] /home/cloud/wt/decouple-serve-engine/prod-bench-20261215/clean_new/solo.json
+[saved] /home/cloud/wt/decouple-serve-engine/prod-bench-20261215/clean_new/mixed.json
+[concurrency n=1] wall=1.003s ok=1/1 agg=159.5 tok/s ttft_p50/p95=0.295/0.295s per_req_min=227.1 tok/s
+[concurrency n=2] wall=1.326s ok=2/2 agg=241.3 tok/s ttft_p50/p95=0.279/0.279s per_req_min=137.3 tok/s
+[concurrency n=4] wall=2.282s ok=4/4 agg=280.5 tok/s ttft_p50/p95=0.323/0.663s per_req_min=78.2 tok/s
+[concurrency n=6] wall=2.907s ok=6/6 agg=330.2 tok/s ttft_p50/p95=0.423/0.643s per_req_min=63.4 tok/s
+[concurrency n=8] wall=3.599s ok=8/8 agg=355.7 tok/s ttft_p50/p95=0.479/2.397s per_req_min=66.4 tok/s
+[concurrency n=12] wall=4.615s ok=12/12 agg=416.0 tok/s ttft_p50/p95=2.15/2.845s per_req_min=66.9 tok/s
+[saved] /home/cloud/wt/decouple-serve-engine/prod-bench-20261215/clean_new/concurrency.json
+[saved] /home/cloud/wt/decouple-serve-engine/prod-bench-20261215/clean_new/long.json
+
+[long] === tier 8K (needle=NEEDLE-8K-E54D, max_out=64) ===
+[saved] /home/cloud/wt/decouple-serve-engine/prod-bench-20261215/clean_new/long.json
+[long 8K] ok=True prompt_tok=7718 TTFT=0.773s prefill=10823.2 tok/s decode=277.1 tok/s needle=PASS conc_short=2/2 probe_ok=True wall=3.426s
+
+[long] === tier 32K (needle=NEEDLE-32K-YOCA, max_out=64) ===
+[saved] /home/cloud/wt/decouple-serve-engine/prod-bench-20261215/clean_new/long.json
+[long 32K] ok=True prompt_tok=31725 TTFT=2.855s prefill=11111.1 tok/s decode=10.1 tok/s needle=PASS conc_short=2/2 probe_ok=True wall=4.653s
+
+[long] === tier 64K (needle=NEEDLE-64K-WTND, max_out=64) ===
+[saved] /home/cloud/wt/decouple-serve-engine/prod-bench-20261215/clean_new/long.json
+[long 64K] ok=True prompt_tok=63386 TTFT=5.964s prefill=10628.5 tok/s decode=8.4 tok/s needle=PASS conc_short=2/2 probe_ok=True wall=8.177s
+
+[long] === tier 128K (needle=NEEDLE-128K-RMFF, max_out=48) ===
+[saved] /home/cloud/wt/decouple-serve-engine/prod-bench-20261215/clean_new/long.json
+[long 128K] ok=True prompt_tok=130968 TTFT=13.688s prefill=9567.8 tok/s decode=5.0 tok/s needle=PASS conc_short=2/2 probe_ok=True wall=16.882s
+
+[long] === tier 256K (needle=NEEDLE-256K-Z4A1, max_out=48) ===
+[saved] /home/cloud/wt/decouple-serve-engine/prod-bench-20261215/clean_new/long.json
+[long 256K] ok=True prompt_tok=261870 TTFT=33.715s prefill=7767.2 tok/s decode=3.9 tok/s needle=PASS conc_short=2/2 probe_ok=True wall=37.825s
+
+[long] === tier 512K (needle=NEEDLE-512K-UFKE, max_out=48) ===
+[saved] /home/cloud/wt/decouple-serve-engine/prod-bench-20261215/clean_new/long.json
+[long 512K] ok=True prompt_tok=523640 TTFT=100.617s prefill=5204.3 tok/s decode=2.0 tok/s needle=PASS conc_short=2/2 probe_ok=True wall=107.541s
+[saved] /home/cloud/wt/decouple-serve-engine/prod-bench-20261215/clean_new/long.json
+[saved] /home/cloud/wt/decouple-serve-engine/prod-bench-20261215/clean_new/long_decode.json
+[saved] /home/cloud/wt/decouple-serve-engine/prod-bench-20261215/clean_new/long_decode.json
+[long_decode 16K] ok=True prompt=15887 comp=180 TTFT=1.916s decode_engine=459.5 decode_client=484.1 tok/s wall=2.288s
+[saved] /home/cloud/wt/decouple-serve-engine/prod-bench-20261215/clean_new/long_decode.json
+[long_decode 32K] ok=True prompt=31712 comp=180 TTFT=3.988s decode_engine=488.2 decode_client=502.3 tok/s wall=4.346s
+[saved] /home/cloud/wt/decouple-serve-engine/prod-bench-20261215/clean_new/long_decode.json
+[long_decode 64K] ok=True prompt=63372 comp=180 TTFT=7.559s decode_engine=454.1 decode_client=468.1 tok/s wall=7.944s
+[saved] /home/cloud/wt/decouple-serve-engine/prod-bench-20261215/clean_new/long_decode.json
+[long_decode 128K] ok=True prompt=130954 comp=180 TTFT=15.568s decode_engine=416.1 decode_client=428.1 tok/s wall=15.988s
+[saved] /home/cloud/wt/decouple-serve-engine/prod-bench-20261215/clean_new/long_decode.json
+[long_decode 256K] ok=True prompt=261855 comp=180 TTFT=36.023s decode_engine=373.2 decode_client=383.6 tok/s wall=36.492s
+[saved] /home/cloud/wt/decouple-serve-engine/prod-bench-20261215/clean_new/concurrent_long.json
+[saved] /home/cloud/wt/decouple-serve-engine/prod-bench-20261215/clean_new/observe.json
+=== clean suite new_qwen4-dec-d0f75a3f6 done 2026-12-15T13:31:57Z ===

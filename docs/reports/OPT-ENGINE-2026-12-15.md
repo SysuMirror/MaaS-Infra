@@ -161,6 +161,9 @@
 
 ## 5. 产物
 
+- 机器可读对比存档（方便后续做图）：`/home/cloud/docs/reports/engine-bench/`
+  - `README.md`（数据字典/画图示例）、`releases.csv`、`metrics_long.csv`（长表 1144 行，含 3 个生产版本 + 1 个 AB 变体）、
+    `compare_20261215_dec_vs_opt.csv/.md`、`compare_20261215_p7_vs_dec.csv/.md`、`raw/`（27 个原始 JSON）、`logs/`、`manifest.json`。
 - 原始数据/日志：`/home/cloud/wt/decouple-serve-engine/prod-bench-20261215/opt_20261215/`
   - `preempt_final.json` / `.log`、`cache_siblings_after_fix.json` / `.log`、`cache.json` / `cache_probe.log`、
     `decode.json` / `opt_probe.log`、`final_long.json`、`final_concurrency.json`、`final_decode.json`、

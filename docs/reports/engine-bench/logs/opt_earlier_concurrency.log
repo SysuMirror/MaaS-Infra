@@ -1,0 +1,7 @@
+[concurrency n=1] wall=0.948s ok=1/1 agg=168.8 tok/s ttft_p50/p95=0.27/0.27s per_req_min=236.9 tok/s
+[concurrency n=2] wall=1.21s ok=2/2 agg=264.5 tok/s ttft_p50/p95=0.191/0.191s per_req_min=146.8 tok/s
+[concurrency n=4] wall=2.471s ok=4/4 agg=259.0 tok/s ttft_p50/p95=0.266/0.476s per_req_min=68.8 tok/s
+[concurrency n=6] wall=2.688s ok=6/6 agg=357.1 tok/s ttft_p50/p95=0.356/0.515s per_req_min=66.5 tok/s
+[concurrency n=8] wall=3.256s ok=8/8 agg=393.1 tok/s ttft_p50/p95=0.466/0.731s per_req_min=55.6 tok/s
+[concurrency n=12] wall=5.72s ok=12/12 agg=335.7 tok/s ttft_p50/p95=0.648/3.444s per_req_min=47.5 tok/s
+[saved] /home/cloud/wt/decouple-serve-engine/prod-bench-20261215/concurrency.json

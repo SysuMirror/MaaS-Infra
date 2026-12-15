@@ -1,0 +1,37 @@
+=== siblings cache after KV fix ===
+[sibling 0] prompt=9401 cached=9396 ttft=0.25 ok=True
+[sibling 1] prompt=9401 cached=9396 ttft=0.191 ok=True
+[sibling 2] prompt=9401 cached=9396 ttft=0.206 ok=True
+[sibling 3] prompt=9401 cached=9396 ttft=0.212 ok=True
+[saved] opt_20261215/cache_siblings_after_fix.json cache_log={'parked': 4, 'restored': 4, 'borrowed': 0, 'skip': 0, 'evictions_max': 0, 'parked_bytes_max': 1443537432, 'lines': ['strata serve: conversation cache: parked 9404 tokens in 122.0 ms; parked=3 bytes=1332147648 evictions=0 snapshot_bytes=444049040 reused_kv_bytes=0', 'strata serve: conversation cache: restored 9396 tokens (checkpoint) in 70.7 ms; parked=3 bytes=1443537432', 'strata serve: conversation cache: parked 9404 tokens in 59.8 ms; parked=3 bytes=1332147384 evictions=0 snapshot_bytes=444049040 reused_kv_bytes=111248640', 'strata serve: conversation cache: restored 9396 tokens (checkpoint) in 73.2 ms; parked=3 bytes=1443537168', 'strata serve: conversation cache: parked 9404 tokens in 66.7 ms; parked=3 bytes=1332147120 evictions=0 snapshot_bytes=444049040 reused_kv_bytes=111248640', 'strata serve: conversation cache: restored 9396 tokens (checkpoint) in 78.1 ms; parked=3 bytes=1443536904', 'strata serve: conversation cache: parked 9404 tokens in 63.6 ms; parked=3 bytes=1332147120 evictions=0 snapshot_bytes=444049040 reused_kv_bytes=111248640', 'strata serve: conversation cache: restored 9396 tokens (checkpoint) in 71.3 ms; parked=3 bytes=1443536904']}
+=== preempt final ===
+[solo solo 32K] long_ttft=3.073s needle=True short_ttfts=[0.174] correct=[True] wall=3.176 errs=[]
+[solo solo 64K] long_ttft=7.001s needle=True short_ttfts=[0.906] correct=[True] wall=7.086 errs=[]
+[admit admit 32K] long_ttft=2.813s needle=True short_ttfts=[0.214] correct=[True] wall=2.903 errs=[]
+[admit admit 64K] long_ttft=5.47s needle=True short_ttfts=[1.492] correct=[True] wall=5.545 errs=[]
+[burst burst 32K] long_ttft=3.87s needle=True short_ttfts=[1.745, 0.94, 1.649] correct=[True, True, True] wall=3.917 errs=[]
+[burst burst 64K] long_ttft=5.376s needle=True short_ttfts=[1.667, 1.752, 1.823] correct=[True, True, True] wall=5.448 errs=[]
+[saved] opt_20261215/preempt_final.json
+=== regressions ===
+[saved] /home/cloud/wt/decouple-serve-engine/prod-bench-20261215/solo.json
+[saved] /home/cloud/wt/decouple-serve-engine/prod-bench-20261215/quality.json
+[saved] /home/cloud/wt/decouple-serve-engine/prod-bench-20261215/long.json
+
+[long] === tier 64K (needle=NEEDLE-64K-DDLV, max_out=64) ===
+[saved] /home/cloud/wt/decouple-serve-engine/prod-bench-20261215/long.json
+[long 64K] ok=True prompt_tok=63385 TTFT=6.907s prefill=9176.7 tok/s decode=164.0 tok/s needle=PASS conc_short=2/2 probe_ok=True wall=7.781s
+
+[long] === tier 128K (needle=NEEDLE-128K-MW1O, max_out=48) ===
+[saved] /home/cloud/wt/decouple-serve-engine/prod-bench-20261215/long.json
+[long 128K] ok=True prompt_tok=130969 TTFT=15.185s prefill=8625.2 tok/s decode=154.0 tok/s needle=PASS conc_short=2/2 probe_ok=True wall=16.076s
+[saved] /home/cloud/wt/decouple-serve-engine/prod-bench-20261215/long.json
+[concurrency n=1] wall=2.204s ok=1/1 agg=72.6 tok/s ttft_p50/p95=1.501/1.501s per_req_min=228.8 tok/s
+[concurrency n=4] wall=2.893s ok=4/4 agg=221.2 tok/s ttft_p50/p95=0.501/0.614s per_req_min=59.1 tok/s
+[concurrency n=8] wall=3.877s ok=8/8 agg=330.2 tok/s ttft_p50/p95=0.617/0.966s per_req_min=45.9 tok/s
+[concurrency n=12] wall=5.308s ok=12/12 agg=361.7 tok/s ttft_p50/p95=0.789/3.389s per_req_min=47.4 tok/s
+[saved] /home/cloud/wt/decouple-serve-engine/prod-bench-20261215/concurrency.json
+[decode n=1] wall=2.368 ok=1/1 agg=216.2 tok/s per_req_avg=226.4 min=226.4 ttft_p50/p95=0.104/0.104
+[decode n=4] wall=6.431 ok=4/4 agg=318.5 tok/s per_req_avg=85.6 min=82.3 ttft_p50/p95=0.329/0.422
+[decode n=8] wall=7.977 ok=8/8 agg=513.5 tok/s per_req_avg=73.8 min=67.7 ttft_p50/p95=0.544/0.848
+[saved] opt_20261215/final_decode.json
+=== done ===

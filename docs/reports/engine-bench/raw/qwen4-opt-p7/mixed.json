@@ -1,0 +1,38 @@
+{
+  "time_utc": "2026-12-15T13:16:03Z",
+  "target": "127.0.0.1:8093",
+  "wall_s": 2.085,
+  "short1": {
+    "ok": true,
+    "ttft_s": 0.328,
+    "wall_s": 2.081,
+    "prompt_tokens": 41,
+    "completion_tokens": 160,
+    "client_decode_tok_s": 91.3,
+    "error": null,
+    "engine_predicted_tok_s": null,
+    "engine_prompt_tok_s": null
+  },
+  "short2": {
+    "ok": true,
+    "ttft_s": 0.187,
+    "wall_s": 2.066,
+    "prompt_tokens": 38,
+    "completion_tokens": 160,
+    "client_decode_tok_s": 85.2,
+    "error": null,
+    "engine_predicted_tok_s": null,
+    "engine_prompt_tok_s": null
+  },
+  "long": {
+    "ok": true,
+    "ttft_s": 0.759,
+    "wall_s": 1.409,
+    "prompt_tokens": 4368,
+    "completion_tokens": 57,
+    "client_decode_tok_s": 87.7,
+    "error": null,
+    "engine_predicted_tok_s": 101.0,
+    "engine_prompt_tok_s": 6829.3
+  }
+}

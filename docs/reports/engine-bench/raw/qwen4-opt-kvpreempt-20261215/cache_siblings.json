@@ -1,0 +1,401 @@
+{
+  "time_utc": "2026-12-15T14:51:03Z",
+  "status_before": {
+    "service": "strata",
+    "model": "qwen4-35b-iq3_xxs",
+    "loaded": true,
+    "engine_version": "strata-qwen4-0.1.61-sha.9c867f2b",
+    "engine_build": {
+      "name": "strata-qwen4",
+      "version": "0.1.61",
+      "build": null,
+      "built_at": "2026-12-15T14:49:51Z",
+      "sha256": "9c867f2b240b037c3bad6ab205c21cb7cd9cbaa24736a4db091665b2cb0ad577"
+    },
+    "started": 1797346252,
+    "uptime_s": 11,
+    "cache_max_tokens": 1048576,
+    "context": {
+      "native": 1048576,
+      "max_positions": 1048576
+    },
+    "concurrency": {
+      "serving": 8,
+      "requested": 8,
+      "waiting": 0,
+      "kv_budget_tokens": 2880000,
+      "kv_inflight_tokens": 0,
+      "kv_queued": 0,
+      "slots": [
+        {
+          "id": 0,
+          "busy": false,
+          "is_processing": false,
+          "n_ctx": 1048576,
+          "elapsed_s": null,
+          "idle_s": null
+        },
+        {
+          "id": 1,
+          "busy": false,
+          "is_processing": false,
+          "n_ctx": 1048576,
+          "elapsed_s": null,
+          "idle_s": null
+        },
+        {
+          "id": 2,
+          "busy": false,
+          "is_processing": false,
+          "n_ctx": 1048576,
+          "elapsed_s": null,
+          "idle_s": null
+        },
+        {
+          "id": 3,
+          "busy": false,
+          "is_processing": false,
+          "n_ctx": 1048576,
+          "elapsed_s": null,
+          "idle_s": null
+        },
+        {
+          "id": 4,
+          "busy": false,
+          "is_processing": false,
+          "n_ctx": 1048576,
+          "elapsed_s": null,
+          "idle_s": null
+        },
+        {
+          "id": 5,
+          "busy": false,
+          "is_processing": false,
+          "n_ctx": 1048576,
+          "elapsed_s": null,
+          "idle_s": null
+        },
+        {
+          "id": 6,
+          "busy": false,
+          "is_processing": false,
+          "n_ctx": 1048576,
+          "elapsed_s": null,
+          "idle_s": null
+        },
+        {
+          "id": 7,
+          "busy": false,
+          "is_processing": false,
+          "n_ctx": 1048576,
+          "elapsed_s": null,
+          "idle_s": null
+        }
+      ],
+      "ctl_holder": null
+    },
+    "activity": {
+      "requests": 4,
+      "in_flight": 0,
+      "last_request_at": 1797346260
+    },
+    "last_timings": {
+      "cache_n": 9371,
+      "prompt_n": 30,
+      "prompt_ms": 368.7,
+      "prompt_per_token_ms": 12.29,
+      "prompt_per_second": 81.4,
+      "predicted_n": 4,
+      "predicted_ms": 20.9,
+      "predicted_per_token_ms": 5.225,
+      "predicted_per_second": 191.4,
+      "draft_n": 6,
+      "draft_n_accepted": 2,
+      "at": 1797346260
+    },
+    "machine": {
+      "at": 1797346264,
+      "gpu": {
+        "name": "NVIDIA GeForce RTX 4090 D + NVIDIA GeForce RTX 4090 D",
+        "used_mib": 43842.0,
+        "total_mib": 49128.0,
+        "util_pct": 0.0,
+        "temp_c": 36,
+        "power_w": 123.648,
+        "power_limit_w": 850.0
+      },
+      "gpus": [
+        {
+          "index": 0,
+          "name": "NVIDIA GeForce RTX 4090 D",
+          "used_mib": 20776.0,
+          "total_mib": 24564.0,
+          "util_pct": 0,
+          "temp_c": 34,
+          "power_w": 55.937,
+          "power_limit_w": 425.0,
+          "pcie_gen": 4,
+          "pcie_gen_max": 4,
+          "pcie_width": 16,
+          "pcie_rx_mb": 0.28515625,
+          "pcie_tx_mb": 0.380859375
+        },
+        {
+          "index": 1,
+          "name": "NVIDIA GeForce RTX 4090 D",
+          "used_mib": 23066.0,
+          "total_mib": 24564.0,
+          "util_pct": 0,
+          "temp_c": 36,
+          "power_w": 67.711,
+          "power_limit_w": 425.0,
+          "pcie_gen": 4,
+          "pcie_gen_max": 4,
+          "pcie_width": 16,
+          "pcie_rx_mb": 0.28515625,
+          "pcie_tx_mb": 0.4765625
+        }
+      ],
+      "ram": {
+        "used_gib": 88.9,
+        "total_gib": 216.0
+      }
+    },
+    "collected_utc": "2026-12-15T14:51:04Z"
+  },
+  "turns": [],
+  "revisits": [],
+  "siblings": [
+    {
+      "ok": true,
+      "ttft_s": 0.25,
+      "wall_s": 0.284,
+      "prompt_tokens": 9401,
+      "completion_tokens": 4,
+      "cached_tokens": 9396,
+      "error": null,
+      "idx": 0,
+      "correct": true
+    },
+    {
+      "ok": true,
+      "ttft_s": 0.191,
+      "wall_s": 0.234,
+      "prompt_tokens": 9401,
+      "completion_tokens": 4,
+      "cached_tokens": 9396,
+      "error": null,
+      "idx": 1,
+      "correct": true
+    },
+    {
+      "ok": true,
+      "ttft_s": 0.206,
+      "wall_s": 0.226,
+      "prompt_tokens": 9401,
+      "completion_tokens": 4,
+      "cached_tokens": 9396,
+      "error": null,
+      "idx": 2,
+      "correct": true
+    },
+    {
+      "ok": true,
+      "ttft_s": 0.212,
+      "wall_s": 0.225,
+      "prompt_tokens": 9401,
+      "completion_tokens": 4,
+      "cached_tokens": 9396,
+      "error": null,
+      "idx": 3,
+      "correct": true
+    }
+  ],
+  "cache_log": {
+    "parked": 4,
+    "restored": 4,
+    "borrowed": 0,
+    "skip": 0,
+    "evictions_max": 0,
+    "parked_bytes_max": 1443537432,
+    "lines": [
+      "strata serve: conversation cache: parked 9404 tokens in 122.0 ms; parked=3 bytes=1332147648 evictions=0 snapshot_bytes=444049040 reused_kv_bytes=0",
+      "strata serve: conversation cache: restored 9396 tokens (checkpoint) in 70.7 ms; parked=3 bytes=1443537432",
+      "strata serve: conversation cache: parked 9404 tokens in 59.8 ms; parked=3 bytes=1332147384 evictions=0 snapshot_bytes=444049040 reused_kv_bytes=111248640",
+      "strata serve: conversation cache: restored 9396 tokens (checkpoint) in 73.2 ms; parked=3 bytes=1443537168",
+      "strata serve: conversation cache: parked 9404 tokens in 66.7 ms; parked=3 bytes=1332147120 evictions=0 snapshot_bytes=444049040 reused_kv_bytes=111248640",
+      "strata serve: conversation cache: restored 9396 tokens (checkpoint) in 78.1 ms; parked=3 bytes=1443536904",
+      "strata serve: conversation cache: parked 9404 tokens in 63.6 ms; parked=3 bytes=1332147120 evictions=0 snapshot_bytes=444049040 reused_kv_bytes=111248640",
+      "strata serve: conversation cache: restored 9396 tokens (checkpoint) in 71.3 ms; parked=3 bytes=1443536904"
+    ]
+  },
+  "status_after": {
+    "service": "strata",
+    "model": "qwen4-35b-iq3_xxs",
+    "loaded": true,
+    "engine_version": "strata-qwen4-0.1.61-sha.9c867f2b",
+    "engine_build": {
+      "name": "strata-qwen4",
+      "version": "0.1.61",
+      "build": null,
+      "built_at": "2026-12-15T14:49:51Z",
+      "sha256": "9c867f2b240b037c3bad6ab205c21cb7cd9cbaa24736a4db091665b2cb0ad577"
+    },
+    "started": 1797346252,
+    "uptime_s": 15,
+    "cache_max_tokens": 1048576,
+    "context": {
+      "native": 1048576,
+      "max_positions": 1048576
+    },
+    "concurrency": {
+      "serving": 8,
+      "requested": 8,
+      "waiting": 0,
+      "kv_budget_tokens": 2880000,
+      "kv_inflight_tokens": 0,
+      "kv_queued": 0,
+      "slots": [
+        {
+          "id": 0,
+          "busy": false,
+          "is_processing": false,
+          "n_ctx": 1048576,
+          "elapsed_s": null,
+          "idle_s": null
+        },
+        {
+          "id": 1,
+          "busy": false,
+          "is_processing": false,
+          "n_ctx": 1048576,
+          "elapsed_s": null,
+          "idle_s": null
+        },
+        {
+          "id": 2,
+          "busy": false,
+          "is_processing": false,
+          "n_ctx": 1048576,
+          "elapsed_s": null,
+          "idle_s": null
+        },
+        {
+          "id": 3,
+          "busy": false,
+          "is_processing": false,
+          "n_ctx": 1048576,
+          "elapsed_s": null,
+          "idle_s": null
+        },
+        {
+          "id": 4,
+          "busy": false,
+          "is_processing": false,
+          "n_ctx": 1048576,
+          "elapsed_s": null,
+          "idle_s": null
+        },
+        {
+          "id": 5,
+          "busy": false,
+          "is_processing": false,
+          "n_ctx": 1048576,
+          "elapsed_s": null,
+          "idle_s": null
+        },
+        {
+          "id": 6,
+          "busy": false,
+          "is_processing": false,
+          "n_ctx": 1048576,
+          "elapsed_s": null,
+          "idle_s": null
+        },
+        {
+          "id": 7,
+          "busy": false,
+          "is_processing": false,
+          "n_ctx": 1048576,
+          "elapsed_s": null,
+          "idle_s": null
+        }
+      ],
+      "ctl_holder": null
+    },
+    "activity": {
+      "requests": 8,
+      "in_flight": 0,
+      "last_request_at": 1797346266
+    },
+    "last_timings": {
+      "cache_n": 9396,
+      "prompt_n": 5,
+      "prompt_ms": 169.4,
+      "prompt_per_token_ms": 33.88,
+      "prompt_per_second": 29.5,
+      "predicted_n": 4,
+      "predicted_ms": 24.7,
+      "predicted_per_token_ms": 6.175,
+      "predicted_per_second": 161.9,
+      "draft_n": 6,
+      "draft_n_accepted": 2,
+      "at": 1797346266
+    },
+    "machine": {
+      "at": 1797346267,
+      "gpu": {
+        "name": "NVIDIA GeForce RTX 4090 D + NVIDIA GeForce RTX 4090 D",
+        "used_mib": 43872.0,
+        "total_mib": 49128.0,
+        "util_pct": 18.0,
+        "temp_c": 36,
+        "power_w": 124.678,
+        "power_limit_w": 850.0
+      },
+      "gpus": [
+        {
+          "index": 0,
+          "name": "NVIDIA GeForce RTX 4090 D",
+          "used_mib": 20790.0,
+          "total_mib": 24564.0,
+          "util_pct": 4,
+          "temp_c": 35,
+          "power_w": 55.569,
+          "power_limit_w": 425.0,
+          "pcie_gen": 4,
+          "pcie_gen_max": 4,
+          "pcie_width": 16,
+          "pcie_rx_mb": 0.3330078125,
+          "pcie_tx_mb": 0.4287109375
+        },
+        {
+          "index": 1,
+          "name": "NVIDIA GeForce RTX 4090 D",
+          "used_mib": 23082.0,
+          "total_mib": 24564.0,
+          "util_pct": 32,
+          "temp_c": 36,
+          "power_w": 69.109,
+          "power_limit_w": 425.0,
+          "pcie_gen": 4,
+          "pcie_gen_max": 4,
+          "pcie_width": 16,
+          "pcie_rx_mb": 0.3330078125,
+          "pcie_tx_mb": 0.380859375
+        }
+      ],
+      "ram": {
+        "used_gib": 88.9,
+        "total_gib": 216.0
+      }
+    },
+    "collected_utc": "2026-12-15T14:51:07Z"
+  },
+  "mem_avail_gib": 163.55,
+  "vram_free_mib": [
+    3285,
+    999,
+    4924
+  ]
+}
