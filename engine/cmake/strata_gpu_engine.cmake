@@ -564,6 +564,7 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
     src/program/serve/startup/resident_ram.cpp
     src/program/serve/startup/expert_tier_fill.cpp
     src/program/serve/startup/ple.cpp
+    src/program/serve/startup/rope_plan.cpp
     src/program/serve/startup/split_sizing.cpp
     src/program/serve/startup/split_search.cpp
     src/program/serve/runtime/pure_helpers.cpp
