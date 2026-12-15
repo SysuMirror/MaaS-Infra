@@ -46,6 +46,7 @@
 #include "strata/program/serve/engine/ipc_emit.hpp"
 #include "strata/program/serve/engine/scheduler.hpp"
 #include "strata/program/serve/engine/slot_manager.hpp"
+#include "strata/program/serve/engine/serve_engine.hpp"
 #include "strata/program/conv_checkpoint.hpp"   // [SSE decouple] serve checkpoint layer (extracted verbatim)
 #include "strata/program/options.hpp"   // [SSE decouple] CLI options struct + usage/parse helpers (extracted verbatim)
 #include "strata/program/serve_env.hpp"   // [SSE decouple] serve env switches + pin tools + resident copy-back template
@@ -66,9 +67,12 @@
 #include "strata/program/serve/startup/gpu_benchmarks.hpp" // [SSE deep-decouple] pure-GPU timing flags
 #include "strata/program/serve/startup/resident_ram.hpp"   // [SSE deep-decouple] resident RAM expert complement
 #include "strata/program/serve/startup/expert_tier_fill.hpp" // [SSE deep-decouple] profile tier fill + stage caches + L2 probe
+#include "strata/program/serve/startup/ple.hpp"      // [DEC-2] PLE table/buffer construction
 #include "strata/program/serve/runtime/pure_helpers.hpp"
 #include "strata/program/serve/runtime/adaptive_tier.hpp"   // [SSE deep-decouple] pure serve helpers
 #include "strata/program/serve/runtime/elastic_kv.hpp"      // [SSE deep-decouple] elastic K/V (--kv-grow)
+#include "strata/program/serve/runtime/spec_decode.hpp"
+#include "strata/program/serve/runtime/slot_state.hpp"
 #include "strata/program/serve/runtime/single_shot.hpp"     // [SSE deep-decouple] non-serve single-shot path
 #include "strata/program/serve/runtime/vram_elastic.hpp"    // [SSE deep-decouple] --vram-elastic command & relend
 using strata::program::serve::runtime::request_chunk;
@@ -718,6 +722,9 @@ int main(int argc, char** argv) {
     // **THE FAMILY SWITCH.**  A Qwen3.6-35B-A3B file (GGUF architecture qwen35moe) runs on its own engine path
     // (src/qwen35), decided here from the file's header before any of this engine's state exists; every other file
     // goes on below exactly as before.  Only the architecture string is read (the header of --native's shard).
+    // [DEC-7 2026-12-15] The dispatch goes through the registered model plugin's ModelOpsHooks::run_cli hook;
+    // a build without the plugin installed still falls back to the direct entry point.
+    strata::core::register_qwen35_plugin();
     for (int i = 1; i + 1 < argc; ++i) {
         if (std::strcmp(argv[i], "--native") != 0 && std::strcmp(argv[i], "--model") != 0) continue;
         bool qwen35 = false;
@@ -727,7 +734,13 @@ int main(int argc, char** argv) {
         } catch (const std::exception&) {
             // not readable here: the normal path below reports it
         }
-        if (qwen35) return strata::qwen35::run(argc, argv);
+        if (qwen35) {
+            if (const auto* plugin = strata::core::ModelPluginRegistry::instance().find_by_architecture("qwen35moe");
+                plugin != nullptr && plugin->ops.run_cli) {
+                return plugin->ops.run_cli(argc, argv);
+            }
+            return strata::qwen35::run(argc, argv);
+        }
         break;
     }
 #endif
@@ -2518,232 +2531,21 @@ int main(int argc, char** argv) {
     // three buffers are the only allocation.
     // the six layer-1 weights the PLE reads, from CUDA0's table (again after a trimmed split reloads it)
     auto wire_ple = [&](const strata::core::WeightTable& t) -> bool {
-        const strata::core::WeightRef* wk = t.find("blk.1.ple_key.weight");
-        const strata::core::WeightRef* wv = t.find("blk.1.ple_value.weight");
-        const strata::core::WeightRef* wnk = t.find("blk.1.ple_norm_key.weight");
-        const strata::core::WeightRef* wnq = t.find("blk.1.ple_norm_query.weight");
-        const strata::core::WeightRef* wnc = t.find("blk.1.ple_norm_conv.weight");
-        const strata::core::WeightRef* wc = t.find("blk.1.ple_conv1d.weight");
-        if (!wk || !wv || !wnk || !wnq || !wnc || !wc) {
-            std::fprintf(stderr, "strata generate: the pack has no blk.1.ple_* tensors, so the PLE cannot be "
-                                 "wired - and running without it is a DIFFERENT MODEL (LEDGER L123)\n");
-            return false;
-        }
-        // `ple_key` is S2 and the loader has already widened its scales to f32, so the two planes are located
-        // by the sizes the `WeightRef` records rather than re-derived - the same rule `plane_ptrs` follows.
-        if (!wk->quantized()) {
-            // plan v0.3 P6: the IQ model files' BF16 key (the pack's extra.bin, raw BF16)
-            ss.ple.w.key_bf16 = (const uint16_t*) wk->data;
-        } else if (wk->data != nullptr) {
-            ss.ple.w.key_codes = (const uint8_t*) wk->data;
-            ss.ple.w.key_scales = (const float*) ((const uint8_t*) wk->data + wk->codes_bytes);
-        }
-        if (o.native_ple_key && wk->quantized()) {
-            if (!wk->native_data || (wk->native_type != 42 && wk->native_type != 18 && wk->native_type != 23 &&
-                                     wk->native_type != 8) || !wk->native_q8_1) {
-                std::fprintf(stderr, "strata generate: native PLE key is absent or incompatible\n");
-                return false;
-            }
-            ss.ple.w.key_native_data = wk->native_data;
-            ss.ple.w.key_native_type = wk->native_type;
-            ss.ple.w.key_native_q8_1 = wk->native_q8_1;
-        }
-        ss.ple.w.value_bf16 = (const uint16_t*) wv->data;
-        ss.ple.w.norm_key = (const float*) wnk->data;
-        ss.ple.w.norm_query = (const float*) wnq->data;
-        ss.ple.w.norm_conv = (const float*) wnc->data;
-        // The conv1d kernel reads F16, so this cast is a claim about the pack's storage.  A checkpoint that keeps
-        // the tensor F32 (Q8_0, UD-Q4_K_XL) would hand the kernel the low halves of the f32 words - not an error,
-        // a plausible wrong layer-1 routing.  tools/iq_pack.py narrows it (index kind 3); a pack that did not is
-        // refused here (#255, gopinath87607).  F16 is index kind 5 or 3 (F16InF32) in a native pack and kind 0
-        // (verbatim 2-byte F16) in the canonical Q2_0 pack; BF16 (kind 4) has the same size and is not F16.
-        const bool f16 = wc->kind == strata::core::WeightKind::F16InF32 ||
-                         (wc->kind == strata::core::WeightKind::Verbatim && wc->code_bits == 0);
-        if (!f16 || wc->bytes != (uint64_t) wc->elements * 2) {
-            std::fprintf(stderr, "strata generate: blk.1.ple_conv1d.weight is not stored as F16 (pack index kind %d, "
-                                 "%llu B for %lld values); the PLE conv1d kernel reads F16 - repack with "
-                                 "tools/iq_pack.py\n",
-                         (int) wc->kind, (unsigned long long) wc->bytes, (long long) wc->elements);
-            return false;
-        }
-        ss.ple.w.conv1d_f16 = (const uint16_t*) wc->data;
-        return true;
+        return strata::program::serve::startup::WirePle(ss, o, t);
     };
-    strata::kernels::PleTable ple_table;
-    bool ple_lock_by_policy = false;   // the table was locked in RAM by the residency policy (not by --ple-io ram): #4518 may give the lock back
-    std::vector<float> ple_emb_host((size_t) strata::kernels::NG_N_EMBD);
-    float* ple_emb_dev = nullptr;
-    float* ple_scratch = nullptr;
-    if (!o.ple_gguf.empty()) {
-        strata::kernels::PleIoOptions pio;
-        pio.mode = o.ple_io == "mmap" || o.ple_io == "ram" ? strata::kernels::PleIo::Mmap : strata::kernels::PleIo::Direct;
-        pio.lock = o.ple_io == "ram";
-        const auto tpl = Clock::now();
-        pio.max_inflight = (uint32_t) o.ple_inflight;
-        pio.cache_rows = (uint64_t) o.ple_row_cache;
-        pio.io_thread = !o.ple_sync_submit;
-        // Keep the SSD awake while rows are being asked for (PleReader::set_keepalive): some SSDs stall the first
-        // reads 50-150 ms after ~250 ms without a command.  STRATA_SSD_KEEPALIVE = ms without a read before one
-        // page is read anyway (default 100, 0 = off), STRATA_SSD_KEEPALIVE_WINDOW = seconds after the last row
-        // request that this goes on (default 60; then the SSD may sleep until the next request).
-        {
-            const char* ka = std::getenv("STRATA_SSD_KEEPALIVE");
-            const char* kw = std::getenv("STRATA_SSD_KEEPALIVE_WINDOW");
-            pio.keepalive_ms = ka != nullptr && *ka ? std::clamp(std::atof(ka), 0.0, 10000.0) : 100.0;
-            pio.keepalive_window_s = kw != nullptr && *kw ? std::clamp(std::atof(kw), 1.0, 86400.0) : 60.0;
-            if (pio.mode != strata::kernels::PleIo::Direct || !pio.io_thread) pio.keepalive_ms = 0;
-        }
-        if (!ple_table.open(o.ple_gguf, err, pio)) {
-            std::fprintf(stderr, "strata generate: %s\n", err.c_str());
-            return 1;
-        }
-        // 0.2.7 (R9700 measurement): keep the table resident in RAM when the PC can afford it.  The rows of a
-        // prompt token are random 90 B reads in a 28.8 GB table, so even a cached direct read pays ~100 us a
-        // token and a mapped read pays a minor fault a row.  Measured on p620 (R9700, IQ3_S, 8K prompt, 24576
-        // expert pairs of which 13207 resident): PLE block 845 ms direct / 451 ms mmap / 132 ms resident,
-        // prompt 2125 / 2368 / 2611 tok/s, and the answer md5 was identical in all three.  The RAM cost is the
-        // table itself; the policy needs 8 GiB of headroom on top of it (available_host_bytes accounts for
-        // cgroups and --memory-limit-mib), an explicit --ple-io always wins, and STRATA_PLE_AUTO_RAM=0 turns it off.
-        // The expert arena is filled AFTER this point and wants its own RAM (51 GiB for IQ3_S), so the table is admitted
-        // only when RAM holds table + arena + headroom (strata/core/ple_residency.hpp).  Measured on the 64 GB RTX 5070 PC
-        // (2026-10-26): table + 8 GiB alone admitted it, the table's lock took the lockable memory and the expert load
-        // died with error 1453 (ERROR_WORKING_SET_QUOTA).
-        bool ple_auto_ram = false;
-        if (pio.mode == strata::kernels::PleIo::Direct && !o.ple_io_explicit) {
-            const strata::kernels::PleIoOptions direct_pio = pio;
-            const char* auto_ram = std::getenv("STRATA_PLE_AUTO_RAM");
-            bool allowed = strata::core::ple_auto_ram_allowed(auto_ram, strata::qwen_defaults_026());
-#if defined(__APPLE__)
-            // Not on the Mac unless asked (STRATA_PLE_AUTO_RAM=1): unified memory with the experts mapped from the file cache.  M5 Max,
-            // IQ3_S, 3 interleaved pairs: with the 26.8 GiB table locked, a cold 4K prompt after decode work is 10.6% slower (-10.7 -10.6
-            // -10.0) than the same build with direct reads, the footprint is 42 GB against 15 and free memory dips to 19 GB against 46;
-            // decode is the same (+0.2..0.6% median, inside the spread).  The Mac had direct reads until sample_host_memory learned
-            // to read macOS RAM (the conversation cache fix), which let this policy fire there.
-            if (!(auto_ram && std::string(auto_ram) == "1")) allowed = false;
-#endif
-            const uint64_t need = ple_table.table_bytes();
-            const auto available = strata::core::available_host_bytes();
-            uint64_t experts_ram = 0;   // every routed expert's blob, the arena the engine copies into RAM at start
-            {
-                const auto& elay = strata::kernels::cpu::expert_layout();
-                for (int64_t l = 0; l < elay.n_layers; ++l)
-                    experts_ram += elay.blob_bytes(l) * (uint64_t) elay.n_expert;
-            }
-            if (allowed && need > 0 && strata::core::ple_resident_admit(available, need, experts_ram, 8ull << 30)) {
-                ple_table.close();
-                pio.mode = strata::kernels::PleIo::Mmap;
-                pio.lock = true;
-                pio.keepalive_ms = 0;
-                std::string ram_err;
-                if (ple_table.open(o.ple_gguf, ram_err, pio)) {
-                    ple_auto_ram = true;
-                    ple_lock_by_policy = ple_table.locked();
-                    std::fprintf(stderr, "strata generate: --ple-io ram chosen by the residency policy (the table is "
-                                         "%.1f GiB, the expert arena still to fill %.1f GiB and %.1f GiB of RAM is available; "
-                                         "STRATA_PLE_AUTO_RAM=0 keeps the direct reads, --ple-io direct forces them)\n",
-                                 (double) need / (1ull << 30), (double) experts_ram / (1ull << 30),
-                                 (double) *available / (1ull << 30));
-                } else {
-                    // Back to what was asked for; a table that cannot be mapped must not stop the engine.
-                    std::fprintf(stderr, "strata generate: resident PLE table failed (%s); keeping direct reads\n",
-                                 ram_err.c_str());
-                    pio = direct_pio;
-                    if (!ple_table.open(o.ple_gguf, err, pio)) {
-                        std::fprintf(stderr, "strata generate: %s\n", err.c_str());
-                        return 1;
-                    }
-                }
-            }
-        }
-        // Recommend, never force: when the default direct reads measure slow, switch to the mapped reads (40-100x
-        // faster on the reporters' drives); an explicit --ple-io direct is kept and only warned about.
-        if (pio.mode == strata::kernels::PleIo::Direct && std::getenv("STRATA_PLE_PROBE") == nullptr) {
-            constexpr double kSlowRowsPerS = 15000.0;   // ~60 MB/s of 4 KiB pages; a healthy NVMe is >100k
-            const double rps = ple_direct_rows_per_s(ple_table);
-            if (rps >= kSlowRowsPerS)
-                std::fprintf(stderr, "strata generate: PLE direct read probe: %.0f rows/s (fine)\n", rps);
-            if (rps > 0 && rps < kSlowRowsPerS) {
-                // #1984 #1971 #2040: on no platform is the switch made on its own.  Windows: the mapped reads stalled prompts (the first chunk waits for 16 serial page faults
-                // a token from a cold table with no progress mark).  Linux SATA SSD: the 15K rows/s bar is NVMe-calibrated, a SATA SSD
-                // tops out at 10-14K with direct's 16 reads in flight and mapped reads were 7x slower.  The switch is only made when asked for
-                // (STRATA_PLE_AUTO_MMAP=1, the 0.1.42 behaviour); otherwise the slow probe warns and direct is kept.
-                bool auto_mmap = !o.ple_io_explicit;
-                if (const char* am = std::getenv("STRATA_PLE_AUTO_MMAP"); am == nullptr || std::atoi(am) == 0) auto_mmap = false;
-                if (auto_mmap) {
-                    std::fprintf(stderr, "strata generate: --ple-io direct measures slow here (%.0f rows/s, about %.0f MB/s of "
-                                         "random 4 KiB reads): using --ple-io mmap instead (the OS file cache holds the pages; "
-                                         "--ple-io direct forces the old mode, --ple-io ram keeps the table in RAM)\n",
-                                 rps, rps * 4096.0 / 1e6);
-                    ple_table.close();
-                    pio.mode = strata::kernels::PleIo::Mmap;
-                    pio.keepalive_ms = 0;
-                    if (!ple_table.open(o.ple_gguf, err, pio)) {
-                        std::fprintf(stderr, "strata generate: %s\n", err.c_str());
-                        return 1;
-                    }
-                } else {
-                    std::fprintf(stderr, "strata generate: WARNING: --ple-io direct measures slow here (%.0f rows/s, about %.0f "
-                                         "MB/s of random 4 KiB reads): a prompt can spend minutes reading layer 1 and trip the "
-                                         "stall watchdog (#1425, #1629). --ple-io mmap was 40-100x faster on some DRAM-less NVMe drives but 7x slower on a SATA SSD (#2040), so it is not chosen for you; "
-                                         "--ple-io ram needs the RAM for the table%s\n", rps, rps * 4096.0 / 1e6,
-                                 o.ple_io_explicit ? "" : " (kept direct: pass --ple-io mmap or --ple-io ram to change it; in a config file's \"args\" they are two entries: \"--ple-io\", \"mmap\")");
-                }
-            }
-        }
-#if !defined(_WIN32)
-        if (pio.mode == strata::kernels::PleIo::Direct) {
-            // #605: --ple-io direct's random reads (up to --ple-inflight at once) are for SSDs; a rotational disk
-            // can take longer than the stall watchdog's 60 s for one prompt chunk's rows.  Recommended, not forced.
-            std::string dev;
-            if (!under_wddm() && on_rotational_disk(o.ple_gguf, dev) == 1)   // (WSL's virtual disk says rotational)
-                std::fprintf(stderr, "strata generate: WARNING: the n-gram table (%s) is on a rotational disk (%s): "
-                                     "--ple-io direct reads it at random and can stall a prompt for minutes (#605). "
-                                     "--ple-io ram (it then needs RAM for the table) or the model on an SSD is "
-                                     "recommended\n", o.ple_gguf.c_str(), dev.c_str());
-        }
-#endif
-        // the memory guard credits the process's own mapped file pages back only when they are not locked (conversation_memory.hpp)
-        strata::core::set_locked_own_file_bytes(ple_table.locked() ? ple_table.table_bytes() : 0);
-        if (pio.lock)
-            std::fprintf(stderr, "strata generate: PLE table %s (%s) in %.1f s\n",
-                         ple_table.locked() ? "locked in RAM" : "loaded (not locked)",
-                         ple_auto_ram ? "--ple-io ram chosen by the residency policy" : "--ple-io ram",
-                         std::chrono::duration<double>(Clock::now() - tpl).count());
-        if (pio.keepalive_ms > 0)
-            std::fprintf(stderr, "strata generate: the SSD is kept awake while rows are read: one page of the table after "
-                                 "%.0f ms without a read, until %.0f s after the last request "
-                                 "(STRATA_SSD_KEEPALIVE=0 turns it off)\n", pio.keepalive_ms, pio.keepalive_window_s);
-        else if (pio.mode == strata::kernels::PleIo::Direct)
-            std::fprintf(stderr, "strata generate: SSD keep-alive off: the SSD may fall asleep between reads\n");
-        if (!wire_ple(wt)) return 1;
-        ss.ple.consts = ple_consts_run;
-        for (int h = 0; h < strata::kernels::PLE_N_HEADS; ++h) {   // the hash may only reach rows the table has
-            if (ple_consts_run.offset[h] + ple_consts_run.vocab[h] > ple_table.rows()) {
-                std::fprintf(stderr, "strata generate: PLE head %d reaches row %llu but the table has %llu rows (the model file's hash constants do not fit its PLE table)\n",
-                             h, (unsigned long long) (ple_consts_run.offset[h] + ple_consts_run.vocab[h]), (unsigned long long) ple_table.rows());
-                return 1;
-            }
-        }
-        if (o.ple_delay_us > 0) ple_table.set_injected_delay_us(o.ple_delay_us);
-        ss.ple.table = &ple_table;
-        ss.ple.token = &ss.ple_token;
-        ss.ple.prev = ss.ple_prev;
-        // `ss.ple.hist` and the ready() check wait for `session_init`, which carves the history - the session is
-        // now allocated after the layer-split search (see the carve), and the wiring lands there
-        ss.ple.emb_host = ple_emb_host.data();
-        if (cudaMalloc((void**) &ple_emb_dev, (size_t) strata::kernels::NG_N_EMBD * 4) != cudaSuccess ||
-            cudaMalloc((void**) &ple_scratch, strata::core::ple_run_scratch_bytes()) != cudaSuccess) {
-            std::fprintf(stderr, "strata generate: the PLE buffers failed\n");
-            return 1;
-        }
-        ss.ple.emb_dev = ple_emb_dev;
-        ss.ple.scratch = ple_scratch;
-    } else {
-        std::fprintf(stderr,
-                     "strata generate: PLE OFF by explicit --no-ple diagnostic request.\n"
-                     "  The tokens below are NOT this model's; this is only useful for A/B measurement.\n");
+    strata::program::serve::startup::PleState ple_state;
+    auto& ple_table = ple_state.table;
+    auto& ple_lock_by_policy = ple_state.lock_by_policy;
+    auto& ple_emb_host = ple_state.emb_host;
+    auto& ple_emb_dev = ple_state.emb_dev;
+    auto& ple_scratch = ple_state.scratch;
+    {
+        strata::program::serve::startup::PleCtx ple_ctx{
+            o, g, ss, wt, ple_consts_run, ple_state, err,
+            [&] { return under_wddm(); },
+        };
+        if (int rc = strata::program::serve::startup::SetupPle(ple_ctx); rc != 0) return rc;
     }
-
     float* d_parts = nullptr;
     if (cudaMalloc(&d_parts, (size_t) K * g.n_embd * 4) != cudaSuccess ||
         cudaMemset(d_parts, 0, (size_t) K * g.n_embd * 4) != cudaSuccess) {
@@ -5317,6 +5119,7 @@ int main(int argc, char** argv) {
                     claimed[(size_t) pr.first * (size_t) g.n_expert + (size_t) pr.second] = 1;
         for (int r = 0; r < 3; ++r) if (o.expert_cache_remote[(size_t) r] > 0) {
             if (remote_opt) remote_opt->attach(remote_experts[(size_t) r]);
+            remote_experts[(size_t) r].set_n_expert_used(g.n_expert_used);
             if (!remote_experts[(size_t) r].open(remote_dev[r], o.expert_cache_remote[(size_t) r],
                      g.n_layers, g.n_expert, by_device[(size_t) r], xcache, *srcp, claimed, err,
                      o.expert_cache_remote_auto[(size_t) r])) {
@@ -5350,6 +5153,8 @@ int main(int argc, char** argv) {
 
     if (remote_opt && !remote_opt->init(err)) { std::fprintf(stderr, "strata generate: %s\n", err.c_str()); return 1; }
     Drive drive;
+    drive.n_layers = g.n_layers;
+    drive.n_embd = g.n_embd;
     // #731 (opt-in, STRATA_DISJOINT_ADAPT=1): the adaptive tiers leave an expert a helper GPU holds out of the primary's
     // promotion candidates (it would sit in both caches).  Asked live, from the helper's own cache (RemoteExperts::holds,
     // #854), so an expert the helper's tier swaps in or out later is followed - never a copy taken at load.
@@ -8070,10 +7875,16 @@ int main(int argc, char** argv) {
             const strata::core::OnDevice on(mtp.device());
             cudaStreamSynchronize(mtp.stream());
         };
+        // [DEC-1 2026-12-15] ServeEngine owns the serve path state.  The RequestState cluster is constructed
+        // here (same declaration point and member order as the former locals -> identical RAII order); the
+        // historical local names stay as reference aliases so every call site below is byte-unchanged.
+        strata::program::serve::engine::ServeEngine serve_engine{
+            &ss, &mtp, ckpt_pool_env() || slot_ckpt_move_env(), ckpt_pool_cap_env()};
+        auto& req_state = serve_engine.request();
         // Shared prompt workspaces follow the selected physical owner; allocations never move.
-        auto* request_state = &ss;
-        auto* request_draft = &mtp;
-        std::vector<int64_t> cur;
+        auto*& request_state = req_state.request_state;
+        auto*& request_draft = req_state.request_draft;
+        auto& cur = req_state.cur;
         // ---- the conversation cache (see ConvCheckpoint).  `live` is what the session holds right now: the tokens
         // it has consumed, so a request that starts with exactly them continues without any copy.  `checks` are the
         // saved points; every one of them is a prefix of `live` (the loop drops the rest), so they form a chain -
@@ -8081,30 +7892,32 @@ int main(int argc, char** argv) {
         // chain's root is the deepest point every request so far shared (the end of the system prompt, in
         // practice); the retention policy pins it and rotates the rest LRU (conv_cache.hpp), so a NEW chat that
         // shares that prefix mounts through it instead of reading it again.
-        std::vector<int32_t> live;
-        std::vector<ImgKey> live_imgs, req_imgs;
-        bool live_ok = false;
+        auto& live = req_state.live;
+        auto& live_imgs = req_state.live_imgs;
+        auto& req_imgs = req_state.req_imgs;
+        auto& live_ok = req_state.live_ok;
         // #879: a window met non-finite logits: the next request drops every cached state first and reads from token 0
-        bool nan_flush = false;
+        auto& nan_flush = req_state.nan_flush;
         // #3465: the non-finite logits came in a window that reads the PROMPT's tail (the last few tokens, read through
         // the verify windows after the batched part).  The retry reads that tail batched (--short-read 0 for one request):
         // a reporter's prompts failed there every time and passed with --short-read 0.
-        bool nf_prompt_windows = false, short_read_off_once = false;
+        auto& nf_prompt_windows = req_state.nf_prompt_windows;
+        auto& short_read_off_once = req_state.short_read_off_once;
         // --short-read's default (64) is a class default where the staged fused entry takes the pieces the windows would otherwise read (Prefill::short_read_default); the user's own value wins
         if (!o.short_read_set) o.short_read = strata::prefill::Prefill::short_read_default(o.short_read);
-        std::vector<ConvCheckpoint> checks;
+        auto& checks = req_state.checks;
         // KVA: which prefixes of token ids a KVA read approximated, so the draft layer knows, for whatever state a request
         // continues from, the first cell built from a real row (kva_floor.hpp).  Empty without KVA.
-        strata::prefill::KvaFloorRegistry kva_floors;
+        auto& kva_floors = req_state.kva_floors;
         // STRATA_CKPT_POOL: the dropped checkpoints' storage, reused.  STRATA_SLOT_CKPT_MOVE turns it on too: a moved
         // checkpoint frees nothing at the next prune, so every save would fault in fresh pages (17 -> 40-60 ms)
-        CheckpointPool ckpt_pool(ckpt_pool_env() || slot_ckpt_move_env(), ckpt_pool_cap_env());
-        uint64_t check_clock = 0;   // the checkpoints' LRU clock; creation and every use advance it
-        int64_t tail_ckpt_len = -1;   // --prompt-cache-tail: the length of the one tail checkpoint alive (-1 = none)
+        auto& ckpt_pool = req_state.ckpt_pool;
+        auto& check_clock = req_state.check_clock;   // the checkpoints' LRU clock; creation and every use advance it
+        auto& tail_ckpt_len = req_state.tail_ckpt_len;   // --prompt-cache-tail: the length of the one tail checkpoint alive (-1 = none)
         // --prefill-pipe: the plan of the prompt segment being read (read_part sets it around its runs), for the
         // checkpoints taken inside it
-        ConvCheckpoint::PromptPlan seg_plan;
-        bool cvec_cached = true;   // the control vector's state the live session and the checkpoints were read with
+        auto& seg_plan = req_state.seg_plan;
+        auto& cvec_cached = req_state.cvec_cached;   // the control vector's state the live session and the checkpoints were read with
         // without --mtp the conversation cache stays on: a parked image carries the draft layer's K/V only when there is one
         // (the snapshots accept a null draft)
         // #3493: no --conversation-cache-mib given: size the cache for agent use from the RAM that is free now that the model is
@@ -10346,44 +10159,7 @@ int main(int argc, char** argv) {
             return strata::program::serve::runtime::HandleVramCommand(vram_ctx, cmd, e);
         };
         // ---- --batch: the slots of the batch windows
-        struct BSlot {
-            bool active = false, stop = false;
-            int32_t x = 0;                 ///< the token the next window feeds (not yet in the slot's state)
-            std::array<int32_t, strata::kernels::kVerifyNarrowT> draft{}; ///< the slot's next MTP proposal
-            bool draft_ready = false;
-            std::array<float, strata::kernels::kVerifyNarrowT> dprob{};   ///< DFlash2 slot drafts: the selector's probability of each draft
-            int n_drafts = 1;              ///< STRATA_PIPED_MTP: how many of `draft` its next window checks
-            float spec_min_p = 0.0f;
-            strata::core::gated::Packet proposal;
-            int64_t p = 0;                 ///< its position
-            int64_t produced = 0, max_new = 0;
-            // [SSE 2026-12-02] per-slot MTP observability (goal.md blind spot: is the chain on, drafts/kept per slot)
-            int64_t mtp_checked = 0, mtp_kept = 0;
-            strata::core::SlotHold hold;   ///< GEN / BGEN hold=N:ID (the server's thinking budget): the slot ends with BDONE "hold" after N emitted tokens unless ID came first
-            Clock::time_point t0;
-            // the slot's own conversation cache: the tokens its sessions hold (the prompt, then every token a window
-            // fed).  Kept when the request ends (`cached`), so the next turn of that conversation continues from it
-            // instead of reading its history again (see `slot_source` in the request path).
-            std::vector<int32_t> ids;
-            int64_t reply0 = 0;            ///< the index in `ids` where its penalty window starts (the last prompt token; 0 with STRATA_PENALTY_PROMPT=1)
-            int pen_n = 0;                 ///< its request's penalty window (penalty_last_n) when it has a repeat / frequency / presence penalty, else 0
-            bool cached = false;           ///< idle, and its sessions still hold `ids`
-            bool cvec = true;              ///< the control vector setting `ids` were read with
-            bool img = false;              ///< the conversation has pictures (live-end reuse only in unified slots)
-            std::vector<ImgKey> imgs;
-            int64_t tail_ckpt_len = -1;
-            // the checkpoint its prompt read took at the last turn boundary (the history before the new turn's
-            // header): a client's next turn renders the history again WITHOUT this reply's thinking, so it matches
-            // the slot's tokens only up to there - the slot's K/V up to it plus this state continue from it
-            std::vector<ConvCheckpoint> checks;
-            // a prompt read that gave way to a waiting request (BYIELD): `ids` is the part read so far, and the same
-            // request continues from it (the read goes on with the same chunks; `from0`: it had started at token 0)
-            bool partial = false, partial_from0 = false;
-            // #879: it was running when non-finite logits dropped the cached state; its state may have started from
-            // that state (a checkpoint, a parked conversation), so it is not kept as a cache when it ends
-            bool tainted = false;
-            ConvCheckpoint::PromptPlan partial_plan;   ///< --prefill-pipe: the segment it stopped in, read on in its chunks
-        };
+        using strata::program::serve::runtime::BSlot;
         std::vector<BSlot> bs((size_t) std::max(o.batch, 0));
         // [SSE 2026-12-02] 把每个批槽的生成进度交给看门狗：一个槽卡住时不能靠其它槽的心跳盖过去。
         auto note_slots = [&] {
@@ -11228,20 +11004,7 @@ int main(int argc, char** argv) {
                          (int) strata::kernels::kVerifyMaxT);
             return 1;
         }
-        struct PGroup {
-            bool inflight = false;
-            int stage = 0;                  ///< the stage it runs on or waits for
-            int32_t tok[strata::kernels::kVerifyMaxT] = {};
-            int64_t pos[strata::kernels::kVerifyMaxT] = {};
-            int64_t since = 0;              ///< tick it started waiting (fairness)
-            int S = 0;                      ///< slots in its window: up to its last active one (idle ones cost rows)
-            int active = 0;                  ///< live slots at launch; S can also include idle padding rows
-            Clock::time_point started;       ///< the group window's first stage launch
-            // STRATA_PIPED_MTP (pmtp): S counts ROWS - each of the group's slots' token, then that slot's proposals - at
-            // hand-off rows [hbase, hbase + S)
-            int rows[strata::kernels::kVerifyMaxT] = {};
-            int hbase = 0;
-        };
+        using strata::program::serve::runtime::PGroup;
         std::vector<PGroup> pg((size_t) (piped ? o.batch_groups : 0));
         std::vector<int> stage_group((size_t) n_pipe, -1);
         int64_t pipe_tick = 0, rr = 0;
@@ -11331,167 +11094,16 @@ int main(int argc, char** argv) {
         // STRATA_PIPED_MTP: the last stage has picked for group gi's window (its slot's token and G.S - 1 proposals).
         // Judge the proposals, queue every stage's commit of the kept rows (each stage runs it before that group's next
         // window there: the same stream), emit them, and start drafting the next proposals.
+        strata::program::serve::runtime::PmtpVerdictCtx pmtp_verdict_ctx{
+            o, g, bs, slot_mtp, slot_df2, pdf2_sfx, pm_drafting, pm_copied,
+            [&](int b) -> float* { return slot_mtp_rows[(size_t) b].get(); },
+            free_idle_slot,
+            [&](int k) -> strata::core::Verifier& { return stage_verifier(k); },
+            n_pipe, pdf2, pdf2_sfx_on, pdf2_rpg, GS, pm_drafts,
+            bt_accepted, bt_tokens, bt_rows, pipe_rows, nan_flush, err, ver,
+        };
         auto pmtp_verdict = [&](PGroup& G, strata::core::Verifier& vk, const int32_t* outb) -> bool {
-            auto is_eos = [&](int32_t y) {
-                return std::find(o.eos_ids.begin(), o.eos_ids.end(), (int64_t) y) != o.eos_ids.end();
-            };
-            // each slot of the group owns a contiguous block of the window's rows: its token, then its own proposals
-            struct Blk { int b = 0, f = 0, n = 0, keep = 1; };
-            std::vector<Blk> blks;
-            std::vector<int> keep(bs.size(), 1);
-            for (int t = 0; t < G.S;) {
-                const int b = G.rows[t];
-                const int f = t;
-                while (t < G.S && G.rows[t] == b) ++t;
-                BSlot& sl = bs[(size_t) b];
-                // proposal j stands when the target picked it after the row before it (and every earlier one stood); the
-                // group was started only with proposals there is room to emit
-                Blk blk;
-                blk.b = b;
-                blk.f = f;
-                blk.n = t - f;
-                while (blk.keep < blk.n && !sl.stop && outb[f + blk.keep - 1] == G.tok[f + blk.keep] &&
-                       !is_eos(outb[f + blk.keep - 1]))
-                    ++blk.keep;
-                keep[(size_t) b] = blk.keep;
-                bt_accepted += blk.keep - 1;
-                bt_tokens += blk.n - 1;   // (proposals checked)
-                sl.mtp_kept += blk.keep - 1;   // [SSE 2026-12-02] per-slot MTP observability
-                sl.mtp_checked += blk.n - 1;
-                blks.push_back(blk);
-            }
-            for (int k = 0; k < n_pipe; ++k)
-                if (!stage_verifier(k).batch_commit_rows(G.rows, G.S, G.hbase, keep.data(), G.tok, G.pos, err)) {
-                    std::printf("ERR %s\n", err.c_str());
-                    return false;
-                }
-            // #879: a row with non-finite logits: the slot that owns it ends, nothing of it is emitted
-            for (int t = 0; t < G.S; ++t)
-                if (vk.nonfinite_in(t)) {
-                    const int b = G.rows[t];
-                    BSlot& sl = bs[(size_t) b];
-                    std::fprintf(stderr, "strata batch: non-finite logits (#879) in slot %d at position %lld: it ends (BDONE "
-                                         "nonfinite) and the next request reads its prompt from token 0\n", b, (long long) sl.p);
-                    const double ms = std::chrono::duration<double, std::milli>(Clock::now() - sl.t0).count();
-                    std::printf("BDONE %d %lld nonfinite %.1f\n", b, (long long) sl.produced, ms);
-                    sl.active = false;
-                    sl.cached = false;
-                    sl.draft_ready = false;
-                    sl.checks.clear();
-                    nan_flush = true;
-                }
-            for (const Blk& blk : blks) {
-                BSlot& sl = bs[(size_t) blk.b];
-                if (!sl.active) continue;   // it ended above (non-finite logits) or before this window
-                for (int j = 0; j < blk.keep; ++j) {
-                    const int32_t y = outb[blk.f + j];
-                    std::printf("BT %d %d\n", blk.b, (int) y);
-                    ++sl.produced;
-                    ++bt_rows;
-                    ++pipe_rows;
-                    strata::core::slot_hold_emitted(sl.hold, (int64_t) y);
-                    const char* fin = is_eos(y) ? "stop" : sl.stop ? "cancel" : sl.produced >= sl.max_new ? "length"
-                                    : strata::core::slot_hold_reached(sl.hold, sl.produced, sl.max_new) ? "hold"
-                                    : sl.p + 2 > o.max_context ? "length" : nullptr;
-                    sl.ids.push_back(G.tok[blk.f + j]);
-                    if (fin != nullptr) {
-                        const double ms = std::chrono::duration<double, std::milli>(Clock::now() - sl.t0).count();
-                        std::printf("BDONE %d %lld %s %.1f\n", blk.b, (long long) sl.produced, fin, ms);
-                        sl.active = false;
-                        sl.draft_ready = false;
-                        // a cache again (#857), as on the pipelined path without drafts: final once its commits have run
-                        // (pmtp_settle, before anything reads the slot's sessions)
-                        sl.cached = o.prompt_cache > 0 && !sl.img && !sl.tainted;
-                        free_idle_slot(blk.b);   // [SSE idle-release] opt-in: park + return pool blocks
-                        break;
-                    }
-                    sl.x = y;
-                    sl.p += 1;
-                }
-            }
-            // the next proposal: each slot's drafter catches up on ITS OWN rows of this window and drafts from the last
-            // kept one, as a chain on its own stream (pmtp_poll_draft collects it before the group's next window).  The
-            // rows - the last stage's final residuals - are copied on THAT stage's stream, so its next window, which
-            // rewrites them, runs after the copy; the chain waits for the copy.
-            const size_t stride = (size_t) g.hc * (size_t) g.n_embd;
-#if defined(STRATA_HAVE_DFLASH2)
-            if (pdf2) {
-                for (const Blk& blk : blks) {
-                    BSlot& sl = bs[(size_t) blk.b];
-                    auto& d = *slot_df2[(size_t) blk.b];
-                    d.note_rows(G.tok + blk.f, blk.keep, G.pos[blk.f]);
-                    sl.draft_ready = false;
-                    if (!sl.active) {
-                        if (!d.catch_up(G.pos[blk.f], err) ||
-                            !ver.gather_taps(d.landing(), d.device(), blk.f, blk.keep, 0, d.stream(), err) ||
-                            !d.context(d.landing(), blk.keep, G.pos[blk.f], err)) {
-                            std::printf("ERR piped DFlash2 finish slot %d: %s\n", blk.b, err.c_str());
-                            return false;
-                        }
-                        d.clear_deferred();
-                    } else {
-                        if (d.has_deferred() && !d.catch_up(G.pos[blk.f], err)) {
-                            std::printf("ERR piped DFlash2 catch_up slot %d: %s\n", blk.b, err.c_str());
-                            return false;
-                        }
-                        d.clear_deferred();
-                        bool used_sfx = false;
-                        if (pdf2_sfx_on && (size_t) blk.b < pdf2_sfx.size()) {
-                            auto& sfx = *pdf2_sfx[(size_t) blk.b];
-                            const size_t n_id = sl.ids.size();
-                            if (sfx.size() > n_id || (sfx.size() >= 3 && sfx.history()[sfx.size() - 1] != sl.ids[sfx.size() - 1]))
-                                sfx.reset();
-                            if (sfx.size() < n_id)
-                                sfx.append(sl.ids.data() + sfx.size(), n_id - sfx.size());
-                            int32_t sfx_tok[strata::core::Dflash2Drafter::kDrafts];
-                            const int32_t last_tok = outb[blk.f + blk.keep - 1];
-                            const int n_sfx = sfx.propose_after(&last_tok, 1, (int) strata::core::Dflash2Drafter::kDrafts, sfx_tok);
-                            const int fixed_want = std::min<int>((int) strata::core::Dflash2Drafter::kDrafts,
-                                                                 std::max(1, pdf2_rpg / std::max(1, GS) - 1));
-                            if (n_sfx >= fixed_want && n_sfx >= 3 && sfx.last_match() >= 4) {
-                                if (!ver.gather_taps(d.landing(), d.device(), blk.f, blk.keep, 0, d.stream(), err) ||
-                                    !d.context_async(d.landing(), blk.keep, G.pos[blk.f], err)) {
-                                    std::printf("ERR piped DFlash2 suffix context slot %d: %s\n", blk.b, err.c_str());
-                                    return false;
-                                }
-                                sl.n_drafts = (int) std::min<size_t>((size_t) n_sfx, sl.draft.size());
-                                for (int j = 0; j < sl.n_drafts; ++j) { sl.draft[(size_t) j] = sfx_tok[j]; sl.dprob[(size_t) j] = 1.0f; }
-                                sl.draft_ready = true;
-                                used_sfx = true;
-                            }
-                        }
-                        if (!used_sfx) {
-                            if (!ver.gather_taps(d.landing(), d.device(), blk.f, blk.keep, 0, d.stream(), err) ||
-                                !d.draft_launch(d.landing(), blk.keep, G.pos[blk.f], outb[blk.f + blk.keep - 1], err)) {
-                                std::printf("ERR piped DFlash2 launch slot %d: %s\n", blk.b, err.c_str());
-                                return false;
-                            }
-                            pm_drafting[(size_t) blk.b] = 1;
-                        }
-                    }
-                }
-                return true;
-            }
-#endif
-            for (const Blk& blk : blks) {
-                BSlot& sl = bs[(size_t) blk.b];
-                if (!sl.active) continue;   // it ended: no more drafts for it
-                const strata::core::OnDevice on_slot_mtp(slot_mtp[(size_t) blk.b]->device());
-                sl.draft_ready = false;
-                const float* src = vk.final_R_all() + (size_t) blk.f * stride;
-                if (cudaMemcpyAsync(slot_mtp_rows[(size_t) blk.b].get(), src, (size_t) blk.n * stride * sizeof(float),
-                                    cudaMemcpyDeviceToDevice, vk.stream()) != cudaSuccess ||
-                    cudaEventRecord(pm_copied[(size_t) blk.b], vk.stream()) != cudaSuccess ||
-                    cudaStreamWaitEvent(slot_mtp[(size_t) blk.b]->stream(), pm_copied[(size_t) blk.b], 0) != cudaSuccess ||
-                    !slot_mtp[(size_t) blk.b]->chain_launch(blk.n, outb + blk.f, G.pos[blk.f], blk.keep - 1, nullptr, 0,
-                                                            pm_drafts, 0, err)) {
-                    std::printf("ERR batch MTP slot %d: %s\n", blk.b,
-                                err.empty() ? "the proposal's chain did not start" : err.c_str());
-                    return false;
-                }
-                pm_drafting[(size_t) blk.b] = 1;
-            }
-            return true;
+            return strata::program::serve::runtime::PmtpVerdict(pmtp_verdict_ctx, G, vk, outb);
         };
         // STRATA_PIPED_MTP / STRATA_PIPED_DF2: the commits queued after the verdicts have run on every stage, so whatever reads a slot's
         // sessions next (an admission, a parked conversation, the solo path taking a slot back) sees its final state
@@ -12093,7 +11705,7 @@ int main(int argc, char** argv) {
                     continue;
                 }
                 if (save) {
-                    if (!live_ok || live.empty()) { refuse("no complete session to save"); continue; }
+                    if (!serve_engine.has_live_session()) { refuse("no complete session to save"); continue; }
                     size_t bytes = 0, kept = 0;
                     double capture_ms = 0;
                     try {
@@ -13276,7 +12888,7 @@ int main(int argc, char** argv) {
                     std::fprintf(stderr, "strata serve: SNAPSHOT_VERIFY draft=%016llx cells=%lld mode=%d source=%s resident=%lld\n",
                                  (unsigned long long) draft_hash, (long long) draft_kv.cells,
                                  mtp.kv_state().kv_mode, "ram",
-                                 (long long) (mtp.kv_state().n_slots * strata::kernels::qsa_real_shapes().page_size));
+                                 (long long) (mtp.kv_state().n_slots * strata::kernels::qsa_real_shapes(g).page_size));
                 }
                 live = std::move(incoming->live.ids);
                 live_imgs = std::move(incoming->live.imgs);
@@ -14259,6 +13871,7 @@ int main(int argc, char** argv) {
                         // 没有窗口可开（或停止/失败）时 step_off 放行，剩余层退回普通读。
                         g_superstep = SuperstepDrive{};
                         g_superstep.pf = &sp;
+                        g_superstep.n_embd = g.n_embd;
                         sp.moe_gate_begin_stepping((int64_t) strata::kernels::kVerifyMaxT, true);
                         g_superstep.active = true;
                     } else {

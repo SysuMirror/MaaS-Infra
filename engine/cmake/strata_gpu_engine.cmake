@@ -313,6 +313,7 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
 
   add_library(strata_model_qwen4 STATIC
     src/models/qwen4/layer.cpp
+    src/models/qwen4/plugin.cpp
     src/core/native_head.cpp
     src/core/native_dense.cpp
     src/core/verify.cpp
@@ -562,6 +563,7 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
     src/program/serve/startup/gpu_benchmarks.cpp
     src/program/serve/startup/resident_ram.cpp
     src/program/serve/startup/expert_tier_fill.cpp
+    src/program/serve/startup/ple.cpp
     src/program/serve/startup/split_sizing.cpp
     src/program/serve/startup/split_search.cpp
     src/program/serve/runtime/pure_helpers.cpp
@@ -569,6 +571,7 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
     src/program/serve/runtime/elastic_kv.cpp
     src/program/serve/runtime/single_shot.cpp
     src/program/serve/runtime/vram_elastic.cpp
+    src/program/serve/runtime/spec_decode.cpp
     src/program/serve/engine/ipc_emit.cpp
     src/program/serve/engine/slot_manager.cpp
     src/program/serve/engine/scheduler.cpp)
@@ -598,7 +601,7 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
   # not map (cublasSgemm, cublasGemmStridedBatchedEx) and its kernels assume 32-lane warps; main() guards every use with
   # STRATA_HAVE_QWEN35, so a gfx906 build links and runs the Qwen3.8 family, and `strata --families` says so
   if(NOT STRATA_HIP_GFX906)
-  add_library(strata_qwen35 STATIC src/models/qwen35/q36_engine.cu)
+  add_library(strata_qwen35 STATIC src/models/qwen35/q36_engine.cu src/models/qwen35/plugin.cpp)
   target_include_directories(strata_qwen35 PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include PRIVATE ${_strata_gpu_include_directories})
   target_link_libraries(strata_qwen35 PRIVATE strata_prefill strata_kernels strata_warnings ${_strata_gpu_runtime_target})
   if(STRATA_NATIVE_EXPERTS)
@@ -1377,6 +1380,11 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
   add_executable(plugin_kernel_registry_test tests/unit/core/plugin_kernel_registry_test.cpp src/models/plugin/builtin_plugins.cpp)
   target_include_directories(plugin_kernel_registry_test PRIVATE include)
   add_test(NAME plugin_kernel_registry_test COMMAND plugin_kernel_registry_test)
+
+  add_executable(qwen4_plugin_test tests/unit/models/qwen4_plugin_test.cpp)
+  target_include_directories(qwen4_plugin_test PRIVATE include)
+  target_link_libraries(qwen4_plugin_test PRIVATE strata_engine)
+  add_test(NAME qwen4_plugin_test COMMAND qwen4_plugin_test)
 
   add_executable(kv_host_pool_lru_test tests/unit/core/kv_host_pool_lru_test.cpp)
   target_include_directories(kv_host_pool_lru_test PRIVATE include)
