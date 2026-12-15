@@ -73,6 +73,7 @@
 #include "strata/program/serve/runtime/adaptive_tier.hpp"   // [SSE deep-decouple] pure serve helpers
 #include "strata/program/serve/runtime/elastic_kv.hpp"      // [SSE deep-decouple] elastic K/V (--kv-grow)
 #include "strata/program/serve/runtime/spec_decode.hpp"
+#include "strata/program/serve/runtime/checkpoints.hpp"
 #include "strata/program/serve/runtime/session_io.hpp"
 #include "strata/program/serve/runtime/parking.hpp"
 #include "strata/program/serve/runtime/slot_state.hpp"
@@ -8401,10 +8402,8 @@ int main(int argc, char** argv) {
         // included), the eviction that frees one - one line per checkpoint; with the prompt's read parts summed per
         // request for a batch admission's line (below, at BADM)
         const bool ckpt_trace = std::getenv("STRATA_TRACE") != nullptr;
-        struct ReqTimes {
-            int ckpts = 0;
-            double sync_ms = 0.0, save_ms = 0.0, evict_ms = 0.0, read_ms = 0.0, windows_ms = 0.0;
-        } req_times;
+        using ReqTimes = strata::program::serve::runtime::RequestTiming;
+        ReqTimes req_times;
         auto gpu_sync_ok = [&]() -> bool {
             const cudaError_t e = cudaDeviceSynchronize();
             if (e == cudaSuccess) return true;
@@ -8413,173 +8412,13 @@ int main(int argc, char** argv) {
             return false;
         };
         StageThreads ckpt_threads;   // STRATA_CKPT_THREADS: the later stages' parts of a checkpoint (started on first use)
+        strata::program::serve::runtime::CheckpointCtx ckpt_ctx{
+            o, g, stages, request_state, checks, cur, req_imgs, ckpt_pool, check_clock, tail_ckpt_len,
+            seg_plan, ck_fresh, ck_from_pool, ckpt_why, req_times, ckpt_threads, ckpt_trace,
+            [&] { pool_topup(); }, [&](const std::vector<ImgKey>& all, int64_t L2) { return imgs_below(all, L2); },
+            [&]() -> bool { return gpu_sync_ok(); }};
         auto checkpoint_at = [&](int64_t L, std::vector<ConvCheckpoint>* parts = nullptr, bool as_tail = false) -> bool {
-            ckpt_why.clear();
-            if (o.prompt_cache <= 0 || L < 1) return true;
-            for (ConvCheckpoint& c : checks)
-                if ((int64_t) c.ids.size() == L) {
-                    c.used = ++check_clock;
-                    if (!as_tail && L == tail_ckpt_len) tail_ckpt_len = -1;   // a periodic one lands here: a normal item now
-                    return true;
-                }
-            ConvCheckpoint c = parts == nullptr ? ckpt_pool.take() : ConvCheckpoint{};   // (STRATA_CKPT_POOL)
-            if (parts == nullptr && ckpt_pool.on()) (c.gdn.empty() ? ck_fresh : ck_from_pool)++;
-            if (parts == nullptr) pool_topup();   // the next save finds one ready (between requests only)
-            c.ids.assign(cur.begin(), cur.begin() + L);
-            c.imgs = imgs_below(req_imgs, L);
-            if (parts != nullptr) {
-                if (parts->size() != stages.size() + 1) return false;
-                c.gdn = std::move((*parts)[0].gdn);
-                c.dev_tag = (*parts)[0].dev_tag;
-                c.ple = std::move((*parts)[0].ple);
-                c.tails = std::move((*parts)[0].tails);
-                c.dead = std::move((*parts)[0].dead);
-                c.block_pos = std::move((*parts)[0].block_pos);
-                for (size_t i = 1; i < parts->size(); ++i) c.stage_parts.push_back(std::move((*parts)[i]));
-            } else if (ckpt_pool.on() || ckpt_threads_env()) {
-                // STRATA_CKPT_POOL / STRATA_CKPT_THREADS: the parts go into the vectors a pooled checkpoint already has
-                // (none resized), with the threads all at once; part k is stage k's session, synchronized first
-                const size_t n = stages.size() + 1;
-                const bool reused = !c.gdn.empty();   // (a pooled one)
-                c.stage_parts.resize(stages.size());
-                for (ConvCheckpoint& part : c.stage_parts) part.ids = c.ids;
-                std::vector<char> synced(n, 0), saved(n, 0);
-                std::vector<std::string> why(n);
-                std::vector<double> sync_part(n, 0.0), part_ms(n, 0.0);
-                std::vector<std::exception_ptr> thrown(n);   // (a failed allocation: thrown here, as without the threads)
-                const std::function<void(size_t)> save_part = [&](size_t k) {
-                    try {
-                        const Clock::time_point p0 = Clock::now();
-                        const strata::core::OnDevice on(k == 0 ? -1 : stages[k - 1]->dev);
-                        const cudaError_t e = cudaDeviceSynchronize();
-                        if (e != cudaSuccess) {
-                            why[k] = std::string(": the GPU stopped responding before it (") + cudaGetErrorString(e) +
-                                     ") - a GPU hang; on Windows the driver is then reset";
-                            return;
-                        }
-                        synced[k] = 1;
-                        const Clock::time_point p1 = Clock::now();
-                        saved[k] = checkpoint_save(k == 0 ? c : c.stage_parts[k - 1], k == 0 ? *request_state : stages[k - 1]->ss, g);
-                        sync_part[k] = std::chrono::duration<double, std::milli>(p1 - p0).count();
-                        part_ms[k] = std::chrono::duration<double, std::milli>(Clock::now() - p0).count();
-                    } catch (...) {
-                        thrown[k] = std::current_exception();
-                    }
-                };
-                const Clock::time_point t0 = Clock::now();
-                if (ckpt_threads_env()) {
-                    ckpt_threads.run(n, save_part);
-                } else {
-                    for (size_t k = 0; k < n; ++k) {
-                        save_part(k);
-                        if (!synced[k] || !saved[k]) break;
-                    }
-                }
-                for (size_t k = 0; k < n; ++k)
-                    if (thrown[k]) std::rethrow_exception(thrown[k]);
-                for (size_t k = 0; k < n; ++k) {
-                    if (!synced[k]) { ckpt_why = why[k]; return false; }
-                    if (!saved[k]) return false;
-                }
-                if (ckpt_trace) {   // sync: the first stage's (the others' are in their parts' times)
-                    const double wall = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
-                    std::string each;
-                    for (size_t k = 0; k < n; ++k) {
-                        char b[32];
-                        std::snprintf(b, sizeof b, " %.1f", part_ms[k]);
-                        each += b;
-                    }
-                    ++req_times.ckpts;
-                    req_times.sync_ms += sync_part[0];
-                    req_times.save_ms += wall - sync_part[0];
-                    std::fprintf(stderr, "strata trace: checkpoint at %lld: sync %.1f ms, save %.1f ms (%zu stage(s)%s, "
-                                         "each%s ms, %s)\n", (long long) L, sync_part[0], wall - sync_part[0], n,
-                                 ckpt_threads_env() ? " at once" : "", each.c_str(),
-                                 reused ? "into a dropped checkpoint's vectors" : "new vectors");
-                }
-            } else {
-                Clock::time_point t0 = Clock::now();
-                auto lap = [&](double& acc) {   // (STRATA_TRACE only)
-                    if (!ckpt_trace) return;
-                    const Clock::time_point t1 = Clock::now();
-                    acc += std::chrono::duration<double, std::milli>(t1 - t0).count();
-                    t0 = t1;
-                };
-                double sync_ms = 0.0, save_ms = 0.0;
-                if (!gpu_sync_ok()) return false;
-                lap(sync_ms);
-                if (!checkpoint_save(c, *request_state, g)) return false;
-                lap(save_ms);
-                for (auto& st : stages) {   // a layer split's later stages: their sessions' part
-                    const strata::core::OnDevice on(st->dev);
-                    ConvCheckpoint part;
-                    part.ids = c.ids;
-                    if (!gpu_sync_ok()) return false;
-                    lap(sync_ms);
-                    if (!checkpoint_save(part, st->ss, g)) return false;
-                    c.stage_parts.push_back(std::move(part));
-                    lap(save_ms);
-                }
-                if (ckpt_trace) {
-                    ++req_times.ckpts;
-                    req_times.sync_ms += sync_ms;
-                    req_times.save_ms += save_ms;
-                    std::fprintf(stderr, "strata trace: checkpoint at %lld: sync %.1f ms, save %.1f ms (%zu stage(s))\n",
-                                 (long long) L, sync_ms, save_ms, stages.size() + 1);
-                }
-            }
-            c.used = ++check_clock;
-            if (seg_plan.chunk > 0 && L > seg_plan.from && L < seg_plan.to) c.plan = seg_plan;   // inside a planned segment
-            if (as_tail) {   // only one tail checkpoint stays alive: the previous request's goes
-                const int64_t old_tail = tail_ckpt_len;
-                auto old = [&](const ConvCheckpoint& k) { return old_tail >= 0 && (int64_t) k.ids.size() == old_tail; };
-                if (ckpt_pool.on())
-                    ckpt_pool.erase_if(checks, old);
-                else
-                    checks.erase(std::remove_if(checks.begin(), checks.end(), old), checks.end());
-                tail_ckpt_len = L;
-            } else if (L == tail_ckpt_len) {
-                tail_ckpt_len = -1;   // the flagged tail was dropped and a normal checkpoint takes its length
-            }
-            checks.push_back(std::move(c));
-            const Clock::time_point te0 = Clock::now();
-            const size_t before_evict = checks.size();
-            while ((int) checks.size() > o.prompt_cache) {
-                std::vector<uint64_t> stamps;
-                std::vector<char> is_tail;
-                stamps.reserve(checks.size());
-                for (const ConvCheckpoint& k : checks) {
-                    stamps.push_back(k.used);
-                    is_tail.push_back(tail_ckpt_len >= 0 && (int64_t) k.ids.size() == tail_ckpt_len);
-                }
-                // the tail checkpoint serves only a branch of the last request: it leaves before a periodic one
-                std::unique_ptr<bool[]> tail_flags(new bool[is_tail.size()]);
-                for (size_t i = 0; i < is_tail.size(); ++i) tail_flags[i] = is_tail[i] != 0;
-                // the pin=N prefix is never the victim (flags only when one is pinned: nothing changes without)
-                std::unique_ptr<bool[]> pin_flags;
-                for (const ConvCheckpoint& k : checks)
-                    if (k.pinned) {
-                        pin_flags.reset(new bool[checks.size()]);
-                        for (size_t i = 0; i < checks.size(); ++i) pin_flags[i] = checks[i].pinned;
-                        break;
-                    }
-                std::vector<int64_t> lens;
-                for (const ConvCheckpoint& k : checks) lens.push_back((int64_t) k.ids.size());
-                const size_t victim = o.prompt_cache_spread
-                    ? strata::program::conv_cache::spread_victim(lens.data(), stamps.data(), stamps.size(),
-                                                                 o.prompt_cache, tail_flags.get(), pin_flags.get())
-                    : strata::program::conv_cache::eviction_victim(stamps.data(), stamps.size(), o.prompt_cache,
-                                                                   tail_flags.get(), pin_flags.get());
-                ckpt_pool.give(std::move(checks[victim]));   // (STRATA_CKPT_POOL; else nothing)
-                checks.erase(checks.begin() + (std::ptrdiff_t) victim);
-            }
-            if (ckpt_trace && checks.size() < before_evict) {
-                const double ms = std::chrono::duration<double, std::milli>(Clock::now() - te0).count();
-                req_times.evict_ms += ms;
-                std::fprintf(stderr, "strata trace: checkpoint at %lld: %zu evicted in %.1f ms\n", (long long) L,
-                             before_evict - checks.size(), ms);
-            }
-            return true;
+            return strata::program::serve::runtime::CheckpointAt(ckpt_ctx, L, parts, as_tail);
         };
         // STRATA_SPLIT_MTP_BATCH=1 (default off): the layer split's drafter is on the last stage, so E-9 (Prefill::draft_kv)
         // runs there, on the Prefill that ran the chunk, instead of the drafter's own per-8-row pass.  The drafts' K/V
