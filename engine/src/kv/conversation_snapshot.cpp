@@ -38,7 +38,7 @@ bool layout(const QsaState& st, const ModelGeometry& g, int64_t upto, bool index
         error = "conversation snapshot: hybrid K8V4 cannot be a ring and needs distinct format flags";
         return false;
     }
-    const auto s = strata::kernels::qsa_real_shapes();
+    const auto s = strata::kernels::qsa_real_shapes(g);
     const bool int8_keys = st.kv_int8 || st.kv_hybrid;
     if (g.n_head_kv <= 0 || g.head_dim <= 0 || g.head_dim > INT32_MAX || g.idx_key_dim <= 0 ||
         (st.kv_q4 && g.head_dim % 32) || (int8_keys && !st.kv_q4 && g.head_dim % 64)) {
@@ -319,7 +319,7 @@ bool conversation_kv_save(ConversationKv& image, const QsaState& st, const Model
         std::array<size_t, 5> keep{};
         for (size_t i = 0; i < 4; ++i)
             keep[i] = l.cells ? (sizes[i] / size_t(l.cells)) * size_t(whole_cells) : 0;
-        keep[4] = index ? size_t(unchanged_tokens / strata::kernels::qsa_real_shapes().idx_block) * g.idx_key_dim * 4 : 0;
+        keep[4] = index ? size_t(unchanged_tokens / strata::kernels::qsa_real_shapes(g).idx_block) * g.idx_key_dim * 4 : 0;
         for (size_t i = 0; i < 4; ++i) {
             if (keep[i] > buf[i]->size()) { error = "conversation snapshot: missing reusable prefix"; return false; }
         }
@@ -341,7 +341,7 @@ bool conversation_kv_save(ConversationKv& image, const QsaState& st, const Model
     for (size_t i = 0; i < dst.size(); ++i) {
         // Recopy the partial page and the indexer's moving spare row. Completed
         // pages/rows strictly before the first rewritten token remain identical.
-        const size_t keep = i == 4 ? (index ? size_t(unchanged_tokens / strata::kernels::qsa_real_shapes().idx_block) * g.idx_key_dim * 4 : 0)
+        const size_t keep = i == 4 ? (index ? size_t(unchanged_tokens / strata::kernels::qsa_real_shapes(g).idx_block) * g.idx_key_dim * 4 : 0)
                                   : l.cells ? (sizes[i] / size_t(l.cells)) * size_t(whole_cells) : 0;
         if (keep > dst[i]->size()) { error = "conversation snapshot: missing reusable prefix"; return false; }
         {   // STRATA_PARK_VRAM_MIB: with a slot, the whole part goes device to device into it (a restore of this image
@@ -436,7 +436,7 @@ namespace {
 bool refresh_residency(const QsaState& st, const ModelGeometry& g, int64_t upto, std::string& error) {
     if (st.kv_mode == 1) strata::kernels::kv_stream_reset(st.map, nullptr);
     if (st.kv_mode == 2 && upto > 0) {
-        auto shapes = strata::kernels::qsa_real_shapes();
+        auto shapes = strata::kernels::qsa_real_shapes(g);
         shapes.n_head_kv = g.n_head_kv; shapes.head_dim = g.head_dim;
         const int64_t end = (upto + shapes.page_size - 1) / shapes.page_size;
         strata::kernels::kv_ring_restore(qsa_attn_pools(st), st.host, qsa_kv_format(st),
