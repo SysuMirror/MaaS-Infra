@@ -20,6 +20,9 @@ struct Drive {
     strata::core::ExpertDispatch d;
     double cpu_ms = 0;
     int64_t calls = 0;
+    /// Runtime geometry (set from the loaded model; defaults keep pre-existing callers/tests unchanged).
+    int64_t n_layers = strata::core::kCompiledGeometry.n_layers;
+    int64_t n_embd = strata::core::kCompiledGeometry.n_embd;
     /// THE ROUTING TRACE, which is P0.S8 and a stated prerequisite of Phase 3.  `drive_pool` is called once
     /// per layer from the main loop - the workers live inside `expert_pool_dispatch` - so a single FILE* here
     /// needs no locking.  `d.layers` is the CURRENT layer on entry (the adapter increments it as it walks the
@@ -37,6 +40,7 @@ struct SuperstepDrive {
     strata::core::PoolMultiFn fallback = nullptr;
     void* fallback_user = nullptr;
     bool active = false;
+    int64_t n_embd = strata::core::kCompiledGeometry.n_embd;
     int64_t fused = 0, missed = 0;
     double ms_fused = 0;
 };
