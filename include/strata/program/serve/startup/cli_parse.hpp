@@ -19,10 +19,11 @@ struct CliParseResult {
 CliParseResult ParseCliOptions(int argc, char** argv, strata::program::Options& o);
 
 // Validates model-family-gated CLI flags (--ple-gguf, --vision, --mtp / --draft mtp, --draft dflash2)
-// against the active ModelPluginSpec capabilities. Returns true if valid; on false writes a diagnostic to `err`.
+// through the active ModelPlugin (ModelOpsHooks::validate_options when installed, else the generic
+// capability checks). Returns true if valid; on false writes a diagnostic to `err`.
 // For Qwen4 (qwen4-35b-a3b), all four capabilities are registered, so existing invocations are 100% unchanged.
 bool ValidateOptionsForPlugin(const strata::program::Options& o,
-                              const strata::core::ModelPluginSpec& plugin,
+                              const strata::core::ModelPlugin& plugin,
                               std::string& err);
 
 }  // namespace strata::program::serve::startup

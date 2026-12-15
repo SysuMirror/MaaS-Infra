@@ -2,6 +2,8 @@
 #include "strata/core/kernel_registry.hpp"
 #include "strata/core/model_plugin.hpp"
 
+#include "strata/program/options.hpp"
+
 #include <algorithm>
 #include <cstring>
 #include <mutex>
@@ -19,6 +21,15 @@ void register_builtin_plugins_and_kernels() {
             kCapPle | kCapGdn | kCapHyperConnections | kCapQsaIndexer | kCapMtp | kCapDFlash2 | kCapVision,
             {151645, 151643},
             [] { return ModelGeometry{}; },
+            "qwen4exp",
+        });
+        pr.register_plugin(ModelPluginSpec{
+            "qwen3.6-35b-a3b",
+            strata::ModelFamily::Qwen35Moe,
+            kCapGdn | kCapMtp | kCapVision,
+            {151645, 151643},
+            [] { return ModelGeometry{}; },
+            "qwen35moe",
         });
         pr.register_plugin(ModelPluginSpec{
             "deepseek-v4",
@@ -42,10 +53,17 @@ void register_builtin_plugins_and_kernels() {
         kr.register_kernel({OpKind::kAttentionDecode, "*", ArchTag::kAny, "", "ref_attn_decode", true, nullptr});
         kr.register_kernel({OpKind::kGdnRecurrence, "*", ArchTag::kAny, "", "ref_gdn_recurrence", true, nullptr});
         kr.register_kernel({OpKind::kHyperConnection, "*", ArchTag::kAny, "", "ref_hyper_connection", true, nullptr});
+        kr.register_kernel({OpKind::kMoERoute, "*", ArchTag::kAny, "", "ref_moe_route", true, nullptr});
+        kr.register_kernel({OpKind::kMoECombine, "*", ArchTag::kAny, "", "ref_moe_combine", true, nullptr});
+        kr.register_kernel({OpKind::kMoEFinish, "*", ArchTag::kAny, "", "ref_moe_finish", true, nullptr});
         // Architecture & model-specific fast-paths (4090D sm_89)
         kr.register_kernel({OpKind::kMoEGemmFused, "iq4_nl", ArchTag::kCudaSm89, "", "sm89_moe_fused_iq4nl", false, nullptr});
         kr.register_kernel({OpKind::kGdnRecurrence, "*", ArchTag::kCudaSm89, "qwen4-35b-a3b", "qwen4_sm89_fused_gdn", false, nullptr});
+        kr.register_kernel({OpKind::kAttentionDecode, "bf16", ArchTag::kCudaSm89, "qwen4-35b-a3b", "qwen4_sm89_fast_attn", false, nullptr});
         kr.register_kernel({OpKind::kHyperConnection, "*", ArchTag::kCudaSm89, "qwen4-35b-a3b", "qwen4_sm89_hc_staged", false, nullptr});
+        kr.register_kernel({OpKind::kMoERoute, "*", ArchTag::kCudaSm89, "qwen4-35b-a3b", "qwen4_sm89_moe_route", false, nullptr});
+        kr.register_kernel({OpKind::kMoECombine, "*", ArchTag::kCudaSm89, "qwen4-35b-a3b", "qwen4_sm89_moe_combine", false, nullptr});
+        kr.register_kernel({OpKind::kMoEFinish, "*", ArchTag::kCudaSm89, "qwen4-35b-a3b", "qwen4_sm89_moe_finish", false, nullptr});
     });
 }
 
@@ -77,9 +95,31 @@ std::string resolve_plugin_id_for_geometry(const char* geom_name) {
     return "qwen4-35b-a3b";
 }
 
+bool validate_plugin_capabilities(const strata::program::Options& o, const ModelPluginSpec& plugin,
+                                  std::string& err) {
+    if (!o.ple_gguf.empty() && !o.no_ple && !plugin.has(kCapPle)) {
+        err = "plugin '" + plugin.id + "' does not support --ple-gguf (missing kCapPle)";
+        return false;
+    }
+    if (o.vision && !plugin.has(kCapVision)) {
+        err = "plugin '" + plugin.id + "' does not support --vision (missing kCapVision)";
+        return false;
+    }
+    if ((!o.mtp.empty() || o.draft == "mtp") && !plugin.has(kCapMtp)) {
+        err = "plugin '" + plugin.id + "' does not support --mtp / --draft mtp (missing kCapMtp)";
+        return false;
+    }
+    if (o.draft == "dflash2" && !plugin.has(kCapDFlash2)) {
+        err = "plugin '" + plugin.id + "' does not support --draft dflash2 (missing kCapDFlash2)";
+        return false;
+    }
+    return true;
+}
+
 std::string format_plugin_kernel_report(const std::string& plugin_id, ArchTag arch) {
     register_builtin_plugins_and_kernels();
-    const auto* spec = ModelPluginRegistry::instance().find(plugin_id);
+    const auto* plugin = ModelPluginRegistry::instance().find(plugin_id);
+    const auto* spec = plugin ? &plugin->spec : nullptr;
     const auto& kr = KernelRegistry::instance();
     const auto* k_moe = kr.resolve(OpKind::kMoEGemmFused, "iq4_nl", arch, plugin_id);
     const auto* k_gdn = kr.resolve(OpKind::kGdnRecurrence, "bf16", arch, plugin_id);

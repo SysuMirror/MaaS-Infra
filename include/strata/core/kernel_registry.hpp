@@ -4,6 +4,7 @@
 // Model-specific or GPU-arch-specific fused kernels (e.g. Qwen4 fused_gdn on sm_89, DeepSeek MLA)
 // register as optional fast-path overrides with priority:
 //   (exact model + exact arch) > (exact model + generic arch) > (any model + exact arch) > reference fallback.
+// [DEC-5 2026-12-15] Typed resolve_as<Fn>() + live dispatch wired into the Qwen4 layer execution path.
 
 #include <cstdint>
 #include <string>
@@ -20,6 +21,9 @@ enum class OpKind : uint16_t {
     kHyperConnection,
     kMlaProject,
     kQuantDequant,
+    kMoERoute,
+    kMoECombine,
+    kMoEFinish,
 };
 
 enum class ArchTag : uint16_t {
@@ -88,6 +92,15 @@ public:
             }
         }
         return best;
+    }
+
+    /// Resolve and cast the live function pointer to the caller's exact function type.
+    /// Returns nullptr when no kernel matches or the selected entry has no bound function.
+    template <class Fn>
+    Fn resolve_as(OpKind op, const std::string& quant, ArchTag arch,
+                  const std::string& model_id = "") const {
+        const KernelDescriptor* d = resolve(op, quant, arch, model_id);
+        return (d != nullptr && d->fn != nullptr) ? reinterpret_cast<Fn>(d->fn) : nullptr;
     }
 
     const KernelDescriptor* resolve_reference(OpKind op, const std::string& quant) const {
