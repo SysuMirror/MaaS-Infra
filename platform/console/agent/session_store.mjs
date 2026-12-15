@@ -452,6 +452,112 @@ export class SessionStore {
     return true;
   }
 
+  requestConfirm(rec, toolCallId, toolName, args, summary, signal) {
+    const confirmId = `cfm-${crypto.randomBytes(4).toString("hex")}`;
+    return new Promise((resolve) => {
+      const entry = {
+        id: confirmId,
+        toolCallId,
+        toolName,
+        args,
+        summary,
+        resolve: (approved) => {
+          rec.pendingConfirms.delete(confirmId);
+          rec.broadcast("confirm_resolved", { confirm_id: confirmId, approved });
+          resolve(!!approved);
+        },
+      };
+      rec.pendingConfirms.set(confirmId, entry);
+      rec.broadcast("confirm_request", {
+        confirm_id: confirmId,
+        tool_call_id: toolCallId,
+        tool_name: toolName,
+        args,
+        summary,
+      });
+      if (signal) {
+        signal.addEventListener(
+          "abort",
+          () => {
+            if (rec.pendingConfirms.has(confirmId)) {
+              rec.pendingConfirms.delete(confirmId);
+              rec.broadcast("confirm_resolved", { confirm_id: confirmId, approved: false, cancelled: true });
+              resolve(false);
+            }
+          },
+          { once: true }
+        );
+      }
+    });
+  }
+
+  dispatchUiAction(rec, op, args, signal) {
+    const run = async () => {
+      if (signal?.aborted) return { ok: false, error: "任务已取消" };
+      if (rec.uiAbortedByUser) return { ok: false, abortedByUser: true, error: "用户已接管页面控制权" };
+      if (!rec.sseClients || rec.sseClients.size === 0) {
+        return { ok: false, error: "当前没有活跃的 /infra 浏览器窗口连接，请直接改用后端只读工具查询。" };
+      }
+      if (!rec.uiTakeoverActive && op !== "clear_highlight") {
+        rec.uiTakeoverActive = true;
+        rec.broadcast("ui_takeover", { active: true });
+      }
+      const callId = `ui-${crypto.randomBytes(5).toString("hex")}`;
+      return await new Promise((resolve) => {
+        let settled = false;
+        const finish = (payload) => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          rec.pendingUiActions.delete(callId);
+          if (signal) signal.removeEventListener("abort", onAbort);
+          resolve(payload);
+        };
+        const onAbort = () => finish({ ok: false, error: "任务已取消" });
+        const timer = setTimeout(() => finish({ ok: false, error: "页面响应超时（22s），请确认控制台标签页处于打开状态" }), 22000);
+        if (signal) signal.addEventListener("abort", onAbort, { once: true });
+        rec.pendingUiActions.set(callId, { id: callId, op, args, resolve: finish });
+        rec.broadcast("ui_action", {
+          call_id: callId,
+          session_id: rec.id,
+          op,
+          args,
+        });
+      });
+    };
+    const next = rec.uiQueue.then(run, run);
+    rec.uiQueue = next.catch(() => {});
+    return next;
+  }
+
+  resolveUiAction(rec, callId, payload) {
+    const entry = rec.pendingUiActions.get(String(callId || ""));
+    if (!entry) return false;
+    entry.resolve(payload || { ok: false, error: "空回传" });
+    return true;
+  }
+
+  cancelAllUiActions(rec, reason = "已取消", abortedByUser = false) {
+    for (const entry of rec.pendingUiActions.values()) {
+      try {
+        entry.resolve({ ok: false, abortedByUser, error: reason });
+      } catch {}
+    }
+    rec.pendingUiActions.clear();
+  }
+
+  userTakeover(rec) {
+    rec.uiAbortedByUser = true;
+    rec.uiTakeoverActive = false;
+    this.cancelAllUiActions(rec, "用户手动接管页面控制权", true);
+    for (const entry of rec.pendingConfirms.values()) {
+      if (entry.toolName === "ui_click") {
+        try { entry.resolve(false); } catch {}
+      }
+    }
+    rec.broadcast("ui_takeover", { active: false, reason: "user_takeover" });
+  }
+
   clearQueued(rec) {
     rec.queuedItems = [];
     this.syncQueues(rec);
@@ -474,6 +580,10 @@ export class SessionStore {
       thinkingLevel,
       sseClients: new Set(),
       pendingConfirms: new Map(),
+      pendingUiActions: new Map(),
+      uiQueue: Promise.resolve(),
+      uiTakeoverActive: false,
+      uiAbortedByUser: false,
       queuedItems: [],
       toolTimers: new Map(),
       live: { active: false, startedAt: 0, blocks: [] },
@@ -510,7 +620,11 @@ export class SessionStore {
         systemPrompt: role === "guest" ? SYSTEM_PROMPT_GUEST : SYSTEM_PROMPT,
         model: makeQwenModel(),
         thinkingLevel,
-        tools: createOpsTools(role),
+        tools: createOpsTools(role, {
+          dispatchUi: (op, args, signal) => this.dispatchUiAction(rec, op, args, signal),
+          requestConfirm: (toolCallId, toolName, args, summary, signal) =>
+            this.requestConfirm(rec, toolCallId, toolName, args, summary, signal),
+        }),
         messages: Array.isArray(initial?.messages) ? initial.messages : [],
       },
       getApiKey: () => readLlmApiKey(),
@@ -570,6 +684,7 @@ export class SessionStore {
 
     agent.subscribe((ev) => {
       if (ev.type === "agent_start") {
+        rec.uiAbortedByUser = false;
         rec.live = { active: true, startedAt: Date.now(), blocks: [] };
         rec.broadcast("status", { running: true });
       } else if (ev.type === "message_start" && ev.message?.role === "user") {
@@ -696,6 +811,11 @@ export class SessionStore {
         rec.updatedAt = new Date().toISOString();
         try { this.save(rec); } catch {}
       } else if (ev.type === "agent_end") {
+        if (rec.uiTakeoverActive) {
+          rec.uiTakeoverActive = false;
+          rec.broadcast("ui_takeover", { active: false, reason: "agent_end" });
+        }
+        this.cancelAllUiActions(rec, "任务已结束");
         rec.live = { active: false, startedAt: 0, blocks: [] };
         rec.toolTimers.clear();
         if (rec.queuedItems.length && !rec.agent.hasQueuedMessages()) {

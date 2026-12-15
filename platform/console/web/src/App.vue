@@ -22,6 +22,7 @@ import LogsView from "./views/LogsView.vue";
 import ConfirmModal from "./components/ConfirmModal.vue";
 import JobDrawer from "./components/JobDrawer.vue";
 import OpsAgentDock from "./components/OpsAgentDock.vue";
+import AgentOverlay from "./components/AgentOverlay.vue";
 import RequestDrawer from "./components/RequestDrawer.vue";
 import CommandPalette from "./components/CommandPalette.vue";
 import GlassSelect from "./components/ui/GlassSelect.vue";
@@ -212,6 +213,7 @@ onMounted(() => {
     <ConfirmModal />
     <JobDrawer v-if="store.isAdmin" />
     <OpsAgentDock />
+    <AgentOverlay />
     <RequestDrawer v-if="store.isAdmin" />
     <CommandPalette />
     <Transition name="modal-spring">

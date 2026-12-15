@@ -208,7 +208,7 @@ const server = http.createServer(async (req, res) => {
       return sendJson(res, ok ? 200 : 404, { ok, data: store.publicQueueView(rec) });
     }
 
-    const mSess = p.match(/^\/sessions\/([a-zA-Z0-9_-]+)(?:\/(chat|events|abort|steer|queue|confirm|compact|rename))?$/);
+    const mSess = p.match(/^\/sessions\/([a-zA-Z0-9_-]+)(?:\/(chat|events|abort|steer|queue|confirm|compact|rename|ui-result|ui-takeover))?$/);
     if (mSess) {
       const sid = mSess[1];
       const action = mSess[2] || "";
@@ -276,6 +276,11 @@ const server = http.createServer(async (req, res) => {
         for (const entry of rec.pendingConfirms.values()) {
           try { entry.resolve(false); } catch {}
         }
+        store.cancelAllUiActions(rec, "任务已中止");
+        if (rec.uiTakeoverActive) {
+          rec.uiTakeoverActive = false;
+          rec.broadcast("ui_takeover", { active: false, reason: "abort" });
+        }
         store.clearQueued(rec);
         rec.agent.abort();
         return sendJson(res, 200, { ok: true });
@@ -292,6 +297,22 @@ const server = http.createServer(async (req, res) => {
         if (!entry) return sendJson(res, 404, { ok: false, error: "Confirmation expired or not found" });
         entry.resolve(!!body.approved);
         return sendJson(res, 200, { ok: true, approved: !!body.approved });
+      }
+
+      if (action === "ui-result" && method === "POST") {
+        const rec = lookupScopedOrReply(res, sid, scope);
+        if (!rec) return;
+        const body = await readJson(req);
+        const ok = store.resolveUiAction(rec, body.call_id, body.result || body);
+        if (!ok) return sendJson(res, 404, { ok: false, error: "UI action expired or not found" });
+        return sendJson(res, 200, { ok: true });
+      }
+
+      if (action === "ui-takeover" && method === "POST") {
+        const rec = lookupScopedOrReply(res, sid, scope);
+        if (!rec) return;
+        store.userTakeover(rec);
+        return sendJson(res, 200, { ok: true });
       }
 
       if ((action === "steer" || action === "queue") && method === "POST") {

@@ -153,7 +153,7 @@ try {
   assert.equal(bd.breakdown.system + bd.breakdown.user + bd.breakdown.tools + bd.breakdown.assistant, bd.contextTokens);
 
   // 9. Guest tool whitelist: ONLY 6 public read-only tools, zero mutating/log/file/cmd/probe tools
-  const guestTools = createOpsTools("guest");
+  const guestTools = createOpsTools("guest", { dispatchUi: async () => ({ ok: true }), requestConfirm: async () => false });
   const guestNames = guestTools.map((t) => t.name);
   assert.equal(guestTools.length, GUEST_ALLOWED_TOOLS.size);
   for (const n of guestNames) {
@@ -294,11 +294,67 @@ try {
     assert.ok(blocked, `Compliance guard failed to block URL: ${badHostUrl}`);
   }
 
+  // 17. Browser-Use UI tools registered with strict Admin vs Guest RBAC
+  const { UI_TOOL_NAMES } = await import("./ui_tools.mjs");
+  const admNames = new Set(rAdm.agent.state.tools.map((t) => t.name));
+  const gstNames = new Set(rGA.agent.state.tools.map((t) => t.name));
+  for (const n of UI_TOOL_NAMES) {
+    assert.ok(admNames.has(n), `admin missing UI tool ${n}`);
+    assert.ok(gstNames.has(n), `guest missing UI tool ${n}`);
+  }
+  const gstNav = rGA.agent.state.tools.find((t) => t.name === "ui_navigate");
+  let guestNavBlocked = false;
+  try { await gstNav.execute("tc-gnav", { route: "logs" }); } catch { guestNavBlocked = true; }
+  assert.ok(guestNavBlocked, "guest ui_navigate must reject admin-only route logs");
+
+  // 18. Browser-Use SSE -> resolveUiAction round-trip RPC
+  const uiEvents = [];
+  const fakeRes = { write: (chunk) => uiEvents.push(chunk) };
+  rAdm.sseClients.add(fakeRes);
+  const pDisp = store2.dispatchUiAction(rAdm, "inspect", { include_summary: true }, null);
+  await new Promise((r) => setTimeout(r, 15));
+  assert.equal(rAdm.pendingUiActions.size, 1);
+  const [cid] = [...rAdm.pendingUiActions.keys()];
+  assert.ok(uiEvents.some((e) => e.includes("event: ui_takeover") && e.includes("\"active\":true")));
+  assert.ok(uiEvents.some((e) => e.includes("event: ui_action") && e.includes(cid)));
+  assert.equal(store2.resolveUiAction(rAdm, cid, { ok: true, snapshot: "Page: /infra#/overview" }), true);
+  const dispOut = await pDisp;
+  assert.equal(dispOut.ok, true);
+  assert.equal(dispOut.snapshot, "Page: /infra#/overview");
+
+  // 19. Two-phase HITL confirmation on high-risk ui_click
+  const admClick = rAdm.agent.state.tools.find((t) => t.name === "ui_click");
+  const pClick = admClick.execute("tc-hi", { ref_id: "e9", label: "重启 strata-a" }, null);
+  await new Promise((r) => setTimeout(r, 15));
+  const [cid1] = [...rAdm.pendingUiActions.keys()];
+  store2.resolveUiAction(rAdm, cid1, { ok: true, needs_confirm: true, ref_id: "e9", target_label: "重启 strata-a", risk: "high" });
+  await new Promise((r) => setTimeout(r, 15));
+  assert.equal(rAdm.pendingConfirms.size, 1, "high-risk ui_click must trigger HITL confirm_request");
+  const [cfmEntry] = [...rAdm.pendingConfirms.values()];
+  assert.equal(cfmEntry.toolName, "ui_click");
+  cfmEntry.resolve(true);
+  await new Promise((r) => setTimeout(r, 15));
+  const [cid2] = [...rAdm.pendingUiActions.keys()];
+  assert.equal(rAdm.pendingUiActions.get(cid2).args.confirmed, true, "second ui_click dispatch must carry confirmed=true");
+  store2.resolveUiAction(rAdm, cid2, { ok: true, target_label: "重启 strata-a", snapshot: "ok" });
+  const clickRes = await pClick;
+  assert.ok(clickRes.content[0].text.includes("重启 strata-a"));
+
+  // 20. userTakeover immediately cancels pending UI actions and emits ui_takeover active=false
+  const pHold = store2.dispatchUiAction(rAdm, "scroll", { direction: "down" }, null);
+  await new Promise((r) => setTimeout(r, 15));
+  store2.userTakeover(rAdm);
+  const holdOut = await pHold;
+  assert.equal(holdOut.abortedByUser, true);
+  assert.equal(rAdm.uiTakeoverActive, false);
+  assert.ok(uiEvents.some((e) => e.includes("event: ui_takeover") && e.includes("user_takeover")));
+  rAdm.sseClients.delete(fakeRes);
+
   store2.remove(rAdm.id);
   store2.remove(rGA.id);
   store2.remove(rec.id);
   assert.equal(store2.get(rec.id), null);
-  console.log("[PASS] infra-agent unit & safety tests passed (16/16)");
+  console.log("[PASS] infra-agent unit & safety tests passed (20/20)");
 } finally {
   fs.rmSync(tmpDir, { recursive: true, force: true });
 }

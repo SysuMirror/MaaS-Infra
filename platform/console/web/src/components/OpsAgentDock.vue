@@ -4,6 +4,7 @@ import { infraApi } from "../api/client";
 import { showToast, store, toggleAgentCenter } from "../stores/console";
 import { renderMarkdown } from "../utils/markdown";
 import { formatArgChips, formatConfirmMeta, summarizeToolOutput } from "../utils/formatters";
+import { executeUiAction, setTakeoverState } from "../composables/useBrowserAgent";
 import GlassSwitch from "./ui/GlassSwitch.vue";
 import Icon from "./ui/Icon.vue";
 
@@ -62,7 +63,7 @@ const contextBuckets = computed(() => {
   const win = Math.max(1, m.contextWindow || 131072);
   const pct = (v) => Number(((v * 100) / win).toFixed(2));
   return [
-    { key: "system", label: store.isAdmin ? "系统提示与 15 工具定义" : "系统提示与 8 只读工具", tokens: bd.system || 0, pct: pct(bd.system || 0), color: "#64748b" },
+    { key: "system", label: store.isAdmin ? "系统提示与 22 工具定义" : "系统提示与 15 只读工具", tokens: bd.system || 0, pct: pct(bd.system || 0), color: "#64748b" },
     { key: "user", label: "用户输入与附件", tokens: bd.user || 0, pct: pct(bd.user || 0), color: "#1ea896" },
     { key: "tools", label: "工具调用与返回数据", tokens: bd.tools || 0, pct: pct(bd.tools || 0), color: "#d98a2b" },
     { key: "assistant", label: "思考过程与助手回复", tokens: bd.assistant || 0, pct: pct(bd.assistant || 0), color: "#7c6ae6" },
@@ -103,6 +104,7 @@ const MENTION_ITEMS = [
 ];
 
 const SLASH_COMMANDS = [
+  { cmd: "/tour", label: "/tour", desc: "开启浏览器接管，模拟光标带看巡检 /infra 关键面板", icon: "spark", prompt: "请开启页内浏览器操控模式，用模拟光标带我依次巡检 /infra 的总览、显卡和推理面板，并高亮讲解最关键的实时指标。" },
   { cmd: "/health", label: "/health", desc: "全面体检集群状态、告警与 GPU 利用率", icon: "activity", prompt: "全面体检当前集群状态、告警和 GPU 利用率" },
   { cmd: "/gpu", label: "/gpu", desc: "查看 3 张 4090D 与 Spark 显存及进程归属", icon: "cpu", prompt: "查看 3 张 4090D 和 Spark GB10 的显存占用、温度和具体进程归属" },
   { cmd: "/infer", label: "/infer", desc: "分析近 24h 延迟分位（P50/P95/P99）与缓存命中", icon: "chart", prompt: "分析近 24h 推理延迟分位（P50/P95/P99）、解码吞吐和 KV 缓存命中率" },
@@ -422,6 +424,13 @@ const toolLabels = {
   cleanup_storage: "清理临时存储",
   web_search: "联网搜索",
   web_fetch: "读取网页正文",
+  ui_inspect_page: "感知当前页面",
+  ui_navigate: "切换控制台页面",
+  ui_click: "点击页面控件",
+  ui_type: "输入页面内容",
+  ui_select: "选择下拉选项",
+  ui_highlight: "高亮讲解元素",
+  ui_scroll: "滚动页面视图",
 };
 
 const toolIcons = {
@@ -440,6 +449,13 @@ const toolIcons = {
   cleanup_storage: "trash",
   web_search: "globe",
   web_fetch: "globe",
+  ui_inspect_page: "scan",
+  ui_navigate: "spark",
+  ui_click: "spark",
+  ui_type: "terminal",
+  ui_select: "sliders",
+  ui_highlight: "spark",
+  ui_scroll: "activity",
 };
 
 function toolStateClass(blk) {
@@ -853,8 +869,36 @@ async function consumeSseStream(res, sid) {
       return;
     }
 
+    if (evt === "ui_takeover") {
+      setTakeoverState(!!data.active, { sessionId: currentId.value });
+      return;
+    }
+
+    if (evt === "ui_action") {
+      const sid = data.session_id || currentId.value;
+      const callId = data.call_id;
+      (async () => {
+        let result;
+        try {
+          result = await executeUiAction({ op: data.op, args: data.args || {} }, sid);
+        } catch (err) {
+          result = { ok: false, error: String(err?.message || err) };
+        }
+        try {
+          await fetch(`/api/infra/agent/sessions/${encodeURIComponent(sid)}/ui-result`, {
+            method: "POST",
+            credentials: "same-origin",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ call_id: callId, result }),
+          });
+        } catch {}
+      })();
+      return;
+    }
+
     if (evt === "aborted") {
       receivedTerminal = true;
+      setTakeoverState(false);
       const target = findOrCreateActiveAssistant();
       closeOpenBlocks(target, true);
       target.aborted = true;
@@ -874,6 +918,7 @@ async function consumeSseStream(res, sid) {
 
     if (evt === "done") {
       receivedTerminal = true;
+      setTakeoverState(false);
       const target = items.value[items.value.length - 1];
       if (target && target.role === "assistant") {
         closeOpenBlocks(target);
