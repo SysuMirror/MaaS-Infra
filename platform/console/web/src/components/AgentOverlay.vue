@@ -61,8 +61,7 @@ const rippleStyle = computed(() => ({
       </Transition>
 
       <!-- 3. Target Element Focus Halo + Optional Guided-Tour Annotation -->
-      <Transition name="ba-focus-spring">
-        <div
+      <div
           v-if="browserAgent.active && browserAgent.highlight.visible"
           class="ba-focus"
           :class="[`risk-${browserAgent.highlight.risk}`]"
@@ -78,7 +77,6 @@ const rippleStyle = computed(() => ({
             <span>{{ browserAgent.highlight.note }}</span>
           </div>
         </div>
-      </Transition>
 
       <!-- 4. Click Ripple Wave -->
       <div
@@ -476,13 +474,27 @@ const rippleStyle = computed(() => ({
   transform: translate(-50%, -14px) scale(0.95);
 }
 
-.ba-focus-spring-enter-active,
-.ba-focus-spring-leave-active {
-  transition: opacity 0.18s ease;
+.ba-focus {
+  animation: ba-focus-in 0.2s cubic-bezier(0.22, 1.15, 0.36, 1) both;
 }
-.ba-focus-spring-enter-from,
-.ba-focus-spring-leave-to {
-  opacity: 0;
+
+@keyframes ba-focus-in {
+  0% { opacity: 0.25; }
+  100% { opacity: 1; }
+}
+
+[data-theme="dark"] .ba-focus {
+  border-color: rgba(96, 165, 250, 0.88);
+  background: rgba(59, 130, 246, 0.10);
+  box-shadow:
+    0 0 0 4px rgba(59, 130, 246, 0.22),
+    0 12px 32px -8px rgba(37, 99, 235, 0.42);
+}
+
+[data-theme="dark"] .ba-focus-note {
+  background: rgba(15, 23, 42, 0.94);
+  border: 1px solid rgba(96, 165, 250, 0.36);
+  box-shadow: 0 10px 28px rgba(0, 0, 0, 0.48);
 }
 
 @media (max-width: 640px) {
