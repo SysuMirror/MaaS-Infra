@@ -13306,6 +13306,9 @@ int main(int argc, char** argv) {
             if (want_cvec != cvec_cached) {
                 live_ok = false;
                 checks.clear();
+                resume = 0;
+                from_live = false;
+                lent_slot = -1;
                 cvec_cached = want_cvec;
             }
             if (strata::kernels::cvec().loaded()) strata::kernels::cvec_set_enabled(want_cvec);
@@ -13331,8 +13334,7 @@ int main(int argc, char** argv) {
                     return 1;
                 }
             }
-            int64_t reread_to = -1;   // STRATA_CKPT_REREAD only: read [0, reread_to) again instead of restoring
-            if (resume == 0) {
+            auto zero_all_stages = [&]() {
                 strata::core::session_zero(ss, g, nullptr, main_cs);
                 cudaStreamSynchronize(main_stream);
                 for (auto& st : stages) {
@@ -13340,6 +13342,10 @@ int main(int argc, char** argv) {
                     strata::core::session_zero(st->ss, g, nullptr, (void*) st->stream);
                     cudaStreamSynchronize(st->stream);
                 }
+            };
+            int64_t reread_to = -1;   // STRATA_CKPT_REREAD only: read [0, reread_to) again instead of restoring
+            if (resume == 0) {
+                zero_all_stages();
                 checks.clear();
             } else if (!from_live) {
                 ConvCheckpoint* c = nullptr;
@@ -13352,31 +13358,40 @@ int main(int argc, char** argv) {
                 if (c != nullptr) c->used = ++check_clock;   // mounting through it is the use LRU counts
                 static const bool reread = std::getenv("STRATA_CKPT_REREAD") != nullptr;
                 if (reread && c != nullptr) {
-                    // THE CHECK OF THE CHECKPOINT: instead of restoring it, read its tokens again from position 0 in
-                    // one run (below, with the prompt path's slots lent like any read) - the same chunks the request
-                    // that saved it read them in, when that request started at 0.  With the VRAM expert set fixed
-                    // (--adapt-swaps 0) the answer must match the restored one token for token; anything the
-                    // checkpoint missed shows up as a difference.
-                    strata::core::session_zero(ss, g, nullptr, main_cs);
-                    cudaStreamSynchronize(main_stream);
-                    for (auto& st : stages) {
-                        const strata::core::OnDevice on(st->dev);
-                        strata::core::session_zero(st->ss, g, nullptr, (void*) st->stream);
-                        cudaStreamSynchronize(st->stream);
-                    }
+                    zero_all_stages();
                     reread_to = resume;
                     std::fprintf(stderr, "strata serve: STRATA_CKPT_REREAD: reading %lld tokens again instead of "
                                          "restoring\n", (long long) resume);
-                } else if (c == nullptr || !checkpoint_restore(*c, ss, g) || c->stage_parts.size() != stages.size() ||
-                           [&] {
-                               for (size_t i = 0; i < stages.size(); ++i) {
-                                   const strata::core::OnDevice on(stages[i]->dev);
-                                   if (!checkpoint_restore(c->stage_parts[i], stages[i]->ss, g)) return true;
-                               }
-                               return false;
-                           }()) {
-                    std::printf("ERR restoring a conversation checkpoint failed\n");
-                    return 1;
+                } else {
+                    const bool missing = (c == nullptr || c->stage_parts.size() != stages.size());
+                    bool restore_ok = !missing && checkpoint_restore(*c, ss, g);
+                    if (restore_ok) {
+                        for (size_t i = 0; i < stages.size(); ++i) {
+                            const strata::core::OnDevice on(stages[i]->dev);
+                            if (!checkpoint_restore(c->stage_parts[i], stages[i]->ss, g)) { restore_ok = false; break; }
+                        }
+                    }
+                    if (!restore_ok) {
+                        // [SSE stability fix] A missing/misaligned checkpoint (e.g., conversation_checkpoints_merge
+                        // or STRATA_SLOT_CKPT_MOVE eviction race) is a cache miss, NOT a fatal GPU fault.
+                        // Fall back cleanly to a cold read from token 0 unless the GPU context itself faulted.
+                        if (!missing && cudaPeekAtLastError() != cudaSuccess) {
+                            std::printf("ERR restoring a conversation checkpoint failed\n");
+                            return 1;
+                        }
+                        std::fprintf(stderr, "strata serve: checkpoint at %lld unavailable (found=%d stage_parts=%zu/%zu lent_slot=%d); falling back to cold read from token 0\n",
+                                     (long long) resume, c != nullptr ? 1 : 0,
+                                     c != nullptr ? c->stage_parts.size() : (size_t) 0, stages.size(), lent_slot);
+                        zero_all_stages();
+                        checks.clear();
+                        live.clear();
+                        live_imgs.clear();
+                        resume = 0;
+                        resumed_from0 = false;
+                        resume_plan = {};
+                        lent = false;
+                        lent_slot = -1;
+                    }
                 }
                 if (lent && lent_slot == admit_slot) {
                     // the slot this request continues in drops its checkpoints at the admission: this one moves back
