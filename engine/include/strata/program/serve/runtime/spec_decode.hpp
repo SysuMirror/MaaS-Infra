@@ -55,4 +55,29 @@ struct PmtpVerdictCtx {
 /// The last stage has picked for group G's window: judge proposals, queue commits, emit, start drafts.
 bool PmtpVerdict(PmtpVerdictCtx& ctx, PGroup& G, strata::core::Verifier& vk, const int32_t* outb);
 
+struct PmtpPollDraftCtx {
+    const strata::program::Options& o;
+    std::vector<BSlot>& bs;
+    std::vector<std::unique_ptr<strata::core::MtpDrafter>>& slot_mtp;
+    std::vector<std::unique_ptr<strata::core::Dflash2Drafter>>& slot_df2;
+    std::vector<char>& pm_drafting;
+    const bool pdf2;
+    const int pm_drafts;
+    std::string& err;
+};
+
+/// Poll / finish the in-flight drafter chain of slot b: 1 landed, 0 still drafting, -1 error.
+int PmtpPollDraft(PmtpPollDraftCtx& ctx, int b, bool wait);
+
+struct PmtpSettleCtx {
+    std::vector<BSlot>& bs;
+    const int n_pipe;
+    const bool pspec;
+    std::function<int(int, bool)> poll_draft;
+    std::function<strata::core::Verifier&(int)> stage_verifier;
+};
+
+/// Drain any in-flight draft chains and wait for the queued pipelined commits on every stage.
+bool PmtpSettle(PmtpSettleCtx& ctx);
+
 }  // namespace strata::program::serve::runtime
