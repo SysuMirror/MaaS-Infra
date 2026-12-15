@@ -1458,29 +1458,152 @@ tbody tr.clickable:hover td { background: var(--surface-2); }
   font-size: 10px;
 }
 
+.ap-sessions-mask {
+  position: absolute;
+  inset: 0;
+  z-index: 24;
+  background: transparent;
+}
 .ap-sessions {
-  border-bottom: 1px solid var(--border-subtle-line);
-  background: var(--surface-2);
-  max-height: 220px;
-  overflow-y: auto;
-  padding: 8px 10px;
+  position: absolute;
+  top: 54px;
+  right: 12px;
+  width: min(352px, calc(100% - 24px));
+  max-height: min(380px, calc(100% - 118px));
+  z-index: 25;
+  border-radius: 16px;
+  border: 1px solid var(--border);
+  background: var(--surface-strong);
+  backdrop-filter: blur(26px) saturate(165%);
+  -webkit-backdrop-filter: blur(26px) saturate(165%);
+  box-shadow: 0 20px 48px -12px rgba(15, 23, 42, 0.24), inset 0 1px 0 rgba(255, 255, 255, 0.72);
   display: flex;
   flex-direction: column;
-  gap: 5px;
+  overflow: hidden;
+  transform-origin: top right;
+}
+[data-theme="dark"] .ap-sessions {
+  box-shadow: 0 24px 56px -12px rgba(0, 0, 0, 0.72), inset 0 1px 0 rgba(255, 255, 255, 0.10);
+}
+.ap-sess-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 10px 12px 9px;
+  border-bottom: 1px solid var(--border-subtle-line);
   flex-shrink: 0;
+}
+.ap-sess-htitle {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text);
+}
+.ap-sess-cnt {
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: var(--surface-hover);
+  color: var(--text-subtle);
+  font-size: 10.5px;
+  font-weight: 500;
+}
+.ap-sess-new {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 24px;
+  padding: 0 8px;
+  border-radius: 8px;
+  border: none;
+  background: transparent;
+  color: var(--accent);
+  font-size: 11.5px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: background 0.14s ease;
+}
+.ap-sess-new:hover { background: var(--accent-bg); }
+.ap-sess-list {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 6px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.ap-sess-empty {
+  font-size: 12px;
+  padding: 20px 12px;
+  text-align: center;
 }
 .ap-sess-row {
   display: flex;
   align-items: center;
-  gap: 8px;
-  padding: 7px 10px;
-  border-radius: 12px;
+  gap: 9px;
+  padding: 8px 9px;
+  border-radius: 11px;
   cursor: pointer;
-  transition: background 0.14s;
+  transition: background 0.14s ease;
 }
 .ap-sess-row:hover { background: var(--surface-hover); }
 .ap-sess-row.active { background: var(--accent-bg); }
-.ap-sess-title { font-size: 12.5px; font-weight: 500; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.ap-sess-meta { min-width: 0; flex: 1; }
+.ap-sess-title {
+  font-size: 12.5px;
+  font-weight: 500;
+  color: var(--text);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.ap-sess-sub {
+  font-size: 10.5px;
+  margin-top: 2px;
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+.ap-sess-running { color: var(--accent); font-weight: 600; }
+.ap-sess-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  flex-shrink: 0;
+  opacity: 0;
+  transition: opacity 0.14s ease;
+}
+.ap-sess-row:hover .ap-sess-actions,
+.ap-sess-row.active .ap-sess-actions,
+.ap-sess-row:focus-within .ap-sess-actions {
+  opacity: 1;
+}
+.ap-sess-act {
+  width: 26px;
+  height: 26px;
+  border-radius: 8px;
+  border: none;
+  background: transparent;
+  color: var(--text-subtle);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  transition: background 0.14s ease, color 0.14s ease;
+}
+.ap-sess-act:hover {
+  background: var(--surface-2);
+  color: var(--text);
+}
+.ap-sess-act.danger:hover {
+  background: rgba(239, 68, 68, 0.12);
+  color: #ef4444;
+}
+@media (hover: none) {
+  .ap-sess-actions { opacity: 0.78; }
+}
 .dot.muted-dot { background: var(--text-subtle); opacity: 0.45; box-shadow: none; }
 
 .ap-body {
@@ -3535,8 +3658,11 @@ a:focus-visible {
     padding-right: 14px;
   }
   .agent-panel .ap-sessions {
-    top: calc(52px + env(safe-area-inset-top));
-    max-height: 55dvh;
+    top: calc(54px + env(safe-area-inset-top));
+    left: 12px;
+    right: 12px;
+    width: auto;
+    max-height: 58dvh;
   }
   .agent-panel .ap-ctx-pop,
   .agent-panel .ap-mention-pop {

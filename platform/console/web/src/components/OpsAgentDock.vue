@@ -1533,29 +1533,44 @@ onUnmounted(() => {
           </div>
         </header>
 
-        <!-- Sessions Drawer Overlay -->
+        <!-- Floating History Popover -->
+        <div v-if="showSessions" class="ap-sessions-mask" @click="showSessions = false"></div>
         <Transition name="pop-spring">
-          <div v-if="showSessions" class="ap-sessions">
-            <div v-if="!sessions.length" class="muted" style="font-size:12px;padding:12px;text-align:center">
-              暂无历史会话
+          <div v-if="showSessions" class="ap-sessions" role="dialog" aria-label="历史对话" @click.stop>
+            <div class="ap-sess-head">
+              <span class="ap-sess-htitle">
+                历史对话
+                <span v-if="sessions.length" class="ap-sess-cnt mono">{{ sessions.length }}</span>
+              </span>
+              <button type="button" class="ap-sess-new" @click="startNewDraft">
+                <Icon name="plus" :size="12" />
+                <span>新建</span>
+              </button>
             </div>
-            <div
-              v-for="s in sessions"
-              :key="s.id"
-              class="ap-sess-row"
-              :class="{ active: s.id === currentId }"
-              @click="openSession(s.id)"
-            >
-              <span class="ap-sess-ico" :class="s.pendingConfirmCount ? 'st-warn' : s.isRunning ? 'st-ok' : ''"><Icon name="chat" :size="13" /></span>
-              <div style="min-width:0;flex:1">
-                <div class="ap-sess-title">{{ s.title }}</div>
-                <div class="mono muted" style="font-size:10.5px">
-                  {{ fmtLocalTime(s.updatedAt) }} · {{ s.messageCount }} 轮
-                  <span v-if="s.isRunning" style="color:var(--accent);font-weight:600"> · 运行中</span>
+            <div class="ap-sess-list">
+              <div v-if="!sessions.length" class="ap-sess-empty muted">
+                暂无历史对话
+              </div>
+              <div
+                v-for="s in sessions"
+                :key="s.id"
+                class="ap-sess-row"
+                :class="{ active: s.id === currentId }"
+                @click="openSession(s.id)"
+              >
+                <span class="ap-sess-ico" :class="s.pendingConfirmCount ? 'st-warn' : s.isRunning ? 'st-ok' : ''"><Icon name="chat" :size="13" /></span>
+                <div class="ap-sess-meta">
+                  <div class="ap-sess-title">{{ s.title }}</div>
+                  <div class="ap-sess-sub mono muted">
+                    <span>{{ fmtLocalTime(s.updatedAt) }} · {{ s.messageCount }} 轮</span>
+                    <span v-if="s.isRunning" class="ap-sess-running">· 运行中</span>
+                  </div>
+                </div>
+                <div class="ap-sess-actions">
+                  <button type="button" class="ap-sess-act" title="重命名" aria-label="重命名" @click.stop="renameSessionPrompt(s)"><Icon name="edit" :size="13" /></button>
+                  <button type="button" class="ap-sess-act danger" title="删除会话" aria-label="删除会话" @click.stop="removeSession(s.id)"><Icon name="trash" :size="13" /></button>
                 </div>
               </div>
-              <button class="btn icon-btn sm-ico" title="重命名" aria-label="重命名" @click.stop="renameSessionPrompt(s)"><Icon name="wrench" :size="12" /></button>
-              <button class="btn icon-btn sm-ico danger" title="删除会话" aria-label="删除会话" @click.stop="removeSession(s.id)"><Icon name="trash" :size="13" /></button>
             </div>
           </div>
         </Transition>
