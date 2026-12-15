@@ -72,6 +72,7 @@
 #include "strata/program/serve/runtime/adaptive_tier.hpp"   // [SSE deep-decouple] pure serve helpers
 #include "strata/program/serve/runtime/elastic_kv.hpp"      // [SSE deep-decouple] elastic K/V (--kv-grow)
 #include "strata/program/serve/runtime/spec_decode.hpp"
+#include "strata/program/serve/runtime/parking.hpp"
 #include "strata/program/serve/runtime/slot_state.hpp"
 #include "strata/program/serve/runtime/single_shot.hpp"     // [SSE deep-decouple] non-serve single-shot path
 #include "strata/program/serve/runtime/vram_elastic.hpp"    // [SSE deep-decouple] --vram-elastic command & relend
@@ -10417,23 +10418,12 @@ int main(int argc, char** argv) {
         // the cache (continuation restores from there) and return its paged pool blocks to the free list for reuse,
         // so idle slots do not pin pool capacity (the 1M-exhaustion cause).  sl.cached=false makes slot_source skip the
         // freed slot, routing the next turn to the parked cache image.  Default off: keeps the legacy retained-slot path.
-        static const bool free_idle_env = [] { const char* v = std::getenv("STRATA_KV_FREE_IDLE"); return v && v[0] == '1'; }();
-        static const size_t free_idle_min_tok = [] {
-            const char* v = std::getenv("STRATA_KV_FREE_IDLE_MIN_TOKENS");
-            return v && v[0] != '\0' ? (size_t) std::max(0LL, std::atoll(v)) : (size_t) 16384;
-        }();
+        strata::program::serve::runtime::FreeIdleSlotCtx free_idle_ctx{
+            bs, bslot_ss, stages, kv_paged_host,
+            [&](int b) { park_slot(b); },
+        };
         auto free_idle_slot = [&](int b) {
-            if (!free_idle_env || !kv_paged_host_env()) return;
-            BSlot& sl = bs[(size_t) b];
-            if (sl.active || sl.ids.empty() || sl.ids.size() < free_idle_min_tok) return;
-            park_slot(b);   // preserve the conversation in the cache before dropping its blocks
-            for (size_t k = 0; k < bslot_ss.size(); ++k) {
-                strata::core::SessionState& s0 = *bslot_ss[k][(size_t) b];
-                const strata::core::OnDevice on_k(k == 0 ? 0 : stages[k - 1]->dev);
-                for (int64_t j = 0; j < s0.qsa_alloc; ++j)
-                    strata::core::qsa_kv_paged_free(s0.qsa_states[s0.qsa_ord0 + j]);
-            }
-            sl.cached = false;   // no longer a live KV source; the next turn restores from the parked cache image
+            strata::program::serve::runtime::FreeIdleSlot(free_idle_ctx, b);
         };
         // one batch window over the active slots only (row t is the t-th active slot): an idle slot is not touched,
         // so it keeps the conversation it holds
@@ -11046,50 +11036,11 @@ int main(int argc, char** argv) {
                 }
         }
         // the chain (MTP) or DFlash2 block-diffusion draft of slot b has landed (1), still drafting (0), or error (-1)
+        strata::program::serve::runtime::PmtpPollDraftCtx pmtp_poll_ctx{
+            o, bs, slot_mtp, slot_df2, pm_drafting, pdf2, pm_drafts, err,
+        };
         auto pmtp_poll_draft = [&](int b, bool wait) -> int {
-            if (!pm_drafting[(size_t) b]) return 1;
-#if defined(STRATA_HAVE_DFLASH2)
-            if (pdf2) {
-                auto& d = *slot_df2[(size_t) b];
-                if (!wait) {
-                    const strata::core::OnDevice on_d(d.device());
-                    const cudaError_t q = cudaStreamQuery(d.stream());
-                    if (q == cudaErrorNotReady) return 0;
-                }
-                int32_t dd[strata::core::Dflash2Drafter::kDrafts];
-                float pp[strata::core::Dflash2Drafter::kDrafts];
-                if (!d.draft_finish(dd, pp, err)) {
-                    std::printf("ERR piped DFlash2 slot %d: %s\n", b, err.c_str());
-                    return -1;
-                }
-                pm_drafting[(size_t) b] = 0;
-                BSlot& sl = bs[(size_t) b];
-                sl.n_drafts = (int) std::min<size_t>((size_t) strata::core::Dflash2Drafter::kDrafts, sl.draft.size());
-                for (int j = 0; j < sl.n_drafts; ++j) { sl.draft[(size_t) j] = dd[j]; sl.dprob[(size_t) j] = pp[j]; }
-                sl.draft_ready = true;
-                return 1;
-            }
-#endif
-            for (;;) {
-                const int r = slot_mtp[(size_t) b]->chain_poll(err);
-                if (r < 0) { std::printf("ERR batch MTP slot %d: %s\n", b, err.c_str()); return -1; }
-                if (r == 1) break;
-                if (!wait) return 0;
-            }
-            pm_drafting[(size_t) b] = 0;
-            // the first proposal always; another while the draft layer was at least --spec-min-p sure of the one before
-            // (the solo path's rule, MtpDrafter::draft)
-            BSlot& sl = bs[(size_t) b];
-            const int32_t* tok = slot_mtp[(size_t) b]->chain_tok();
-            const float* prob = slot_mtp[(size_t) b]->chain_prob();
-            sl.n_drafts = 1;
-            sl.draft[0] = tok[0];
-            while (sl.n_drafts < pm_drafts && prob[sl.n_drafts - 1] >= (float) o.spec_min_p) {
-                sl.draft[(size_t) sl.n_drafts] = tok[sl.n_drafts];
-                ++sl.n_drafts;
-            }
-            sl.draft_ready = true;
-            return 1;
+            return strata::program::serve::runtime::PmtpPollDraft(pmtp_poll_ctx, b, wait);
         };
         // STRATA_PIPED_MTP: the last stage has picked for group gi's window (its slot's token and G.S - 1 proposals).
         // Judge the proposals, queue every stage's commit of the kept rows (each stage runs it before that group's next
@@ -11107,19 +11058,13 @@ int main(int argc, char** argv) {
         };
         // STRATA_PIPED_MTP / STRATA_PIPED_DF2: the commits queued after the verdicts have run on every stage, so whatever reads a slot's
         // sessions next (an admission, a parked conversation, the solo path taking a slot back) sees its final state
+        strata::program::serve::runtime::PmtpSettleCtx pmtp_settle_ctx{
+            bs, n_pipe, pspec,
+            [&](int b, bool wait) -> int { return pmtp_poll_draft(b, wait); },
+            [&](int k) -> strata::core::Verifier& { return stage_verifier(k); },
+        };
         auto pmtp_settle = [&]() -> bool {
-            if (!pspec) return true;
-            for (int b = 0; b < (int) bs.size(); ++b)   // (a chain in flight would refuse the drafter's next use)
-                if (pmtp_poll_draft(b, true) < 0) return false;
-            for (int k = 0; k < n_pipe; ++k) {
-                strata::core::Verifier& vk = stage_verifier(k);
-                const strata::core::OnDevice on_k(vk.device());
-                if (cudaStreamSynchronize(vk.stream()) != cudaSuccess) {
-                    std::printf("ERR a pipelined commit failed on stage %d\n", k + 1);
-                    return false;
-                }
-            }
-            return true;
+            return strata::program::serve::runtime::PmtpSettle(pmtp_settle_ctx);
         };
         // STRATA_PIPE_ADAPT_EVERY=N (opt-in; unset or 0: off, as before): the pipelined groups start no adaptive-tier round
         // of their own (batch_step starts one every --adapt-every windows; pump below never does), so under steady parallel
