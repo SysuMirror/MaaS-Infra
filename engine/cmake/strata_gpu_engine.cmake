@@ -705,6 +705,23 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
     add_dependencies(strata-serve-modules strata-mod-${_mod})
   endforeach()
 
+  # Whole-archive smoke binaries for the main engine subsystem libraries too (each links without
+  # generate.cpp): ninja strata-mod-engine_<name> or ninja strata-engine-modules.
+  add_custom_target(strata-engine-modules)
+  set(_engine_mod_names core kernels kernels_cpu prefill spec model_qwen4 artifact plan)
+  set(_engine_mod_libs strata_core strata_kernels strata_kernels_cpu strata_prefill strata_spec strata_model_qwen4 strata_artifact strata_plan)
+  list(LENGTH _engine_mod_names _n)
+  math(EXPR _last "${_n} - 1")
+  foreach(_i RANGE ${_last})
+    list(GET _engine_mod_names ${_i} _ename)
+    list(GET _engine_mod_libs ${_i} _elib)
+    add_executable(strata-mod-engine_${_ename} EXCLUDE_FROM_ALL src/program/serve_module_smoke.cpp)
+    target_include_directories(strata-mod-engine_${_ename} PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${_strata_gpu_include_directories})
+    target_link_libraries(strata-mod-engine_${_ename} PRIVATE
+      "$<LINK_LIBRARY:WHOLE_ARCHIVE,${_elib}>" strata_engine strata_prefill strata_spec ${_strata_gpu_runtime_target})
+    add_dependencies(strata-engine-modules strata-mod-engine_${_ename})
+  endforeach()
+
   add_executable(strata src/program/generate.cpp)
   strata_utf8_manifest(strata)
   target_include_directories(strata PRIVATE ${_strata_gpu_include_directories})
