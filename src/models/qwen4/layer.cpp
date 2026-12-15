@@ -1144,7 +1144,9 @@ const std::string& kernel_model_id() {
 bool dispatch_gdn_layer(const WeightTable& tables, const ModelGeometry& g, int64_t layer,
                         const GdnBuffers& b, const float* mixed, float* out, void* stream,
                         std::string& err) {
-    const GdnLayerFn fn = KernelRegistry::instance().resolve_as<GdnLayerFn>(
+    // Resolved once per process: the hot path is one indirect call, identical to the direct call
+    // when the registry is not installed (unit tests that compose layers directly).
+    static const GdnLayerFn fn = KernelRegistry::instance().resolve_as<GdnLayerFn>(
         OpKind::kGdnRecurrence, "bf16", kernel_arch_tag(), kernel_model_id());
     if (fn != nullptr) return fn(tables, g, layer, b, mixed, out, stream, err);
     return gdn_layer(tables, g, layer, b, mixed, out, stream, err);
@@ -1153,7 +1155,7 @@ bool dispatch_gdn_layer(const WeightTable& tables, const ModelGeometry& g, int64
 bool dispatch_qsa_layer(const WeightTable& tables, const ModelGeometry& g, int64_t layer, int64_t pos,
                         int32_t pos_base, const QsaState& st, const QsaBuffers& b, const float* x, float* out,
                         void* stream, std::string& err, float* dump) {
-    const QsaLayerFn fn = KernelRegistry::instance().resolve_as<QsaLayerFn>(
+    static const QsaLayerFn fn = KernelRegistry::instance().resolve_as<QsaLayerFn>(
         OpKind::kAttentionDecode, "bf16", kernel_arch_tag(), kernel_model_id());
     if (fn != nullptr) return fn(tables, g, layer, pos, pos_base, st, b, x, out, stream, err, dump);
     return qsa_layer(tables, g, layer, pos, pos_base, st, b, x, out, stream, err, dump);
@@ -1162,7 +1164,7 @@ bool dispatch_qsa_layer(const WeightTable& tables, const ModelGeometry& g, int64
 bool dispatch_moe_route(const WeightTable& tables, const ModelGeometry& g, int64_t layer, int64_t k,
                         const MoEBuffers& b, const float* x, void* stream, std::string& err,
                         const Doorbell* db) {
-    const MoeRouteFn fn = KernelRegistry::instance().resolve_as<MoeRouteFn>(
+    static const MoeRouteFn fn = KernelRegistry::instance().resolve_as<MoeRouteFn>(
         OpKind::kMoERoute, "bf16", kernel_arch_tag(), kernel_model_id());
     if (fn != nullptr) return fn(tables, g, layer, k, b, x, stream, err, db);
     return moe_route(tables, g, layer, k, b, x, stream, err, db);
@@ -1170,7 +1172,7 @@ bool dispatch_moe_route(const WeightTable& tables, const ModelGeometry& g, int64
 
 bool dispatch_moe_combine(const ModelGeometry& g, int64_t layer, int64_t k, const MoEBuffers& b,
                           const float* parts, float* out, void* stream, std::string& err) {
-    const MoeCombineFn fn = KernelRegistry::instance().resolve_as<MoeCombineFn>(
+    static const MoeCombineFn fn = KernelRegistry::instance().resolve_as<MoeCombineFn>(
         OpKind::kMoECombine, "bf16", kernel_arch_tag(), kernel_model_id());
     if (fn != nullptr) return fn(g, layer, k, b, parts, out, stream, err);
     return moe_combine_parts(g, layer, k, b, parts, out, stream, err);
@@ -1179,7 +1181,7 @@ bool dispatch_moe_combine(const ModelGeometry& g, int64_t layer, int64_t k, cons
 bool dispatch_moe_finish(const WeightTable& tables, const ModelGeometry& g, int64_t layer, int64_t k,
                          const MoEBuffers& b, const float* x, const float* parts, float* out, void* stream,
                          std::string& err) {
-    const MoeFinishFn fn = KernelRegistry::instance().resolve_as<MoeFinishFn>(
+    static const MoeFinishFn fn = KernelRegistry::instance().resolve_as<MoeFinishFn>(
         OpKind::kMoEFinish, "bf16", kernel_arch_tag(), kernel_model_id());
     if (fn != nullptr) return fn(tables, g, layer, k, b, x, parts, out, stream, err);
     return moe_finish(tables, g, layer, k, b, x, parts, out, stream, err);
