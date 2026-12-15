@@ -399,7 +399,8 @@ def set_llm_gpus(gpus: list[int], dry_run: bool = False, actor: str = "cli", log
             env["STRATA_QFUSE"] = "1"
             env["STRATA_DF_PLE"] = "1"
             env["STRATA_VERIFY_QDEDUP"] = "1"
-            env["STRATA_KV_FREE_IDLE_MIN_TOKENS"] = "16384"
+            env["STRATA_KV_FREE_IDLE"] = "0"
+            env["STRATA_HYBRID_PREFIX_MIB"] = "0"
             if use_df2:
                 args = _set_kv(args, "--short-read", "16")
                 args = _set_kv(args, "--conversation-cache-min-tokens", "512")
