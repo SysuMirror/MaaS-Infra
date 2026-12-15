@@ -574,6 +574,7 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
     src/program/serve/runtime/vram_elastic.cpp
     src/program/serve/runtime/spec_decode.cpp
     src/program/serve/runtime/parking.cpp
+    src/program/serve/runtime/session_io.cpp
     src/program/serve/engine/ipc_emit.cpp
     src/program/serve/engine/slot_manager.cpp
     src/program/serve/engine/scheduler.cpp)
