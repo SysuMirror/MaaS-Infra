@@ -117,7 +117,7 @@ const rippleStyle = computed(() => ({
   </Teleport>
 </template>
 
-<style scoped>
+<style>
 .agent-overlay-root {
   position: fixed;
   inset: 0;
@@ -207,7 +207,7 @@ const rippleStyle = computed(() => ({
   line-height: 1.2;
 }
 
-:global([data-theme="dark"]) .ba-pill {
+[data-theme="dark"] .ba-pill {
   background: rgba(18, 22, 32, 0.86);
   border-color: rgba(99, 146, 255, 0.34);
   box-shadow:
@@ -232,7 +232,7 @@ const rippleStyle = computed(() => ({
   flex-shrink: 0;
 }
 
-:global([data-theme="dark"]) .ba-pill-indicator {
+[data-theme="dark"] .ba-pill-indicator {
   color: #7dd3fc;
 }
 
@@ -283,7 +283,7 @@ const rippleStyle = computed(() => ({
   white-space: nowrap;
 }
 
-:global([data-theme="dark"]) .ba-takeover-btn {
+[data-theme="dark"] .ba-takeover-btn {
   border-color: rgba(255, 255, 255, 0.14);
   background: rgba(255, 255, 255, 0.08);
 }
@@ -295,7 +295,7 @@ const rippleStyle = computed(() => ({
   transform: scale(1.03);
 }
 
-:global([data-theme="dark"]) .ba-takeover-btn:hover {
+[data-theme="dark"] .ba-takeover-btn:hover {
   color: #fca5a5;
 }
 

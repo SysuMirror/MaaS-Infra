@@ -4,7 +4,7 @@ import { infraApi } from "../api/client";
 import { showToast, store, toggleAgentCenter } from "../stores/console";
 import { renderMarkdown } from "../utils/markdown";
 import { formatArgChips, formatConfirmMeta, summarizeToolOutput } from "../utils/formatters";
-import { executeUiAction, setTakeoverState } from "../composables/useBrowserAgent";
+import { browserAgent, executeUiAction, setTakeoverState } from "../composables/useBrowserAgent";
 import GlassSwitch from "./ui/GlassSwitch.vue";
 import Icon from "./ui/Icon.vue";
 
@@ -1407,6 +1407,7 @@ function onKeyGlobal(e) {
     return;
   }
   if (e.key === "Escape") {
+    if (browserAgent.active) return;
     if (lightboxSrc.value) { lightboxSrc.value = ""; return; }
     if (showContextPop.value) { showContextPop.value = false; return; }
     if (store.agentOpen) {
