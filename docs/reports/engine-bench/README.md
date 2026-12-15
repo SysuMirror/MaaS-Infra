@@ -130,6 +130,7 @@ print(s.pivot_table(index="x_value_num", columns=["release", "metric"], values="
   n=1/2/4/6/8/12 = 168.8/264.5/259.0/357.1/393.1/335.7 tok/s，最终套件见 `raw/qwen4-opt-kvpreempt-20261215/concurrency.json`；
   稳态 512-token 数据更稳定，建议作为 decode 并发主图。
 - **`vram_free_mib` 数组**：是本地 `nvidia-smi` 三个 GPU 的 free（本部署用 GPU0/1；数组下标不是全局 GPU 号，`notes` 用 `gpu_index_local`）。
+- **提交身份**：2026-12-15 用户更正 git 提交身份为 `Sakjijdidji55 <182387746+Sakjijdidji55@users.noreply.github.com>`；引擎分支 5 个提交已重写为此身份（旧提交 `672fa3178`/`ac2206a4f`/`f34f29117`/`d0f75a3f6`/`6f5cbfe5a` → 新 `dceb86a1b`/`5d517dd46`/`d113ac762`/`5fc95f5ea`/`40279723d`），旧 tip 保留远端 tag `orig-engine-decouple-opt-20261215`。`releases.csv` 用新 `git_sha`；不可变 release 目录 `qwen4-dec-d0f75a3f6`/`qwen4-opt-kvpreempt-20261215` 内 `RELEASE.json`/`BUILD.json` 的旧 `git_sha` 为历史记录，代码树完全相同。
 - **密钥**：本存档只包含测量 JSON/日志/报告，不含任何 API key、profile/env 备份。
 - **原始来源目录**：`/home/cloud/wt/decouple-serve-engine/prod-bench-20261215/`（完整日志与临时文件），
   MinIO 备份：`qwen-3.8-flash/engine-bench-20261215/`。

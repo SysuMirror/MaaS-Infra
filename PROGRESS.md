@@ -4,7 +4,7 @@
 > 配套 skill：`~/.claude/skills/engine-opt-board/SKILL.md`；任务表：`~/.agent/engine-board/tasks.json`。
 
 ## 基线
-- 生产：`releases/current -> qwen4-opt-kvpreempt-20261215`（sha `9c867f2b`，strata 0.1.61，分支 `feat/decouple-serve-engine` @ `6f5cbfe5a`（基于 `d0f75a3f6`）；2026-12-15 22:55 CST 无流量窗口切换，verify_contract 20/20；回滚 `qwen4-dec-d0f75a3f6` sha `d268a3b1` / `qwen4-opt-p7` sha `091df444`）；profile `maas/llm/profiles/qwen4-uncensored.json`（已调：cache 32768MiB/64槽/min1024，batch 8/groups 4）
+- 生产：`releases/current -> qwen4-opt-kvpreempt-20261215`（sha `9c867f2b`，strata 0.1.61，分支 `feat/decouple-serve-engine` @ `40279723d`（基于 `5fc95f5ea`；身份重写前旧提交 `6f5cbfe5a`/`d0f75a3f6`，旧 tip 保留 tag `orig-engine-decouple-opt-20261215`）；2026-12-15 22:55 CST 无流量窗口切换，verify_contract 20/20；回滚 `qwen4-dec-d0f75a3f6` sha `d268a3b1` / `qwen4-opt-p7` sha `091df444`）；profile `maas/llm/profiles/qwen4-uncensored.json`（已调：cache 32768MiB/64槽/min1024，batch 8/groups 4）
 - 生产代码：`/home/cloud/maas/llm/engines/strata/dev`，分支 `feat/layer-split-concurrent-admit` @ `c9db8e20e`（当前线上 release 来自 `wt/decouple-serve-engine` 分支；Python adapter 改动在主仓工作区 `engine_ipc.py` 未提交，备份在 `wt/decouple-serve-engine/prod-bench-20261215/engine_ipc.py.before-preempt-20261215`）
 - 对比记录存档（机器可读，供后续做图）：`docs/reports/engine-bench/`（`README.md` 数据字典、`releases.csv`、`metrics_long.csv`、`compare_20261215_*.csv/.md`、`raw/` 原始 JSON、`manifest.json`；MinIO `qwen-3.8-flash/engine-bench-20261215/`）
 - DSV：`/home/cloud/engine-dsv41-dev`，分支 `feat/dsv41-1214` @ `ed88d3765`（未上线）
@@ -15,7 +15,7 @@
 | Worktree | 分支 | 基点/HEAD | 负责工作 | Owner / 状态 |
 |---|---|---|---|---|
 | `/home/cloud/maas/llm/engines/strata/dev` | `feat/layer-split-concurrent-admit` | `c9db8e20e` | 集成分支 / 生产代码来源 | 集成 owner（非集成任务**勿改**） |
-| `/home/cloud/wt/decouple-serve-engine` | `feat/decouple-serve-engine` | `c9db8e20e` → `6f5cbfe5a` | **引擎解耦主线（DEC）+ OPT-3/OPT-4 性能优化（TTFT/KV 缓存/并发 decode）** | decouple-serve-engine（DEC-0 done；OPT-3/OPT-4 进行中；2026-12-15 提交 `672fa3178`/`ac2206a4f`/`f34f29117`/`d0f75a3f6`/`6f5cbfe5a`；**已部署生产** `qwen4-opt-kvpreempt-20261215`：BYIELD 抢占 + layer-split checkpoint 链修复 + cache 32768MiB/64槽/min1024 + batch 8/groups 4；verify_contract 20/20；报告 `docs/reports/DEC-ENGINE-DECOUPLE-2026-12-15.md`、`docs/reports/OPT-ENGINE-2026-12-15.md`、`wt/decouple-serve-engine/prod-bench-20261215/CLEAN_COMPARE.md` / `opt_20261215/`） |
+| `/home/cloud/wt/decouple-serve-engine` | `feat/decouple-serve-engine` | `c9db8e20e` → `40279723d` | **引擎解耦主线（DEC）+ OPT-3/OPT-4 性能优化（TTFT/KV 缓存/并发 decode）** | decouple-serve-engine（DEC-0 done；OPT-3/OPT-4 进行中；2026-12-15 提交（Sakjijdidji55 身份）`dceb86a1b`/`5d517dd46`/`d113ac762`/`5fc95f5ea`/`40279723d`；身份重写前旧 shas 保留 tag `orig-engine-decouple-opt-20261215`；**已部署生产** `qwen4-opt-kvpreempt-20261215`：BYIELD 抢占 + layer-split checkpoint 链修复 + cache 32768MiB/64槽/min1024 + batch 8/groups 4；verify_contract 20/20；报告 `docs/reports/DEC-ENGINE-DECOUPLE-2026-12-15.md`、`docs/reports/OPT-ENGINE-2026-12-15.md`、`wt/decouple-serve-engine/prod-bench-20261215/CLEAN_COMPARE.md` / `opt_20261215/`） |
 | `/home/cloud/engine-dsv41-dev` | `feat/dsv41-1214` | `ed88d3765` | P2-2 DSV 插件基础层（DSV-1..4） | 暂停，等 DEC-4/5/6 契约 |
 | `/home/cloud/engine-baseline-e393e3b` | baseline clone | `e393e3bbf` | 旧生产基线只读参考 | 另一会话（勿动） |
 
@@ -68,7 +68,7 @@
 - **一个 worktree 一个 writer**：并行任务 `git worktree add /home/cloud/wt/<task> -b feat/<task> c9db8e20e`；`dev` 是集成/生产分支，勿多人同改。每个 worktree 用独立 build 目录，禁止两个 ninja 共用同一 build 目录。
 - **认领流程**：`tools/engine-board claim <ID> --owner <名> --worktree <路径> --branch <分支>` → `check` 零冲突 → 开发 → `release <ID> --done --note "commit; 测试"`。有 CONFLICT 停手协调。
 - **不要碰**：别人认领路径/worktree、`engine-baseline-*`、生产进程；不 `merge/cherry-pick upstream/main`。
-- **Git**：不改全局 `~/.gitconfig`；显式 `git -c user.name=howtomakeaname -c user.email=82312111+howtomakeaname@users.noreply.github.com commit`。
+- **Git**：不改全局 `~/.gitconfig`；提交必须用 `Sakjijdidji55` 身份：`git -c user.name=Sakjijdidji55 -c user.email=182387746+Sakjijdidji55@users.noreply.github.com commit`（2026-12-15 用户更正，勿再用 howtomakeaname）。
 
 ## 门禁
 1. **编译绿**：本 worktree build 目录 `ninja strata` exit 0（`-Werror=return-type`；重构做行保全/逐字校验，行为不变）。

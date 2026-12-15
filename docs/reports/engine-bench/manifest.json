@@ -119,12 +119,12 @@
   },
   "outputs": {
     "releases.csv": {
-      "bytes": 1514,
-      "sha256": "f12a0f63f08e08a3cc3604ca1fbd6b734ebc8570859dce7bb589c12a445d4e15"
+      "bytes": 1833,
+      "sha256": "88a0f93f48ce8fb4b98080ef7a578dd0d2543f8ab00d5a63a8492638534fa1f9"
     },
     "metrics_long.csv": {
       "bytes": 332711,
-      "sha256": "74517c89725b8b8ddd54531e87524cb08d2e4e774f7b9ba7d96bb115acf121c9"
+      "sha256": "615e0d95a04dfad81339c7cb107b2c5d30fa1f80019717776b440caf9da8d580"
     },
     "compare_20261215_dec_vs_opt.csv": {
       "bytes": 7279,

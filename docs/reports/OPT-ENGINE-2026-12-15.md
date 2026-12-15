@@ -5,7 +5,7 @@
 > 当前生产 release：`/home/cloud/maas/llm/releases/qwen4-opt-kvpreempt-20261215`（`releases/current` 指向它；
 > `strata-qwen4-0.1.61-sha.9c867f2b`，sha256 `9c867f2b240b037c3bad6ab205c21cb7cd9cbaa24736a4db091665b2cb0ad577`；
 > 基线为 `qwen4-dec-d0f75a3f6` sha `d268a3b1` / `qwen4-opt-p7` sha `091df444`）。
-> 引擎提交：`6f5cbfe5a`（worktree `/home/cloud/wt/decouple-serve-engine`，分支 `feat/decouple-serve-engine`）。
+> 引擎提交：`40279723d`（Sakjijdidji55 身份重写后；原提交 `6f5cbfe5a` 保留 tag `orig-engine-decouple-opt-20261215`；worktree `/home/cloud/wt/decouple-serve-engine`，分支 `feat/decouple-serve-engine`）。
 > 原始结果：`/home/cloud/wt/decouple-serve-engine/prod-bench-20261215/opt_20261215/`。
 
 ## 1. 改动一览
@@ -34,7 +34,7 @@
 
 ### 1.2 KV 组件：layer-split checkpoint 链在 park 时被清空的 bug（命中率/TTFT）
 
-文件：`src/program/generate.cpp`（提交 `6f5cbfe5a`）。
+文件：`src/program/generate.cpp`（提交 `40279723d`；身份重写前 `6f5cbfe5a`，树内容相同）。
 
 - 现象（证据）：新配置下 4 个共享 9401-token 长 system prompt 的兄弟对话（`cache_probe.py --siblings-only`），
   第 2–4 个都 `cached_tokens=0`、TTFT 1.09–1.23s；引擎日志每次都出现
@@ -169,6 +169,6 @@
     `decode.json` / `opt_probe.log`、`final_long.json`、`final_concurrency.json`、`final_decode.json`、
     `final_solo.json`、`final_quality.json`、`verify_contract_final.log`、`engine_ipc_preempt.diff`、
     `engine_kv_merge_fix.patch`、`qwen4-uncensored.json.bak-before-opt`（敏感，不入 MinIO/git）。
-- 引擎代码改动：worktree `/home/cloud/wt/decouple-serve-engine` 提交 `6f5cbfe5a`；
+- 引擎代码改动：worktree `/home/cloud/wt/decouple-serve-engine` 提交 `40279723d`（Sakjijdidji55 身份；身份重写前旧提交 `672fa3178`/`ac2206a4f`/`f34f29117`/`d0f75a3f6`/`6f5cbfe5a`，旧 tip 保留 tag `orig-engine-decouple-opt-20261215`；不可变 release 元数据中的旧 `git_sha` 指向同一代码树）；
   Python 改动在主仓工作区未提交（避免混入主仓其他会话改动），diff 见上。
 - 已备份 MinIO：`qwen-3.8-flash/opt-20261215/`（报告 + 非敏感数据/日志/diff/发布元数据；不含 profile/env 备份）。
