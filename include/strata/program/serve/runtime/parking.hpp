@@ -5,6 +5,7 @@
 #include "strata/core/conversation_cache.hpp"
 #include "strata/core/conversation_memory.hpp"
 #include "strata/core/conversation_segment_pool.hpp"
+#include "strata/core/mtp.hpp"
 #include "strata/core/session.hpp"
 #include "strata/program/conv_checkpoint.hpp"
 #include "strata/program/options.hpp"
@@ -69,5 +70,29 @@ struct ParkConversationCtx {
 /// Park one conversation into the cache.  Returns false only on a capture error (err set); a skipped park
 /// (minimum tokens, budget, RAM floor, bad_alloc) returns true, as the inline lambda did.
 bool ParkConversation(ParkConversationCtx& ctx, const ParkSource& src, size_t held);
+
+/// park_slot: save an idle batch slot's conversation before an admission overwrites it.
+struct ParkSlotCtx {
+    std::vector<BSlot>& bs;
+    const std::vector<std::vector<std::unique_ptr<strata::core::SessionState>>>& bslot_ss;
+    strata::core::ConversationCache& conversations;
+    const std::vector<int32_t>& live;
+    bool live_ok;
+    bool cvec_cached;
+    const std::vector<strata::program::ImgKey>& live_imgs;
+    const std::vector<std::unique_ptr<strata::program::serve::GpuStage>>& stages;
+    const std::vector<std::unique_ptr<strata::core::MtpDrafter>>& slot_mtp;
+    bool use_mtp;
+    bool slot_drafts;
+    bool mtp_first;
+    bool batch_df2;
+    bool fixed_df2;
+    bool piped_df2;
+    std::function<bool(const ParkSource&, size_t)> park_source;
+    std::function<std::vector<strata::program::ImgKey>(const std::vector<strata::program::ImgKey>&, int64_t)> imgs_below;
+    std::string& err;
+};
+
+void ParkSlot(ParkSlotCtx& ctx, int b);
 
 }  // namespace strata::program::serve::runtime

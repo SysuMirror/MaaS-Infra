@@ -9686,66 +9686,13 @@ int main(int argc, char** argv) {
         // Parking is an optimization like a checkpoint (#3350): a skip and a failed snapshot (a host or device
         // allocation that ran out) are logged and the slot is overwritten as before.  Nothing here ends the request
         // or the engine.
-        auto park_slot = [&](int b) {
-            BSlot& sl = bs[(size_t) b];
-            if (!conversations.enabled() || sl.active || !sl.cached || sl.img || sl.ids.empty()) return;
-            // [SSE SharedKV hang fix] this slot is about to be overwritten. Release any SharedKV borrow it holds
-            // NOW, before the park early-returns below can skip the park (which normally releases via the snapshot's
-            // materialize_self). A leaked borrower entry keeps the donor donor-locked, and admission (is_donated)
-            // then refuses every slot forever -> engine hang after a large parked conversation. materialize_self is
-            // a no-op when the state holds no borrow.
-            for (size_t k = 0; k < bslot_ss.size(); ++k) {
-                strata::core::SessionState& s0 = *bslot_ss[k][(size_t) b];
-                for (int64_t j = 0; j < s0.qsa_alloc; ++j)
-                    strata::core::qsa_kv_release_borrow(s0.qsa_states[s0.qsa_ord0 + j]);
-            }
-            auto prefix_of = [&](const std::vector<int32_t>& whole) {
-                return whole.size() >= sl.ids.size() && std::equal(sl.ids.begin(), sl.ids.end(), whole.begin());
-            };
-            const bool in_main = live_ok && cvec_cached == sl.cvec && prefix_of(live) &&
-                                 imgs_below(live_imgs, (int64_t) sl.ids.size()).empty();
-            if (in_main || conversations.holds(sl.ids, {}, sl.cvec)) return;
-            if (conversations.supersedes_richer(sl.ids, {}, sl.checks, sl.cvec)) {
-                // its park would drop (as superseded) the main session's copy of this conversation, and with it the checkpoints the slot
-                // does not hold - an agent's system-prompt root that the next requests borrow (#4420, as 0.2.6 did: the slot is overwritten)
-                std::fprintf(stderr, "strata serve: conversation cache: slot %d not parked before its overwrite (a parked copy of its "
-                                     "conversation holds checkpoints the slot does not; it stays)\n", b);
-                return;
-            }
-            if (use_mtp && !slot_drafts) {   // no draft K/V of its own: an image without it would not restore beside the drafter
-                std::fprintf(stderr, "strata serve: conversation cache: slot %d not parked before its overwrite (its %zu tokens "
-                                     "have no per-slot draft K/V without --batch-mtp)\n", b, sl.ids.size());
-                return;
-            }
-            if (cudaDeviceSynchronize() != cudaSuccess) {
-                std::fprintf(stderr, "strata serve: conversation cache: slot %d not parked before its overwrite (device sync "
-                                     "failed)\n", b);
-                return;
-            }
-            std::string why;
-            if (slot_drafts && !batch_df2 && !fixed_df2 && !piped_df2 && !slot_mtp[(size_t) b]->idle(why)) {
-                std::fprintf(stderr, "strata serve: conversation cache: slot %d not parked before its overwrite (%s)\n",
-                             b, why.c_str());
-                return;
-            }
-            const size_t n_st = stages.size();
-            static const std::vector<ImgKey> no_imgs;
-            ParkSource src{sl.ids, no_imgs, sl.checks, sl.cvec, *bslot_ss[0][(size_t) b], {},
-                           (n_st > 0 && !mtp_first) || !slot_drafts || batch_df2 || fixed_df2 || piped_df2 ? nullptr : &slot_mtp[(size_t) b]->kv_state(),
-                           slot_drafts && !batch_df2 && !fixed_df2 && !piped_df2 && !mtp_first && n_st > 0 ? &slot_mtp[(size_t) b]->kv_state() : nullptr, false,
-                           " from slot " + std::to_string(b)};
-            for (size_t k = 1; k < bslot_ss.size(); ++k) src.stage_sessions.push_back(bslot_ss[k][(size_t) b].get());
-            try {
-                if (park_source(src, 0)) return;
-                // the snapshot failed (the copy's own memory, as in #3350): the slot is not touched, so go on without
-                // the image; a non-sticky allocation error is cleared, a sticky one comes back from the next call
-                std::fprintf(stderr, "strata serve: conversation cache: slot %d not parked before its overwrite (%s)\n",
-                             b, err.empty() ? "the snapshot failed" : err.c_str());
-                err.clear();
-                (void) checkpoint_failure_is_survivable();
-            } catch (const std::bad_alloc&) {
-                std::fprintf(stderr, "strata serve: conversation cache: allocation failed; skip parking slot %d\n", b);
-            }
+        auto park_slot = [&](int b) {   // [DEC-3 2026-12-16] parking module
+            strata::program::serve::runtime::ParkSlotCtx pctx{
+                bs, bslot_ss, conversations, live, live_ok, cvec_cached, live_imgs, stages, slot_mtp,
+                use_mtp, slot_drafts, mtp_first, batch_df2, fixed_df2, piped_df2,
+                [&](const ParkSource& src, size_t held) { return park_source(src, held); },
+                [&](const std::vector<ImgKey>& all, int64_t L) { return imgs_below(all, L); }, err};
+            strata::program::serve::runtime::ParkSlot(pctx, b);
         };
         // [SSE idle-release 2026-12-08] opt-in STRATA_KV_FREE_IDLE=1: when a slot goes idle, park its conversation to
         // the cache (continuation restores from there) and return its paged pool blocks to the free list for reuse,
