@@ -198,4 +198,77 @@ bool PmtpVerdict(PmtpVerdictCtx& ctx, PGroup& G, strata::core::Verifier& vk, con
                 return true;
 }
 
+
+int PmtpPollDraft(PmtpPollDraftCtx& ctx, int b, bool wait) {
+    const strata::program::Options& o = ctx.o;
+    auto& bs = ctx.bs;
+    auto& slot_mtp = ctx.slot_mtp;
+    auto& slot_df2 = ctx.slot_df2;
+    auto& pm_drafting = ctx.pm_drafting;
+    auto& err = ctx.err;
+    const bool pdf2 = ctx.pdf2;
+    const int pm_drafts = ctx.pm_drafts;
+                if (!pm_drafting[(size_t) b]) return 1;
+    #if defined(STRATA_HAVE_DFLASH2)
+                if (pdf2) {
+                    auto& d = *slot_df2[(size_t) b];
+                    if (!wait) {
+                        const strata::core::OnDevice on_d(d.device());
+                        const cudaError_t q = cudaStreamQuery(d.stream());
+                        if (q == cudaErrorNotReady) return 0;
+                    }
+                    int32_t dd[strata::core::Dflash2Drafter::kDrafts];
+                    float pp[strata::core::Dflash2Drafter::kDrafts];
+                    if (!d.draft_finish(dd, pp, err)) {
+                        std::printf("ERR piped DFlash2 slot %d: %s\n", b, err.c_str());
+                        return -1;
+                    }
+                    pm_drafting[(size_t) b] = 0;
+                    BSlot& sl = bs[(size_t) b];
+                    sl.n_drafts = (int) std::min<size_t>((size_t) strata::core::Dflash2Drafter::kDrafts, sl.draft.size());
+                    for (int j = 0; j < sl.n_drafts; ++j) { sl.draft[(size_t) j] = dd[j]; sl.dprob[(size_t) j] = pp[j]; }
+                    sl.draft_ready = true;
+                    return 1;
+                }
+    #endif
+                for (;;) {
+                    const int r = slot_mtp[(size_t) b]->chain_poll(err);
+                    if (r < 0) { std::printf("ERR batch MTP slot %d: %s\n", b, err.c_str()); return -1; }
+                    if (r == 1) break;
+                    if (!wait) return 0;
+                }
+                pm_drafting[(size_t) b] = 0;
+                // the first proposal always; another while the draft layer was at least --spec-min-p sure of the one before
+                // (the solo path's rule, MtpDrafter::draft)
+                BSlot& sl = bs[(size_t) b];
+                const int32_t* tok = slot_mtp[(size_t) b]->chain_tok();
+                const float* prob = slot_mtp[(size_t) b]->chain_prob();
+                sl.n_drafts = 1;
+                sl.draft[0] = tok[0];
+                while (sl.n_drafts < pm_drafts && prob[sl.n_drafts - 1] >= (float) o.spec_min_p) {
+                    sl.draft[(size_t) sl.n_drafts] = tok[sl.n_drafts];
+                    ++sl.n_drafts;
+                }
+                sl.draft_ready = true;
+                return 1;
+}
+
+bool PmtpSettle(PmtpSettleCtx& ctx) {
+    auto& bs = ctx.bs;
+    const int n_pipe = ctx.n_pipe;
+    const bool pspec = ctx.pspec;
+                if (!pspec) return true;
+                for (int b = 0; b < (int) bs.size(); ++b)   // (a chain in flight would refuse the drafter's next use)
+                    if (ctx.poll_draft(b, true) < 0) return false;
+                for (int k = 0; k < n_pipe; ++k) {
+                    strata::core::Verifier& vk = ctx.stage_verifier(k);
+                    const strata::core::OnDevice on_k(vk.device());
+                    if (cudaStreamSynchronize(vk.stream()) != cudaSuccess) {
+                        std::printf("ERR a pipelined commit failed on stage %d\n", k + 1);
+                        return false;
+                    }
+                }
+                return true;
+}
+
 }  // namespace strata::program::serve::runtime
