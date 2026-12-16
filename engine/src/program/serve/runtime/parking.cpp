@@ -257,7 +257,13 @@ bool ParkConversation(ParkConversationCtx& ctx, const ParkSource& src, size_t he
                         ++ci;
                         if (kept) compact.push_back(true);
                     }
-                    if (ci == kept_complete.size()) cs.complete.swap(compact);
+                    if (ci == kept_complete.size()) {
+                        cs.complete.swap(compact);
+                    } else {
+                        std::fprintf(stderr, "strata: warning: parked checkpoint complete flags (%zu set) do not match "
+                                             "stage0 checkpoints (%zu); leaving the complete chain unchanged\n",
+                                     ci, kept_complete.size());
+                    }
                 }
             }
         }
