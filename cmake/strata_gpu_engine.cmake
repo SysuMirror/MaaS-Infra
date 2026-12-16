@@ -687,6 +687,19 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
   set(STRATA_SERVE_MODULE_LIBS ${STRATA_SERVE_MODULE_LIBS} strata_rt_engine_scheduler)
   set(STRATA_SERVE_MODULE_NAMES ${STRATA_SERVE_MODULE_NAMES} engine_scheduler)
 
+  # Propagate the definitions the old monolithic strata_serve_runtime inherited from its PUBLIC link
+  # dependencies (strata_core / strata_kernels_cpu / strata_prefill); without them modules such as
+  # spec_decode, expert_tier_fill and resident_ram compile different conditional branches.
+  foreach(_m IN LISTS STRATA_SERVE_MODULE_NAMES)
+    target_compile_definitions(strata_rt_${_m} PRIVATE STRATA_HAVE_DFLASH2=1 STRATA_PREFILL_FUSED=1)
+    if(STRATA_NATIVE_EXPERTS)
+      target_compile_definitions(strata_rt_${_m} PRIVATE STRATA_NATIVE_EXPERTS=1)
+    endif()
+    if(STRATA_OWN_CPU_QUANT)
+      target_compile_definitions(strata_rt_${_m} PRIVATE STRATA_OWN_CPU_QUANT=1)
+    endif()
+  endforeach()
+
   add_library(strata_serve_runtime INTERFACE)
   target_include_directories(strata_serve_runtime INTERFACE ${CMAKE_CURRENT_SOURCE_DIR}/include ${_strata_gpu_include_directories})
   target_link_libraries(strata_serve_runtime INTERFACE
