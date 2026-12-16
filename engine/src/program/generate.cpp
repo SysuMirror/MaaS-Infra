@@ -8538,21 +8538,46 @@ int main(int argc, char** argv) {
                     } else {
                         size_t w = 0;
                         const size_t cnt = cs.stage0.size();
+                        std::vector<bool> kept_complete;
+                        kept_complete.reserve(cnt);
                         for (size_t i = 0; i < cnt; ++i) {
                             if (park_drops(static_cast<const ConvCheckpoint&>(cs.stage0[i]))) {
                                 moved.push_back(std::move(cs.stage0[i]));
                                 for (size_t k = 0; k < n_st; ++k) stage_moved[k].push_back(std::move(cs.parts[k][i]));
+                                kept_complete.push_back(false);
                                 continue;
                             }
                             if (w != i) {
                                 cs.stage0[w] = std::move(cs.stage0[i]);
                                 for (size_t k = 0; k < n_st; ++k) cs.parts[k][w] = std::move(cs.parts[k][i]);
                             }
+                            kept_complete.push_back(true);
                             ++w;
                         }
                         cs.stage0.erase(cs.stage0.begin() + (std::ptrdiff_t) w, cs.stage0.end());
                         for (size_t k = 0; k < n_st; ++k)
                             cs.parts[k].erase(cs.parts[k].begin() + (std::ptrdiff_t) w, cs.parts[k].end());
+                        // MergeBack rebuilds the chain from cs.complete: dropped complete checkpoints must leave
+                        // those flags too, or merge reports a count mismatch and clears the whole live chain
+                        // (shared root/turn checkpoints were lost on every layer-split park that moved one out).
+                        if (!cs.complete.empty()) {
+                            std::vector<bool> compact;
+                            compact.reserve(cs.complete.size());
+                            size_t ci = 0;
+                            for (bool comp : cs.complete) {
+                                if (!comp) { compact.push_back(false); continue; }
+                                const bool kept = ci < kept_complete.size() && kept_complete[ci];
+                                ++ci;
+                                if (kept) compact.push_back(true);
+                            }
+                            if (ci == kept_complete.size()) {
+                                cs.complete.swap(compact);
+                            } else {
+                                std::fprintf(stderr, "strata: warning: parked checkpoint complete flags (%zu set) do not match "
+                                                     "stage0 checkpoints (%zu); leaving the complete chain unchanged\n",
+                                             ci, kept_complete.size());
+                            }
+                        }
                     }
                 }
                 // STRATA_CKPT_POOL: reuse dropped checkpoints' pre-faulted vectors for live state + any unmoved checkpoints
