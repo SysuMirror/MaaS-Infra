@@ -192,6 +192,35 @@ class _CtlPriorityLock:
             return min(int(e[1]) for e in self._waiters)
 
 
+def _prefill_chunk_from_args(args: list[str], env: dict | None = None) -> int:
+    """The engine's prompt chunk size from --prefill (its auto ceiling when --prefill auto).
+
+    Cooperative BYIELD can only be taken at a prompt-chunk boundary when more than one chunk (and more than
+    a short read) remains; deriving the minimum remaining tokens from this avoids sending BYIELD (and locking
+    a slot) for a read that ends in the next chunk."""
+    try:
+        raw = str(args[list(args).index("--prefill") + 1]).strip()
+    except (ValueError, IndexError):
+        return 0
+    if raw.isdigit():
+        return max(0, int(raw))
+    if raw == "auto" or raw.startswith("auto:"):
+        if raw.startswith("auto:"):
+            tail = raw[5:].strip()
+            if tail.isdigit():
+                return max(0, int(tail))
+        value = (env or {}).get("STRATA_PREFILL_AUTO_MAX") or os.environ.get("STRATA_PREFILL_AUTO_MAX")
+        try:
+            n = int(str(value).strip()) if value is not None else 8192
+        except (TypeError, ValueError):
+            n = 8192
+        return 32768 if n >= 32768 else 16384 if n >= 16384 else 8192
+    try:
+        return max(0, int(raw))
+    except ValueError:
+        return 0
+
+
 def _ctl_preempt_cfg() -> tuple[bool, int, int, int]:
     """Cooperative prefill preemption knobs (STRATA_CTL_PREEMPT*, read once per admit attempt).
 
@@ -226,6 +255,7 @@ class StrataEngine:
     def __init__(self, exe: str, args: list[str], cwd: str | None = None, log: str | None = None,
                  env: dict | None = None, lazy: bool = False):
         self.spawn = (exe, list(args), cwd, log, env)   # to start it again after it died (issue #27)
+        self.prefill_chunk = _prefill_chunk_from_args(args, env)
         paths = {k: v for k, v in zip(args, args[1:]) if k in ("--native", "--pack")}
         self.model_path = paths.get("--native") or paths.get("--pack", "pack/full")
         self.log_path = log
@@ -665,6 +695,15 @@ class StrataEngine:
         ctl_lock = self.ctl
         last_ping = time.monotonic()
 
+        def _release_reserved(ys):
+            """A solo BYIELD that lost the race to an already emitted token must give its reserved slot back."""
+            if ys is None or not ys.get("reserved") or ys.get("released") or ys.get("yielded") is not None:
+                return
+            ys["released"] = True
+            rel = ys.get("release_reserved")
+            if rel is not None:
+                rel()
+
         def maybe_byield():
             if yield_state is None or yield_state.get("sent") or yield_state.get("got_token"):
                 return
@@ -680,7 +719,10 @@ class StrataEngine:
             max_w = int(yield_state.get("max_waiter_tokens") or 0)
             if w > max_w or (total > 0 and w * 2 > total):
                 return
-            if read_to > 0 and total - read_to < int(yield_state.get("min_remaining") or 0):
+            # The engine takes BYIELD only when more than one prompt chunk (and the short read) remains after
+            # the boundary: min_remaining is derived from --prefill (2 chunks), not a fixed 2048-token guess.
+            remaining = total - read_to
+            if total > 0 and remaining <= int(yield_state.get("min_remaining") or 0):
                 return
             slot = yield_state.get("slot")
             if slot is None:
@@ -691,6 +733,7 @@ class StrataEngine:
                 if slot is None:
                     return
                 yield_state["slot"] = slot
+                yield_state["reserved"] = True
             self._send(f"BYIELD {slot}", epoch=epoch)
             yield_state["sent"] = True
             yield_state["sent_at"] = time.monotonic()
@@ -734,6 +777,7 @@ class StrataEngine:
             if line.startswith("TT "):
                 if yield_state is not None:
                     yield_state["got_token"] = True
+                    _release_reserved(yield_state)
                 for tok_s in line[3:].strip().split(","):
                     if tok_s:
                         on_token(int(tok_s))
@@ -744,6 +788,7 @@ class StrataEngine:
             elif line.startswith("T "):
                 if yield_state is not None:
                     yield_state["got_token"] = True
+                    _release_reserved(yield_state)
                 on_token(int(line[2:]))
                 if not stopped and (cancel.is_set() or (stop_when is not None and stop_when())):
                     self._send("STOP", epoch=epoch)
@@ -928,8 +973,12 @@ class StrataEngine:
                         info["phase"] = "prefill"
 
         def _reserve_solo_slot() -> int | None:
-            nonlocal slot
+            nonlocal slot, kv_ticket
             with self.slot_cv:
+                # A solo BYIELD parks the read in a slot, so the slot must fit the same KV budget as an
+                # admission.  This request's own ticket is excluded while its slot takes over the charge.
+                if not self._kv_budget_allows_locked(len(prompt), exclude_ticket=kv_ticket):
+                    return None
                 b = self._pick_slot_locked(set(), time.monotonic())
                 if b is None:
                     return None
@@ -938,18 +987,38 @@ class StrataEngine:
                                      "prompt_tokens": len(prompt), "generated": 0,
                                      "first_token": None, "phase": "yield-reserve",
                                      "last_at": time.time()}
+                if kv_ticket is not None:
+                    self._kv_reserved.pop(kv_ticket, None)
+                    kv_ticket = None
+                    self.slot_cv.notify_all()
                 slot = b
                 return b
+
+        def _release_solo_slot_reservation():
+            """Drop a slot reserved for a solo BYIELD that was never taken (a token arrived first)."""
+            nonlocal slot
+            with self.slot_cv:
+                b = slot
+                slot = None
+                if b is not None and 0 <= int(b) < len(self.slot_busy):
+                    self.slot_busy[int(b)] = False
+                    self.slot_info[int(b)] = None
+                    self.slot_mtp[int(b)] = None
+                self.slot_cv.notify_all()
 
         def _make_yield_state(slot_value, total):
             if not (preempt_on and not embeddings and preempt_max_yields > 0
                     and yield_count < preempt_max_yields and total >= preempt_min_prompt):
                 return None
+            chunk = int(getattr(self, "prefill_chunk", 0) or 0)
+            if chunk <= 0:
+                chunk = 1024
             st = {"slot": slot_value, "total": total, "allowed": True,
-                  "max_waiter_tokens": preempt_max_waiter, "min_remaining": 2048,
-                  "sent": False, "yielded": None, "got_token": False}
+                  "max_waiter_tokens": preempt_max_waiter, "min_remaining": 2 * chunk,
+                  "sent": False, "yielded": None, "got_token": False, "reserved": False, "released": False}
             if slot_value is None:
                 st["reserve"] = _reserve_solo_slot
+                st["release_reserved"] = _release_solo_slot_reservation
             return st
 
         def _wait_control_again(yq, total):
@@ -1049,6 +1118,10 @@ class StrataEngine:
                     left = int(max_new) - len(out)
                     prompt = list(ids) + out
                 else:
+                    # No cooperative yield (the solo read finished or a token won the race): an unused
+                    # BYIELD reservation must not leak slot_busy or bypass the admission KV-budget check.
+                    if slot is not None:
+                        _release_solo_slot_reservation()
                     finish = (self.last or {}).get("finish") if isinstance(self.last, dict) else None
                     left = int(max_new) - len(out)
                     if cancel.is_set() or left <= 0 or finish in ("stop", "length") or (out and out[-1] in self.eos_ids):

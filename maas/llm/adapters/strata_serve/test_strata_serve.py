@@ -8,7 +8,7 @@ import threading
 import unittest
 from pathlib import Path
 
-ROOT = Path("/home/cloud")
+ROOT = Path(__file__).resolve().parents[4]
 for p in (str(ROOT), str(ROOT / "maas" / "llm" / "runtime"), str(ROOT / "maas" / "llm" / "runtime" / "tools")):
     if p not in sys.path:
         sys.path.insert(0, p)
