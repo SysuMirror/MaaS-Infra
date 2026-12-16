@@ -1,0 +1,252 @@
+{
+  "collected_utc": "2026-12-15T12:07:57Z",
+  "collected_cst": "2026-12-15 20:07 CST",
+  "engine_baseline": {
+    "git_commit": "c9db8e20e",
+    "branch": "feat/decouple-serve-engine",
+    "tag": "dec-baseline-20261215",
+    "worktree": "/home/cloud/wt/decouple-serve-engine",
+    "build_dir": "/home/cloud/wt/decouple-serve-engine-build",
+    "cmake": {
+      "CMAKE_BUILD_TYPE": "Release",
+      "STRATA_ENABLE_CUDA": "ON",
+      "STRATA_GEOMETRY": "q4_lite",
+      "CMAKE_CUDA_ARCHITECTURES": "86-real;89-real;89-virtual"
+    }
+  },
+  "production_release": {
+    "current": "qwen4-opt-p7",
+    "strata_sha256": "091df4445706ea496a0883f6b7c4f5d52955fa1f5aa42bbf580111706be5d754",
+    "strata_bytes": 60677248,
+    "strata_vision_sha256": "acae4a1dfbaa94f28f267a49e7818afeed9fc1e190c98ee073df3635cf386c87"
+  },
+  "profile_sanitized": {
+    "exe": "/home/cloud/maas/llm/releases/current/strata",
+    "args": [
+      "--pack",
+      "/home/cloud/data/strata/models/Qwen4-35B-A3B-unc/pack-iq4nl",
+      "--native",
+      "/shared/weights/qwen4-35b-a3b-uncensored/trunk40.gguf",
+      "--native-dense-gguf",
+      "/shared/weights/qwen4-35b-a3b-uncensored/trunk40.gguf",
+      "--ple-gguf",
+      "/shared/weights/qwen4-35b-a3b-GGUF/UD-IQ3_XXS/Qwen4-35B-A3B-UD-IQ3_XXS-00002-of-00002.gguf",
+      "--ple-io",
+      "ram",
+      "--expert-profile",
+      "/home/cloud/data/strata/models/Qwen4-35B-A3B/profile/profile10240.bin",
+      "--expert-cache",
+      "auto",
+      "--pcie-frac",
+      "0",
+      "--mtp",
+      "/home/cloud/data/strata/models/Qwen4-35B-A3B/iq3/mtp-rt-q4",
+      "--spec",
+      "8",
+      "--spec-min-p",
+      "0.5",
+      "--prefill",
+      "1024",
+      "--max-context",
+      "1048576",
+      "--kv",
+      "int8",
+      "--vram-reserve-mib",
+      "700",
+      "--kv-resident",
+      "auto",
+      "--prompt-cache",
+      "16",
+      "--prompt-cache-every",
+      "4096",
+      "--conversation-cache-slots",
+      "32",
+      "--conversation-cache-mib",
+      "16384",
+      "--prompt-cache-tail",
+      "--vision",
+      "--aux-cpus",
+      "auto",
+      "--no-prefill-borrow",
+      "--draft",
+      "dflash2",
+      "--draft-fallback",
+      "none",
+      "--batch",
+      "6",
+      "--batch-groups",
+      "3",
+      "--layer-split",
+      "19",
+      "--draft-model",
+      "/home/cloud/data/strata/models/Qwen4-35B-A3B/dflash2/qwen4-dflash2-q4.pack",
+      "--mtp-draft-vocab",
+      "/home/cloud/data/strata/models/Qwen4-35B-A3B/dflash2/draft_vocab_zh_en.bin",
+      "--short-read",
+      "16",
+      "--conversation-cache-min-tokens",
+      "512"
+    ],
+    "cwd": "/home/cloud/maas/llm/releases/current",
+    "tokenizer": "/home/cloud/data/strata/models/Qwen4-35B-A3B-unc/tokenizer",
+    "model_name": "qwen4-35b-iq3_xxs",
+    "log": "/home/cloud/data/strata/models/Qwen4-35B-A3B-unc/logs/qwen4-uncensored.log",
+    "lib_dirs": [
+      "/usr/local/cuda/bin",
+      "/usr/local/cuda/lib64"
+    ],
+    "port": 8093,
+    "gpu": [
+      0,
+      1
+    ],
+    "gpus_asked": true,
+    "host": "127.0.0.1",
+    "fit_max_tokens": true,
+    "env": {
+      "CUDA_MPS_PIPE_DIRECTORY": "/tmp/no-mps",
+      "CUDA_DEVICE_ORDER": "PCI_BUS_ID",
+      "STRATA_PIPED_CONCURRENT": "1",
+      "STRATA_P4_TIMING": "1",
+      "STRATA_PIPED_CONCURRENT_MIN": "512",
+      "STRATA_PIPED_MTP": "0",
+      "STRATA_KV_SHARE_PREFIX": "0",
+      "STRATA_SPLIT_OVERLAP": "1",
+      "STRATA_BATCH_TRACE": "0",
+      "STRATA_HC_UPMIX": "1",
+      "STRATA_PF_FUSED_TILE": "128",
+      "STRATA_PF_FUSED_WS": "1",
+      "STRATA_KV_PAGED_HOST": "1",
+      "STRATA_KV_POOL_BLOCKS": "8000000",
+      "STRATA_SLOT_COPY_DIRECT": "1",
+      "STRATA_HYBRID_PREFIX_MIB": "0",
+      "STRATA_HYBRID_PREFIX_MIN": "256",
+      "STRATA_IPC_BATCH_TOKENS": "1",
+      "STRATA_KV_POOL_LAZY": "1",
+      "STRATA_KV_POOL_RELEASE": "1",
+      "STRATA_KV_POOL_CHUNK": "4096",
+      "STRATA_KV_FREE_IDLE": "0",
+      "STRATA_PARK_ASYNC": "1",
+      "STRATA_PREFILL_STREAM_MIN": "32",
+      "STRATA_BATCH_DF2": "0",
+      "STRATA_BATCH_SELF_COMMIT": "0",
+      "STRATA_SIDE_MIXER": "2",
+      "STRATA_GRAPH_PRIO": "1",
+      "STRATA_ATTN_V3": "1",
+      "STRATA_HANDOFF_PIPE": "4",
+      "STRATA_PF_W16_CACHE_MIB": "auto",
+      "STRATA_LFUSE": "1",
+      "STRATA_QFUSE": "1",
+      "STRATA_DF_PLE": "1",
+      "STRATA_VERIFY_QDEDUP": "1",
+      "STRATA_KV_FREE_IDLE_MIN_TOKENS": "16384",
+      "STRATA_CKPT_POOL": "1",
+      "STRATA_CKPT_THREADS": "1",
+      "STRATA_PARK_SEGPOOL_MIB": "4096",
+      "STRATA_DF2_LOG_MIB": "2048",
+      "STRATA_CKPT_ASYNC": "1",
+      "STRATA_CKPT_GATHER": "1",
+      "STRATA_CKPT_VRAM_SLOTS": "2",
+      "STRATA_SLOT_CKPT_MOVE": "1",
+      "STRATA_SLOT_COPY_BATCHSYNC": "1",
+      "STRATA_PIPE_BYIELD_NODRAIN": "1",
+      "STRATA_PIPED_DF2": "1",
+      "CUDA_MODULE_LOADING": "LAZY",
+      "STRATA_PIPED_DF2_RPG": "8",
+      "STRATA_DF2_STAGE": "first",
+      "STRATA_PIPED_DF2_SUFFIX": "1",
+      "STRATA_PIPED_DF2_MAX_DRAFTS": "7",
+      "STRATA_NATIVE_ROUTER_256": "0",
+      "STRATA_GU_SWIGLU": "1",
+      "STRATA_BATCH_ATTN_ROWS": "1",
+      "STRATA_ADMIT_MERGE_FIRST": "1",
+      "STRATA_SOLO_MERGE_FIRST": "1",
+      "STRATA_TURN_CKPT_MIN": "256"
+    },
+    "vision": {
+      "exe": "/home/cloud/maas/llm/releases/current/strata-vision",
+      "mmproj": "/shared/weights/qwen4-35b-a3b-GGUF/mmproj-BF16.gguf",
+      "model": "/shared/weights/qwen4-35b-a3b-uncensored/trunk40.gguf",
+      "gpu": false,
+      "threads": 16
+    }
+  },
+  "traffic_aggregates_read_only_infer_db": {
+    "24h": {
+      "chat_requests": 9006,
+      "ok": 8292,
+      "err": 714,
+      "err_rate": 0.0793,
+      "prompt_tokens": {
+        "p50": 92223,
+        "p95": 768681,
+        "max": 889044
+      },
+      "cached_tokens": {
+        "p50": 30363,
+        "p95": 760780
+      },
+      "completion_tokens": {
+        "p50": 371,
+        "p95": 2292
+      },
+      "ttft_ms": {
+        "p50": 187.9,
+        "p95": 18577.8
+      },
+      "total_ms": {
+        "p50": 5299.7,
+        "p95": 65645.3
+      },
+      "decode_tok_s": {
+        "p50": 91.8,
+        "p95": 232.0
+      },
+      "prompt_tok_s": {
+        "p50": 226.0,
+        "p95": 5983.9
+      }
+    },
+    "168h": {
+      "chat_requests": 49002,
+      "ok": 47417,
+      "err": 1585,
+      "err_rate": 0.0323,
+      "prompt_tokens": {
+        "p50": 48001,
+        "p95": 366164,
+        "max": 925494
+      },
+      "cached_tokens": {
+        "p50": 5694,
+        "p95": 340581
+      },
+      "completion_tokens": {
+        "p50": 350,
+        "p95": 2500
+      },
+      "ttft_ms": {
+        "p50": 113.9,
+        "p95": 15784.6
+      },
+      "total_ms": {
+        "p50": 5388.3,
+        "p95": 47831.3
+      },
+      "decode_tok_s": {
+        "p50": 144.9,
+        "p95": 240.4
+      },
+      "prompt_tok_s": {
+        "p50": 846.7,
+        "p95": 6037.1
+      }
+    }
+  },
+  "golden_baseline": {
+    "source": "/home/cloud/logs/opt_golden_baseline.json",
+    "sha256": "e3dee20c82c80c6690d3d7ecdc822640a56a5a3573b488d6906b6407e03bcea8",
+    "prompts": 6,
+    "note": "greedy temp=0 seed=42 exact-output baseline (verify_opt_p1.py)"
+  }
+}

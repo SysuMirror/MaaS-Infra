@@ -1,0 +1,86 @@
+{
+  "exe": "/home/cloud/wt/decouple-serve-engine-build/strata",
+  "exe_sha256": "084030c38d9aec922f325897b7ccccbebb7f59533a5e8e6d1eea80dcacb26799",
+  "gpu": 2,
+  "batch": 2,
+  "max_context": 4096,
+  "started_utc": "2026-12-15T12:24:42Z",
+  "tests": {
+    "arith_determinism": {
+      "run1": {
+        "text": "391",
+        "content": "391",
+        "sha256": "a934c244755c66aebb0d6f9f5687038ffae8f00b00b28b4e17521016393f38b9",
+        "elapsed_s": 0.478,
+        "prompt_tokens": 38,
+        "completion_tokens": 4
+      },
+      "run2": {
+        "text": "391",
+        "content": "391",
+        "sha256": "a934c244755c66aebb0d6f9f5687038ffae8f00b00b28b4e17521016393f38b9",
+        "elapsed_s": 0.271,
+        "prompt_tokens": 38,
+        "completion_tokens": 4
+      },
+      "deterministic": true,
+      "ok": true,
+      "wall_s": 0.75
+    },
+    "multiturn": {
+      "text": "MANGO-73",
+      "content": "MANGO-73",
+      "sha256": "18b4a4528bf4766c2bf8b076851ec2afce42288e28891ff9713f700e4110593f",
+      "elapsed_s": 0.631,
+      "prompt_tokens": 74,
+      "completion_tokens": 6,
+      "ok": true,
+      "wall_s": 0.631
+    },
+    "needle_short": {
+      "text": "VIOLET-OTTER-4421",
+      "content": "VIOLET-OTTER-4421",
+      "sha256": "ab5b3094bf19c1997b3445d16455dfceb54fdbbfb5c9aa5f628220dd79c9a00f",
+      "elapsed_s": 1.317,
+      "prompt_tokens": 1387,
+      "completion_tokens": 12,
+      "ok": true,
+      "wall_s": 1.317
+    },
+    "concurrency": {
+      "n": 2,
+      "wall_s": 0.778,
+      "results": [
+        {
+          "text": "143",
+          "content": "143",
+          "sha256": "d6f0c71ef0c88e45e4b3a2118fcb83b0def392d759c901e9d755d0e879028727",
+          "elapsed_s": 0.415,
+          "prompt_tokens": 38,
+          "completion_tokens": 4
+        },
+        {
+          "text": "133",
+          "content": "133",
+          "sha256": "d2f483672c0239f6d7dd3c9ecee6deacbcd59185855625902a8b1c1a3bd67440",
+          "elapsed_s": 0.772,
+          "prompt_tokens": 37,
+          "completion_tokens": 4
+        }
+      ],
+      "checks": [
+        true,
+        true
+      ],
+      "ok": true
+    }
+  },
+  "startup_s": 135.21,
+  "health": {
+    "loaded": true,
+    "engine_version": "legacy-0.1.61-sha.084030c3",
+    "model": "qwen4-dec-regress"
+  },
+  "failed": 0,
+  "passed": true
+}

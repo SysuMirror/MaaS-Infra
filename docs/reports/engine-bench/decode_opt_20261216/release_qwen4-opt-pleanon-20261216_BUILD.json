@@ -1,0 +1,8 @@
+{
+  "engine": "strata-qwen4",
+  "version": "0.1.61-opt-opt-pleanon-20261216",
+  "git_sha": "104589d91a9736b2d0ad6c8fb67d323a2786bb0a",
+  "sha256": "80ffac73bdaf8ec0827ff4fda562b96537db209b0bc0c30a6b879993837a10b8",
+  "built_at": "2026-12-16T02:22:12Z",
+  "notes": "Fix PLE --ple-io ram table anonymous-RAM copy when mlock is refused (prevents page-cache reclaim slowdown under memory pressure); restore compile definitions on per-module serve libs; includes DEC-3 module split + --prefill 6144"
+}

@@ -1,0 +1,72 @@
+{
+  "time_utc": "2026-12-15T14:51:51Z",
+  "target": "127.0.0.1:8093",
+  "model": "qwen4-35b-iq3_xxs",
+  "summary": {
+    "repeats": 3,
+    "ttft_s": {
+      "min": 0.091,
+      "median": 0.119,
+      "max": 0.462
+    },
+    "decode_tok_s_engine": {
+      "min": 455.8,
+      "median": 460.0,
+      "max": 462.9
+    },
+    "decode_tok_s_client": {
+      "median": 463.6
+    },
+    "completion_tokens": {
+      "min": 320,
+      "max": 320
+    }
+  },
+  "rows": [
+    {
+      "repeat": 1,
+      "ok": true,
+      "ttft_s": 0.462,
+      "wall_s": 1.159,
+      "prompt_tokens": 47,
+      "completion_tokens": 320,
+      "client_decode_tok_s": 459.3,
+      "engine_predicted_tok_s": 455.8,
+      "engine_prompt_tok_s": 116.6,
+      "draft_n": 365,
+      "draft_accepted": 249,
+      "finish_reason": "length",
+      "error": null
+    },
+    {
+      "repeat": 2,
+      "ok": true,
+      "ttft_s": 0.119,
+      "wall_s": 0.805,
+      "prompt_tokens": 47,
+      "completion_tokens": 320,
+      "client_decode_tok_s": 466.8,
+      "engine_predicted_tok_s": 462.9,
+      "engine_prompt_tok_s": 572.5,
+      "draft_n": 365,
+      "draft_accepted": 249,
+      "finish_reason": "length",
+      "error": null
+    },
+    {
+      "repeat": 3,
+      "ok": true,
+      "ttft_s": 0.091,
+      "wall_s": 0.782,
+      "prompt_tokens": 47,
+      "completion_tokens": 320,
+      "client_decode_tok_s": 463.6,
+      "engine_predicted_tok_s": 460.0,
+      "engine_prompt_tok_s": 849.9,
+      "draft_n": 365,
+      "draft_accepted": 249,
+      "finish_reason": "length",
+      "error": null
+    }
+  ]
+}

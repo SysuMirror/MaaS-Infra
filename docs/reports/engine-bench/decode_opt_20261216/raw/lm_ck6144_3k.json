@@ -1,0 +1,14 @@
+{
+  "wall": 0.534,
+  "results": [
+    {
+      "ttft": 0.062,
+      "wall": 0.532,
+      "text": "The needle is hidden",
+      "prompt_tokens": 3017,
+      "completion_tokens": 4,
+      "error": null
+    }
+  ],
+  "log_slice": "strata serve: conversation cache: skip parking (113 tokens, below the 1024 minimum; parked=7)\nstrata verify: capturing the 2-token window (1402 MiB of VRAM free)\nstrata verify: the 2-token window's kernel node priorities (range 0..-5): 589 x prio -5; captured from the streams (44 forks, 44 tails noted)\nstrata verify: captured the 2-token window (upload no error, sync no error) in 6.5 ms\nstrata verify: capturing the 2-token window (2892 MiB of VRAM free)\nstrata verify: the 2-token window's kernel node priorities (range 0..-5): 490 x prio -5; captured from the streams (36 forks, 36 tails noted)\nstrata verify: captured the 2-token window (upload no error, sync no error) in 4.6 ms\nstrata serve: prompt 3017 tokens = 0 reused + 3017 read in 365 ms (8263.7 tok/s), 4 generated in 42 ms (96.4 tok/s), drafts accepted 0 of 1, 1 checkpoints\nstrata serve: checkpoint pool: this request took 1 checkpoint ready from the pool and allocated 0 fresh\nstrata serve: KV streaming: 83.31% of 20535 block reads hit VRAM, 13.8 MiB read from RAM\n"
+}

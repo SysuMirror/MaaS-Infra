@@ -1,0 +1,37 @@
+stage,workload,concurrency,temperature,max_tokens,wall_s,ok,total,total_completion_tokens,agg_tok_s,per_req_speed_avg,per_req_speed_min,ttft_p50_s,ttft_p95_s,engine_rows_s,engine_group_steps,s0_win_ms,s1_win_ms,s0_busy_pct,s1_busy_pct,df2_kept,source_file
+stage0_groups4,short160,1,0.1,160,0.922,1,1,160,173.6,211.4,211.4,0.161,0.161,,,,,,,,clean_baseline_groups4_short160.json
+stage0_groups4,short160,2,0.1,160,1.615,2,2,320,198.1,118.8,116.7,0.179,0.235,217.0,204,4.80,5.79,67,81,113 of 1380 DFlash2 proposals kept,clean_baseline_groups4_short160.json
+stage0_groups4,short160,4,0.1,160,2.568,4,4,575,223.9,67.7,62.5,0.271,0.397,234.6,345,4.91,5.93,70,84,225 of 2384 DFlash2 proposals kept,clean_baseline_groups4_short160.json
+stage0_groups4,short160,6,0.1,160,3.054,6,6,890,291.4,59.7,54.6,0.353,0.56,303.0,396,5.03,5.95,68,81,319 of 2548 DFlash2 proposals kept,clean_baseline_groups4_short160.json
+stage0_groups4,short160,8,0.1,160,3.307,8,8,1190,359.9,57.2,50.7,0.468,0.754,373.0,391,5.43,6.04,67,75,429 of 2350 DFlash2 proposals kept,clean_baseline_groups4_short160.json
+stage0_groups4,longout512,1,0.1,512,2.665,1,1,512,192.1,203.4,203.4,0.144,0.144,,,,,,,,clean_baseline_groups4_longout512.json
+stage0_groups4,longout512,2,0.1,512,4.13,2,2,1024,248.0,129.8,127.0,0.165,0.227,255.6,637,4.89,5.91,78,94,384 of 4425 DFlash2 proposals kept,clean_baseline_groups4_longout512.json
+stage0_groups4,longout512,4,0.1,512,8.485,4,4,2048,241.4,63.7,62.8,0.282,0.413,245.1,1307,4.97,5.97,78,94,736 of 9063 DFlash2 proposals kept,clean_baseline_groups4_longout512.json
+stage0_groups4,longout512,6,0.1,512,8.819,6,6,3072,348.3,62.9,61.0,0.385,0.607,353.6,1299,5.08,6.05,76,91,1128 of 8360 DFlash2 proposals kept,clean_baseline_groups4_longout512.json
+stage0_groups4,longout512,8,0.1,512,9.368,8,8,4096,437.3,59.9,56.2,0.488,0.784,443.4,1328,5.44,6.12,78,88,1473 of 7931 DFlash2 proposals kept,clean_baseline_groups4_longout512.json
+stage1_groups2,short160,1,0.1,160,1.35,1,1,160,118.5,190.4,190.4,0.506,0.506,,,,,,,,clean_groups2_direct_short160.json
+stage1_groups2,short160,2,0.1,160,1.46,2,2,309,211.7,118.8,111.9,0.15,0.205,228.9,196,4.86,5.89,71,86,110 of 1366 DFlash2 proposals kept,clean_groups2_direct_short160.json
+stage1_groups2,short160,4,0.1,160,1.908,4,4,603,316.1,102.4,92.2,0.275,0.417,339.5,203,5.12,6.12,59,70,215 of 1216 DFlash2 proposals kept,clean_groups2_direct_short160.json
+stage1_groups2,short160,6,0.1,160,2.428,6,6,878,361.6,82.6,76.1,0.352,0.567,380.1,226,5.40,6.24,53,62,282 of 1191 DFlash2 proposals kept,clean_groups2_direct_short160.json
+stage1_groups2,short160,8,0.1,160,2.892,8,8,1188,410.8,71.2,59.7,0.424,0.731,426.0,231,5.85,6.51,49,54,354 of 973 DFlash2 proposals kept,clean_groups2_direct_short160.json
+stage1_groups2,longout512,1,0.1,512,2.669,1,1,512,191.9,204.1,204.1,0.156,0.156,,,,,,,,clean_groups2_direct_longout512.json
+stage1_groups2,longout512,2,0.1,512,4.178,2,2,1024,245.1,128.1,126.3,0.165,0.223,252.8,630,4.99,6.02,78,94,391 of 4401 DFlash2 proposals kept,clean_groups2_direct_longout512.json
+stage1_groups2,longout512,4,0.1,512,4.936,4,4,2048,414.9,113.9,110.2,0.334,0.462,431.1,668,5.22,6.07,74,86,732 of 4006 DFlash2 proposals kept,clean_groups2_direct_longout512.json
+stage1_groups2,longout512,6,0.1,512,6.024,6,6,3072,510.0,99.1,92.9,0.367,0.579,520.8,714,5.57,6.23,68,76,1062 of 3656 DFlash2 proposals kept,clean_groups2_direct_longout512.json
+stage1_groups2,longout512,8,0.1,512,6.757,8,8,4096,606.2,85.0,81.0,0.53,0.843,623.5,729,5.93,6.37,66,71,1233 of 2949 DFlash2 proposals kept,clean_groups2_direct_longout512.json
+stage4_nodf2,short160,4,0.1,160,1.915,4,4,604,315.5,115.7,105.2,0.523,0.632,397.5,318,3.02,3.94,64,83,,nodf2_g2_short160_warm.json
+stage4_nodf2,short160,8,0.1,160,2.354,8,8,1224,519.9,84.0,72.7,0.417,0.675,549.8,325,4.04,5.06,59,74,,nodf2_g2_short160_warm.json
+stage4_nodf2,longout512,4,0.1,512,5.05,4,4,2048,405.6,120.4,115.8,0.79,0.914,463.3,1025,3.00,3.97,70,92,,nodf2_g2_longout512.json
+stage4_nodf2,longout512,8,0.1,512,6.141,8,8,4096,667.0,90.9,85.6,0.457,0.784,683.8,1029,4.04,5.09,70,88,,nodf2_g2_longout512.json
+stage4b_selfcommit,short160,4,0.1,160,1.906,4,4,604,317.0,118.9,107.3,0.555,0.676,409.1,313,2.84,3.80,61,81,,sc1_g2_short160.json
+stage4b_selfcommit,short160,8,0.1,160,2.254,8,8,1186,526.1,87.6,75.9,0.397,0.666,554.6,325,3.77,4.78,58,73,,sc1_g2_short160.json
+stage4b_selfcommit,longout512,4,0.1,512,5.097,4,4,2048,401.8,124.3,119.0,0.966,1.112,477.0,1025,2.85,3.82,68,92,,sc1_g2_longout512.json
+stage4b_selfcommit,longout512,8,0.1,512,5.816,8,8,4096,704.3,96.6,90.9,0.461,0.803,724.2,1029,3.75,4.78,68,87,,sc1_g2_longout512.json
+stage5_split20,short160,4,0.1,160,1.699,4,4,590,347.2,125.0,113.1,0.432,0.548,421.1,317,2.96,3.56,68,81,,ls20_sc1_g2_short160.json
+stage5_split20,short160,8,0.1,160,2.142,8,8,1247,582.3,93.6,79.9,0.397,0.653,615.2,324,3.94,4.51,63,73,,ls20_sc1_g2_short160.json
+stage5_split20,longout512,4,0.1,512,4.796,4,4,2048,427.0,130.1,124.6,0.848,0.987,499.5,1025,3.03,3.65,76,92,,ls20_sc1_g2_longout512.json
+stage5_split20,longout512,8,0.1,512,5.515,8,8,4096,742.7,101.3,95.3,0.413,0.729,758.8,1029,3.96,4.56,76,87,,ls20_sc1_g2_longout512.json
+stage7_split22,short160,4,0.1,160,2.342,4,4,584,249.4,117.8,101.3,1.006,1.13,387.7,314,3.31,3.41,70,72,,ls22_short160.json
+stage7_split22,short160,8,0.1,160,2.255,8,8,1263,560.1,88.9,75.7,0.399,0.697,590.2,325,4.31,4.23,66,65,,ls22_short160.json
+stage7_split22,longout512,4,0.1,512,4.056,4,4,2048,505.0,141.0,135.7,0.413,0.533,543.4,1025,3.30,3.35,90,91,,ls22_longout512.json
+stage7_split22,longout512,8,0.1,512,5.418,8,8,4096,756.1,103.1,97.0,0.418,0.687,772.3,1029,4.35,4.24,85,83,,ls22_longout512.json

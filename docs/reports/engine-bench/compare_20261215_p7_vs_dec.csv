@@ -1,0 +1,17 @@
+metric_id,metric_label,unit,left_release_id,left_release,left_engine_version,left_value,right_release_id,right_release,right_engine_version,right_value,delta_abs,delta_pct,notes
+solo_ttft_median_s,Solo TTFT 中位,s,qwen4-opt-p7,qwen4-opt-p7,legacy-0.1.61-sha.091df444,0.092,qwen4-dec-d0f75a3f6,qwen4-dec-d0f75a3f6,strata-qwen4-0.1.61-sha.d268a3b1,0.132,0.04,43.48,320-token 输出，3 次中位；清零流量
+solo_decode_engine_median_tok_s,Solo decode 引擎吞吐中位,tok/s,qwen4-opt-p7,qwen4-opt-p7,legacy-0.1.61-sha.091df444,464.8,qwen4-dec-d0f75a3f6,qwen4-dec-d0f75a3f6,strata-qwen4-0.1.61-sha.d268a3b1,462.9,-1.9,-0.41,解耦改动无性能回退
+golden_rules_passed,Golden 6 条规则通过,count,qwen4-opt-p7,qwen4-opt-p7,legacy-0.1.61-sha.091df444,5,qwen4-dec-d0f75a3f6,qwen4-dec-d0f75a3f6,strata-qwen4-0.1.61-sha.d268a3b1,5,0,0.0,总 6 条，thinking off，greedy
+golden_exact_matches,Golden 6 条逐字一致,count,qwen4-opt-p7,qwen4-opt-p7,legacy-0.1.61-sha.091df444,4,qwen4-dec-d0f75a3f6,qwen4-dec-d0f75a3f6,strata-qwen4-0.1.61-sha.d268a3b1,4,0,0.0,两版输出逐条 sample 一致
+needle_64k_pass,Needle 64K PASS,bool,qwen4-opt-p7,qwen4-opt-p7,legacy-0.1.61-sha.091df444,1,qwen4-dec-d0f75a3f6,qwen4-dec-d0f75a3f6,strata-qwen4-0.1.61-sha.d268a3b1,1,0,0.0,1=PASS
+needle_128k_pass,Needle 128K PASS,bool,qwen4-opt-p7,qwen4-opt-p7,legacy-0.1.61-sha.091df444,1,qwen4-dec-d0f75a3f6,qwen4-dec-d0f75a3f6,strata-qwen4-0.1.61-sha.d268a3b1,1,0,0.0,1=PASS
+long_64k_prompt_ttft_s,长上下文 64K 自身 TTFT,s,qwen4-opt-p7,qwen4-opt-p7,legacy-0.1.61-sha.091df444,5.928,qwen4-dec-d0f75a3f6,qwen4-dec-d0f75a3f6,strata-qwen4-0.1.61-sha.d268a3b1,5.964,0.036,0.61,同配置解耦验证
+long_128k_prompt_ttft_s,长上下文 128K 自身 TTFT,s,qwen4-opt-p7,qwen4-opt-p7,legacy-0.1.61-sha.091df444,13.558,qwen4-dec-d0f75a3f6,qwen4-dec-d0f75a3f6,strata-qwen4-0.1.61-sha.d268a3b1,13.688,0.13,0.96,同配置解耦验证
+prefix_repeat_64k_ttft_s,64K 重复请求 TTFT,s,qwen4-opt-p7,qwen4-opt-p7,legacy-0.1.61-sha.091df444,0.144,qwen4-dec-d0f75a3f6,qwen4-dec-d0f75a3f6,strata-qwen4-0.1.61-sha.d268a3b1,0.183,0.039,27.08,基线均 ~0.15-0.18s
+prefix_repeat_128k_ttft_s,128K 重复请求 TTFT,s,qwen4-opt-p7,qwen4-opt-p7,legacy-0.1.61-sha.091df444,0.158,qwen4-dec-d0f75a3f6,qwen4-dec-d0f75a3f6,strata-qwen4-0.1.61-sha.d268a3b1,0.157,-0.001,-0.63,基线均 ~0.15-0.16s
+concurrency_160tok_n1_agg_tok_s,160-token 并发 n=1 聚合吞吐,tok/s,qwen4-opt-p7,qwen4-opt-p7,legacy-0.1.61-sha.091df444,166.5,qwen4-dec-d0f75a3f6,qwen4-dec-d0f75a3f6,strata-qwen4-0.1.61-sha.d268a3b1,159.5,-7.0,-4.2,短并发阶梯波动 ±10–15%
+concurrency_160tok_n2_agg_tok_s,160-token 并发 n=2 聚合吞吐,tok/s,qwen4-opt-p7,qwen4-opt-p7,legacy-0.1.61-sha.091df444,239.5,qwen4-dec-d0f75a3f6,qwen4-dec-d0f75a3f6,strata-qwen4-0.1.61-sha.d268a3b1,241.3,1.8,0.75,短并发阶梯波动 ±10–15%
+concurrency_160tok_n4_agg_tok_s,160-token 并发 n=4 聚合吞吐,tok/s,qwen4-opt-p7,qwen4-opt-p7,legacy-0.1.61-sha.091df444,261.8,qwen4-dec-d0f75a3f6,qwen4-dec-d0f75a3f6,strata-qwen4-0.1.61-sha.d268a3b1,280.5,18.7,7.14,短并发阶梯波动 ±10–15%
+concurrency_160tok_n6_agg_tok_s,160-token 并发 n=6 聚合吞吐,tok/s,qwen4-opt-p7,qwen4-opt-p7,legacy-0.1.61-sha.091df444,379.0,qwen4-dec-d0f75a3f6,qwen4-dec-d0f75a3f6,strata-qwen4-0.1.61-sha.d268a3b1,330.2,-48.8,-12.88,短并发阶梯波动 ±10–15%
+concurrency_160tok_n8_agg_tok_s,160-token 并发 n=8 聚合吞吐,tok/s,qwen4-opt-p7,qwen4-opt-p7,legacy-0.1.61-sha.091df444,339.1,qwen4-dec-d0f75a3f6,qwen4-dec-d0f75a3f6,strata-qwen4-0.1.61-sha.d268a3b1,355.7,16.6,4.9,短并发阶梯波动 ±10–15%
+concurrency_160tok_n12_agg_tok_s,160-token 并发 n=12 聚合吞吐,tok/s,qwen4-opt-p7,qwen4-opt-p7,legacy-0.1.61-sha.091df444,405.4,qwen4-dec-d0f75a3f6,qwen4-dec-d0f75a3f6,strata-qwen4-0.1.61-sha.d268a3b1,416.0,10.6,2.61,短并发阶梯波动 ±10–15%

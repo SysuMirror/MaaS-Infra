@@ -1,0 +1,56 @@
+[
+  {
+    "id": "math",
+    "output": "## 分步计算\n\n**第一步：计算 137 × 249**\n\n137 × 249 = 137 × (250 − 1)\n= 137 × 250 − 137 × 1\n= 34250 − 137\n= **34113**\n\n**第二步：计算 888 ÷ 12**\n\n888 ÷ 12 = **74**\n\n**第三步：求和**\n\n34113 +",
+    "comp": 128,
+    "elapsed_s": 49.966,
+    "tps": 2.6,
+    "rule_ok": false,
+    "exact_match": null
+  },
+  {
+    "id": "code",
+    "output": "```python\ndef length_of_longest_substring(s: str) -> int:\n    last_seen = {}\n    max_len = 0\n    left = 0\n\n    for right, ch in enumerate(s):\n        if ch in last_seen and last_seen[ch] >= left:\n            left = last_seen[ch] + 1\n        last_seen[ch] = right\n        max_len = max(max_len, right - left + 1)\n\n    return max_len\n```",
+    "comp": 104,
+    "elapsed_s": 24.38,
+    "tps": 4.3,
+    "rule_ok": true,
+    "exact_match": null
+  },
+  {
+    "id": "json",
+    "output": "```json\n{\"service\":\"strata\",\"gpus\":2,\"precision\":\"exact\",\"features\":[\"mtp\",\"paged_kv\"]}\n```",
+    "comp": 29,
+    "elapsed_s": 5.273,
+    "tps": 5.5,
+    "rule_ok": true,
+    "exact_match": null
+  },
+  {
+    "id": "zh_reason",
+    "output": "## PCIe 双卡推理：流水线并行优于张量并行\n\n**1. 通信量差异巨大。** 张量并行在每一层的每一次前向传播中都需要进行两次 AllReduce 操作（前向+反向各一次），通信量与隐藏层维度成正比；而流水线并行仅在层边界处传递一次激活值（一个隐藏状态向量），通信量小一个数量级。\n\n**2. PCIe 带宽是瓶颈。** PCIe 4.0 x16 的双向带宽仅约 32 GB/s，远低于 NVLink 的 600 GB/s 级别。张量",
+    "comp": 128,
+    "elapsed_s": 27.419,
+    "tps": 4.7,
+    "rule_ok": true,
+    "exact_match": null
+  },
+  {
+    "id": "needle",
+    "output": "BLUE-TIGER-9472",
+    "comp": 10,
+    "elapsed_s": 3.95,
+    "tps": 2.5,
+    "rule_ok": true,
+    "exact_match": null
+  },
+  {
+    "id": "tool_fmt",
+    "output": "```json\n{\n  \"name\": \"search_papers\",\n  \"arguments\": {\n    \"query\": \"PagedAttention\",\n    \"year_after\": 2023\n  }\n}\n```",
+    "comp": 49,
+    "elapsed_s": 8.224,
+    "tps": 6.0,
+    "rule_ok": true,
+    "exact_match": null
+  }
+]

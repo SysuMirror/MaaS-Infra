@@ -1,0 +1,86 @@
+{
+  "exe": "/home/cloud/wt/decouple-serve-engine-build/strata",
+  "exe_sha256": "084030c38d9aec922f325897b7ccccbebb7f59533a5e8e6d1eea80dcacb26799",
+  "gpu": 2,
+  "batch": 2,
+  "max_context": 4096,
+  "started_utc": "2026-12-15T12:20:15Z",
+  "tests": {
+    "arith_determinism": {
+      "run1": {
+        "text": "39117 * 23 = 391.",
+        "content": "391",
+        "sha256": "1a4ad31c55e8ab25efb62204b45b1c1b77cb717cd65d0cf073e78419cef5aa5e",
+        "elapsed_s": 0.876,
+        "prompt_tokens": 37,
+        "completion_tokens": 17
+      },
+      "run2": {
+        "text": "39117 * 23 = 391.",
+        "content": "391",
+        "sha256": "1a4ad31c55e8ab25efb62204b45b1c1b77cb717cd65d0cf073e78419cef5aa5e",
+        "elapsed_s": 0.631,
+        "prompt_tokens": 37,
+        "completion_tokens": 17
+      },
+      "deterministic": true,
+      "ok": true,
+      "wall_s": 1.508
+    },
+    "multiturn": {
+      "text": "The user asked me to remember a code word, and now asks me to recall it. I should reply with just the code word.\n\nBut wait — there's a subtlety here. I don't actually have persistent memory across conversations. Within this conversation, I do have the context, so I can recall it",
+      "content": "",
+      "sha256": "1960b7601ae19be10155b198893b26a06cf3fccf29caa76868cd244013de753b",
+      "elapsed_s": 1.539,
+      "prompt_tokens": 73,
+      "completion_tokens": 64,
+      "ok": false,
+      "wall_s": 1.539
+    },
+    "needle_short": {
+      "text": "VIOLET-OTTER-4421The user asks for the pass phrase. It's VIOLET-OTTER-4421.",
+      "content": "VIOLET-OTTER-4421",
+      "sha256": "9dbed41c5f451262d3df991024757f507fda3dae10b6458c577124eb2763c2ef",
+      "elapsed_s": 1.692,
+      "prompt_tokens": 1386,
+      "completion_tokens": 35,
+      "ok": true,
+      "wall_s": 1.692
+    },
+    "concurrency": {
+      "n": 2,
+      "wall_s": 0.985,
+      "results": [
+        {
+          "text": "14311 * 13 = 143",
+          "content": "143",
+          "sha256": "4f20532c741f8439b6a7835e6881fb061e2fee1d4b67b98382431e4ea41d3efa",
+          "elapsed_s": 0.945,
+          "prompt_tokens": 37,
+          "completion_tokens": 16
+        },
+        {
+          "text": "13319 * 7 = 133",
+          "content": "133",
+          "sha256": "601f9bfadb02fcdceb571f57e5a0b57d6caba728690a606b10ac3bd4421ae48d",
+          "elapsed_s": 0.978,
+          "prompt_tokens": 36,
+          "completion_tokens": 15
+        }
+      ],
+      "checks": [
+        true,
+        true
+      ],
+      "ok": true
+    }
+  },
+  "startup_s": 112.68,
+  "health": {
+    "loaded": true,
+    "engine_version": "legacy-0.1.61-sha.084030c3",
+    "model": "qwen4-dec-regress"
+  },
+  "failed": 1,
+  "passed": false
+}

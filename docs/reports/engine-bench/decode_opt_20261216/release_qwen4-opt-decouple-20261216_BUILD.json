@@ -1,0 +1,8 @@
+{
+  "engine": "strata-qwen4",
+  "version": "0.1.61-opt-opt-decouple-20261216",
+  "git_sha": "224b08a1c04bdc157a2e1052763c21a4dfbcca78",
+  "sha256": "8817319e5cab8c992572ad1647927bcb74e88fa4d185499ca0c469a3bab8152c",
+  "built_at": "2026-12-15T17:47:38Z",
+  "notes": "DEC-3 serve module decoupling (session_io/checkpoints/parking/prefill_windows, 34 serve libs + engine subsystem smoke targets) + --prefill 6144; behavior unchanged (golden 5/6 rule, 4/6 exact)"
+}

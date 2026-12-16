@@ -1,0 +1,90 @@
+[
+  {
+    "label": "nodf2_g2_longout512_n12",
+    "target": "http://127.0.0.1:8093",
+    "concurrency": 1,
+    "rounds": 1,
+    "max_tokens": 512,
+    "temperature": 0.1,
+    "prompt_kind": "longout",
+    "wall_s": 2.865,
+    "ok": 1,
+    "errors": 0,
+    "total_completion_tokens": 512,
+    "total_prompt_tokens": 113,
+    "agg_tok_s": 178.7,
+    "per_req_speed_avg": 188.4,
+    "per_req_speed_min": 188.4,
+    "per_req_speed_max": 188.4,
+    "ttft_p50_s": 0.144,
+    "ttft_p95_s": 0.144,
+    "ttft_max_s": 0.144,
+    "wall_p50_s": 2.861,
+    "error_samples": [],
+    "requests": [
+      {
+        "ok": true,
+        "ttft_s": 0.144,
+        "wall_s": 2.861,
+        "prompt_tokens": 113,
+        "completion_tokens": 512,
+        "speed_tok_s": 188.4,
+        "chunks": 505,
+        "chars": 1047,
+        "finish_reason": "length",
+        "error": null
+      }
+    ],
+    "log": "strata serve: conversation cache: skip parking (84 tokens, below the 1024 minimum; parked=0)\nstrata verify: capturing the 7-token window (4352 MiB of VRAM free)\nstrata verify: the 7-token window's kernel node priorities (range 0..-5): 563 x prio -5; captured from the streams (38 forks, 38 tails noted)\nstrata verify: captured the 7-token window (upload no error, sync no error) in 8.8 ms\nstrata verify: capturing the 7-token window (1766 MiB of VRAM free)\nstrata verify: the 7-token window's kernel node priorities (range 0..-5): 571 x prio -5; captured from the streams (42 forks, 42 tails noted)\nstrata verify: captured the 7-token window (upload no error, sync no error) in 7.7 ms\nstrata verify: capturing the 2-token window (4344 MiB of VRAM free)\nstrata verify: the 2-token window's kernel node priorities (range 0..-5): 508 x prio -5; captured from the streams (38 forks, 38 tails noted)\nstrata verify: captured the 2-token window (upload no error, sync no error) in 22.0 ms\nstrata verify: capturing the 2-token window (1758 MiB of VRAM free)\nstrata verify: the 2-token window's kernel node priorities (range 0..-5): 571 x prio -5; captured from the streams (42 forks, 42 tails noted)\nstrata verify: captured the 2-token window (upload no error, sync no error) in 10.8 ms\nstrata verify: capturing the 4-token window (4334 MiB of VRAM free)\nstrata verify: the 4-token window's kernel node priorities (range 0..-5): 530 x prio -5; captured from the streams (38 forks, 38 tails noted)\nstrata verify: captured the 4-token window (upload no error, sync no error) in 7.2 ms\nstrata verify: capturing the 4-token window (1748 MiB of VRAM free)\nstrata verify: the 4-token window's kernel node priorities (range 0..-5): 571 x prio -5; captured from the streams (42 forks, 42 tails noted)\nstrata verify: captured the 4-token window (upload no error, sync no error) in 7.4 ms\nstrata verify: capturing the 5-token window (4326 MiB of VRAM free)\nstrata verify: the 5-token window's kernel node priorities (range 0..-5): 541 x prio -5; captured from the streams (38 forks, 38 tails noted)\nstrata verify: captured the 5-token window (upload no error, sync no error) in 6.9 ms\nstrata verify: capturing the 5-token window (1738 MiB of VRAM free)\nstrata verify: the 5-token window's kernel node priorities (range 0..-5): 571 x prio -5; captured from the streams (42 forks, 42 tails noted)\nstrata verify: captured the 5-token window (upload no error, sync no error) in 6.9 ms\nstrata verify: capturing the 8-token window (4320 MiB of VRAM free)\nstrata verify: the 8-token window's kernel node priorities (range 0..-5): 574 x prio -5; captured from the streams (38 forks, 38 tails noted)\nstrata verify: captured the 8-token window (upload no error, sync no error) in 8.3 ms\nstrata verify: capturing the 8-token window (1732 MiB of VRAM free)\nstrata verify: the 8-token window's kernel node priorities (range 0..-5): 571 x prio -5; captured from the streams (42 forks, 42 tails noted)\nstrata verify: captured the 8-token window (upload no error, sync no error) in 7.7 ms\nstrata verify: capturing the 6-token window (4310 MiB of VRAM free)\nstrata verify: the 6-token window's kernel node priorities (range 0..-5): 552 x prio -5; captured from the streams (38 forks, 38 tails noted)\nstrata verify: captured the 6-token window (upload no error, sync no error) in 7.1 ms\nstrata verify: capturing the 6-token window (1724 MiB of VRAM free)\nstrata verify: the 6-token window's kernel node priorities (range 0..-5): 571 x prio -5; captured from the streams (42 forks, 42 tails noted)\nstrata verify: captured the 6-token window (upload no error, sync no error) in 7.7 ms\nstrata serve: prompt 113 tokens = 0 reused + 113 read in 51 ms (2223.3 tok/s), 512 generated in 2723 ms (188.0 tok/s), drafts accepted 150 of 411, 0 checkpoints\nstrata serve: KV streaming: 99.78% of 292024 block reads hit VRAM, 2.5 MiB read from RAM\nstrata serve: suffix drafts: 3 windows, 3 of 6 drafts accepted\n"
+  },
+  {
+    "label": "nodf2_g2_longout512_n12",
+    "target": "http://127.0.0.1:8093",
+    "concurrency": 2,
+    "rounds": 1,
+    "max_tokens": 512,
+    "temperature": 0.1,
+    "prompt_kind": "longout",
+    "wall_s": 3.629,
+    "ok": 2,
+    "errors": 0,
+    "total_completion_tokens": 1024,
+    "total_prompt_tokens": 226,
+    "agg_tok_s": 282.1,
+    "per_req_speed_avg": 147.1,
+    "per_req_speed_min": 145.1,
+    "per_req_speed_max": 149.1,
+    "ttft_p50_s": 0.141,
+    "ttft_p95_s": 0.188,
+    "ttft_max_s": 0.193,
+    "wall_p50_s": 3.623,
+    "error_samples": [],
+    "requests": [
+      {
+        "ok": true,
+        "ttft_s": 0.089,
+        "wall_s": 3.619,
+        "prompt_tokens": 113,
+        "completion_tokens": 512,
+        "speed_tok_s": 145.1,
+        "chunks": 506,
+        "chars": 1026,
+        "finish_reason": "length",
+        "error": null
+      },
+      {
+        "ok": true,
+        "ttft_s": 0.193,
+        "wall_s": 3.627,
+        "prompt_tokens": 113,
+        "completion_tokens": 512,
+        "speed_tok_s": 149.1,
+        "chunks": 505,
+        "chars": 1038,
+        "finish_reason": "length",
+        "error": null
+      }
+    ],
+    "log": "strata serve: conversation cache: skip parking (624 tokens, below the 1024 minimum; parked=0)\nstrata serve: prompt 113 tokens = 0 reused + 113 read in 50 ms (2251.1 tok/s), 1 generated in 7 ms (151.5 tok/s), drafts accepted 0 of 0, 0 checkpoints\nstrata serve: KV streaming: 0.00% of 116 block reads hit VRAM, 0.5 MiB read from RAM\nstrata batch: slot 0 takes 114 tokens (copied in 0.6 ms)\nstrata serve: prompt 114 tokens = 113 reused + 1 read in 0 ms (2470.2 tok/s), 1 generated in 6 ms (173.5 tok/s), drafts accepted 0 of 0, 0 checkpoints\nstrata serve: KV streaming: 50.00% of 232 block reads hit VRAM, 0.5 MiB read from RAM\nstrata slots: b0[prod=1 draft=1 kept=0/0]\nstrata serve: conversation cache: skip parking (114 tokens, below the 1024 minimum; parked=0)\nstrata batch: slot 4 takes 113 tokens (copied in 0.6 ms)\nstrata serve: prompt 113 tokens = 0 reused + 113 read in 53 ms (2119.5 tok/s), 1 generated in 6 ms (173.0 tok/s), drafts accepted 0 of 0, 0 checkpoints\nstrata serve: KV streaming: 0.00% of 116 block reads hit VRAM, 0.5 MiB read from RAM\nstrata batch (pipelined, 2 groups of 4): 1021 group-steps, 1021 rows in 3513 ms = 290.6 rows/s (admissions included)\nstrata p4: pump 0.002 ms/tick over 1907884 ticks; stage-busy 1.66 of 2; group wait 2.9 ms;\nstrata p4:   s0 windows 1021  win 2.46 ms  cycle 11.45 ms  gap 8.99 ms  busy 71%  launch 0.04 ms\nstrata p4:   s1 windows 1021  win 3.35 ms  cycle 11.45 ms  gap 8.10 ms  busy 97%  launch 0.04 ms\nstrata p4:   verdict work 0.00 ms/window; inflight groups avg 1.99 of 2\nstrata p4:   s1 free ticks: with a group waiting 0, starved 8347\n"
+  }
+]

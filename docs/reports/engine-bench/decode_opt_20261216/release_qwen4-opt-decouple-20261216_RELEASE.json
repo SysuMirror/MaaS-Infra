@@ -1,0 +1,12 @@
+{
+  "release": "qwen4-opt-decouple-20261216",
+  "created_at": "2026-12-15T17:47:38Z",
+  "base_release": "qwen4-opt-kvpreempt-20261215",
+  "git_branch": "feat/decouple-serve-engine",
+  "git_sha": "224b08a1c04bdc157a2e1052763c21a4dfbcca78",
+  "files": {
+    "strata": "8817319e5cab8c992572ad1647927bcb74e88fa4d185499ca0c469a3bab8152c",
+    "strata-vision": "acae4a1dfbaa94f28f267a49e7818afeed9fc1e190c98ee073df3635cf386c87"
+  },
+  "rollback": "ln -sfn /home/cloud/maas/llm/releases/qwen4-opt-kvpreempt-20261215 /home/cloud/maas/llm/releases/current && supervisorctl -c /home/cloud/deploy/supervisord.conf restart strata-a"
+}

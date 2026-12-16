@@ -1,0 +1,54 @@
+{
+  "exe": "/home/cloud/wt/decouple-serve-engine-build/strata",
+  "exe_sha256": "542275f35513b6ba54df964ebec9cbdb35abf23dd6e1bf27f57383063f328d83",
+  "gpu": 2,
+  "batch": 2,
+  "max_context": 3072,
+  "started_utc": "2026-12-15T12:39:01Z",
+  "tests": {
+    "arith_determinism": {
+      "run1": {
+        "text": "391",
+        "content": "391",
+        "sha256": "a934c244755c66aebb0d6f9f5687038ffae8f00b00b28b4e17521016393f38b9",
+        "elapsed_s": 0.52,
+        "prompt_tokens": 38,
+        "completion_tokens": 4
+      },
+      "run2": {
+        "text": "391",
+        "content": "391",
+        "sha256": "a934c244755c66aebb0d6f9f5687038ffae8f00b00b28b4e17521016393f38b9",
+        "elapsed_s": 0.339,
+        "prompt_tokens": 38,
+        "completion_tokens": 4
+      },
+      "deterministic": true,
+      "ok": true,
+      "wall_s": 0.86
+    },
+    "multiturn": {
+      "error": "<HTTPError 503: 'Service Unavailable'>",
+      "ok": false,
+      "wall_s": 2.898
+    },
+    "needle_short": {
+      "error": "RemoteDisconnected('Remote end closed connection without response')",
+      "ok": false,
+      "wall_s": 0.007
+    },
+    "concurrency": {
+      "error": "<HTTPError 503: 'Service Unavailable'>",
+      "ok": false,
+      "wall_s": 16.683
+    }
+  },
+  "startup_s": 16.56,
+  "health": {
+    "loaded": true,
+    "engine_version": "legacy-0.1.61-sha.542275f3",
+    "model": "qwen4-dec-regress"
+  },
+  "failed": 3,
+  "passed": false
+}

@@ -1,0 +1,35 @@
+{
+  "profile_sha256": "d30139e0e033c898c7e9509ed3556ee9c345e28a6fc46d22d941117d5e64e4d0",
+  "changes_from_groups4_baseline": {
+    "args": {
+      "--batch-groups": [
+        "4",
+        "2"
+      ],
+      "--layer-split": [
+        "19",
+        "22"
+      ],
+      "--kv-resident": [
+        "auto",
+        "8192"
+      ]
+    },
+    "env": {
+      "STRATA_BATCH_SELF_COMMIT": [
+        "0",
+        "1"
+      ],
+      "STRATA_PIPED_DF2": [
+        "1",
+        "0"
+      ]
+    }
+  },
+  "stage9_prefill_6144": {
+    "prefill": "1024 -> 6144",
+    "engine_binary": "qwen4-opt-kvpreempt-20261215 sha256 9c867f2b240b037c3bad6ab205c21cb7cd9cbaa24736a4db091665b2cb0ad577",
+    "expert_cache": "unchanged 5632/4608 (100% resident)",
+    "free_vram_mib_after_load": "CUDA0 1652 / CUDA1 3320"
+  }
+}

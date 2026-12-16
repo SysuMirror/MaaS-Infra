@@ -1,0 +1,38 @@
+{
+  "wall": 10.806,
+  "results": [
+    {
+      "ttft": 1.262,
+      "wall": 10.802,
+      "text": "The needle is hidden after Record #000499. The needle code is likely \"NEEDLE-",
+      "prompt_tokens": 29801,
+      "completion_tokens": 24,
+      "error": null
+    },
+    {
+      "ttft": 1.239,
+      "wall": 8.792,
+      "text": "The needle is hidden after Record #000499. The needle code is \"NEEDLE-1",
+      "prompt_tokens": 29801,
+      "completion_tokens": 24,
+      "error": null
+    },
+    {
+      "ttft": 1.184,
+      "wall": 6.43,
+      "text": "The needle is hidden after Record #000499. The needle code is likely \"NEEDLE-",
+      "prompt_tokens": 29801,
+      "completion_tokens": 24,
+      "error": null
+    },
+    {
+      "ttft": 1.032,
+      "wall": 4.096,
+      "text": "The needle is hidden after Record #000499. The needle code is likely \"NEEDLE-",
+      "prompt_tokens": 29801,
+      "completion_tokens": 24,
+      "error": null
+    }
+  ],
+  "log_slice": "strata serve: conversation cache: skip parking (129 tokens, below the 1024 minimum; parked=0)\nstrata batch: read 29797 tokens on a thread of its own in 2231 ms (concurrent, to 29797 of 29801); the slots decoded 0 rows meanwhile (0.0 rows/s; stage 1: 0 windows, 0.0 ms host each; stage 2: 0 windows, 0.0 ms host each)\nstrata serve: prompt 29801 tokens = 0 reused + 29801 read in 2242 ms (13294.4 tok/s), 1 generated in 12 ms (86.8 tok/s), drafts accepted 0 of 0, 5 checkpoints\nstrata serve: KV streaming: 50.92% of 10270 block reads hit VRAM, 20.3 MiB read from RAM\nstrata serve: DFlash2: 2042 context rows of the window are not the drafter's to give (a conversation it has no log of: edited, from a session file, or its log was evicted): it drafts poorly for the first rounds (the answers are the same)\nstrata batch: slot 0 takes 29802 tokens (copied in 15.9 ms)\nstrata serve: prompt 29802 tokens = 29801 reused + 1 read in 1 ms (1321.2 tok/s), 1 generated in 6 ms (159.0 tok/s), drafts accepted 0 of 0, 5 checkpoints\nstrata serve: KV streaming: 57.99% of 12840 block reads hit VRAM, 21.7 MiB read from RAM\nstrata verify: captured the batch window over slots 0\nstrata verify: captured the batch window over slots 0\nstrata serve: conversation cache: parked 29802 tokens in 135.5 ms; parked=1 bytes=752700960 evictions=0 snapshot_bytes=752700960 reused_kv_bytes=0\nstrata batch (pipelined, 2 groups of 4): 22 group-steps, 22 rows in 713 ms = 30.8 rows/s (admissions included)\nstrata p4: pump 0.003 ms/tick over 184733 ticks; stage-busy 1.00 of 2; group wait 5.2 ms;\nstrata p4:   s0 windows 22  win 7.21 ms  cycle 31.86 ms  gap 24.79 ms  busy 22%  launch 10.11 ms\nstrata p4:   s1 windows 22  win 3.14 ms  cycle 31.64 ms  gap 28.64 ms  busy 10%  launch 10.11 ms\nstrata p4:   verdict work 0.01 ms/window; inflight groups avg 1.00 of 2\nstrata p4:   s1 free ticks: with a group waiting 0, starved 137132\nstrata batch: read 29797 tokens on a thread of its own in 2179 ms (concurrent, to 29797 of 29801); the slots decoded 21 rows meanwhile (9.6 rows/s; stage 1: 21 windows, 10.0 ms host each; stage 2: 21 windows, 0.0 ms host each)\nstrata batch: slot 4 takes 29801 tokens (copied in 5.3 ms)\nstrata serve: prompt 29801 tokens = 0 reused + 29801 read in 2317 ms (12863.4 tok/s), 1 generated in 10 ms (98.9 tok/s), drafts accepted 0 of 0, 4 checkpoints\nstrata serve: KV streaming: 50.52% of 10270 block reads hit VRAM, 20.5 MiB read from RAM\nstrata verify: captured the batch window over slots 4\nstrata verify: captured the batch window over slots 4\nstrata serve: conversation cache: parked 29801 tokens in 114.0 ms; parked=2 bytes=1438687136 evictions=0 snapshot_bytes=685986176 reused_kv_bytes=0\nstrata batch (pipelined, 2 groups of 4): 23 group-steps, 23 rows in 677 ms = 34.0 rows/s (admissions included)\nstrata p4: pump 0.003 ms/tick over 192191 ticks; stage-busy 1.00 of 2; group wait 5.2 ms;\nstrata p4:   s0 windows 23  win 7.31 ms  cycle 101.23 ms  gap 94.01 ms  busy 25%  launch 8.98 ms\nstrata p4:   s1 windows 23  win 3.15 ms  cycle 101.31 ms  gap 98.17 ms  busy 11%  launch 8.98 ms\nstrata p4:   verdict work 0.01 ms/window; inflight groups avg 1.00 of 2\nstrata p4:   s1 free ticks: with a group waiting 0, starved 139313\nstrata batch: read 29797 tokens on a thread of its own in 2177 ms (concurrent, to 29797 of 29801); the slots decoded 22 rows meanwhile (10.1 rows/s; stage 1: 22 windows, 9.0 ms host each; stage 2: 22 windows, 0.0 ms host each)\nstrata serve: conversation cache: slot 0 not parked before its overwrite (a parked copy of its conversation holds checkpoints the slot does not; it stays)\nstrata batch: slot 0 takes 29801 tokens (copied in 21.9 ms)\nstrata serve: prompt 29801 tokens = 0 reused + 29801 read in 2293 ms (12994.2 tok/s), 1 generated in 16 ms (64.4 tok/s), drafts accepted 0 of 0, 4 checkpoints\nstrata serve: KV streaming: 50.66% of 10270 block reads hit VRAM, 20.4 MiB read from RAM\nstrata serve: conversation cache: parked 29801 tokens in 89.0 ms; parked=3 bytes=2124673576 evictions=0 snapshot_bytes=685986440 reused_kv_bytes=0\nstrata slots: b0[prod=5 draft=1 kept=0/0]\nstrata batch (pipelined, 2 groups of 4): 23 group-steps, 23 rows in 666 ms = 34.5 rows/s (admissions included)\nstrata p4: pump 0.003 ms/tick over 174170 ticks; stage-busy 1.00 of 2; group wait 5.2 ms;\nstrata p4:   s0 windows 23  win 7.22 ms  cycle 102.64 ms  gap 95.33 ms  busy 25%  launch 9.00 ms\nstrata p4:   s1 windows 23  win 3.13 ms  cycle 102.56 ms  gap 99.43 ms  busy 11%  launch 9.00 ms\nstrata p4:   verdict work 0.01 ms/window; inflight groups avg 1.00 of 2\nstrata p4:   s1 free ticks: with a group waiting 0, starved 124582\nstrata batch: read 29797 tokens on a thread of its own in 2180 ms (concurrent, to 29797 of 29801); the slots decoded 22 rows meanwhile (10.1 rows/s; stage 1: 22 windows, 9.4 ms host each; stage 2: 22 windows, 0.0 ms host each)\nstrata serve: conversation cache: parked 29824 tokens from slot 4 in 171.3 ms; parked=4 bytes=2611224000 evictions=0 snapshot_bytes=486550424 reused_kv_bytes=0\nstrata batch: slot 4 takes 29801 tokens (copied in 206.1 ms)\nstrata serve: prompt 29801 tokens = 0 reused + 29801 read in 2275 ms (13102.1 tok/s), 1 generated in 10 ms (97.3 tok/s), drafts accepted 0 of 0, 4 checkpoints\nstrata serve: checkpoint pool: this request took 1 checkpoint ready from the pool and allocated 0 fresh\nstrata serve: KV streaming: 50.29% of 10270 block reads hit VRAM, 20.6 MiB read from RAM\nstrata batch (pipelined, 2 groups of 4): 23 group-steps, 23 rows in 142 ms = 161.9 rows/s (admissions included)\nstrata p4: pump 0.001 ms/tick over 138943 ticks; stage-busy 1.00 of 2; group wait 3.1 ms;\nstrata p4:   s0 windows 23  win 3.02 ms  cycle 86.99 ms  gap 83.96 ms  busy 49%  launch 0.04 ms\nstrata p4:   s1 windows 23  win 3.09 ms  cycle 86.99 ms  gap 83.89 ms  busy 50%  launch 0.04 ms\nstrata p4:   verdict work 0.00 ms/window; inflight groups avg 1.00 of 2\nstrata p4:   s1 free ticks: with a group waiting 0, starved 82315\n"
+}

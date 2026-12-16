@@ -1,0 +1,1065 @@
+{
+  "time_utc": "2026-12-15T14:45:14Z",
+  "status_before": {
+    "service": "strata",
+    "model": "qwen4-35b-iq3_xxs",
+    "loaded": true,
+    "engine_version": "strata-qwen4-0.1.61-sha.d268a3b1",
+    "engine_build": {
+      "name": "strata-qwen4",
+      "version": "0.1.61",
+      "build": null,
+      "built_at": "2026-12-15T13:10:58Z",
+      "sha256": "d268a3b11b502541e07e46369fee05a3728e634762fe9734399166baf54672e6"
+    },
+    "started": 1797345870,
+    "uptime_s": 44,
+    "cache_max_tokens": 1048576,
+    "context": {
+      "native": 1048576,
+      "max_positions": 1048576
+    },
+    "concurrency": {
+      "serving": 8,
+      "requested": 8,
+      "waiting": 0,
+      "kv_budget_tokens": 2880000,
+      "kv_inflight_tokens": 0,
+      "kv_queued": 0,
+      "slots": [
+        {
+          "id": 0,
+          "busy": false,
+          "is_processing": false,
+          "n_ctx": 1048576,
+          "elapsed_s": null,
+          "idle_s": null
+        },
+        {
+          "id": 1,
+          "busy": false,
+          "is_processing": false,
+          "n_ctx": 1048576,
+          "elapsed_s": null,
+          "idle_s": null
+        },
+        {
+          "id": 2,
+          "busy": false,
+          "is_processing": false,
+          "n_ctx": 1048576,
+          "elapsed_s": null,
+          "idle_s": null
+        },
+        {
+          "id": 3,
+          "busy": false,
+          "is_processing": false,
+          "n_ctx": 1048576,
+          "elapsed_s": null,
+          "idle_s": null
+        },
+        {
+          "id": 4,
+          "busy": false,
+          "is_processing": false,
+          "n_ctx": 1048576,
+          "elapsed_s": null,
+          "idle_s": null
+        },
+        {
+          "id": 5,
+          "busy": false,
+          "is_processing": false,
+          "n_ctx": 1048576,
+          "elapsed_s": null,
+          "idle_s": null
+        },
+        {
+          "id": 6,
+          "busy": false,
+          "is_processing": false,
+          "n_ctx": 1048576,
+          "elapsed_s": null,
+          "idle_s": null
+        },
+        {
+          "id": 7,
+          "busy": false,
+          "is_processing": false,
+          "n_ctx": 1048576,
+          "elapsed_s": null,
+          "idle_s": null
+        }
+      ],
+      "ctl_holder": null
+    },
+    "activity": {
+      "requests": 8,
+      "in_flight": 0,
+      "last_request_at": 1797345906
+    },
+    "last_timings": {
+      "cache_n": 0,
+      "prompt_n": 38,
+      "prompt_ms": 32.1,
+      "prompt_per_token_ms": 0.845,
+      "prompt_per_second": 1183.8,
+      "predicted_n": 4,
+      "predicted_ms": 5.8,
+      "predicted_per_token_ms": 5.8,
+      "predicted_per_second": 172.4,
+      "draft_n": 0,
+      "draft_n_accepted": 0,
+      "at": 1797345906
+    },
+    "machine": {
+      "at": 1797345914,
+      "gpu": {
+        "name": "NVIDIA GeForce RTX 4090 D + NVIDIA GeForce RTX 4090 D",
+        "used_mib": 44002.0,
+        "total_mib": 49128.0,
+        "util_pct": 0.0,
+        "temp_c": 40,
+        "power_w": 119.797,
+        "power_limit_w": 850.0
+      },
+      "gpus": [
+        {
+          "index": 0,
+          "name": "NVIDIA GeForce RTX 4090 D",
+          "used_mib": 20852.0,
+          "total_mib": 24564.0,
+          "util_pct": 0,
+          "temp_c": 38,
+          "power_w": 52.459,
+          "power_limit_w": 425.0,
+          "pcie_gen": 4,
+          "pcie_gen_max": 4,
+          "pcie_width": 16,
+          "pcie_rx_mb": 0.28515625,
+          "pcie_tx_mb": 0.380859375
+        },
+        {
+          "index": 1,
+          "name": "NVIDIA GeForce RTX 4090 D",
+          "used_mib": 23150.0,
+          "total_mib": 24564.0,
+          "util_pct": 0,
+          "temp_c": 40,
+          "power_w": 67.338,
+          "power_limit_w": 425.0,
+          "pcie_gen": 4,
+          "pcie_gen_max": 4,
+          "pcie_width": 16,
+          "pcie_rx_mb": 0.28515625,
+          "pcie_tx_mb": 0.380859375
+        }
+      ],
+      "ram": {
+        "used_gib": 90.9,
+        "total_gib": 216.0
+      }
+    },
+    "collected_utc": "2026-12-15T14:45:14Z"
+  },
+  "turns": [
+    {
+      "ok": true,
+      "ttft_s": 1.009,
+      "wall_s": 1.021,
+      "prompt_tokens": 3244,
+      "completion_tokens": 2,
+      "cached_tokens": 0,
+      "error": null,
+      "idx": 0
+    },
+    {
+      "ok": true,
+      "ttft_s": 0.495,
+      "wall_s": 0.501,
+      "prompt_tokens": 3245,
+      "completion_tokens": 2,
+      "cached_tokens": 0,
+      "error": null,
+      "idx": 1
+    },
+    {
+      "ok": true,
+      "ttft_s": 0.514,
+      "wall_s": 0.522,
+      "prompt_tokens": 3245,
+      "completion_tokens": 2,
+      "cached_tokens": 0,
+      "error": null,
+      "idx": 2
+    },
+    {
+      "ok": true,
+      "ttft_s": 0.52,
+      "wall_s": 0.528,
+      "prompt_tokens": 3246,
+      "completion_tokens": 2,
+      "cached_tokens": 0,
+      "error": null,
+      "idx": 3
+    },
+    {
+      "ok": true,
+      "ttft_s": 0.531,
+      "wall_s": 0.543,
+      "prompt_tokens": 3253,
+      "completion_tokens": 2,
+      "cached_tokens": 0,
+      "error": null,
+      "idx": 4
+    },
+    {
+      "ok": true,
+      "ttft_s": 0.565,
+      "wall_s": 0.576,
+      "prompt_tokens": 3256,
+      "completion_tokens": 2,
+      "cached_tokens": 0,
+      "error": null,
+      "idx": 5
+    },
+    {
+      "ok": true,
+      "ttft_s": 0.558,
+      "wall_s": 0.565,
+      "prompt_tokens": 3244,
+      "completion_tokens": 2,
+      "cached_tokens": 0,
+      "error": null,
+      "idx": 6
+    },
+    {
+      "ok": true,
+      "ttft_s": 0.628,
+      "wall_s": 0.634,
+      "prompt_tokens": 3258,
+      "completion_tokens": 2,
+      "cached_tokens": 0,
+      "error": null,
+      "idx": 7
+    },
+    {
+      "ok": true,
+      "ttft_s": 0.51,
+      "wall_s": 0.517,
+      "prompt_tokens": 3251,
+      "completion_tokens": 2,
+      "cached_tokens": 0,
+      "error": null,
+      "idx": 8
+    },
+    {
+      "ok": true,
+      "ttft_s": 0.499,
+      "wall_s": 0.507,
+      "prompt_tokens": 3234,
+      "completion_tokens": 2,
+      "cached_tokens": 0,
+      "error": null,
+      "idx": 9
+    },
+    {
+      "ok": true,
+      "ttft_s": 0.491,
+      "wall_s": 0.499,
+      "prompt_tokens": 3245,
+      "completion_tokens": 2,
+      "cached_tokens": 0,
+      "error": null,
+      "idx": 10
+    },
+    {
+      "ok": true,
+      "ttft_s": 0.505,
+      "wall_s": 0.517,
+      "prompt_tokens": 3245,
+      "completion_tokens": 2,
+      "cached_tokens": 0,
+      "error": null,
+      "idx": 11
+    },
+    {
+      "ok": true,
+      "ttft_s": 0.546,
+      "wall_s": 0.557,
+      "prompt_tokens": 3240,
+      "completion_tokens": 2,
+      "cached_tokens": 0,
+      "error": null,
+      "idx": 12
+    },
+    {
+      "ok": true,
+      "ttft_s": 0.572,
+      "wall_s": 0.583,
+      "prompt_tokens": 3253,
+      "completion_tokens": 2,
+      "cached_tokens": 0,
+      "error": null,
+      "idx": 13
+    },
+    {
+      "ok": true,
+      "ttft_s": 0.503,
+      "wall_s": 0.511,
+      "prompt_tokens": 3245,
+      "completion_tokens": 2,
+      "cached_tokens": 0,
+      "error": null,
+      "idx": 14
+    },
+    {
+      "ok": true,
+      "ttft_s": 0.518,
+      "wall_s": 0.525,
+      "prompt_tokens": 3254,
+      "completion_tokens": 2,
+      "cached_tokens": 0,
+      "error": null,
+      "idx": 15
+    },
+    {
+      "ok": true,
+      "ttft_s": 0.541,
+      "wall_s": 0.553,
+      "prompt_tokens": 3264,
+      "completion_tokens": 2,
+      "cached_tokens": 0,
+      "error": null,
+      "idx": 16
+    },
+    {
+      "ok": true,
+      "ttft_s": 0.487,
+      "wall_s": 0.495,
+      "prompt_tokens": 3245,
+      "completion_tokens": 2,
+      "cached_tokens": 0,
+      "error": null,
+      "idx": 17
+    },
+    {
+      "ok": true,
+      "ttft_s": 0.49,
+      "wall_s": 0.501,
+      "prompt_tokens": 3243,
+      "completion_tokens": 2,
+      "cached_tokens": 0,
+      "error": null,
+      "idx": 18
+    },
+    {
+      "ok": true,
+      "ttft_s": 0.509,
+      "wall_s": 0.516,
+      "prompt_tokens": 3231,
+      "completion_tokens": 2,
+      "cached_tokens": 0,
+      "error": null,
+      "idx": 19
+    },
+    {
+      "ok": true,
+      "ttft_s": 0.503,
+      "wall_s": 0.515,
+      "prompt_tokens": 3243,
+      "completion_tokens": 2,
+      "cached_tokens": 0,
+      "error": null,
+      "idx": 20
+    },
+    {
+      "ok": true,
+      "ttft_s": 0.517,
+      "wall_s": 0.524,
+      "prompt_tokens": 3250,
+      "completion_tokens": 2,
+      "cached_tokens": 0,
+      "error": null,
+      "idx": 21
+    },
+    {
+      "ok": true,
+      "ttft_s": 0.516,
+      "wall_s": 0.523,
+      "prompt_tokens": 3255,
+      "completion_tokens": 2,
+      "cached_tokens": 0,
+      "error": null,
+      "idx": 22
+    },
+    {
+      "ok": true,
+      "ttft_s": 0.506,
+      "wall_s": 0.514,
+      "prompt_tokens": 3253,
+      "completion_tokens": 2,
+      "cached_tokens": 0,
+      "error": null,
+      "idx": 23
+    },
+    {
+      "ok": true,
+      "ttft_s": 0.445,
+      "wall_s": 0.457,
+      "prompt_tokens": 3253,
+      "completion_tokens": 2,
+      "cached_tokens": 0,
+      "error": null,
+      "idx": 24
+    },
+    {
+      "ok": true,
+      "ttft_s": 0.511,
+      "wall_s": 0.518,
+      "prompt_tokens": 3254,
+      "completion_tokens": 2,
+      "cached_tokens": 0,
+      "error": null,
+      "idx": 25
+    },
+    {
+      "ok": true,
+      "ttft_s": 0.567,
+      "wall_s": 0.574,
+      "prompt_tokens": 3252,
+      "completion_tokens": 2,
+      "cached_tokens": 0,
+      "error": null,
+      "idx": 26
+    },
+    {
+      "ok": true,
+      "ttft_s": 0.526,
+      "wall_s": 0.533,
+      "prompt_tokens": 3266,
+      "completion_tokens": 2,
+      "cached_tokens": 0,
+      "error": null,
+      "idx": 27
+    },
+    {
+      "ok": true,
+      "ttft_s": 0.516,
+      "wall_s": 0.523,
+      "prompt_tokens": 3264,
+      "completion_tokens": 2,
+      "cached_tokens": 0,
+      "error": null,
+      "idx": 28
+    },
+    {
+      "ok": true,
+      "ttft_s": 0.511,
+      "wall_s": 0.521,
+      "prompt_tokens": 3244,
+      "completion_tokens": 2,
+      "cached_tokens": 0,
+      "error": null,
+      "idx": 29
+    },
+    {
+      "ok": true,
+      "ttft_s": 0.579,
+      "wall_s": 0.59,
+      "prompt_tokens": 3258,
+      "completion_tokens": 2,
+      "cached_tokens": 0,
+      "error": null,
+      "idx": 30
+    },
+    {
+      "ok": true,
+      "ttft_s": 0.528,
+      "wall_s": 0.539,
+      "prompt_tokens": 3252,
+      "completion_tokens": 2,
+      "cached_tokens": 0,
+      "error": null,
+      "idx": 31
+    },
+    {
+      "ok": true,
+      "ttft_s": 0.502,
+      "wall_s": 0.514,
+      "prompt_tokens": 3243,
+      "completion_tokens": 2,
+      "cached_tokens": 0,
+      "error": null,
+      "idx": 32
+    },
+    {
+      "ok": true,
+      "ttft_s": 0.501,
+      "wall_s": 0.512,
+      "prompt_tokens": 3253,
+      "completion_tokens": 2,
+      "cached_tokens": 0,
+      "error": null,
+      "idx": 33
+    },
+    {
+      "ok": true,
+      "ttft_s": 0.514,
+      "wall_s": 0.526,
+      "prompt_tokens": 3244,
+      "completion_tokens": 2,
+      "cached_tokens": 0,
+      "error": null,
+      "idx": 34
+    },
+    {
+      "ok": true,
+      "ttft_s": 0.529,
+      "wall_s": 0.537,
+      "prompt_tokens": 3251,
+      "completion_tokens": 2,
+      "cached_tokens": 0,
+      "error": null,
+      "idx": 35
+    },
+    {
+      "ok": true,
+      "ttft_s": 0.525,
+      "wall_s": 0.532,
+      "prompt_tokens": 3257,
+      "completion_tokens": 2,
+      "cached_tokens": 0,
+      "error": null,
+      "idx": 36
+    },
+    {
+      "ok": true,
+      "ttft_s": 0.514,
+      "wall_s": 0.521,
+      "prompt_tokens": 3253,
+      "completion_tokens": 2,
+      "cached_tokens": 0,
+      "error": null,
+      "idx": 37
+    },
+    {
+      "ok": true,
+      "ttft_s": 0.517,
+      "wall_s": 0.525,
+      "prompt_tokens": 3248,
+      "completion_tokens": 2,
+      "cached_tokens": 0,
+      "error": null,
+      "idx": 38
+    },
+    {
+      "ok": true,
+      "ttft_s": 0.53,
+      "wall_s": 0.537,
+      "prompt_tokens": 3238,
+      "completion_tokens": 2,
+      "cached_tokens": 0,
+      "error": null,
+      "idx": 39
+    },
+    {
+      "ok": true,
+      "ttft_s": 0.557,
+      "wall_s": 0.564,
+      "prompt_tokens": 3263,
+      "completion_tokens": 2,
+      "cached_tokens": 0,
+      "error": null,
+      "idx": 40
+    },
+    {
+      "ok": true,
+      "ttft_s": 0.547,
+      "wall_s": 0.555,
+      "prompt_tokens": 3232,
+      "completion_tokens": 2,
+      "cached_tokens": 0,
+      "error": null,
+      "idx": 41
+    },
+    {
+      "ok": true,
+      "ttft_s": 0.535,
+      "wall_s": 0.542,
+      "prompt_tokens": 3252,
+      "completion_tokens": 2,
+      "cached_tokens": 0,
+      "error": null,
+      "idx": 42
+    },
+    {
+      "ok": true,
+      "ttft_s": 0.527,
+      "wall_s": 0.534,
+      "prompt_tokens": 3231,
+      "completion_tokens": 2,
+      "cached_tokens": 0,
+      "error": null,
+      "idx": 43
+    }
+  ],
+  "revisits": [
+    {
+      "ok": true,
+      "ttft_s": 0.236,
+      "wall_s": 0.261,
+      "prompt_tokens": 3266,
+      "completion_tokens": 8,
+      "cached_tokens": 3245,
+      "error": null,
+      "idx": 0,
+      "sample": "L5X03FR3FF"
+    },
+    {
+      "ok": true,
+      "ttft_s": 0.204,
+      "wall_s": 0.234,
+      "prompt_tokens": 3267,
+      "completion_tokens": 8,
+      "cached_tokens": 3246,
+      "error": null,
+      "idx": 1,
+      "sample": "KPP54BUBOH"
+    },
+    {
+      "ok": true,
+      "ttft_s": 0.26,
+      "wall_s": 0.309,
+      "prompt_tokens": 3267,
+      "completion_tokens": 8,
+      "cached_tokens": 3246,
+      "error": null,
+      "idx": 2,
+      "sample": "M9VCYXMLH1"
+    },
+    {
+      "ok": true,
+      "ttft_s": 0.258,
+      "wall_s": 0.296,
+      "prompt_tokens": 3268,
+      "completion_tokens": 8,
+      "cached_tokens": 3247,
+      "error": null,
+      "idx": 3,
+      "sample": "2Z5JHBA0YP"
+    },
+    {
+      "ok": true,
+      "ttft_s": 0.244,
+      "wall_s": 0.29,
+      "prompt_tokens": 3275,
+      "completion_tokens": 8,
+      "cached_tokens": 3254,
+      "error": null,
+      "idx": 4,
+      "sample": "PWIY76URQV"
+    },
+    {
+      "ok": true,
+      "ttft_s": 0.24,
+      "wall_s": 0.271,
+      "prompt_tokens": 3278,
+      "completion_tokens": 7,
+      "cached_tokens": 3257,
+      "error": null,
+      "idx": 5,
+      "sample": "JTRMODKL1M"
+    },
+    {
+      "ok": true,
+      "ttft_s": 0.215,
+      "wall_s": 0.253,
+      "prompt_tokens": 3279,
+      "completion_tokens": 7,
+      "cached_tokens": 3258,
+      "error": null,
+      "idx": 36,
+      "sample": "OWNGYWD1RA"
+    },
+    {
+      "ok": true,
+      "ttft_s": 0.245,
+      "wall_s": 0.275,
+      "prompt_tokens": 3275,
+      "completion_tokens": 8,
+      "cached_tokens": 3254,
+      "error": null,
+      "idx": 37,
+      "sample": "The marker is **VACV1"
+    },
+    {
+      "ok": true,
+      "ttft_s": 0.257,
+      "wall_s": 0.294,
+      "prompt_tokens": 3270,
+      "completion_tokens": 8,
+      "cached_tokens": 3249,
+      "error": null,
+      "idx": 38,
+      "sample": "The marker is **9NZS7"
+    },
+    {
+      "ok": true,
+      "ttft_s": 0.265,
+      "wall_s": 0.298,
+      "prompt_tokens": 3260,
+      "completion_tokens": 8,
+      "cached_tokens": 3239,
+      "error": null,
+      "idx": 39,
+      "sample": "The marker is: **POSXA1"
+    },
+    {
+      "ok": true,
+      "ttft_s": 0.205,
+      "wall_s": 0.238,
+      "prompt_tokens": 3285,
+      "completion_tokens": 8,
+      "cached_tokens": 3264,
+      "error": null,
+      "idx": 40,
+      "sample": "87EGESTS3Y"
+    },
+    {
+      "ok": true,
+      "ttft_s": 0.225,
+      "wall_s": 0.264,
+      "prompt_tokens": 3254,
+      "completion_tokens": 8,
+      "cached_tokens": 3233,
+      "error": null,
+      "idx": 41,
+      "sample": "Y5B8REZFCF"
+    },
+    {
+      "ok": true,
+      "ttft_s": 0.194,
+      "wall_s": 0.227,
+      "prompt_tokens": 3274,
+      "completion_tokens": 8,
+      "cached_tokens": 3253,
+      "error": null,
+      "idx": 42,
+      "sample": "SA21O478HL"
+    },
+    {
+      "ok": true,
+      "ttft_s": 0.224,
+      "wall_s": 0.279,
+      "prompt_tokens": 3253,
+      "completion_tokens": 8,
+      "cached_tokens": 3232,
+      "error": null,
+      "idx": 43,
+      "sample": "ETPZ04SZAR"
+    }
+  ],
+  "siblings": [
+    {
+      "ok": true,
+      "ttft_s": 1.091,
+      "wall_s": 1.102,
+      "prompt_tokens": 9401,
+      "completion_tokens": 4,
+      "cached_tokens": 0,
+      "error": null,
+      "idx": 0,
+      "correct": true
+    },
+    {
+      "ok": true,
+      "ttft_s": 1.224,
+      "wall_s": 1.237,
+      "prompt_tokens": 9401,
+      "completion_tokens": 4,
+      "cached_tokens": 0,
+      "error": null,
+      "idx": 1,
+      "correct": true
+    },
+    {
+      "ok": true,
+      "ttft_s": 1.226,
+      "wall_s": 1.239,
+      "prompt_tokens": 9401,
+      "completion_tokens": 4,
+      "cached_tokens": 0,
+      "error": null,
+      "idx": 2,
+      "correct": true
+    },
+    {
+      "ok": true,
+      "ttft_s": 1.139,
+      "wall_s": 1.151,
+      "prompt_tokens": 9401,
+      "completion_tokens": 4,
+      "cached_tokens": 0,
+      "error": null,
+      "idx": 3,
+      "correct": true
+    }
+  ],
+  "cache_log": {
+    "parked": 62,
+    "restored": 14,
+    "borrowed": 0,
+    "skip": 0,
+    "evictions_max": 0,
+    "parked_bytes_max": 21240288284,
+    "lines": [
+      "strata serve: conversation cache: parked 63384 tokens in 540.9 ms; parked=11 bytes=11345148920 evictions=0 snapshot_bytes=1751718272 reused_kv_bytes=0",
+      "strata serve: conversation cache: parked 3245 tokens in 41.6 ms; parked=12 bytes=11516648724 evictions=0 snapshot_bytes=171499804 reused_kv_bytes=0",
+      "strata serve: conversation cache: parked 3246 tokens in 90.6 ms; parked=13 bytes=11688109372 evictions=0 snapshot_bytes=171460648 reused_kv_bytes=0",
+      "strata serve: conversation cache: parked 3246 tokens in 82.2 ms; parked=14 bytes=11859570020 evictions=0 snapshot_bytes=171460648 reused_kv_bytes=0",
+      "strata serve: conversation cache: parked 3247 tokens in 94.3 ms; parked=15 bytes=12031030684 evictions=0 snapshot_bytes=171460664 reused_kv_bytes=0",
+      "strata serve: conversation cache: parked 3254 tokens in 85.2 ms; parked=16 bytes=12202586180 evictions=0 snapshot_bytes=171555496 reused_kv_bytes=0",
+      "strata serve: conversation cache: parked 3257 tokens in 86.9 ms; parked=17 bytes=12374189084 evictions=0 snapshot_bytes=171602904 reused_kv_bytes=0",
+      "strata serve: conversation cache: parked 3245 tokens in 148.4 ms; parked=18 bytes=12545649716 evictions=0 snapshot_bytes=171460632 reused_kv_bytes=0",
+      "strata serve: conversation cache: parked 3259 tokens in 68.7 ms; parked=19 bytes=12717252652 evictions=0 snapshot_bytes=171602936 reused_kv_bytes=0",
+      "strata serve: conversation cache: parked 3252 tokens in 68.1 ms; parked=20 bytes=12888765876 evictions=0 snapshot_bytes=171513224 reused_kv_bytes=0",
+      "strata serve: conversation cache: parked 3235 tokens in 69.1 ms; parked=21 bytes=13060084268 evictions=0 snapshot_bytes=171318392 reused_kv_bytes=0",
+      "strata serve: conversation cache: parked 3246 tokens in 79.1 ms; parked=22 bytes=13231544916 evictions=0 snapshot_bytes=171460648 reused_kv_bytes=0",
+      "strata serve: conversation cache: parked 3246 tokens in 98.0 ms; parked=23 bytes=13403005564 evictions=0 snapshot_bytes=171460648 reused_kv_bytes=0",
+      "strata serve: conversation cache: parked 3241 tokens in 122.3 ms; parked=24 bytes=13574418772 evictions=0 snapshot_bytes=171413208 reused_kv_bytes=0",
+      "strata serve: conversation cache: parked 3254 tokens in 80.0 ms; parked=25 bytes=13745974268 evictions=0 snapshot_bytes=171555496 reused_kv_bytes=0",
+      "strata serve: conversation cache: parked 3246 tokens in 79.2 ms; parked=26 bytes=13917434916 evictions=0 snapshot_bytes=171460648 reused_kv_bytes=0",
+      "strata serve: conversation cache: parked 3255 tokens in 91.9 ms; parked=27 bytes=14088990428 evictions=0 snapshot_bytes=171555512 reused_kv_bytes=0",
+      "strata serve: conversation cache: parked 3265 tokens in 69.8 ms; parked=28 bytes=14260688180 evictions=0 snapshot_bytes=171697752 reused_kv_bytes=0",
+      "strata serve: conversation cache: parked 3246 tokens in 54.7 ms; parked=29 bytes=14432148828 evictions=0 snapshot_bytes=171460648 reused_kv_bytes=0",
+      "strata serve: conversation cache: parked 3244 tokens in 80.0 ms; parked=30 bytes=14603567204 evictions=0 snapshot_bytes=171418376 reused_kv_bytes=0",
+      "strata serve: conversation cache: parked 3232 tokens in 81.8 ms; parked=31 bytes=14774843308 evictions=0 snapshot_bytes=171276104 reused_kv_bytes=0",
+      "strata serve: conversation cache: parked 3244 tokens in 54.4 ms; parked=32 bytes=14946261684 evictions=0 snapshot_bytes=171418376 reused_kv_bytes=0",
+      "strata serve: conversation cache: parked 3251 tokens in 80.3 ms; parked=33 bytes=15117769772 evictions=0 snapshot_bytes=171508088 reused_kv_bytes=0",
+      "strata serve: conversation cache: parked 3256 tokens in 70.2 ms; parked=34 bytes=15289330420 evictions=0 snapshot_bytes=171560648 reused_kv_bytes=0",
+      "strata serve: conversation cache: parked 3254 tokens in 56.1 ms; parked=35 bytes=15460885916 evictions=0 snapshot_bytes=171555496 reused_kv_bytes=0",
+      "strata serve: conversation cache: parked 3254 tokens in 83.8 ms; parked=36 bytes=15632441412 evictions=0 snapshot_bytes=171555496 reused_kv_bytes=0",
+      "strata serve: conversation cache: parked 3255 tokens in 100.0 ms; parked=37 bytes=15803996924 evictions=0 snapshot_bytes=171555512 reused_kv_bytes=0",
+      "strata serve: conversation cache: parked 3253 tokens in 94.2 ms; parked=38 bytes=15975552404 evictions=0 snapshot_bytes=171555480 reused_kv_bytes=0",
+      "strata serve: conversation cache: parked 3267 tokens in 70.4 ms; parked=39 bytes=16147250188 evictions=0 snapshot_bytes=171697784 reused_kv_bytes=0",
+      "strata serve: conversation cache: parked 3265 tokens in 66.7 ms; parked=40 bytes=16318947940 evictions=0 snapshot_bytes=171697752 reused_kv_bytes=0",
+      "strata serve: conversation cache: parked 3245 tokens in 107.1 ms; parked=41 bytes=16490408572 evictions=0 snapshot_bytes=171460632 reused_kv_bytes=0",
+      "strata serve: conversation cache: parked 3259 tokens in 67.4 ms; parked=42 bytes=16662011508 evictions=0 snapshot_bytes=171602936 reused_kv_bytes=0",
+      "strata serve: conversation cache: parked 3253 tokens in 65.2 ms; parked=43 bytes=16833566988 evictions=0 snapshot_bytes=171555480 reused_kv_bytes=0",
+      "strata serve: conversation cache: parked 3244 tokens in 66.2 ms; parked=44 bytes=17004985364 evictions=0 snapshot_bytes=171418376 reused_kv_bytes=0",
+      "strata serve: conversation cache: parked 3254 tokens in 65.4 ms; parked=45 bytes=17176540860 evictions=0 snapshot_bytes=171555496 reused_kv_bytes=0",
+      "strata serve: conversation cache: parked 3245 tokens in 71.1 ms; parked=46 bytes=17348001492 evictions=0 snapshot_bytes=171460632 reused_kv_bytes=0",
+      "strata serve: conversation cache: parked 3252 tokens in 64.7 ms; parked=47 bytes=17519514716 evictions=0 snapshot_bytes=171513224 reused_kv_bytes=0",
+      "strata serve: conversation cache: parked 3258 tokens in 68.3 ms; parked=48 bytes=17691117636 evictions=0 snapshot_bytes=171602920 reused_kv_bytes=0",
+      "strata serve: conversation cache: parked 3254 tokens in 66.2 ms; parked=49 bytes=17862673132 evictions=0 snapshot_bytes=171555496 reused_kv_bytes=0",
+      "strata serve: conversation cache: parked 3249 tokens in 71.9 ms; parked=50 bytes=18034181188 evictions=0 snapshot_bytes=171508056 reused_kv_bytes=0",
+      "strata serve: conversation cache: parked 3239 tokens in 72.1 ms; parked=51 bytes=18205547004 evictions=0 snapshot_bytes=171365816 reused_kv_bytes=0",
+      "strata serve: conversation cache: parked 3264 tokens in 80.8 ms; parked=52 bytes=18377202500 evictions=0 snapshot_bytes=171655496 reused_kv_bytes=0",
+      "strata serve: conversation cache: parked 3233 tokens in 66.5 ms; parked=53 bytes=18548520860 evictions=0 snapshot_bytes=171318360 reused_kv_bytes=0",
+      "strata serve: conversation cache: parked 3253 tokens in 75.3 ms; parked=54 bytes=18720076340 evictions=0 snapshot_bytes=171555480 reused_kv_bytes=0",
+      "strata serve: conversation cache: parked 3232 tokens in 97.5 ms; parked=54 bytes=18719852640 evictions=0 snapshot_bytes=171276104 reused_kv_bytes=0",
+      "strata serve: conversation cache: restored 3245 tokens (live) in 52.1 ms; parked=54 bytes=18758325628",
+      "strata serve: conversation cache: parked 3273 tokens in 39.4 ms; parked=54 bytes=18792502380 evictions=0 snapshot_bytes=244110388 reused_kv_bytes=38408960",
+      "strata serve: conversation cache: restored 3246 tokens (live) in 50.1 ms; parked=54 bytes=18830975372",
+      "strata serve: conversation cache: parked 3274 tokens in 83.4 ms; parked=54 bytes=18865128236 evictions=0 snapshot_bytes=244086504 reused_kv_bytes=38408960",
+      "strata serve: conversation cache: restored 3246 tokens (live) in 54.5 ms; parked=54 bytes=18903601228",
+      "strata serve: conversation cache: parked 3274 tokens in 71.2 ms; parked=54 bytes=18937754076 evictions=0 snapshot_bytes=244086504 reused_kv_bytes=38408960",
+      "strata serve: conversation cache: restored 3247 tokens (live) in 60.5 ms; parked=54 bytes=18976227072",
+      "strata serve: conversation cache: parked 3275 tokens in 55.4 ms; parked=54 bytes=19010285108 evictions=0 snapshot_bytes=244086528 reused_kv_bytes=38408960",
+      "strata serve: conversation cache: restored 3254 tokens (live) in 57.9 ms; parked=54 bytes=19048852852",
+      "strata serve: conversation cache: parked 3282 tokens in 49.1 ms; parked=54 bytes=19082873860 evictions=0 snapshot_bytes=244191656 reused_kv_bytes=38503680",
+      "strata serve: conversation cache: restored 3257 tokens (live) in 62.8 ms; parked=54 bytes=19121488976",
+      "strata serve: conversation cache: parked 3284 tokens in 38.9 ms; parked=54 bytes=19155515140 evictions=0 snapshot_bytes=244244200 reused_kv_bytes=38551040",
+      "strata serve: conversation cache: restored 3258 tokens (live) in 57.9 ms; parked=54 bytes=19194130260",
+      "strata serve: conversation cache: parked 3285 tokens in 40.6 ms; parked=54 bytes=19228203868 evictions=0 snapshot_bytes=244244224 reused_kv_bytes=38551040",
+      "strata serve: conversation cache: restored 3254 tokens (live) in 55.6 ms; parked=54 bytes=19266771612",
+      "strata serve: conversation cache: parked 3282 tokens in 55.4 ms; parked=54 bytes=19300887468 evictions=0 snapshot_bytes=244191656 reused_kv_bytes=38503680",
+      "strata serve: conversation cache: restored 3249 tokens (live) in 68.2 ms; parked=54 bytes=19339407832",
+      "strata serve: conversation cache: parked 3277 tokens in 62.4 ms; parked=54 bytes=19373660708 evictions=0 snapshot_bytes=244139056 reused_kv_bytes=38456320",
+      "strata serve: conversation cache: restored 3239 tokens (live) in 71.7 ms; parked=54 bytes=19412038952",
+      "strata serve: conversation cache: parked 3267 tokens in 38.3 ms; parked=54 bytes=19445986588 evictions=0 snapshot_bytes=243981376 reused_kv_bytes=38314240",
+      "strata serve: conversation cache: restored 3264 tokens (live) in 40.3 ms; parked=54 bytes=19484654212",
+      "strata serve: conversation cache: parked 3292 tokens in 72.5 ms; parked=54 bytes=19518970204 evictions=0 snapshot_bytes=244301976 reused_kv_bytes=38645760",
+      "strata serve: conversation cache: restored 3233 tokens (live) in 44.0 ms; parked=54 bytes=19557301064",
+      "strata serve: conversation cache: parked 3261 tokens in 53.5 ms; parked=54 bytes=19591343476 evictions=0 snapshot_bytes=243928752 reused_kv_bytes=38266880",
+      "strata serve: conversation cache: restored 3253 tokens (live) in 41.7 ms; parked=54 bytes=19629911216",
+      "strata serve: conversation cache: parked 3281 tokens in 52.2 ms; parked=54 bytes=19664259004 evictions=0 snapshot_bytes=244191632 reused_kv_bytes=38503680",
+      "strata serve: conversation cache: restored 3232 tokens (live) in 46.9 ms; parked=54 bytes=19702547620",
+      "strata serve: conversation cache: parked 3260 tokens in 46.4 ms; parked=55 bytes=19908140372 evictions=0 snapshot_bytes=243881368 reused_kv_bytes=38266880",
+      "strata serve: conversation cache: parked 9404 tokens in 260.1 ms; parked=56 bytes=20352189676 evictions=0 snapshot_bytes=444049304 reused_kv_bytes=0",
+      "strata serve: conversation cache: parked 9404 tokens in 266.6 ms; parked=57 bytes=20796238980 evictions=0 snapshot_bytes=444049304 reused_kv_bytes=0",
+      "strata serve: conversation cache: parked 9404 tokens in 185.3 ms; parked=58 bytes=21240288284 evictions=0 snapshot_bytes=444049304 reused_kv_bytes=0"
+    ]
+  },
+  "status_after": {
+    "service": "strata",
+    "model": "qwen4-35b-iq3_xxs",
+    "loaded": true,
+    "engine_version": "strata-qwen4-0.1.61-sha.d268a3b1",
+    "engine_build": {
+      "name": "strata-qwen4",
+      "version": "0.1.61",
+      "build": null,
+      "built_at": "2026-12-15T13:10:58Z",
+      "sha256": "d268a3b11b502541e07e46369fee05a3728e634762fe9734399166baf54672e6"
+    },
+    "started": 1797345870,
+    "uptime_s": 81,
+    "cache_max_tokens": 1048576,
+    "context": {
+      "native": 1048576,
+      "max_positions": 1048576
+    },
+    "concurrency": {
+      "serving": 8,
+      "requested": 8,
+      "waiting": 0,
+      "kv_budget_tokens": 2880000,
+      "kv_inflight_tokens": 0,
+      "kv_queued": 0,
+      "slots": [
+        {
+          "id": 0,
+          "busy": false,
+          "is_processing": false,
+          "n_ctx": 1048576,
+          "elapsed_s": null,
+          "idle_s": null
+        },
+        {
+          "id": 1,
+          "busy": false,
+          "is_processing": false,
+          "n_ctx": 1048576,
+          "elapsed_s": null,
+          "idle_s": null
+        },
+        {
+          "id": 2,
+          "busy": false,
+          "is_processing": false,
+          "n_ctx": 1048576,
+          "elapsed_s": null,
+          "idle_s": null
+        },
+        {
+          "id": 3,
+          "busy": false,
+          "is_processing": false,
+          "n_ctx": 1048576,
+          "elapsed_s": null,
+          "idle_s": null
+        },
+        {
+          "id": 4,
+          "busy": false,
+          "is_processing": false,
+          "n_ctx": 1048576,
+          "elapsed_s": null,
+          "idle_s": null
+        },
+        {
+          "id": 5,
+          "busy": false,
+          "is_processing": false,
+          "n_ctx": 1048576,
+          "elapsed_s": null,
+          "idle_s": null
+        },
+        {
+          "id": 6,
+          "busy": false,
+          "is_processing": false,
+          "n_ctx": 1048576,
+          "elapsed_s": null,
+          "idle_s": null
+        },
+        {
+          "id": 7,
+          "busy": false,
+          "is_processing": false,
+          "n_ctx": 1048576,
+          "elapsed_s": null,
+          "idle_s": null
+        }
+      ],
+      "ctl_holder": null
+    },
+    "activity": {
+      "requests": 70,
+      "in_flight": 0,
+      "last_request_at": 1797345951
+    },
+    "last_timings": {
+      "cache_n": 0,
+      "prompt_n": 9401,
+      "prompt_ms": 1101.8,
+      "prompt_per_token_ms": 0.117,
+      "prompt_per_second": 8532.4,
+      "predicted_n": 4,
+      "predicted_ms": 22.0,
+      "predicted_per_token_ms": 5.5,
+      "predicted_per_second": 181.8,
+      "draft_n": 6,
+      "draft_n_accepted": 2,
+      "at": 1797345951
+    },
+    "machine": {
+      "at": 1797345951,
+      "gpu": {
+        "name": "NVIDIA GeForce RTX 4090 D + NVIDIA GeForce RTX 4090 D",
+        "used_mib": 44008.0,
+        "total_mib": 49128.0,
+        "util_pct": 95.0,
+        "temp_c": 54,
+        "power_w": 435.04200000000003,
+        "power_limit_w": 850.0
+      },
+      "gpus": [
+        {
+          "index": 0,
+          "name": "NVIDIA GeForce RTX 4090 D",
+          "used_mib": 20858.0,
+          "total_mib": 24564.0,
+          "util_pct": 91,
+          "temp_c": 49,
+          "power_w": 193.422,
+          "power_limit_w": 425.0,
+          "pcie_gen": 4,
+          "pcie_gen_max": 4,
+          "pcie_width": 16,
+          "pcie_rx_mb": 0.3330078125,
+          "pcie_tx_mb": 0.380859375
+        },
+        {
+          "index": 1,
+          "name": "NVIDIA GeForce RTX 4090 D",
+          "used_mib": 23150.0,
+          "total_mib": 24564.0,
+          "util_pct": 99,
+          "temp_c": 54,
+          "power_w": 241.62,
+          "power_limit_w": 425.0,
+          "pcie_gen": 4,
+          "pcie_gen_max": 4,
+          "pcie_width": 16,
+          "pcie_rx_mb": 0.3330078125,
+          "pcie_tx_mb": 0.4287109375
+        }
+      ],
+      "ram": {
+        "used_gib": 101.2,
+        "total_gib": 216.0
+      }
+    },
+    "collected_utc": "2026-12-15T14:45:51Z"
+  },
+  "mem_avail_gib": 148.21,
+  "vram_free_mib": [
+    3223,
+    931,
+    4924
+  ]
+}
