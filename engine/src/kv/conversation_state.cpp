@@ -68,7 +68,7 @@ bool checkpoint_targets(const SessionState& ss, const ModelGeometry& g, size_t t
         (owned_qsa(ss) && !ss.qsa_states)) return fail(error, "invalid session running-state targets");
     for (size_t j = 0; j < owned_qsa(ss); ++j) {
         const auto& st = owned(ss, j);
-        const auto block = strata::kernels::qsa_real_shapes().idx_block;
+        const auto block = strata::kernels::qsa_real_shapes(g).idx_block;
         size_t pooled_bytes = 0;
         if (!st.idx_tail || !st.idx_dead || !st.idx_block_pos || !st.idx_pooled ||
             st.max_cells < 0 || tokens > (uint64_t) st.max_cells ||
@@ -123,7 +123,7 @@ bool conversation_state_sizes(const ModelGeometry& g, ConversationStateSizes& z,
         !add(recurrence, convolution) ||
         !product(z.gdn, {(uint64_t) g.n_gdn_layers(), recurrence, sizeof(float)}) ||
         !product(z.ple, {strata::kernels::NG_HIST, strata::kernels::NG_HC_DIM, sizeof(float)}) ||
-        !product(z.tail, {(uint64_t) (strata::kernels::qsa_real_shapes().idx_block - 1),
+        !product(z.tail, {(uint64_t) (strata::kernels::qsa_real_shapes(g).idx_block - 1),
                           (uint64_t) g.idx_key_dim, sizeof(float)}) ||
         !product(z.dead, {(uint64_t) g.idx_key_dim, sizeof(float)}))
         return fail(error, "running-state byte count overflow");
@@ -442,7 +442,7 @@ bool conversation_checkpoint_restore(const ConversationCheckpoint& c, SessionSta
             !copy(st.idx_dead, c.dead.data() + j * z.dead, z.dead, error) ||
             !copy(st.idx_block_pos, c.block_pos.data() + j * z.block_pos, z.block_pos, error)) return false;
         if (!c.ids.empty()) {
-            const size_t row = c.ids.size() / strata::kernels::qsa_real_shapes().idx_block;
+            const size_t row = c.ids.size() / strata::kernels::qsa_real_shapes(g).idx_block;
             if (!copy(st.idx_pooled + row * g.idx_key_dim, c.dead.data() + j * z.dead, z.dead, error)) return false;
         }
     }
@@ -473,7 +473,7 @@ bool conversation_checkpoint_copy(const SessionState& from, SessionState& to, co
         if (!acopy(b.idx_tail, a.idx_tail, zf.tail) || !acopy(b.idx_dead, a.idx_dead, zf.dead) ||
             !acopy(b.idx_block_pos, a.idx_block_pos, zf.block_pos)) return false;
         if (!ids.empty()) {   // restore writes the saved `dead` row into the pooled row the next token fills
-            const size_t row = ids.size() / strata::kernels::qsa_real_shapes().idx_block;
+            const size_t row = ids.size() / strata::kernels::qsa_real_shapes(g).idx_block;
             if (!acopy(b.idx_pooled + row * g.idx_key_dim, a.idx_dead, zf.dead)) return false;
         }
     }

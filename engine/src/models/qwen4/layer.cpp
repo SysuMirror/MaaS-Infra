@@ -1103,6 +1103,92 @@ static void dump_half(const BlockBuffers& bb, const ModelGeometry& g, int64_t la
                       uint64_t off, uint64_t n, void* stream) {
     dump_slot(bb.dump, g, layer, src, off, n, stream);
 }
+// [DEC-5 2026-12-15] Live execution path dispatch through KernelRegistry.
+// Every op resolves a typed function pointer by (op, quant, arch, model) with the registered reference
+// fallback as the floor and the sm_89 fast-path entry when present.  A missing registry entry (unit tests
+// that call the layers directly) falls back to the composed implementation so behavior is unchanged.
+namespace {
+
+using GdnLayerFn = bool (*)(const WeightTable&, const ModelGeometry&, int64_t, const GdnBuffers&,
+                            const float*, float*, void*, std::string&);
+using QsaLayerFn = bool (*)(const WeightTable&, const ModelGeometry&, int64_t, int64_t, int32_t,
+                            const QsaState&, const QsaBuffers&, const float*, float*, void*, std::string&,
+                            float*);
+using MoeRouteFn = bool (*)(const WeightTable&, const ModelGeometry&, int64_t, int64_t, const MoEBuffers&,
+                            const float*, void*, std::string&, const Doorbell*);
+using MoeCombineFn = bool (*)(const ModelGeometry&, int64_t, int64_t, const MoEBuffers&, const float*, float*,
+                              void*, std::string&);
+using MoeFinishFn = bool (*)(const WeightTable&, const ModelGeometry&, int64_t, int64_t, const MoEBuffers&,
+                             const float*, const float*, float*, void*, std::string&);
+
+ArchTag kernel_arch_tag() {
+    static const ArchTag tag = [] {
+        int dev = 0;
+        if (cudaGetDevice(&dev) != cudaSuccess) { (void) cudaGetLastError(); return ArchTag::kAny; }
+        int major = 0, minor = 0;
+        if (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess ||
+            cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev) != cudaSuccess) {
+            (void) cudaGetLastError();
+            return ArchTag::kAny;
+        }
+        return arch_tag_from_cc(major, minor);
+    }();
+    return tag;
+}
+
+const std::string& kernel_model_id() {
+    static const std::string id = resolve_plugin_id_for_geometry(kGeometryName);
+    return id;
+}
+
+bool dispatch_gdn_layer(const WeightTable& tables, const ModelGeometry& g, int64_t layer,
+                        const GdnBuffers& b, const float* mixed, float* out, void* stream,
+                        std::string& err) {
+    // Resolved once per process: the hot path is one indirect call, identical to the direct call
+    // when the registry is not installed (unit tests that compose layers directly).
+    static const GdnLayerFn fn = KernelRegistry::instance().resolve_as<GdnLayerFn>(
+        OpKind::kGdnRecurrence, "bf16", kernel_arch_tag(), kernel_model_id());
+    if (fn != nullptr) return fn(tables, g, layer, b, mixed, out, stream, err);
+    return gdn_layer(tables, g, layer, b, mixed, out, stream, err);
+}
+
+bool dispatch_qsa_layer(const WeightTable& tables, const ModelGeometry& g, int64_t layer, int64_t pos,
+                        int32_t pos_base, const QsaState& st, const QsaBuffers& b, const float* x, float* out,
+                        void* stream, std::string& err, float* dump) {
+    static const QsaLayerFn fn = KernelRegistry::instance().resolve_as<QsaLayerFn>(
+        OpKind::kAttentionDecode, "bf16", kernel_arch_tag(), kernel_model_id());
+    if (fn != nullptr) return fn(tables, g, layer, pos, pos_base, st, b, x, out, stream, err, dump);
+    return qsa_layer(tables, g, layer, pos, pos_base, st, b, x, out, stream, err, dump);
+}
+
+bool dispatch_moe_route(const WeightTable& tables, const ModelGeometry& g, int64_t layer, int64_t k,
+                        const MoEBuffers& b, const float* x, void* stream, std::string& err,
+                        const Doorbell* db) {
+    static const MoeRouteFn fn = KernelRegistry::instance().resolve_as<MoeRouteFn>(
+        OpKind::kMoERoute, "bf16", kernel_arch_tag(), kernel_model_id());
+    if (fn != nullptr) return fn(tables, g, layer, k, b, x, stream, err, db);
+    return moe_route(tables, g, layer, k, b, x, stream, err, db);
+}
+
+bool dispatch_moe_combine(const ModelGeometry& g, int64_t layer, int64_t k, const MoEBuffers& b,
+                          const float* parts, float* out, void* stream, std::string& err) {
+    static const MoeCombineFn fn = KernelRegistry::instance().resolve_as<MoeCombineFn>(
+        OpKind::kMoECombine, "bf16", kernel_arch_tag(), kernel_model_id());
+    if (fn != nullptr) return fn(g, layer, k, b, parts, out, stream, err);
+    return moe_combine_parts(g, layer, k, b, parts, out, stream, err);
+}
+
+bool dispatch_moe_finish(const WeightTable& tables, const ModelGeometry& g, int64_t layer, int64_t k,
+                         const MoEBuffers& b, const float* x, const float* parts, float* out, void* stream,
+                         std::string& err) {
+    static const MoeFinishFn fn = KernelRegistry::instance().resolve_as<MoeFinishFn>(
+        OpKind::kMoEFinish, "bf16", kernel_arch_tag(), kernel_model_id());
+    if (fn != nullptr) return fn(tables, g, layer, k, b, x, parts, out, stream, err);
+    return moe_finish(tables, g, layer, k, b, x, parts, out, stream, err);
+}
+
+}  // namespace
+
 bool block_layer_pre(const WeightTable& tables, const ModelGeometry& g, int64_t layer, int64_t pos,                     int32_t pos_base, const GdnBuffers& gb, const QsaState& qst, const QsaBuffers& qb,                     const MoEBuffers& mb, int64_t k, const BlockBuffers& bb, void* stream, std::string& err,                     const Doorbell* db, const PleRun* ple, int half, int stage_prefix) {
     // ================================ THE PLE, AT LAYER 1 ONLY ================================
     //
@@ -1192,7 +1278,7 @@ st_begin(layer, 0, stream);
     }
     st_end(layer, 0, stream);    dump_half(bb, g, layer, bb.inject, 2 * g.n_embd, g.hc, stream);        }
     if (run1) {
-    st_begin(layer, 1, stream);    if (qsa) {        if (!qsa_layer(tables, g, layer, pos, pos_base, qst, qb, bb.mixed, bb.block_out, stream, err,                            bb.dump))            return false;    } else {        if (!gdn_layer(tables, g, layer, gb, bb.mixed, bb.block_out, stream, err)) return false;    }    st_end(layer, 1, stream);    dump_half(bb, g, layer, bb.block_out, 0, g.n_embd, stream);        }
+    st_begin(layer, 1, stream);    if (qsa) {        if (!dispatch_qsa_layer(tables, g, layer, pos, pos_base, qst, qb, bb.mixed, bb.block_out, stream, err,                            bb.dump))            return false;    } else {        if (!dispatch_gdn_layer(tables, g, layer, gb, bb.mixed, bb.block_out, stream, err)) return false;    }    st_end(layer, 1, stream);    dump_half(bb, g, layer, bb.block_out, 0, g.n_embd, stream);        }
     if (run2) {
     st_begin(layer, 2, stream);    if (!fused) gr_write(R, bb.block_out, bb.inject, gs, R, stream);    st_end(layer, 2, stream);
 // ---- half 2, UP TO AND INCLUDING THE ROUTER.  `gr_read` leaves the normed activation in `bb.mixed` and
@@ -1215,7 +1301,7 @@ st_begin(layer, 3, stream);
     }
     st_end(layer, 3, stream);        }
     if (run4) {
-    st_begin(layer, 4, stream);    {        const bool ok = moe_route(tables, g, layer, k, mb, bb.mixed, stream, err, db);        st_end(layer, 4, stream);        if (!ok) return false;    }
+    st_begin(layer, 4, stream);    {        const bool ok = dispatch_moe_route(tables, g, layer, k, mb, bb.mixed, stream, err, db);        st_end(layer, 4, stream);        if (!ok) return false;    }
     // Plan v0.3 P3: after the ring, so the GPU computes the shared expert while the host runs the pool.
     if (g_shared_early && !moe_shared(tables, g, layer, mb, bb.mixed, stream, err)) return false;
     }
@@ -1256,8 +1342,8 @@ bool block_layer_post(const WeightTable& tables, const ModelGeometry& g, int64_t
 // `bb.mixed` and `bb.inject` are what `block_layer_pre` left, and NOTHING between the two calls may touch
 // them - that is what makes `post[l]` safe to launch after the host has run the pool.
 st_begin(layer, 5, stream);
-    if (g_shared_early ? !moe_combine_parts(g, layer, k, mb, parts, bb.block_out, stream, err)
-                       : !moe_finish(tables, g, layer, k, mb, bb.mixed, parts, bb.block_out, stream, err)) return false;
+    if (g_shared_early ? !dispatch_moe_combine(g, layer, k, mb, parts, bb.block_out, stream, err)
+                       : !dispatch_moe_finish(tables, g, layer, k, mb, bb.mixed, parts, bb.block_out, stream, err)) return false;
     st_end(layer, 5, stream);    dump_half(bb, g, layer, bb.block_out, (uint64_t) g.n_embd, g.n_embd, stream);    dump_half(bb, g, layer, bb.inject, (uint64_t) 2 * g.n_embd + g.hc, g.hc, stream);    st_begin(layer, 6, stream);
     const bool steer = strata::kernels::cvec().covers(layer);   // --control-vector-scaled: after this write
     try {
@@ -1283,14 +1369,3 @@ bool block_layer(const WeightTable& tables, const ModelGeometry& g, int64_t laye
 // has only just seen the router.  That is why the captured path calls the halves separately.
 if (!block_layer_pre(tables, g, layer, pos, pos_base, gb, qst, qb, mb, k, bb, stream, err, db, ple))        return false;    return block_layer_post(tables, g, layer, k, mb, bb, parts, stream, err);}}
 // namespace strata::core
-
-namespace strata::core {
-void register_qwen4_cuda_kernels() {
-    register_builtin_plugins_and_kernels();
-    auto& kr = KernelRegistry::instance();
-    kr.bind_fn("ref_attn_decode", reinterpret_cast<void*>(&qsa_layer));
-    kr.bind_fn("ref_gdn_recurrence", reinterpret_cast<void*>(&gdn_layer));
-    kr.bind_fn("qwen4_sm89_fused_gdn", reinterpret_cast<void*>(&gdn_layer));
-    kr.bind_fn("ref_moe_gemv", reinterpret_cast<void*>(&moe_layer));
-}
-}  // namespace strata::core

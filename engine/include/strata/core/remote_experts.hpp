@@ -62,11 +62,15 @@ public:
     bool copy_cached_blobs(const int32_t* layers, const int32_t* experts, uint8_t* const* dst, size_t n,
                            uint8_t* hit, std::string& err);
 
+    /// Runtime geometry: experts routed per token (defaults to the compiled geometry for existing callers).
+    void set_n_expert_used(int64_t k) { n_expert_used_ = k; }
+
 private:
     friend class RemoteExpertOpt;
     RemoteExpertOpt* remote_opt_ = nullptr;
     int device_ = -1;
     int64_t n_expert_ = 0;
+    int64_t n_expert_used_ = strata::core::kCompiledGeometry.n_expert_used;
     int32_t groups_ = 0;
     int64_t computed_ = 0;
     int64_t launched_layers_ = 0;

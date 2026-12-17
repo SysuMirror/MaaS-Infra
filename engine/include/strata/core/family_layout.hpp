@@ -17,6 +17,7 @@
 #include "strata/artifact/gguf_reader.hpp"
 #include "strata/artifact/model_family.hpp"
 #include "strata/core/geometry.hpp"
+#include "strata/core/model_plugin.hpp"   // LayerKind is shared with the model Plugin contract
 
 #include <cstdint>
 #include <cstdio>
@@ -135,8 +136,6 @@ inline std::string compiled_geometry_mismatch(const ModelGeometry& g) {
         }
     return {};
 }
-
-enum class LayerKind { Gdn, Attention, Mtp };
 
 inline LayerKind layer_kind(const ModelGeometry& g, int64_t layer) {
     if (layer >= g.n_layers) return LayerKind::Mtp;

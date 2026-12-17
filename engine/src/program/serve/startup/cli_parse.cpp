@@ -3,6 +3,7 @@
 
 #include "strata/program/serve/startup/cli_parse.hpp"
 
+#include "strata/core/builtin_plugins.hpp"
 #include "strata/core/ple_residency.hpp"
 #include "strata/core/resident_ram_copy.hpp"
 #include "strata/kernels/cpu/pool.hpp"
@@ -476,25 +477,10 @@ CliParseResult ParseCliOptions(int argc, char** argv, strata::program::Options& 
 }
 
 bool ValidateOptionsForPlugin(const strata::program::Options& o,
-                              const strata::core::ModelPluginSpec& plugin,
+                              const strata::core::ModelPlugin& plugin,
                               std::string& err) {
-    if (!o.ple_gguf.empty() && !o.no_ple && !plugin.has(strata::core::kCapPle)) {
-        err = "plugin '" + plugin.id + "' does not support --ple-gguf (missing kCapPle)";
-        return false;
-    }
-    if (o.vision && !plugin.has(strata::core::kCapVision)) {
-        err = "plugin '" + plugin.id + "' does not support --vision (missing kCapVision)";
-        return false;
-    }
-    if ((!o.mtp.empty() || o.draft == "mtp") && !plugin.has(strata::core::kCapMtp)) {
-        err = "plugin '" + plugin.id + "' does not support --mtp / --draft mtp (missing kCapMtp)";
-        return false;
-    }
-    if (o.draft == "dflash2" && !plugin.has(strata::core::kCapDFlash2)) {
-        err = "plugin '" + plugin.id + "' does not support --draft dflash2 (missing kCapDFlash2)";
-        return false;
-    }
-    return true;
+    if (plugin.ops.validate_options) return plugin.ops.validate_options(o, plugin.spec, err);
+    return strata::core::validate_plugin_capabilities(o, plugin.spec, err);
 }
 
 }  // namespace strata::program::serve::startup

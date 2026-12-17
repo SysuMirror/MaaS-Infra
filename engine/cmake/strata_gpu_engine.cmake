@@ -313,6 +313,7 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
 
   add_library(strata_model_qwen4 STATIC
     src/models/qwen4/layer.cpp
+    src/models/qwen4/plugin.cpp
     src/core/native_head.cpp
     src/core/native_dense.cpp
     src/core/verify.cpp
@@ -540,40 +541,199 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
   target_include_directories(dflash2_attn_bench PRIVATE ${_strata_gpu_include_directories})
   target_link_libraries(dflash2_attn_bench PRIVATE strata_kernels ${_strata_gpu_runtime_target})
 
-  # [SSE deep-decouple 2026-12-10] Extracted serve startup/runtime modules compiled as strata_serve_runtime
-  add_library(strata_serve_runtime STATIC
-    src/program/conv_checkpoint/checkpoint.cpp
-    src/program/options/usage.cpp
-    src/program/options/parse.cpp
-    src/program/serve_env/serve_env.cpp
-    src/platform/kfdq_exit/kfdq_exit.cpp
-    src/program/expert_drive/expert_drive.cpp
-    src/program/serve_telemetry/serve_telemetry.cpp
-    src/program/adapt_policy/adapt_policy.cpp
-    src/program/residency_check/residency_check.cpp
-    src/program/job_thread/job_thread.cpp
-    src/program/control_vectors/control_vectors.cpp
-    src/program/pcie_auto/pcie_auto.cpp
-    src/program/nibble_cache/nibble_cache.cpp
-    src/program/preflight/hw_prime.cpp
-    src/program/preflight/gated_draft.cpp
-    src/program/preflight/fatal_exit.cpp
-    src/program/serve/startup/cli_parse.cpp
-    src/program/serve/startup/gpu_benchmarks.cpp
-    src/program/serve/startup/resident_ram.cpp
-    src/program/serve/startup/expert_tier_fill.cpp
-    src/program/serve/startup/split_sizing.cpp
-    src/program/serve/startup/split_search.cpp
-    src/program/serve/runtime/pure_helpers.cpp
-    src/program/serve/runtime/adaptive_tier.cpp
-    src/program/serve/runtime/elastic_kv.cpp
-    src/program/serve/runtime/single_shot.cpp
-    src/program/serve/runtime/vram_elastic.cpp
-    src/program/serve/engine/ipc_emit.cpp
-    src/program/serve/engine/slot_manager.cpp
-    src/program/serve/engine/scheduler.cpp)
-  target_include_directories(strata_serve_runtime PUBLIC ${_strata_gpu_include_directories})
-  target_link_libraries(strata_serve_runtime PUBLIC strata_engine strata_prefill strata_spec ${_strata_gpu_runtime_target})
+  # [SSE deep-decouple 2026-12-16] Each extracted serve module is its own STATIC library with
+  # explicit sources; strata_serve_runtime stays an INTERFACE aggregating them so existing targets
+  # keep linking one name.  A per-module whole-archive smoke binary (strata-mod-<name>, under the
+  # strata-serve-modules target) proves each module builds and resolves its dependencies alone.
+  # (Written out rather than via a CMake function: CMake 4.4 loses ARGV/ARGN in functions defined
+  # inside this file's outer macro.)
+  set(STRATA_SERVE_MODULE_LIBS "")
+  set(STRATA_SERVE_MODULE_NAMES "")
+  add_library(strata_rt_conv_checkpoint STATIC src/program/conv_checkpoint/checkpoint.cpp)
+  target_include_directories(strata_rt_conv_checkpoint PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include ${_strata_gpu_include_directories})
+  set(STRATA_SERVE_MODULE_LIBS ${STRATA_SERVE_MODULE_LIBS} strata_rt_conv_checkpoint)
+  set(STRATA_SERVE_MODULE_NAMES ${STRATA_SERVE_MODULE_NAMES} conv_checkpoint)
+  add_library(strata_rt_options STATIC src/program/options/usage.cpp src/program/options/parse.cpp)
+  target_include_directories(strata_rt_options PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include ${_strata_gpu_include_directories})
+  set(STRATA_SERVE_MODULE_LIBS ${STRATA_SERVE_MODULE_LIBS} strata_rt_options)
+  set(STRATA_SERVE_MODULE_NAMES ${STRATA_SERVE_MODULE_NAMES} options)
+  add_library(strata_rt_serve_env STATIC src/program/serve_env/serve_env.cpp)
+  target_include_directories(strata_rt_serve_env PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include ${_strata_gpu_include_directories})
+  set(STRATA_SERVE_MODULE_LIBS ${STRATA_SERVE_MODULE_LIBS} strata_rt_serve_env)
+  set(STRATA_SERVE_MODULE_NAMES ${STRATA_SERVE_MODULE_NAMES} serve_env)
+  add_library(strata_rt_kfdq_exit STATIC src/platform/kfdq_exit/kfdq_exit.cpp)
+  target_include_directories(strata_rt_kfdq_exit PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include ${_strata_gpu_include_directories})
+  set(STRATA_SERVE_MODULE_LIBS ${STRATA_SERVE_MODULE_LIBS} strata_rt_kfdq_exit)
+  set(STRATA_SERVE_MODULE_NAMES ${STRATA_SERVE_MODULE_NAMES} kfdq_exit)
+  add_library(strata_rt_expert_drive STATIC src/program/expert_drive/expert_drive.cpp)
+  target_include_directories(strata_rt_expert_drive PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include ${_strata_gpu_include_directories})
+  set(STRATA_SERVE_MODULE_LIBS ${STRATA_SERVE_MODULE_LIBS} strata_rt_expert_drive)
+  set(STRATA_SERVE_MODULE_NAMES ${STRATA_SERVE_MODULE_NAMES} expert_drive)
+  add_library(strata_rt_adapt_policy STATIC src/program/adapt_policy/adapt_policy.cpp)
+  target_include_directories(strata_rt_adapt_policy PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include ${_strata_gpu_include_directories})
+  set(STRATA_SERVE_MODULE_LIBS ${STRATA_SERVE_MODULE_LIBS} strata_rt_adapt_policy)
+  set(STRATA_SERVE_MODULE_NAMES ${STRATA_SERVE_MODULE_NAMES} adapt_policy)
+  add_library(strata_rt_residency_check STATIC src/program/residency_check/residency_check.cpp)
+  target_include_directories(strata_rt_residency_check PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include ${_strata_gpu_include_directories})
+  set(STRATA_SERVE_MODULE_LIBS ${STRATA_SERVE_MODULE_LIBS} strata_rt_residency_check)
+  set(STRATA_SERVE_MODULE_NAMES ${STRATA_SERVE_MODULE_NAMES} residency_check)
+  add_library(strata_rt_job_thread STATIC src/program/job_thread/job_thread.cpp)
+  target_include_directories(strata_rt_job_thread PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include ${_strata_gpu_include_directories})
+  set(STRATA_SERVE_MODULE_LIBS ${STRATA_SERVE_MODULE_LIBS} strata_rt_job_thread)
+  set(STRATA_SERVE_MODULE_NAMES ${STRATA_SERVE_MODULE_NAMES} job_thread)
+  add_library(strata_rt_control_vectors STATIC src/program/control_vectors/control_vectors.cpp)
+  target_include_directories(strata_rt_control_vectors PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include ${_strata_gpu_include_directories})
+  set(STRATA_SERVE_MODULE_LIBS ${STRATA_SERVE_MODULE_LIBS} strata_rt_control_vectors)
+  set(STRATA_SERVE_MODULE_NAMES ${STRATA_SERVE_MODULE_NAMES} control_vectors)
+  add_library(strata_rt_pcie_auto STATIC src/program/pcie_auto/pcie_auto.cpp)
+  target_include_directories(strata_rt_pcie_auto PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include ${_strata_gpu_include_directories})
+  set(STRATA_SERVE_MODULE_LIBS ${STRATA_SERVE_MODULE_LIBS} strata_rt_pcie_auto)
+  set(STRATA_SERVE_MODULE_NAMES ${STRATA_SERVE_MODULE_NAMES} pcie_auto)
+  add_library(strata_rt_nibble_cache STATIC src/program/nibble_cache/nibble_cache.cpp)
+  target_include_directories(strata_rt_nibble_cache PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include ${_strata_gpu_include_directories})
+  set(STRATA_SERVE_MODULE_LIBS ${STRATA_SERVE_MODULE_LIBS} strata_rt_nibble_cache)
+  set(STRATA_SERVE_MODULE_NAMES ${STRATA_SERVE_MODULE_NAMES} nibble_cache)
+  add_library(strata_rt_preflight STATIC src/program/preflight/hw_prime.cpp src/program/preflight/gated_draft.cpp src/program/preflight/fatal_exit.cpp)
+  target_include_directories(strata_rt_preflight PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include ${_strata_gpu_include_directories})
+  set(STRATA_SERVE_MODULE_LIBS ${STRATA_SERVE_MODULE_LIBS} strata_rt_preflight)
+  set(STRATA_SERVE_MODULE_NAMES ${STRATA_SERVE_MODULE_NAMES} preflight)
+  add_library(strata_rt_serve_telemetry STATIC src/program/serve_telemetry/serve_telemetry.cpp)
+  target_include_directories(strata_rt_serve_telemetry PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include ${_strata_gpu_include_directories})
+  set(STRATA_SERVE_MODULE_LIBS ${STRATA_SERVE_MODULE_LIBS} strata_rt_serve_telemetry)
+  set(STRATA_SERVE_MODULE_NAMES ${STRATA_SERVE_MODULE_NAMES} serve_telemetry)
+  add_library(strata_rt_startup_cli_parse STATIC src/program/serve/startup/cli_parse.cpp)
+  target_include_directories(strata_rt_startup_cli_parse PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include ${_strata_gpu_include_directories})
+  set(STRATA_SERVE_MODULE_LIBS ${STRATA_SERVE_MODULE_LIBS} strata_rt_startup_cli_parse)
+  set(STRATA_SERVE_MODULE_NAMES ${STRATA_SERVE_MODULE_NAMES} startup_cli_parse)
+  add_library(strata_rt_startup_gpu_benchmarks STATIC src/program/serve/startup/gpu_benchmarks.cpp)
+  target_include_directories(strata_rt_startup_gpu_benchmarks PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include ${_strata_gpu_include_directories})
+  set(STRATA_SERVE_MODULE_LIBS ${STRATA_SERVE_MODULE_LIBS} strata_rt_startup_gpu_benchmarks)
+  set(STRATA_SERVE_MODULE_NAMES ${STRATA_SERVE_MODULE_NAMES} startup_gpu_benchmarks)
+  add_library(strata_rt_startup_resident_ram STATIC src/program/serve/startup/resident_ram.cpp)
+  target_include_directories(strata_rt_startup_resident_ram PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include ${_strata_gpu_include_directories})
+  set(STRATA_SERVE_MODULE_LIBS ${STRATA_SERVE_MODULE_LIBS} strata_rt_startup_resident_ram)
+  set(STRATA_SERVE_MODULE_NAMES ${STRATA_SERVE_MODULE_NAMES} startup_resident_ram)
+  add_library(strata_rt_startup_expert_tier_fill STATIC src/program/serve/startup/expert_tier_fill.cpp)
+  target_include_directories(strata_rt_startup_expert_tier_fill PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include ${_strata_gpu_include_directories})
+  set(STRATA_SERVE_MODULE_LIBS ${STRATA_SERVE_MODULE_LIBS} strata_rt_startup_expert_tier_fill)
+  set(STRATA_SERVE_MODULE_NAMES ${STRATA_SERVE_MODULE_NAMES} startup_expert_tier_fill)
+  add_library(strata_rt_startup_ple STATIC src/program/serve/startup/ple.cpp)
+  target_include_directories(strata_rt_startup_ple PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include ${_strata_gpu_include_directories})
+  set(STRATA_SERVE_MODULE_LIBS ${STRATA_SERVE_MODULE_LIBS} strata_rt_startup_ple)
+  set(STRATA_SERVE_MODULE_NAMES ${STRATA_SERVE_MODULE_NAMES} startup_ple)
+  add_library(strata_rt_startup_rope_plan STATIC src/program/serve/startup/rope_plan.cpp)
+  target_include_directories(strata_rt_startup_rope_plan PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include ${_strata_gpu_include_directories})
+  set(STRATA_SERVE_MODULE_LIBS ${STRATA_SERVE_MODULE_LIBS} strata_rt_startup_rope_plan)
+  set(STRATA_SERVE_MODULE_NAMES ${STRATA_SERVE_MODULE_NAMES} startup_rope_plan)
+  add_library(strata_rt_startup_split_sizing STATIC src/program/serve/startup/split_sizing.cpp)
+  target_include_directories(strata_rt_startup_split_sizing PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include ${_strata_gpu_include_directories})
+  set(STRATA_SERVE_MODULE_LIBS ${STRATA_SERVE_MODULE_LIBS} strata_rt_startup_split_sizing)
+  set(STRATA_SERVE_MODULE_NAMES ${STRATA_SERVE_MODULE_NAMES} startup_split_sizing)
+  add_library(strata_rt_startup_split_search STATIC src/program/serve/startup/split_search.cpp)
+  target_include_directories(strata_rt_startup_split_search PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include ${_strata_gpu_include_directories})
+  set(STRATA_SERVE_MODULE_LIBS ${STRATA_SERVE_MODULE_LIBS} strata_rt_startup_split_search)
+  set(STRATA_SERVE_MODULE_NAMES ${STRATA_SERVE_MODULE_NAMES} startup_split_search)
+  add_library(strata_rt_runtime_pure_helpers STATIC src/program/serve/runtime/pure_helpers.cpp)
+  target_include_directories(strata_rt_runtime_pure_helpers PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include ${_strata_gpu_include_directories})
+  set(STRATA_SERVE_MODULE_LIBS ${STRATA_SERVE_MODULE_LIBS} strata_rt_runtime_pure_helpers)
+  set(STRATA_SERVE_MODULE_NAMES ${STRATA_SERVE_MODULE_NAMES} runtime_pure_helpers)
+  add_library(strata_rt_runtime_adaptive_tier STATIC src/program/serve/runtime/adaptive_tier.cpp)
+  target_include_directories(strata_rt_runtime_adaptive_tier PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include ${_strata_gpu_include_directories})
+  set(STRATA_SERVE_MODULE_LIBS ${STRATA_SERVE_MODULE_LIBS} strata_rt_runtime_adaptive_tier)
+  set(STRATA_SERVE_MODULE_NAMES ${STRATA_SERVE_MODULE_NAMES} runtime_adaptive_tier)
+  add_library(strata_rt_runtime_elastic_kv STATIC src/program/serve/runtime/elastic_kv.cpp)
+  target_include_directories(strata_rt_runtime_elastic_kv PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include ${_strata_gpu_include_directories})
+  set(STRATA_SERVE_MODULE_LIBS ${STRATA_SERVE_MODULE_LIBS} strata_rt_runtime_elastic_kv)
+  set(STRATA_SERVE_MODULE_NAMES ${STRATA_SERVE_MODULE_NAMES} runtime_elastic_kv)
+  add_library(strata_rt_runtime_single_shot STATIC src/program/serve/runtime/single_shot.cpp)
+  target_include_directories(strata_rt_runtime_single_shot PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include ${_strata_gpu_include_directories})
+  set(STRATA_SERVE_MODULE_LIBS ${STRATA_SERVE_MODULE_LIBS} strata_rt_runtime_single_shot)
+  set(STRATA_SERVE_MODULE_NAMES ${STRATA_SERVE_MODULE_NAMES} runtime_single_shot)
+  add_library(strata_rt_runtime_vram_elastic STATIC src/program/serve/runtime/vram_elastic.cpp)
+  target_include_directories(strata_rt_runtime_vram_elastic PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include ${_strata_gpu_include_directories})
+  set(STRATA_SERVE_MODULE_LIBS ${STRATA_SERVE_MODULE_LIBS} strata_rt_runtime_vram_elastic)
+  set(STRATA_SERVE_MODULE_NAMES ${STRATA_SERVE_MODULE_NAMES} runtime_vram_elastic)
+  add_library(strata_rt_runtime_spec_decode STATIC src/program/serve/runtime/spec_decode.cpp)
+  target_include_directories(strata_rt_runtime_spec_decode PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include ${_strata_gpu_include_directories})
+  set(STRATA_SERVE_MODULE_LIBS ${STRATA_SERVE_MODULE_LIBS} strata_rt_runtime_spec_decode)
+  set(STRATA_SERVE_MODULE_NAMES ${STRATA_SERVE_MODULE_NAMES} runtime_spec_decode)
+  add_library(strata_rt_runtime_parking STATIC src/program/serve/runtime/parking.cpp)
+  target_include_directories(strata_rt_runtime_parking PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include ${_strata_gpu_include_directories})
+  set(STRATA_SERVE_MODULE_LIBS ${STRATA_SERVE_MODULE_LIBS} strata_rt_runtime_parking)
+  set(STRATA_SERVE_MODULE_NAMES ${STRATA_SERVE_MODULE_NAMES} runtime_parking)
+  add_library(strata_rt_runtime_session_io STATIC src/program/serve/runtime/session_io.cpp)
+  target_include_directories(strata_rt_runtime_session_io PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include ${_strata_gpu_include_directories})
+  set(STRATA_SERVE_MODULE_LIBS ${STRATA_SERVE_MODULE_LIBS} strata_rt_runtime_session_io)
+  set(STRATA_SERVE_MODULE_NAMES ${STRATA_SERVE_MODULE_NAMES} runtime_session_io)
+  add_library(strata_rt_runtime_checkpoints STATIC src/program/serve/runtime/checkpoints.cpp)
+  target_include_directories(strata_rt_runtime_checkpoints PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include ${_strata_gpu_include_directories})
+  set(STRATA_SERVE_MODULE_LIBS ${STRATA_SERVE_MODULE_LIBS} strata_rt_runtime_checkpoints)
+  set(STRATA_SERVE_MODULE_NAMES ${STRATA_SERVE_MODULE_NAMES} runtime_checkpoints)
+  add_library(strata_rt_runtime_prefill_windows STATIC src/program/serve/runtime/prefill_windows.cpp)
+  target_include_directories(strata_rt_runtime_prefill_windows PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include ${_strata_gpu_include_directories})
+  target_compile_definitions(strata_rt_runtime_prefill_windows PRIVATE STRATA_HAVE_DFLASH2=1)
+  set(STRATA_SERVE_MODULE_LIBS ${STRATA_SERVE_MODULE_LIBS} strata_rt_runtime_prefill_windows)
+  set(STRATA_SERVE_MODULE_NAMES ${STRATA_SERVE_MODULE_NAMES} runtime_prefill_windows)
+  add_library(strata_rt_engine_ipc_emit STATIC src/program/serve/engine/ipc_emit.cpp)
+  target_include_directories(strata_rt_engine_ipc_emit PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include ${_strata_gpu_include_directories})
+  set(STRATA_SERVE_MODULE_LIBS ${STRATA_SERVE_MODULE_LIBS} strata_rt_engine_ipc_emit)
+  set(STRATA_SERVE_MODULE_NAMES ${STRATA_SERVE_MODULE_NAMES} engine_ipc_emit)
+  add_library(strata_rt_engine_slot_manager STATIC src/program/serve/engine/slot_manager.cpp)
+  target_include_directories(strata_rt_engine_slot_manager PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include ${_strata_gpu_include_directories})
+  set(STRATA_SERVE_MODULE_LIBS ${STRATA_SERVE_MODULE_LIBS} strata_rt_engine_slot_manager)
+  set(STRATA_SERVE_MODULE_NAMES ${STRATA_SERVE_MODULE_NAMES} engine_slot_manager)
+  add_library(strata_rt_engine_scheduler STATIC src/program/serve/engine/scheduler.cpp)
+  target_include_directories(strata_rt_engine_scheduler PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include ${_strata_gpu_include_directories})
+  set(STRATA_SERVE_MODULE_LIBS ${STRATA_SERVE_MODULE_LIBS} strata_rt_engine_scheduler)
+  set(STRATA_SERVE_MODULE_NAMES ${STRATA_SERVE_MODULE_NAMES} engine_scheduler)
+
+  # Propagate the definitions the old monolithic strata_serve_runtime inherited from its PUBLIC link
+  # dependencies (strata_core / strata_kernels_cpu / strata_prefill); without them modules such as
+  # spec_decode, expert_tier_fill and resident_ram compile different conditional branches.
+  foreach(_m IN LISTS STRATA_SERVE_MODULE_NAMES)
+    target_compile_definitions(strata_rt_${_m} PRIVATE STRATA_HAVE_DFLASH2=1 STRATA_PREFILL_FUSED=1)
+    if(STRATA_NATIVE_EXPERTS)
+      target_compile_definitions(strata_rt_${_m} PRIVATE STRATA_NATIVE_EXPERTS=1)
+    endif()
+    if(STRATA_OWN_CPU_QUANT)
+      target_compile_definitions(strata_rt_${_m} PRIVATE STRATA_OWN_CPU_QUANT=1)
+    endif()
+  endforeach()
+
+  add_library(strata_serve_runtime INTERFACE)
+  target_include_directories(strata_serve_runtime INTERFACE ${CMAKE_CURRENT_SOURCE_DIR}/include ${_strata_gpu_include_directories})
+  target_link_libraries(strata_serve_runtime INTERFACE
+    "$<LINK_GROUP:RESCAN,${STRATA_SERVE_MODULE_LIBS}>"
+    strata_engine strata_prefill strata_spec ${_strata_gpu_runtime_target})
+
+  # One tiny whole-archive executable per module: linking the binary pulls every object of the
+  # module and checks its unresolved symbols without pulling in generate.cpp.  Build one with
+  # `ninja strata-mod-<name>` or all with `ninja strata-serve-modules`.
+  add_custom_target(strata-serve-modules)
+  foreach(_mod IN LISTS STRATA_SERVE_MODULE_NAMES)
+    add_executable(strata-mod-${_mod} EXCLUDE_FROM_ALL src/program/serve_module_smoke.cpp)
+    target_include_directories(strata-mod-${_mod} PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${_strata_gpu_include_directories})
+    target_link_libraries(strata-mod-${_mod} PRIVATE
+      "$<LINK_LIBRARY:WHOLE_ARCHIVE,strata_rt_${_mod}>" strata_serve_runtime)
+    add_dependencies(strata-serve-modules strata-mod-${_mod})
+  endforeach()
+
+  # Whole-archive smoke binaries for the main engine subsystem libraries too (each links without
+  # generate.cpp): ninja strata-mod-engine_<name> or ninja strata-engine-modules.
+  add_custom_target(strata-engine-modules)
+  set(_engine_mod_names core kernels kernels_cpu prefill spec model_qwen4 artifact plan)
+  set(_engine_mod_libs strata_core strata_kernels strata_kernels_cpu strata_prefill strata_spec strata_model_qwen4 strata_artifact strata_plan)
+  list(LENGTH _engine_mod_names _n)
+  math(EXPR _last "${_n} - 1")
+  foreach(_i RANGE ${_last})
+    list(GET _engine_mod_names ${_i} _ename)
+    list(GET _engine_mod_libs ${_i} _elib)
+    add_executable(strata-mod-engine_${_ename} EXCLUDE_FROM_ALL src/program/serve_module_smoke.cpp)
+    target_include_directories(strata-mod-engine_${_ename} PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${_strata_gpu_include_directories})
+    target_link_libraries(strata-mod-engine_${_ename} PRIVATE
+      "$<LINK_LIBRARY:WHOLE_ARCHIVE,${_elib}>" strata_engine strata_prefill strata_spec ${_strata_gpu_runtime_target})
+    add_dependencies(strata-engine-modules strata-mod-engine_${_ename})
+  endforeach()
 
   add_executable(strata src/program/generate.cpp)
   strata_utf8_manifest(strata)
@@ -598,7 +758,7 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
   # not map (cublasSgemm, cublasGemmStridedBatchedEx) and its kernels assume 32-lane warps; main() guards every use with
   # STRATA_HAVE_QWEN35, so a gfx906 build links and runs the Qwen3.8 family, and `strata --families` says so
   if(NOT STRATA_HIP_GFX906)
-  add_library(strata_qwen35 STATIC src/models/qwen35/q36_engine.cu)
+  add_library(strata_qwen35 STATIC src/models/qwen35/q36_engine.cu src/models/qwen35/plugin.cpp)
   target_include_directories(strata_qwen35 PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include PRIVATE ${_strata_gpu_include_directories})
   target_link_libraries(strata_qwen35 PRIVATE strata_prefill strata_kernels strata_warnings ${_strata_gpu_runtime_target})
   if(STRATA_NATIVE_EXPERTS)
@@ -1377,6 +1537,11 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
   add_executable(plugin_kernel_registry_test tests/unit/core/plugin_kernel_registry_test.cpp src/models/plugin/builtin_plugins.cpp)
   target_include_directories(plugin_kernel_registry_test PRIVATE include)
   add_test(NAME plugin_kernel_registry_test COMMAND plugin_kernel_registry_test)
+
+  add_executable(qwen4_plugin_test tests/unit/models/qwen4_plugin_test.cpp)
+  target_include_directories(qwen4_plugin_test PRIVATE include)
+  target_link_libraries(qwen4_plugin_test PRIVATE strata_engine)
+  add_test(NAME qwen4_plugin_test COMMAND qwen4_plugin_test)
 
   add_executable(kv_host_pool_lru_test tests/unit/core/kv_host_pool_lru_test.cpp)
   target_include_directories(kv_host_pool_lru_test PRIVATE include)

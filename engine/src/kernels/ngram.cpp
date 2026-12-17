@@ -21,6 +21,7 @@
 #endif
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <mutex>
 #include <thread>
 #include <vector>
@@ -258,6 +259,8 @@ struct PleTable::Impl {
     strata::ngram::PleReader::Ticket ticket;
     bool pending = false;
     bool locked = false;
+    void* anon_data = nullptr;       // POSIX: anonymous RAM copy when mlock is refused (pages not reclaimable from page cache)
+    size_t anon_bytes = 0;
     // the table is shared by the prompt path and the decode windows; they can use it at once (one on a worker thread)
     std::recursive_mutex mu;
     uint32_t rows[PLE_N_HEADS] = {};
@@ -460,14 +463,31 @@ bool PleTable::open(const std::string& gguf_path, std::string& err, const PleIoO
         const uint64_t page = 4096;
         const uintptr_t a0 = (uintptr_t) impl_->data & ~(uintptr_t) (page - 1);
         const uintptr_t a1 = (uintptr_t) impl_->data + (uintptr_t) need;
-        madvise((void*) a0, a1 - a0, MADV_WILLNEED);
-        // Fault the table in with several threads first: mlock (and a single toucher) brings it in one page at a time
-        // from one thread, ~0.5 GB/s from a cold file - 106 s for a 54 GB Q8_0 table.  The pages are then resident
-        // and mlock only pins them.
-        {
+        const uint64_t len = (uint64_t) (a1 - a0);
+        const unsigned threads = std::max(1u, std::min(16u, std::thread::hardware_concurrency()));
+        // #4671: a systemd service without LimitMEMLOCK may lock 8 MiB (soft and hard), a login shell far more.  Raise the soft limit
+        // to what the hard limit allows first (no privilege needed); decide before touching 10 GiB of pages if mlock can succeed.
+        struct rlimit rl {};
+        bool can_lock = true;
+        if (getrlimit(RLIMIT_MEMLOCK, &rl) == 0) {
+            if (rl.rlim_cur != RLIM_INFINITY && (uint64_t) rl.rlim_cur < len && rl.rlim_max > rl.rlim_cur) {
+                const rlim_t room = (rlim_t) len + ((rlim_t) 1 << 30);
+                const rlim_t want = rl.rlim_max == RLIM_INFINITY ? room : std::min<rlim_t>(rl.rlim_max, room);
+                struct rlimit up = rl;
+                up.rlim_cur = want;
+                if (setrlimit(RLIMIT_MEMLOCK, &up) == 0) {
+                    std::fprintf(stderr, "strata: the memory this program may lock was %llu MiB; raised to %llu MiB for the PLE table\n",
+                                 (unsigned long long) (rl.rlim_cur >> 20), (unsigned long long) (want >> 20));
+                    rl.rlim_cur = want;
+                }
+            }
+            if (rl.rlim_cur != RLIM_INFINITY && (uint64_t) rl.rlim_cur < len) can_lock = false;
+        }
+        auto touch_pages = [&] {
+            madvise((void*) a0, len, MADV_WILLNEED);
+            // Fault the table in with several threads: a single thread brings it in one page at a time.
             constexpr uintptr_t kPiece = 64ull << 20;
             const uintptr_t pieces = (a1 - a0 + kPiece - 1) / kPiece;
-            const unsigned threads = std::max(1u, std::min(16u, std::thread::hardware_concurrency()));
             std::atomic<uintptr_t> next{0};
             auto touch = [&] {
                 volatile uint8_t sink = 0;
@@ -479,33 +499,71 @@ bool PleTable::open(const std::string& gguf_path, std::string& err, const PleIoO
             std::vector<std::thread> pool;
             for (unsigned t = 0; t < threads; ++t) pool.emplace_back(touch);
             for (auto& t : pool) t.join();
-        }
-        // #4671: a systemd service without LimitMEMLOCK may lock 8 MiB (soft and hard), a login shell far more.  Raise the soft limit
-        // to what the hard limit allows first (no privilege needed); if the table still does not fit, say what to set.
-        struct rlimit rl {};
-        if (getrlimit(RLIMIT_MEMLOCK, &rl) == 0 && rl.rlim_cur != RLIM_INFINITY && (uint64_t) rl.rlim_cur < a1 - a0 &&
-            rl.rlim_max > rl.rlim_cur) {
-            const rlim_t room = (rlim_t) (a1 - a0) + ((rlim_t) 1 << 30);
-            const rlim_t want = rl.rlim_max == RLIM_INFINITY ? room : std::min<rlim_t>(rl.rlim_max, room);
-            struct rlimit up = rl;
-            up.rlim_cur = want;
-            if (setrlimit(RLIMIT_MEMLOCK, &up) == 0)
-                std::fprintf(stderr, "strata: the memory this program may lock was %llu MiB; raised to %llu MiB for the PLE table\n",
-                             (unsigned long long) (rl.rlim_cur >> 20), (unsigned long long) (want >> 20));
-        }
-        if (mlock((const void*) a0, a1 - a0) == 0) {
-            impl_->locked = true;
-        } else {
-            const int why = errno;
+        };
+        // mlock refused (container without CAP_IPC_LOCK and RLIMIT_MEMLOCK=8 MiB): keep the table in anonymous RAM
+        // instead of a reclaimable file mapping.  Under host memory pressure the file pages were evicted and every
+        // token's random PLE rows were read back from the HDD (decode fell from ~200 to ~40 tok/s).
+        auto copy_to_anon = [&]() -> bool {
+            const auto t0 = std::chrono::steady_clock::now();
+            void* anon = mmap(nullptr, (size_t) len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+            if (anon == MAP_FAILED) return false;
+            madvise(anon, (size_t) len, MADV_HUGEPAGE);
+#ifdef MADV_DONTDUMP
+            madvise(anon, (size_t) len, MADV_DONTDUMP);   // a diagnostic core should not dump the 10 GiB table
+#endif
+            const uintptr_t off = (uintptr_t) impl_->data - a0;
+            uint8_t* dst = (uint8_t*) anon + off;
+            const uint8_t* src = impl_->data;
+            constexpr uintptr_t kPiece = 64ull << 20;
+            const uintptr_t pieces = (need + kPiece - 1) / kPiece;
+            std::atomic<uintptr_t> next{0};
+            auto copy = [&] {
+                for (uintptr_t i; (i = next.fetch_add(1)) < pieces;) {
+                    const uintptr_t at = i * kPiece;
+                    std::memcpy(dst + at, src + at, (size_t) std::min<uintptr_t>(kPiece, need - at));
+                }
+            };
+            std::vector<std::thread> pool;
+            for (unsigned t = 0; t < threads; ++t) pool.emplace_back(copy);
+            for (auto& t : pool) t.join();
+            const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+            impl_->data = dst;
+            impl_->anon_data = anon;
+            impl_->anon_bytes = (size_t) len;
+            // The file pages already copied into anonymous RAM are redundant: release them from the page cache
+            // before the mapping goes (MADV_DONTNEED on a private file mapping drops the process's page references).
+            madvise((void*) a0, (size_t) len, MADV_DONTNEED);
+            delete impl_->file;
+            impl_->file = nullptr;
+            std::fprintf(stderr, "strata: the PLE table (%.1f GiB) copied into anonymous RAM in %.1f s: "
+                                 "its pages cannot be reclaimed from the page cache (file mapping released)\n",
+                         (double) need / (1ull << 30), ms / 1000.0);
+            return true;
+        };
+        if (!can_lock) {
             struct rlimit now {};
-            if (getrlimit(RLIMIT_MEMLOCK, &now) == 0 && now.rlim_cur != RLIM_INFINITY && (uint64_t) now.rlim_cur < a1 - a0)
-                std::fprintf(stderr, "strata: the PLE table (%.1f GiB) was not locked in RAM: this program may lock only %.1f GiB "
-                                     "(RLIMIT_MEMLOCK). It still works, with the table's pages faulted in but reclaimable; the lock was measured "
-                                     "up to 6%% faster in decode (#4671). In a systemd service set LimitMEMLOCK=infinity, elsewhere run `ulimit -l unlimited`\n",
-                             (double) (a1 - a0) / (1ull << 30), (double) now.rlim_cur / (1ull << 30));
-            else
-                std::fprintf(stderr, "strata: PLE table mlock failed (%s; raise `ulimit -l`): its pages stay faulted in "
-                                     "but may be reclaimed\n", std::strerror(why));
+            (void) getrlimit(RLIMIT_MEMLOCK, &now);
+            std::fprintf(stderr, "strata: the PLE table (%.1f GiB) cannot be mlocked: this program may lock only %.1f GiB "
+                                 "(RLIMIT_MEMLOCK); using anonymous RAM instead of a reclaimable file mapping\n",
+                         (double) len / (1ull << 30),
+                         now.rlim_cur == RLIM_INFINITY ? (double) len / (1ull << 30) : (double) now.rlim_cur / (1ull << 30));
+            if (!copy_to_anon()) {
+                std::fprintf(stderr, "strata: PLE table anonymous copy failed (%s): falling back to a reclaimable mapping\n",
+                             std::strerror(errno));
+                touch_pages();
+            }
+        } else {
+            touch_pages();
+            if (mlock((const void*) a0, (size_t) len) == 0) {
+                impl_->locked = true;
+            } else {
+                const int why = errno;
+                std::fprintf(stderr, "strata: PLE table mlock failed (%s): copying into anonymous RAM instead\n",
+                             std::strerror(why));
+                if (!copy_to_anon())
+                    std::fprintf(stderr, "strata: PLE table anonymous copy failed (%s): falling back to a reclaimable mapping\n",
+                                 std::strerror(errno));
+            }
         }
 #endif
     }
@@ -553,6 +611,11 @@ void PleTable::close() {
     impl_->pending = false;
     impl_->locked = false;   // the unmap below releases the lock
     impl_->mode = PleIo::Mmap;
+    if (impl_->anon_data != nullptr) {
+        munmap(impl_->anon_data, impl_->anon_bytes);
+        impl_->anon_data = nullptr;
+        impl_->anon_bytes = 0;
+    }
     delete impl_->file;
     impl_->file = nullptr;
     impl_->data = nullptr;
