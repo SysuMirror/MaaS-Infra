@@ -200,3 +200,48 @@
   - 非插件模型收到视频输入时明确 400 拒绝，避免输出内部 sentinel 文本。
   - `test_minicpmo_plugins.py` FakeWorkers 补齐 `max_slices` 签名（既有测试修复）。
 - **生产状态**：本轮所有强化测试均在 CPU/mock 完成，未停止或重启生产 `strata-a`，未发起 GPU 负载；生产仍为 release `qwen4-minicpmo-20261230b`（`/health` sha.b3e48ab4），`strata-a`/`health-watchdog`/`rag-proxy` RUNNING。
+
+
+## 9. 2026-12-30 晚：Q8_0 多卡部署与长压测
+
+### 9.1 Q8_0 多卡（GPU0+GPU1 主干 / GPU2 模态 worker）
+- 修正测试配置：此前 Q4_K_M 单卡引擎 + 模态 worker GPU1 不能代表部署形态；改用 **Q8_0（37.8GB）**。
+- 当前 q36 原先只有单设备路径，Q8_0 无法装入 24GB 单卡。已为 q36 实现 `--peer-device N` **peer 专家层**：
+  - GPU0：稠密权重 4.32GiB + 117/256 专家/层槽位（14.57GiB）+ engine buffers → 约 23.4GiB；
+  - GPU1：peer 专家层 139/256 专家/层（5560 专家，17.31GiB）→ 约 18.5GiB；
+  - host：全部专家 pinned host arena 31.88GiB（重平衡/CPU pool 备用，实际压测中 CPU pool 条目 0，100% batch entries 在 GPU 计算，peer 1200 万+ entries 路由执行）；
+  - GPU2：vision/audio/TTS worker 权重（约 5.7GiB）→ 三张卡均加载权重。
+- 新增 `--hybrid-rows 512`：`T<=512` 的 prompt/unit rows 走 GPU0+peer rows path（约 600–800 tok/s），避免小 unit 掉到 streamed prompt path（约 335 tok/s）。
+- 已验证：`strata-q36` 退出统计显示 `hybrid experts: ... 100% batch entries on GPU, 0 CPU pool`，`CUDA1 peer experts: 12,036,634 entries`。
+
+### 9.2 长上下文滑窗与长时全双工/FC 压测
+- **上下文滑窗**（`plugins/minicpmo/duplex.py` / `fc.py`）：保留 system（含参考音频/tools），按完整 unit 丢弃最旧历史；触发时保留量上限 512 tokens（触发阈值 `ctx-8-reserve`），引擎因 prefix 不再匹配自动安全 reset 重读保留窗口。
+- **压力结果（Q8 3卡，release c 产物）**：
+  | 测试 | 结果 |
+  | --- | --- |
+  | MaaS 全栈 harness（Q8 / release c） | **22/22 PASS**（`docs/reports/evidence-20261230/maas-plugins-q8-final/`） |
+  | 长 prompt：OpenAI 5419 tokens / Anthropic 5000+ / omni_http 5000+ | 全部 200；超上下文（12000 tokens）均 400 不崩溃 |
+  | 全双工长流（140 units + TTS + video/8） | 72.1s，1 次 trim，0 错，max 13.98s（trim 时）/其余 <0.7s |
+  | 全双工长流（220 units + TTS + video/4） | 90.4s，1 次 trim，0 错，max 0.92s |
+  | 全双工长流（260 units + TTS + 每 unit 视频） | 120.7s，**3 次 trim**，0 错，max 0.79s；RSS 309.97→310.17MB 持平，fd 28→29，GPU 显存稳定 |
+  | FC 长流（100 units） | 37.5s，0 错，max 0.85s |
+  | FC 长流（180 units） | 75.8s，**1 次 trim**（保留 4 units/427 tokens），0 错，max 0.86s，RSS 稳定 |
+  | 原生 TTS worker 长流（180 chunks, duplex） | 22.5s，17.66MB PCM，184 pieces，talker KV reset 1 次；abort/restart 正常 |
+  | 协议并发压测（Q8，20s，2 workers） | 104 次操作 0 失败 0 超时；OpenAI/Anthropic/Realtime/WS/omni 错误路径全过 |
+  | FC omni 模式（单帧图+音频） | GPU 实测通过，tool_call 正确 |
+
+### 9.3 本轮修复
+- FC JSON Schema 补全 `$ref`/`anyOf`/`oneOf`/`enum`/`const`；多步 FC unit 用 RLock 与普通请求串行，避免中途 KV 被抢。
+- TTS worker 长回合 talker KV 满时自动 reset 并继续（不再失败）。
+- StreamingTTS 空数据 abort、SSE 异常路径、OpenAI 音频流清理、worker idle-unload 锁竞态、临时文件清理/缓存上限。
+- 环境 helper：带 `--peer-device` 时不再自动追加 `--layer-split`（避免无意义参数）。
+- 新增 CPU 压测/长压测脚本：`plugins/tests/test_minicpmo_stress.py`（13/13）、`minicpmo_protocol_stress.py`、`minicpmo_long_soak.py`、`minicpmo_tts_soak.py`。
+
+### 9.4 发布与生产恢复
+- 新 release：`/home/cloud/maas/llm/releases/qwen4-minicpmo-20261230c`
+  - `strata` `b3e48ab4...`（与 b 相同）
+  - `strata-q36` `4ad67fe4097c9f900da9a4a487a792fe31568c40a62a6da58f58b6c7a60e9ae0`（peer 专家层 + hybrid-rows）
+  - `strata-omni-plugin` `f667b640deb0658a07ef27e30e962778be0c591d4d25288e46a21a4706c03113`（talker KV reset）
+  - `strata-vision` `acae4a1d...`；tokenizer；`profiles/minicpmo-o55.json`（Q8 + peer-device 1 + hybrid-rows 512 + gpu [0,1] + worker_gpu 2）
+- 提交：主树 `feat/minicpmo55-plugins` `e21b72e5`；外层 `feat/minicpmo55-prod` `e0d89af4`；内层 `feat/minicpmo55-adapt` `914958bec`。
+- 生产已切 `current -> qwen4-minicpmo-20261230c`，`strata-a` 恢复，`verify_contract.py` **20/20 PASS**，`health-watchdog` 已恢复；测试进程全部清理。
