@@ -329,3 +329,60 @@
 - `--batch-mtp` 与 hidden_out 暂不共存（显式报错）；MiniCPM-o 当前未启用 MTP 头。
 - 多路全双工 + FC 同时高负载时延迟上升明显（如 FC max 2.6s、Realtime TTFT ~2s），但无协议错乱或 5xx。
 - OpenAI 音频输出仍不支持与 tools / structured response_format 组合；视频默认 1fps、最多 8 帧。
+
+
+## 12. 2026-12-30 夜：Q8 速度根因定位与修复（release e）
+
+### 12.1 问题与基线
+用户反馈 Q8 速度慢于 llama.cpp/llama-omni 与现产 Qwen4，并发也偏弱。同机实测基线：
+- 本引擎 Q4_K_M 单卡全 VRAM（无 peer）：**243.6 tok/s**（`--bench-tg 64`），与 llama-omni Q4_K_M 既往 248 tok/s 一致。
+- llama-omni-server Q8_0 2-GPU layer split（`-ngl 99 -sm layer`，同权重）：LLM 仅文本 `n_past` 26→111 = 85 tokens / 0.588s ≈ **144.5 tok/s**。
+- 本引擎 Q8_0 2-GPU peer（release d）：**111.7 tok/s**（`--bench-tg 64`），服务端单流 ~104–107 tok/s；4 路聚合 **216 tok/s**。
+- 模型几何（GGUF）：40 层 + 0 MTP，256 专家/层，top_k=8；活跃权重/token ≈ 稠密 2.65GiB（含 output head 0.54GiB）+ 8/256 专家 1.07GiB ≈ **3.72GiB**。Q8 文件 36.9GB vs Q4 21.2GB（约 1.74×）。
+
+### 12.2 定位到的根因（profile 证据）
+`STRATA_Q36_PROFILE=1` 插桩显示 Q8 peer 路径每 token 在 `moe_hybrid_cpu`/`peer_share` 中重复：
+1. **无 P2P 的 xq 拷贝串行化**：4090D 无 NVLink 且 GeForce 驱动 `cudaDeviceCanAccessPeer=0`；旧代码 `cudaMemcpyPeerAsync` 失败后回退到每层 `D2H → cudaStreamSynchronize(st) → H2D`，而 `ev_xq` 在 GPU0 专家 kernel/shared expert **之后**才记录，导致每层 GPU1 专家 kernel 必须等 GPU0 专家 kernel 全部完成才启动，且 host 每层全流同步。
+2. **每层 host 等待/同步**：修复前 48 tokens（1920 层）profile 中 route_wait 119ms、peer_build 119ms、peer_wait 79ms、merge 13ms、gpu_func 24ms；总解码 0.408s，约 80%+ 时间消耗在 peer 编排/等待。修复前 GPU0 与 GPU1 专家计算**完全串行**。
+3. **单流带宽上限**：Q8 活跃 3.72GiB/token；4090D 有效带宽实测约 440–530GB/s（Q4 243 tok/s、Q8 141 tok/s 反推一致），因此单流理论屋顶 ~140–150 tok/s（llama-omni Q8 实测 144.5 佐证）。Qwen4 单流更快来自更小的 active weights + MTP/DFlash2 投机多 token/步（MiniCPM-o GGUF 无 MTP 层）。
+4. **并发**：batch 4/8 批槽受每层 peer 串行影响，4 路聚合仅 216 tok/s；且 GPU0 专家槽位占用 VRAM，batch 8 KV 放不下。
+
+### 12.3 修复内容
+- **Peer xq 异步暂存**：在 `moe_hybrid_gpu` 中、GPU0 专家 kernel 之前把 xq 通过独立 `P.cpy` 流 + 事件 `ev_xq`/`ev_xq_staged` 暂存到 pinned host（显式检测无 P2P 时走 staging），`peer_share` 只等待很小的 D2H 拷贝而不是 GPU0 专家 kernel；GPU0 与 GPU1 专家 kernel 真正并行。去除重复 `ev_xq` 记录、无 CPU/peer 时跳过 `h_h` D2H（`peer_all_covered`）。
+- **释放 GPU0 VRAM 支持 batch 8**：`--expert-slots 80`（GPU0 80/256 专家，12.45→9.96GiB）+ `--peer-slots 156`（GPU1 156/256，19.42GiB）+ 剩余 **20/256 专家放 CPU 池**（33 线程、2 NUMA slice，权重来自 31.88GiB pinned host RAM）。8 个会话 KV 2.97GiB 后 GPU0 用 ~21.3GiB、GPU1 ~20.7GiB、GPU2 模态 worker ~9.8GiB，三卡均有余量。
+- **CPU/RAM 参与推理**：31.88GiB 全专家 pinned host arena 常驻；CPU ExpertPool 并行计算冷尾专家（长测退出统计：4,878,945 / 4,963,667 GPU entries=98.3%，84,722 CPU entries=1.7%，CPU 仅 6.23s/长测）；`rebalance` 自动把热点专家换入 GPU 槽位，CPU 保留冷尾，几乎不拖慢延迟。
+- **profile/诊断**：保留 `STRATA_Q36_PROFILE=1`（分层耗时/CPU/peer 统计）、`STRATA_Q36_NO_GRAPH=1` 诊断开关（默认关闭）。
+
+### 12.4 修复后实测（release e，Q8，GPU0 80 + GPU1 156 + CPU 20 专家/层，batch 8）
+| 场景 | 修复前（d，batch4） | 修复后（e，batch8） |
+| --- | --- | --- |
+| 单流 OpenAI 64 tok | 104–107 tok/s（engine） | **133–140 tok/s**（engine 136.8；standalone `bench-tg` 138–146） |
+| 1 路 OpenAI 62 tok | TTFT 0.060 / 0.63–0.69s | TTFT **0.053s** / **0.48–0.57s**，decode **133.1 tok/s** |
+| Anthropic 62 tok | 98.4 tok/s | **119.7 tok/s** |
+| 2 路并发 OpenAI 64 tok | 聚合 146 tok/s（各 80–85） | 聚合 **179–184 tok/s**（各 98–106） |
+| 4 路并发 OpenAI 64 tok | 聚合 215–217 tok/s（各 59–68） | 聚合 **270–272 tok/s**（各 75–87） |
+| **8 路并发 OpenAI 64 tok** | 无（4 槽上限） | 聚合 **343–345 tok/s**（各 48–59；此前 B 轮最高 375） |
+| 混合协议（全双工40 + OpenAI×2 + Anthropic + Realtime） | 13.25s，duplex p95 1.013s | **12.60s**，duplex p50 0.264s / p95 **0.830s**，0 errors，KV reuse 41348/44552=92.8% |
+| 混合 + TTS（20 units + 4 OpenAI） | 6.85s | **6.20s**，duplex p50 0.223s / p95 0.653s，音频 6 events/572KB，0 errors |
+| 2 路 OpenAI（各 3×30 tok） | 1.40s | **1.14s**（各 91–106 tok/s） |
+| 多协议同时并发（2 全双工 + FC20 + OpenAI6 + Anthropic4 + Realtime4） | 24.57s | **21.09s**，0 errors；duplex p50 0.77s，FC p50 1.00s |
+| Q8 全栈 harness | 22/22 | **22/22 PASS** |
+| 协议并发压测（20s/6 workers） | 154 ok | **205 ok / 0 fail / 0 timeout** |
+| 长稳（duplex100 TTS+video、FC40 TTS、长 prompt 5419） | 0 err | **0 err**；OpenAI 5419 tok 200 / 12000 tok 400，Anthropic 200，omni 200/400；context_trims 0；talker_resets 0 |
+| 对比 llama-omni Q8（同机 2 GPU） | 111.7 vs 144.5（-23%） | **138–146 vs 144.5（-1~4%）**；Q4 对比 243.6 vs llama ~248 |
+| CPU/RAM 使用 | CPU pool 0 entries | CPU 池 20 专家/层（冷尾 1.7% entries），31.88GiB pinned RAM；GPU0/1/2 均加载权重 |
+
+### 12.5 发布 e 与生产恢复
+- 新不可变 release：`/home/cloud/maas/llm/releases/qwen4-minicpmo-20261230e`
+  - `strata` `b3e48ab4...`（Qwen4 主干）
+  - `strata-q36` **`7669a2e1b10f6541d967bf17395d01c18f3d20f372d6b606dfb3cb55a9c39f0f`**
+  - `strata-omni-plugin` `f667b640...`、`strata-vision` `acae4a1d...`、tokenizer 同前
+  - `profiles/minicpmo-o55.json`：Q8_0 + `--peer-device 1 --hybrid-rows 512 --batch 8 --expert-slots 80 --peer-slots 156 --max-context 8192`
+- 回滚到 d：`ln -sfn /home/cloud/maas/llm/releases/qwen4-minicpmo-20261230d /home/cloud/maas/llm/releases/current && supervisorctl -c /home/cloud/deploy/supervisord.conf restart strata-a`
+- 生产恢复：测试 server/workers 全停；`current -> e`；`strata-a`（active-a.env 的 Qwen4 3-GPU profile）健康；`verify_contract.py` **20/20 PASS**；`health-watchdog` 运行。
+- 证据：`docs/reports/evidence-20261230/maas-plugins-q8-final/` 新增 `bench-batch-concurrency-final.json`、`bench-mixed-final.json`、`bench-multi-proto-final.json`、`maas_harness_q8_final_report.json`、`protocol_stress_final.log`、`long_soak_final.log`、`config-q8-final.json`、`profile-release-e.json`。
+
+### 12.6 结论与边界
+- Q8 单流已基本触达单卡显存带宽屋顶（与 llama-omni Q8 持平）；要显著超过 ~145 tok/s 需降量化（Q4_K_M 实测 243 tok/s，可另建 profile）或引入可用草稿模型的投机解码（MiniCPM-o 5.5 GGUF 无 MTP 头）。
+- 并发从 4 槽 216 tok/s 提升到 8 槽 343–375 tok/s 聚合（单流 48–59 tok/s/路）；适合多路批量/后台，超低延迟实时对话建议控制并发 ≤2。
+- CPU/RAM 作为冷专家第三层（20/256 专家/层）与 pinned 全专家池；占比再提高会让 CPU 成为 T=1/并发瓶颈（实测 peer-slots 100/80 时单流降到 ~120/113 tok/s），当前 80+156+20 为延迟/内存/吞吐平衡点。
