@@ -1320,8 +1320,9 @@ struct Engine {
             const size_t s = (size_t) slot_of[(size_t) li][(size_t) e];
             return arena + off[(size_t) li] + s * stride[(size_t) li];
         }
-        cudaStream_t comp = nullptr;
-        cudaEvent_t ev_xq = nullptr, ev_done = nullptr;
+        cudaStream_t comp = nullptr;          // peer card stream
+        cudaStream_t cpy = nullptr;           // card 0 copy stream for xq staging (no P2P on GeForce)
+        cudaEvent_t ev_xq = nullptr, ev_done = nullptr, ev_xq_staged = nullptr;
         void* xq = nullptr;
         size_t xq_bytes = 0;
         void* xq_stage = nullptr;
@@ -1340,6 +1341,7 @@ struct Engine {
     std::vector<int> peer_ent;
     int hybrid_t = 32;
     bool main_hybrid = false;   // some main layer is hybrid (else only the MTP block is: the decode graph stays)
+    bool peer_all_covered = false;   // GPU0 slots + peer slots cover every main-layer expert (CPU pool idle)
     bool mtp_graph = true;      // the MTP draft step may be a graph (not when its layer is hybrid)
     /// state index li's layer runs hybrid (its experts not all in VRAM)
     bool lhy(size_t li) const {
@@ -1362,6 +1364,9 @@ struct Engine {
     int stream_pos = 0;
     long long hy_cpu = 0, hy_gpu = 0, hy_swaps = 0;   // entries computed on the CPU / GPU, slot replacements
     double hy_cpu_ms = 0;
+    bool prof_on = false;
+    double prof_route_wait_ms = 0, prof_peer_build_ms = 0, prof_peer_wait_ms = 0, prof_merge_ms = 0, prof_gpu_func_ms = 0;
+    long long prof_layers = 0;
     // decode / verify rows: their routing is counted once the rows are kept (commit), so a verify window's rejected
     // drafts never move the slots; the slots follow the counts at every kRebalanceEvery-th position exactly (a
     // window never steps over one), so plain and speculative decoding see the same slot tables at every position
@@ -2446,16 +2451,33 @@ struct Engine {
 
     /// The GPU half of a hybrid MoE: the routing to the host, the resident experts' entries grouped and run.
     void moe_hybrid_gpu(const Layer& L, size_t li, int T) {
+        const auto _pt0 = prof_on ? Clock::now() : Clock::time_point{};
         const auto& g = m->g;
         const int N = (int) g.n_embd, Kp = (int) m->top_k;
         const int64_t n_ent = (int64_t) T * Kp;
         CK(cudaMemcpyAsync(h_ids, ids, (size_t) n_ent * 4, cudaMemcpyDeviceToHost, st));
-        CK(cudaMemcpyAsync(h_h, h, (size_t) T * N * 4, cudaMemcpyDeviceToHost, st));
+        if (!peer_all_covered)
+            CK(cudaMemcpyAsync(h_h, h, (size_t) T * N * 4, cudaMemcpyDeviceToHost, st));
         CK(cudaEventRecord(ev_route, st));
         group_entries(L, hy[li].slot_of_d, T);
         if (!xq_post) quant(h, N, T, xq);   // the experts' and the shared expert's input
+        const bool peer_rows = peer.comp != nullptr && li < m->layers.size() && T <= hybrid_t;
+        if (peer_rows) {
+            // stage the activation image for the peer card on card 0's copy stream, without waiting for
+            // GPU0's expert kernel (the peer kernel then runs concurrently with card 0's experts)
+            const size_t xb = peer.xq_bytes * (size_t) T;
+            if (!peer.xq_peer_copy) {
+                CK(cudaEventRecord(peer.ev_xq, st));
+                CK(cudaStreamWaitEvent(peer.cpy, peer.ev_xq, 0));
+                CK(cudaMemcpyAsync(peer.xq_stage, xq, xb, cudaMemcpyDeviceToHost, peer.cpy));
+                CK(cudaEventRecord(peer.ev_xq_staged, peer.cpy));
+            } else {
+                CK(cudaEventRecord(peer.ev_xq, st));
+            }
+        }
         K::native_expert_grouped(L.L, grp_ptr, grp_start, n_groups, ent_dst, ent_tok,
                                  std::min<int64_t>(n_ent, g.n_expert), n_ent, xq, escr, eparts, st);
+        if (prof_on) prof_gpu_func_ms += ms_since(_pt0);
     }
     /// --peer-device: entries whose expert lives on the peer card are computed there with card 0's kernels and
     /// activation image; their rows land in the pinned cpu_out buffer (merged by k_merge_cpu like CPU rows).
@@ -2501,8 +2523,8 @@ struct Engine {
         }
         gsH[ng] = n_peer;
         ((int32_t*) tabH)[0] = ng;
-        while (cudaEventQuery(P.ev_xq) == cudaErrorNotReady) {
-        }
+        if (!P.xq_peer_copy) CK(cudaEventSynchronize(P.ev_xq_staged));   // tiny D2H copy; GPU0 experts are already running
+        else CK(cudaEventSynchronize(P.ev_xq));
         int prev = 0;
         if (cudaGetDevice(&prev) != cudaSuccess) { (void) cudaGetLastError(); prev = 0; }
         CK(cudaSetDevice(P.device));
@@ -2517,10 +2539,6 @@ struct Engine {
                 }
             }
             if (!P.xq_peer_copy) {
-                CK(cudaSetDevice(prev));
-                CK(cudaMemcpyAsync(P.xq_stage, xq, xb, cudaMemcpyDeviceToHost, st));
-                CK(cudaStreamSynchronize(st));
-                CK(cudaSetDevice(P.device));
                 CK(cudaMemcpyAsync(P.xq, P.xq_stage, xb, cudaMemcpyHostToDevice, P.comp));
             }
         }
@@ -2547,12 +2565,15 @@ struct Engine {
         const int n_ent = T * Kp;
         Hy& H = hy[li];
         const Layer& L = layer_at((int) li);
+        const auto tw0 = Clock::now();
         while (cudaEventQuery(ev_route) == cudaErrorNotReady) {
         }
+        if (prof_on) { prof_route_wait_ms += ms_since(tw0); ++prof_layers; }
         const auto t0 = Clock::now();
         const bool peer_on = peer.comp != nullptr && li < m->layers.size();
-        if (peer_on) CK(cudaEventRecord(peer.ev_xq, st));
+        const auto tp0 = Clock::now();
         const int n_peer = peer_on ? peer_share(li, T) : 0;
+        if (prof_on) prof_peer_build_ms += ms_since(tp0);
         // the missed entries per expert (up to MAXT tokens per job)
         jobs.clear();
         std::vector<char> quantized((size_t) T, 0);
@@ -2592,11 +2613,15 @@ struct Engine {
         hy_gpu += n_ent - n_cpu - n_peer;
         if (!jobs.empty()) pool->run_split_multi_native(H.fmt, jobs.data(), (int) jobs.size());
         hy_cpu_ms += ms_since(t0);
+        const auto twp = Clock::now();
         if (n_peer > 0) CK(cudaEventSynchronize(peer.ev_done));
+        if (prof_on) prof_peer_wait_ms += ms_since(twp);
         if (n_cpu == 0 && n_peer == 0) return;
+        const auto tm0 = Clock::now();
         CK(cudaMemcpyAsync(ecpu, cpu_out, (size_t) n_ent * N * 4, cudaMemcpyHostToDevice, st));
         CK(cudaMemcpyAsync(d_miss, h_miss, (size_t) n_ent * 4, cudaMemcpyHostToDevice, st));
         k_merge_cpu<<<n_ent, kThreads, 0, st>>>(eparts, ecpu, d_miss, N);
+        if (prof_on) prof_merge_ms += ms_since(tm0);
 #else
         (void) li;
         (void) T;
@@ -3228,8 +3253,16 @@ static bool open_peer_tier(Model& m, Engine& E, int64_t keep0, std::string& err)
     }
     CK(cudaDeviceSynchronize());
     CK(cudaSetDevice(prev));
-    // ev_xq is recorded on card 0's engine stream (st), so it must belong to card 0's context
-    if (E.peer.comp != nullptr) CK(cudaEventCreateWithFlags(&E.peer.ev_xq, cudaEventDisableTiming));
+    // ev_xq / cpy are card 0's: create them after switching back to prev
+    if (E.peer.comp != nullptr) {
+        CK(cudaEventCreateWithFlags(&E.peer.ev_xq, cudaEventDisableTiming));
+        CK(cudaStreamCreateWithFlags(&E.peer.cpy, cudaStreamNonBlocking));
+        CK(cudaEventCreateWithFlags(&E.peer.ev_xq_staged, cudaEventDisableTiming));
+        // GeForce cards have no P2P: stage the tiny activation image through pinned host memory
+        int can = 0;
+        if (cudaDeviceCanAccessPeer(&can, prev, E.peer_device) != cudaSuccess) { (void) cudaGetLastError(); can = 0; }
+        if (!can) E.peer.xq_peer_copy = false;
+    }
     E.peer.resident = resident;
     std::fprintf(stderr, "strata-q36: CUDA%d: %lld experts, %.2f GiB on the peer card (%lld of %lld per layer, %d MiB kept free, after card 0's first %lld)\n",
                  E.peer_device, (long long) resident, (double) total / (double) (1ull << 30), (long long) S,
@@ -3421,6 +3454,16 @@ static bool place_experts(Model& m, Engine& E, double vram_gib, int threads, int
         }
     }
     if (!open_peer_tier(m, E, S, err)) return false;
+    if (E.peer.comp != nullptr) {
+        E.peer_all_covered = true;
+        for (size_t li = 0; li < E.hy.size(); ++li) {
+            if (li >= m.layers.size()) break;
+            if (E.hy[li].slot_of.size() != (size_t) ne) { E.peer_all_covered = false; break; }
+            for (int x = 0; x < (int) ne; ++x)
+                if (E.hy[li].slot_of[(size_t) x] < 0 && !E.peer.has((int) li, x)) { E.peer_all_covered = false; break; }
+            if (!E.peer_all_covered) break;
+        }
+    }
     const size_t T = (size_t) E.tmax, N = (size_t) g.n_embd, Kp = (size_t) m.top_k;
     CK(cudaHostAlloc((void**) &E.h_h, T * N * 4, cudaHostAllocDefault));
     CK(cudaHostAlloc((void**) &E.cpu_out, T * Kp * N * 4,
@@ -4380,6 +4423,8 @@ int strata::qwen35::run(int argc, char** argv) {
     }
     E.advertise_batch = batch > 0;
     E.init(m, ctx, chunk, batch > 0 ? batch : sessions, vision);
+    if (std::getenv("STRATA_Q36_NO_GRAPH")) E.use_graph = false;
+    if (std::getenv("STRATA_Q36_PROFILE")) E.prof_on = true;
     if (!place_experts(m, E, expert_vram, cpu_threads, hybrid_rows, expert_slots,
                        peer_device, peer_slots, peer_reserve, err)) {
         std::fprintf(stderr, "strata-q36: %s\n", err.c_str());
@@ -4392,6 +4437,10 @@ int strata::qwen35::run(int argc, char** argv) {
             if (E.verify_k)
                 for (const auto& kv : E.v_by)
                     std::fprintf(stderr, "strata-q36 VERIFY   %s: %lld mismatches\n", kv.first.c_str(), kv.second);
+            if (E.prof_on)
+                std::fprintf(stderr, "strata-q36 PROFILE: layers=%lld gpu_func_ms=%.1f route_wait_ms=%.1f peer_build_ms=%.1f peer_wait_ms=%.1f merge_ms=%.1f hy_cpu_ms=%.1f\n",
+                             E.prof_layers, E.prof_gpu_func_ms, E.prof_route_wait_ms, E.prof_peer_build_ms,
+                             E.prof_peer_wait_ms, E.prof_merge_ms, E.hy_cpu_ms);
             if (!E.m->hybrid) return;
             const long long n = E.hy_cpu + E.hy_gpu;
             std::fprintf(stderr, "strata-q36: hybrid experts: %lld of %lld batch entries on the GPU (%.1f%%), %lld on the "
