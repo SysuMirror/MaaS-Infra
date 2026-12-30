@@ -3,6 +3,7 @@
 // (src/qwen35/sampling_test.cpp) can run them without a GPU.
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <map>
 #include <vector>
 
@@ -14,8 +15,26 @@ struct Sampling {
     float temperature = 0.f, top_p = 1.f, min_p = 0.f, repeat = 1.f, freq = 0.f, present = 0.f;
     int top_k = 20, last_n = 0;
     unsigned long long seed = 0;
-    bool needs_logits() const { return temperature > 0.f || repeat != 1.f || freq != 0.f || present != 0.f; }
+    std::vector<int32_t> ban_ids;   // logits forced to -inf at every step (generic, model-agnostic token constraints)
+    std::vector<int32_t> allow_ids; // when non-empty, only these token ids may be sampled
+    bool constrained() const { return !ban_ids.empty() || !allow_ids.empty(); }
+    bool needs_logits() const { return temperature > 0.f || repeat != 1.f || freq != 0.f || present != 0.f || constrained(); }
 };
+
+/// Apply the generic ban / allow token constraints to a logit row (after penalties; -inf is absorbing under them).
+inline void apply_constraints(std::vector<float>& lg, const Sampling& s) {
+    if (s.allow_ids.empty() && s.ban_ids.empty()) return;
+    const float ninf = -std::numeric_limits<float>::infinity();
+    if (!s.allow_ids.empty()) {
+        std::vector<uint8_t> ok(lg.size(), 0);
+        for (int32_t id : s.allow_ids)
+            if (id >= 0 && (size_t) id < lg.size()) ok[(size_t) id] = 1;
+        for (size_t i = 0; i < lg.size(); ++i)
+            if (!ok[i]) lg[i] = ninf;
+    }
+    for (int32_t id : s.ban_ids)
+        if (id >= 0 && (size_t) id < lg.size()) lg[(size_t) id] = ninf;
+}
 
 /// The penalties on the logit row `lg` for the tokens of the last `s.last_n` (all when < 0) history tokens.  A row can be
 /// shorter than the vocabulary (the MTP draft head picks among the first N token ids only, --draft-vocab N): a history

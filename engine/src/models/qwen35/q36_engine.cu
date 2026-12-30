@@ -18,6 +18,10 @@
 // [--force IDS] [--dump-full-logits F] (tools/qwen35/kl.py's reference interface), --bench-pp N / --bench-tg N.
 #include "strata/artifact/gguf_reader.hpp"
 #include "strata/core/family_layout.hpp"
+#include "strata/core/modality_plugin.hpp"
+#include "strata/core/multimodal_prompt.hpp"
+#include "strata/core/hidden_stream.hpp"
+#include "strata/models/minicpmo/plugin.hpp"
 #include "strata/kernels/fused_gdn.hpp"
 #include "strata/kernels/iq_kernels.hpp"
 #include "strata/kernels/native_mmvq.hpp"
@@ -955,8 +959,38 @@ float* upload_f32(const strata::TensorInfo& t, const uint8_t* src) {
             const float d = f16_to_f32((uint16_t) (q[0] | (q[1] << 8)));
             for (int j = 0; j < 32; ++j) h[b * 32 + j] = d * (float) (int8_t) q[2 + j];
         }
+    } else if (t.type == 12 && h.size() % 256 == 0) {
+        // Q4_K (Q4_K_M stores ssm_alpha / ssm_beta as Q4_K): 144-byte blocks of 256 values, widened here
+        const uint8_t* p = src;
+        size_t out = 0;
+        for (size_t b = 0; b < h.size() / 256; ++b, p += 144) {
+            const float d = f16_to_f32((uint16_t) (p[0] | (p[1] << 8)));
+            const float mn = f16_to_f32((uint16_t) (p[2] | (p[3] << 8)));
+            const uint8_t* scales = p + 4;
+            const uint8_t* q = p + 16;
+            auto get_scale_min = [&](int j, uint8_t& sc, uint8_t& m) {
+                if (j < 4) {
+                    sc = scales[j] & 63;
+                    m = scales[j + 4] & 63;
+                } else {
+                    sc = (uint8_t) ((scales[j + 4] & 0xF) | ((scales[j - 4] >> 6) << 4));
+                    m = (uint8_t) ((scales[j + 4] >> 4) | ((scales[j] >> 6) << 4));
+                }
+            };
+            int is = 0;
+            for (int j = 0; j < 256; j += 64) {
+                uint8_t sc1, m1, sc2, m2;
+                get_scale_min(is, sc1, m1);
+                get_scale_min(is + 1, sc2, m2);
+                const float d1 = d * sc1, mn1 = mn * m1, d2 = d * sc2, mn2 = mn * m2;
+                for (int l = 0; l < 32; ++l) h[out++] = d1 * (float) (q[l] & 0xF) - mn1;
+                for (int l = 0; l < 32; ++l) h[out++] = d2 * (float) (q[l] >> 4) - mn2;
+                q += 32;
+                is += 2;
+            }
+        }
     } else {
-        std::fprintf(stderr, "strata-q36: %s is %s, expected F32, BF16, F16 or Q8_0\n", t.name.c_str(), t.type_name());
+        std::fprintf(stderr, "strata-q36: %s is %s, expected F32, BF16, F16, Q8_0 or Q4_K\n", t.name.c_str(), t.type_name());
         std::exit(1);
     }
     float* d = nullptr;
@@ -2797,6 +2831,14 @@ struct Engine {
         CK(cudaStreamSynchronize(st));
     }
 
+    /// The normed hidden state of the last processed position, on the host (for speech/TTS modality plugins).
+    void hidden_host(std::vector<float>& out) {
+        const size_t N = (size_t) m->g.n_embd;
+        out.resize(N);
+        CK(cudaMemcpyAsync(out.data(), hlast, N * 4, cudaMemcpyDeviceToHost, st));
+        CK(cudaStreamSynchronize(st));
+    }
+
     /// Session dst takes session src's state: the recurrent state, the cache's first src.pos cells, the position, the
     /// pictures' offset (for a conversation read in one session that continues in another).
     void copy_session(int src, int dst) {
@@ -3167,6 +3209,7 @@ using strata::qwen35::Sampling;
 
 int sample(std::vector<float>& lg, const Sampling& s, const std::vector<int32_t>& hist, std::mt19937_64& rng) {
     strata::qwen35::apply_penalties(lg, s, hist);
+    strata::qwen35::apply_constraints(lg, s);
     if (s.temperature <= 0.f) return (int) (std::max_element(lg.begin(), lg.end()) - lg.begin());
     const int kk = std::max(1, std::min(s.top_k > 0 ? s.top_k : 64, (int) lg.size()));
     std::vector<int> idx(lg.size());
@@ -3212,87 +3255,35 @@ std::vector<int32_t> parse_ids(const char* s) {
 bool is_eos(int t) { return t == 248044 || t == 248046; }
 
 // ------------------------------------------------------------------------------------------------ pictures
-constexpr int32_t kImagePad = 248056;   // <|image_pad|>
-
-uint64_t fnv1a(const void* p, size_t n, uint64_t h = 1469598103934665603ull) {
-    const uint8_t* b = (const uint8_t*) p;
-    for (size_t i = 0; i < n; ++i) h = (h ^ b[i]) * 1099511628211ull;
-    return h;
-}
-
-/// A request's pictures: the encoder's rows in prompt order, each picture's cell run, and the positions.
+// Generic multimodal prompt planning lives in strata/core/multimodal_prompt.hpp (SVE1/MME1 readers, PromptPlan);
+// model-specific marker / canvas-M-RoPE rules live in registered modality plugins (MiniCPM-o 5.5:
+// strata/models/minicpmo/plugin.hpp). The engine consumes only the resulting PromptPlan: embedding rows per cell,
+// 3 RoPE streams (pair p reads stream p % 3), the post-prompt delta and the media cache spans.
 struct ImgReq {
     std::vector<float> rows;
     std::vector<ImgKey> imgs;
-    std::vector<int32_t> cell_row;   // per prompt cell: its row in `rows`, or -1 (text)
-    std::vector<int32_t> mrope;      // [cell][3] t, h, w of every prompt cell (llama.cpp's mtmd positions)
+    std::vector<int32_t> cell_row;   // per prompt cell: its row in `rows`, or -1 (text / marker)
+    std::vector<int32_t> mrope;      // [cell][3] stream positions (engine interleaved M-RoPE order)
     int32_t delta = 0;               // the text after the prompt: rotary position = cell + delta
 };
 
-/// Reads a strata-vision file (one or more records: int32 'SVE1', n, nx, ny, n_embd, then n x n_embd floats, in prompt
-/// order) and lays the pictures over the prompt's <|image_pad|> runs.  Positions as mtmd's: text counts up by one; a
-/// picture's cells take (t, h, w) = (p, p + row, p + column) and the text after it continues at p + max(nx, ny).  "" or
-/// the error.  `keys`: the server's key for each picture (img_keys=), else the embeddings' hash.
-std::string build_images(const std::string& path, const std::vector<int32_t>& ids, int64_t n_embd,
-                         const std::vector<uint64_t>& keys, ImgReq& r) {
-    struct Img { int64_t n, nx, ny; size_t off; };
-    std::vector<Img> imgs;
-    std::FILE* f = std::fopen(path.c_str(), "rb");
-    if (!f) return "cannot open " + path;
-    std::string ve;
-    while (ve.empty()) {
-        int32_t hdr[5];
-        const size_t got = std::fread(hdr, sizeof(int32_t), 5, f);
-        if (got == 0) break;
-        if (got != 5 || hdr[0] != 0x31455653 || hdr[1] < 1 || hdr[2] < 1 || hdr[3] < 1 || (int64_t) hdr[2] * hdr[3] != hdr[1] ||
-            hdr[4] != (int32_t) n_embd) {
-            ve = "bad embeddings file (expected strata-vision records of width " + std::to_string((long long) n_embd) + ")";
-            break;
-        }
-        const size_t off = r.rows.size(), cnt = (size_t) hdr[1] * (size_t) hdr[4];
-        r.rows.resize(off + cnt);
-        if (std::fread(r.rows.data() + off, sizeof(float), cnt, f) != cnt) { ve = "short embeddings file"; break; }
-        imgs.push_back({hdr[1], hdr[2], hdr[3], off});
-    }
-    std::fclose(f);
-    if (!ve.empty()) return ve;
-    const int64_t n = (int64_t) ids.size();
-    r.cell_row.assign((size_t) n, -1);
-    r.mrope.assign((size_t) n * 3, 0);
-    auto put = [&](int64_t c, int64_t t, int64_t h, int64_t w) {
-        r.mrope[(size_t) c * 3] = (int32_t) t;
-        r.mrope[(size_t) c * 3 + 1] = (int32_t) h;
-        r.mrope[(size_t) c * 3 + 2] = (int32_t) w;
-    };
-    int64_t p = 0, i = 0;
-    size_t k = 0;
-    while (i < n) {
-        if (ids[(size_t) i] != kImagePad) { put(i, p, p, p); ++p; ++i; continue; }
-        if (k >= imgs.size()) return "the prompt has more images than the embeddings file";
-        const Img& im = imgs[k++];
-        uint64_t h;
-        {   // what the conversation cache compares: a picture is its grid and its key (or its embeddings)
-            const int64_t grid[3] = {im.n, im.nx, im.ny};
-            h = fnv1a(grid, sizeof grid);
-            if (keys.size() == imgs.size()) h = fnv1a(&keys[k - 1], sizeof(uint64_t), h);
-            else h = fnv1a(r.rows.data() + im.off, (size_t) im.n * (size_t) n_embd * sizeof(float), h);
-        }
-        r.imgs.push_back({i, im.n, h});
-        for (int64_t j = 0; j < im.n; ++j)
-            if (i + j >= n || ids[(size_t) (i + j)] != kImagePad)
-                return "image " + std::to_string(k) + " has " + std::to_string((long long) im.n) +
-                       " rows but fewer <|image_pad|> tokens";
-        for (int64_t j = 0; j < im.n; ++j) {
-            const int64_t y = j / im.nx, x = j % im.nx;
-            put(i + j, p, p + y, p + x);
-            r.cell_row[(size_t) (i + j)] = (int32_t) ((im.off / (size_t) n_embd) + (size_t) j);
-        }
-        i += im.n;
-        p += std::max(im.nx, im.ny);
-    }
-    if (k != imgs.size()) return "the embeddings file has more images than the prompt";
-    if (n > 0 && ids[(size_t) (n - 1)] == kImagePad) return "the prompt cannot end in an image";
-    r.delta = (int32_t) (p - n);
+std::string build_images(const strata::GgufFile& meta, const std::string& path, const std::vector<int32_t>& ids,
+                         int64_t n_embd, const std::vector<uint64_t>& keys, ImgReq& r) {
+    strata::minicpmo::ensure_registered();
+    strata::core::PromptPlan plan;
+    const std::string err = strata::core::plan_prompt_from_file(meta, path, ids, keys, n_embd, plan);
+    if (!err.empty()) return err;
+    if (plan.n_streams != 3)
+        return "the modality planner produced " + std::to_string(plan.n_streams) +
+               " RoPE streams; this engine consumes 3";
+    if ((int64_t) plan.cell_row.size() != (int64_t) ids.size() || plan.pos.size() != ids.size() * 3)
+        return "the modality planner returned a mismatched cell/position table";
+    r = ImgReq{};
+    r.rows = std::move(plan.rows);
+    r.cell_row = std::move(plan.cell_row);
+    r.mrope = std::move(plan.pos);
+    r.delta = plan.delta;
+    for (const auto& c : plan.chunks) r.imgs.push_back({c.cell, c.n, c.hash});
     return "";
 }
 
@@ -3592,6 +3583,7 @@ struct Serve {
         const long long max_new = std::strtoll(p, &p, 10);
         Sampling smp;
         std::vector<uint64_t> img_keys;
+        std::string hidden_out;
         for (;;) {
             while (*p == ' ') ++p;
             const char* st0 = p;
@@ -3610,6 +3602,9 @@ struct Serve {
             else if (key == "penalty_freq") smp.freq = std::strtof(v, nullptr);
             else if (key == "penalty_present") smp.present = std::strtof(v, nullptr);
             else if (key == "seed") smp.seed = std::strtoull(v, nullptr, 10);
+            else if (key == "ban_ids") smp.ban_ids = parse_ids(v);
+            else if (key == "allow_ids") smp.allow_ids = parse_ids(v);
+            else if (key == "hidden_out") hidden_out.assign(v);
             else if (key == "img_keys") {
                 const char* q = v;
                 img_keys.clear();
@@ -3650,9 +3645,14 @@ struct Serve {
         bool bad = false;
         for (int32_t t : ids) bad |= t < 0 || t >= (int32_t) E.m->g.n_vocab;
         if (bad) { std::printf("ERR a token id is outside the vocabulary\n"); std::fflush(stdout); return; }
+        if (!hidden_out.empty() && (adm || n_active > 0)) {
+            std::printf("ERR hidden_out is supported on a single-request GEN (no batch slots)\n");
+            std::fflush(stdout);
+            return;
+        }
         ImgReq ir;
         if (geni) {
-            const std::string ve = build_images(emb, ids, E.m->g.n_embd, img_keys, ir);
+            const std::string ve = build_images(E.m->file->meta(), emb, ids, E.m->g.n_embd, img_keys, ir);
             if (!ve.empty()) { std::printf("ERR %s\n", ve.c_str()); std::fflush(stdout); return; }
         }
         stop.store(false);
@@ -3681,6 +3681,19 @@ struct Serve {
         }
         if (geni) E.set_images(ir.rows, ir.cell_row, ir.mrope, (int64_t) ids.size(), ir.delta);
         else E.clear_images();
+        const bool want_hidden = !hidden_out.empty();
+        strata::core::HiddenStreamWriter hw;
+        if (want_hidden && !hw.open(hidden_out, (int32_t) E.m->g.n_embd)) {
+            std::printf("ERR cannot open hidden_out: %s\n", hw.error().c_str());
+            std::fflush(stdout);
+            return;
+        }
+        auto record_hidden = [&](int32_t tok) {
+            if (!want_hidden) return;
+            std::vector<float> hv;
+            E.hidden_host(hv);
+            if (!hw.append(tok, hv)) std::fprintf(stderr, "strata-q36: hidden stream: %s\n", hw.error().c_str());
+        };
         const auto t0 = Clock::now();
         const int64_t fresh = (int64_t) (ids.size() - reuse);
         bool cancelled = false;
@@ -3698,6 +3711,7 @@ struct Serve {
             if (stop.load() && done < fresh) { cancelled = true; return false; }
             return true;
         });
+        if (want_hidden && got > 0) record_hidden(ids[(size_t) (reuse + got - 1)]);
         ss.live.insert(ss.live.end(), ids.begin() + (long) reuse, ids.begin() + (long) reuse + (long) got);
         ss.imgs.clear();
         bool cut = false;
@@ -3727,7 +3741,7 @@ struct Serve {
         const char* finish = "length";
         // greedy requests alone with the MTP block: speculative steps of mtp_d drafts (verified, so the text is the greedy
         // text); sampled ones, and requests beside others, one token at a time
-        const bool spec = E.mtp_d > 0 && !smp.needs_logits() && !adm;
+        const bool spec = !want_hidden && E.mtp_d > 0 && !smp.needs_logits() && !adm;
         std::vector<int32_t> fix, drafts;
         int32_t picks[16];
         int nx = smp.needs_logits() ? -1 : E.greedy();
@@ -3803,11 +3817,13 @@ struct Serve {
             if (E.pos + 1 > E.ctx) break;
             const int32_t one = nx;
             E.process(&one, 1, [](int64_t) {});
+            if (want_hidden) record_hidden(one);
             ss.live.push_back(nx);
             fix.clear();
             if (!smp.needs_logits()) nx = E.greedy();
         }
         E.sess[(size_t) E.cur].pos = E.pos;
+        if (want_hidden) hw.close();
         const double decode_ms = ms_since(d0);
         std::printf("DONE %lld %zu %.1f %.1f %s %lld %lld %zu 0 0 0 0 0.0 %lld 0\n", produced, ids.size(), prompt_ms,
                     decode_ms, finish, accepted, offered, reuse, (long long) fresh);
@@ -4089,10 +4105,10 @@ int strata::qwen35::run(int argc, char** argv) {
     if (!emb_file.empty()) {
         if (!vision) { std::fprintf(stderr, "strata-q36: --emb needs --vision\n"); return 2; }
         ImgReq ir;
-        const std::string ve = build_images(emb_file, prompt, m.g.n_embd, {}, ir);
+        const std::string ve = build_images(m.file->meta(), emb_file, prompt, m.g.n_embd, {}, ir);
         if (!ve.empty()) { std::fprintf(stderr, "strata-q36: %s\n", ve.c_str()); return 2; }
         E.set_images(ir.rows, ir.cell_row, ir.mrope, (int64_t) prompt.size(), ir.delta);
-        std::fprintf(stderr, "strata-q36: %zu picture(s), %zu rows, text after them at cell + %d\n", ir.imgs.size(),
+        std::fprintf(stderr, "strata-q36: %zu media chunk(s), %zu rows, text after them at cell + %d\n", ir.imgs.size(),
                      ir.rows.size() / (size_t) m.g.n_embd, (int) ir.delta);
     }
     const auto t0 = Clock::now();
