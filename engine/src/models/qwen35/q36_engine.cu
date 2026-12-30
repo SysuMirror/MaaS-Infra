@@ -1263,6 +1263,7 @@ struct Engine {
     };
     std::vector<Sess> sess;
     int n_sess = 1, cur = 0;
+    bool advertise_batch = false;   // --batch: advertise batch slots to the server; --sessions is single-request multi-cache
     uint64_t use_clock = 0;
     // device tables for batch rows: per state index (layer, then the MTP block) the session pointers
     float **d_conv_tab = nullptr, **d_S_tab = nullptr, **d_kc_tab = nullptr, **d_vc_tab = nullptr;
@@ -3544,6 +3545,7 @@ std::string build_images(const strata::GgufFile& meta, const std::string& path, 
 /// A batch slot: a session decoding (its next token is `x`, not yet in the state).
 struct Slot {
     bool active = false, stop = false;
+    std::unique_ptr<strata::core::HiddenStreamWriter> hw;   // HID1 export for this slot (hidden_out)
     int32_t x = 0;
     int64_t produced = 0, max_new = 0;
     Sampling smp;
@@ -3553,6 +3555,9 @@ struct Slot {
     int32_t draft = 0;            // --batch-mtp: the MTP block's proposal for the token after `x`
     bool draft_ready = false;
     long long offered = 0, accepted = 0;
+    size_t prompt_tokens = 0, reuse = 0;
+    long long fresh = 0;
+    double prompt_ms = 0;
 };
 
 /// The engine protocol (serve/server.py).  One request at a time on the control lines: GEN / GENI (alone: speculative
@@ -3676,7 +3681,14 @@ struct Serve {
                 const char* fin = is_eos(y) ? "stop" : sl.stop ? "cancel" : sl.produced >= sl.max_new ? "length"
                                   : ss.pos + j + 2 > E.ctx ? "length" : nullptr;
                 if (fin) {
-                    std::printf("BDONE %d %lld %s %.1f\n", b, (long long) sl.produced, fin, ms_since(sl.t0));
+                    const double dm = ms_since(sl.t0);
+                    std::printf("BDONE %d %lld %s %.1f\n", b, (long long) sl.produced, fin, dm);
+                    if (sl.prompt_tokens)
+                        std::fprintf(stderr, "strata serve: session %d: prompt %zu tokens = %zu reused + %lld read in %.0f ms (%.1f tok/s), %lld generated in %.0f ms (%.1f tok/s), drafts accepted %lld of %lld (%s)\n",
+                                     b, sl.prompt_tokens, sl.reuse, sl.fresh, sl.prompt_ms,
+                                     sl.prompt_ms > 0 ? 1000.0 * (double) sl.fresh / sl.prompt_ms : 0.0,
+                                     (long long) sl.produced, dm, dm > 0 ? 1000.0 * (double) sl.produced / dm : 0.0,
+                                     sl.accepted, sl.offered, fin);
                     if (sl.offered > 0)
                         std::fprintf(stderr, "strata batch: slot %d: %lld of %lld MTP proposals accepted\n", b, sl.accepted,
                                      sl.offered);
@@ -3752,6 +3764,25 @@ struct Serve {
         if (rows.empty()) return;
         E.step_rows(rows.data(), (int) rows.size());
         const size_t Nb = (size_t) E.m->g.n_embd * 4;
+        {
+            std::vector<int> hr;
+            for (size_t r = 0; r < rows.size(); ++r)
+                if (slots[(size_t) rows[r].slot].active && slots[(size_t) rows[r].slot].hw) hr.push_back((int) r);
+            if (!hr.empty()) {
+                const int Nw = (int) E.m->g.n_embd;
+                std::vector<float> hh(hr.size() * (size_t) Nw);
+                for (size_t k = 0; k < hr.size(); ++k)
+                    CK(cudaMemcpyAsync(hh.data() + k * (size_t) Nw, E.hmain + (size_t) hr[k] * (size_t) Nw,
+                                       (size_t) Nw * 4, cudaMemcpyDeviceToHost, E.st));
+                CK(cudaStreamSynchronize(E.st));
+                for (size_t k = 0; k < hr.size(); ++k) {
+                    const int b = rows[(size_t) hr[k]].slot;
+                    if (!slots[(size_t) b].hw) continue;
+                    if (!slots[(size_t) b].hw->append(slots[(size_t) b].x, hh.data() + k * (size_t) Nw, (size_t) Nw))
+                        std::fprintf(stderr, "strata-q36: hidden stream: %s\n", slots[(size_t) b].hw->error().c_str());
+                }
+            }
+        }
         for (size_t r = 0; r < rows.size(); ++r) {
             const int b = rows[r].slot;
             Slot& sl = slots[(size_t) b];
@@ -3773,7 +3804,15 @@ struct Serve {
             const char* fin = is_eos(y) ? "stop" : sl.stop ? "cancel" : sl.produced >= sl.max_new ? "length"
                               : ss.pos + 1 > E.ctx ? "length" : nullptr;
             if (fin) {
-                std::printf("BDONE %d %lld %s %.1f\n", b, (long long) sl.produced, fin, ms_since(sl.t0));
+                const double dm = ms_since(sl.t0);
+                std::printf("BDONE %d %lld %s %.1f\n", b, (long long) sl.produced, fin, dm);
+                if (sl.prompt_tokens)
+                    std::fprintf(stderr, "strata serve: session %d: prompt %zu tokens = %zu reused + %lld read in %.0f ms (%.1f tok/s), %lld generated in %.0f ms (%.1f tok/s), drafts accepted %lld of %lld (%s)\n",
+                                 b, sl.prompt_tokens, sl.reuse, sl.fresh, sl.prompt_ms,
+                                 sl.prompt_ms > 0 ? 1000.0 * (double) sl.fresh / sl.prompt_ms : 0.0,
+                                 (long long) sl.produced, dm, dm > 0 ? 1000.0 * (double) sl.produced / dm : 0.0,
+                                 sl.accepted, sl.offered, fin);
+                if (sl.hw) sl.hw.reset();
                 sl.active = false;
                 ss.active = false;
                 --n_active;
@@ -3898,8 +3937,13 @@ struct Serve {
         bool bad = false;
         for (int32_t t : ids) bad |= t < 0 || t >= (int32_t) E.m->g.n_vocab;
         if (bad) { std::printf("ERR a token id is outside the vocabulary\n"); std::fflush(stdout); return; }
-        if (!hidden_out.empty() && (adm || n_active > 0)) {
-            std::printf("ERR hidden_out is supported on a single-request GEN (no batch slots)\n");
+        if (!hidden_out.empty() && !adm && n_active > 0) {
+            std::printf("ERR hidden_out on a solo GEN alongside active batch slots is not supported\n");
+            std::fflush(stdout);
+            return;
+        }
+        if (!hidden_out.empty() && E.bmtp) {
+            std::printf("ERR hidden_out with --batch-mtp is not supported\n");
             std::fflush(stdout);
             return;
         }
@@ -3936,16 +3980,34 @@ struct Serve {
         else E.clear_images();
         const bool want_hidden = !hidden_out.empty();
         strata::core::HiddenStreamWriter hw;
-        if (want_hidden && !hw.open(hidden_out, (int32_t) E.m->g.n_embd)) {
-            std::printf("ERR cannot open hidden_out: %s\n", hw.error().c_str());
-            std::fflush(stdout);
-            return;
+        strata::core::HiddenStreamWriter* hw_ptr = nullptr;
+        if (want_hidden) {
+            strata::core::HiddenStreamWriter* w = nullptr;
+            if (adm) {
+                auto slot_w = std::make_unique<strata::core::HiddenStreamWriter>();
+                if (!slot_w->open(hidden_out, (int32_t) E.m->g.n_embd)) {
+                    std::printf("ERR cannot open hidden_out: %s\n", slot_w->error().c_str());
+                    std::fflush(stdout);
+                    return;
+                }
+                slots[(size_t) slot].hw = std::move(slot_w);
+                w = slots[(size_t) slot].hw.get();
+            } else {
+                if (!hw.open(hidden_out, (int32_t) E.m->g.n_embd)) {
+                    std::printf("ERR cannot open hidden_out: %s\n", hw.error().c_str());
+                    std::fflush(stdout);
+                    return;
+                }
+                w = &hw;
+            }
+            hw_ptr = w;
         }
         auto record_hidden = [&](int32_t tok) {
-            if (!want_hidden) return;
+            if (!hw_ptr) return;
             std::vector<float> hv;
             E.hidden_host(hv);
-            if (!hw.append(tok, hv)) std::fprintf(stderr, "strata-q36: hidden stream: %s\n", hw.error().c_str());
+            if (!hw_ptr->append(tok, hv))
+                std::fprintf(stderr, "strata-q36: hidden stream: %s\n", hw_ptr->error().c_str());
         };
         const auto t0 = Clock::now();
         const int64_t fresh = (int64_t) (ids.size() - reuse);
@@ -3979,6 +4041,7 @@ struct Serve {
         E.sess[(size_t) E.cur].pos = E.pos;
         const double prompt_ms = ms_since(t0);
         if (cancelled) {
+            if (adm) slots[(size_t) slot].hw.reset();
             std::printf("DONE 0 %zu %.1f 0.0 cancel 0 0 %zu 0 0 0 0 0.0 %lld 0\n", ids.size(), prompt_ms, reuse, (long long) got);
             if (adm) std::printf("BADM %d 0\n", slot);
             std::fflush(stdout);
@@ -4009,21 +4072,35 @@ struct Serve {
             const char* fin = is_eos(nx) ? "stop" : stop.load() ? "cancel" : max_new <= 1 ? "length"
                               : E.pos + 1 > E.ctx ? "length" : nullptr;
             const bool cont = fin == nullptr;
+            const double adm_decode_ms = ms_since(d0);
             std::printf("DONE %lld %zu %.1f %.1f %s 0 0 %zu 0 0 0 0 0.0 %lld 0\n", produced, ids.size(), prompt_ms,
-                        ms_since(d0), cont ? "length" : fin, reuse, (long long) fresh);
+                        adm_decode_ms, cont ? "length" : fin, reuse, (long long) fresh);
             if (cont) {
                 Slot& sl = slots[(size_t) slot];
+                auto keep_hw = std::move(slots[(size_t) slot].hw);
                 sl = Slot{};
+                sl.hw = std::move(keep_hw);
                 sl.active = true;
                 sl.x = nx;
                 sl.produced = 1;
                 sl.max_new = max_new;
+                sl.prompt_tokens = ids.size();
+                sl.reuse = reuse;
+                sl.fresh = fresh;
+                sl.prompt_ms = prompt_ms;
                 sl.smp = smp;
                 sl.rng = rng;
                 sl.hist = hist;
                 sl.t0 = Clock::now();
                 ss.active = true;
                 ++n_active;
+            } else {
+                slots[(size_t) slot].hw.reset();
+                std::fprintf(stderr, "strata serve: session %d: prompt %zu tokens = %zu reused + %lld read in %.0f ms (%.1f tok/s), %lld generated in %.0f ms (%.1f tok/s), drafts accepted 0 of 0 (%s)\n",
+                             slot, ids.size(), reuse, (long long) fresh, prompt_ms,
+                             prompt_ms > 0 ? 1000.0 * (double) fresh / prompt_ms : 0.0,
+                             produced, adm_decode_ms,
+                             adm_decode_ms > 0 ? 1000.0 * (double) produced / adm_decode_ms : 0.0, fin);
             }
             std::printf("BADM %d %d\n", slot, cont ? 1 : 0);
             std::fflush(stdout);
@@ -4088,7 +4165,7 @@ struct Serve {
     }
 
     int run() {
-        if (E.n_sess > 1) std::printf("INFO batch_slots=%d slot_cache=1\n", E.n_sess);
+        if (E.n_sess > 1 && E.advertise_batch) std::printf("INFO batch_slots=%d slot_cache=1\n", E.n_sess);
         std::printf("READY %d stop\n", E.ctx);
         std::fflush(stdout);
         std::thread reader([&] {
@@ -4147,7 +4224,7 @@ int serve(Engine& E) {
 int strata::qwen35::run(int argc, char** argv) {
     std::string model, tokens, force, dump_full, emb_file;
     int ctx = 32768, chunk = 0, n_gen = 64, bench_pp = 0, bench_tg = 0, mtp_d = 0, cpu_threads = 0, hybrid_rows = 128;
-    int peer_device = -1, peer_slots = 0, peer_reserve = 600;
+    int peer_device = -1, peer_slots = 0, peer_reserve = 600, sessions = 1;
     double expert_vram = -1.0;
     bool warm = true;
     int expert_slots = 0, batch = 0, draft_vocab = -1;
@@ -4187,6 +4264,7 @@ int strata::qwen35::run(int argc, char** argv) {
         else if (a == "--draft-vocab") draft_vocab = std::atoi(next().c_str());   // the MTP drafts pick among the first N token ids
         else if (a == "--vision") vision = true;                                  // pictures (GENI): the encoder is strata-vision's
         else if (a == "--batch" || a == "--slots") batch = std::atoi(next().c_str());   // sessions decoding together
+        else if (a == "--sessions") sessions = std::atoi(next().c_str());   // single-request multi-session KV caches
         else if (a == "--batch-mtp") batch_mtp = true;                                  // ... each verifying an MTP proposal
         else if (a == "--expert-vram") expert_vram = std::atof(next().c_str());   // GiB for the routed experts
         else if (a == "--cpu-threads") cpu_threads = std::atoi(next().c_str());
@@ -4300,7 +4378,8 @@ int strata::qwen35::run(int argc, char** argv) {
             std::fprintf(stderr, "strata-q36: chunk rule: free %.2f GiB (raw %.2f, with %.2f packed), main experts %.2f GiB, chunk %d\n",
                          fr / 1073741824.0, fr_raw / 1073741824.0, packed / 1073741824.0, experts / 1073741824.0, chunk);
     }
-    E.init(m, ctx, chunk, batch, vision);
+    E.advertise_batch = batch > 0;
+    E.init(m, ctx, chunk, batch > 0 ? batch : sessions, vision);
     if (!place_experts(m, E, expert_vram, cpu_threads, hybrid_rows, expert_slots,
                        peer_device, peer_slots, peer_reserve, err)) {
         std::fprintf(stderr, "strata-q36: %s\n", err.c_str());
