@@ -24,6 +24,8 @@ import argparse
 import contextlib
 import collections
 import base64
+from collections import OrderedDict
+import faulthandler
 import hashlib
 import hmac
 import codecs
@@ -143,12 +145,32 @@ from maas.llm.adapters.strata_serve import (  # noqa: E402,F401
     warn_tight_ram,
 )
 
+class _TokenIds(list):
+    """list[int] carrying an optional pre-joined IPC CSV string (100% compatible with plain list)."""
+    __slots__ = ("_csv",)
+
+    def __init__(self, iterable=(), csv: str | None = None):
+        super().__init__(iterable)
+        self._csv = csv
+
+
 class Service:
     def __init__(self, engine: Engine, tokenizer, template: ChatTemplate, model_name: str = "qwen3.8-flash-next",
                  vision: Vision | None = None, sampling_defaults: dict | None = None,
                  fit_max_tokens: bool = False):
         self.engine, self.tok, self.template, self.model, self.vision = engine, tokenizer, template, model_name, vision
         self.fit_max_tokens = fit_max_tokens          # --fit-max-tokens: clamp the output cap instead of 400
+        # [SSE opt 2026-12-14] Exact special-token boundary LRU cache for multi-turn prompts (100% bit-exact):
+        # <|im_start|> is an atomic special token under parse_special=True, so splitting before <|im_start|>
+        # produces bit-identical BPE output while cutting 100K multi-turn tokenize+IPC join from ~86ms to ~2ms.
+        self._tok_cache: OrderedDict[tuple[int, bytes], tuple[str, list[int], str]] = OrderedDict()
+        self._tok_cache_lock = threading.Lock()
+        self._tok_split_marker = ""
+        try:
+            if len(tokenizer.encode("<|im_start|>", parse_special=True)) == 1:
+                self._tok_split_marker = "<|im_start|>"
+        except Exception:
+            self._tok_split_marker = ""
         # Control-token literals in user content are escaped before tokenizing (see frontend.py): a model
         # that quotes "<|im_end|>" must not be able to emit the real EOS id and end the turn mid-thinking.
         self.prompt_specials = control_token_literals(tokenizer)
@@ -181,6 +203,12 @@ class Service:
         # /v1/status 的 activity.in_flight 就会在明明有请求时读成 0 —— 监控页「在途 5 / 生成中 1 / 速度 0」
         # 的错乱就是它。running 是「本进程里已经开始跑的请求数」，只由各请求自己加减。
         self.status = {"busy": False, "queued": 0, "running": 0}   # what the model is doing right now
+        # MaaS plugin layer: model plugin owns model-specific prompt/modality/speech details; protocol
+        # plugins add wire protocols (omni HTTP/SSE, realtime WS full-duplex) over this Service.
+        self.model_plugin = None
+        self.protocol_plugins = []
+        self.plugin_config = {}
+        self.plugin_env = None
         self.rate = collections.deque(maxlen=32)        # (time, generated) samples for the live tok/s window
         # #332: the API request monitor (/api-monitor) keeps the last 100 requests' prompts and answers in memory,
         # so it is off unless the config's "api_monitor" (or --api-monitor) turns it on
@@ -226,15 +254,17 @@ class Service:
             self.parser_cls = None
 
     def ds_kwargs(self, kwargs: dict) -> dict:
-        """[SSE merge 2026-10-26] DeepSeek's chat template takes reasoning_effort as 1..100; the request may use
-        the model card's words (low 50 / medium 62 / high 75 / max 100, default high); "none" = no thinking."""
+        """[SSE merge 2026-10-26; 1214 update 2026-12-15] DeepSeek's chat template takes reasoning_effort as 1..100;
+        the request may use the model card's words (low/minimal 50, medium/high/xhigh 75, max 100, default high);
+        "none" = no thinking (1214's template: low 50 / high 75 / max 100, OpenAI aliases minimal/medium/xhigh 50/75/75)."""
         if self.family != "deepseek41":
             return kwargs
         kw = dict(kwargs)
         eff = kw.get("reasoning_effort")
         # "xhigh" is OUR frontend's normalization of "high" (Qwen dialect, frontend.py ~217): the DeepSeek
         # template rejects it, so it maps back to the DS card's high (75). 2026-10-26 speed test found this.
-        words = {"low": 50, "medium": 62, "high": 75, "xhigh": 75, "max": 100}
+        # 1214's official chat template maps medium -> 75 (1017 used 62) and accepts minimal -> 50.
+        words = {"minimal": 50, "low": 50, "medium": 75, "high": 75, "xhigh": 75, "max": 100}
         if isinstance(eff, str) and eff.strip().lower() == "none":
             kw.pop("reasoning_effort", None)
             kw["enable_thinking"] = False
@@ -665,16 +695,71 @@ class Service:
                 print(f"[strata] escaped {n} special-token literal(s) in the prompt", flush=True)
         return messages, tools
 
+    def encode_prompt(self, prompt: str) -> list[int]:
+        """Bit-exact prompt tokenization with per-message <|im_start|> LRU caching + IPC CSV caching."""
+        marker = self._tok_split_marker
+        if not marker or len(prompt) < 512 or marker not in prompt:
+            ids = self.tok.encode(prompt, parse_special=True)
+            return _TokenIds(ids)
+        parts = prompt.split(marker)
+        if len(parts) <= 1:
+            return _TokenIds(self.tok.encode(prompt, parse_special=True))
+        out_ids: list[int] = []
+        out_csv: list[str] = []
+        cache = self._tok_cache
+        lock = self._tok_cache_lock
+        for i, part in enumerate(parts):
+            seg = part if i == 0 else (marker + part)
+            if not seg:
+                continue
+            seg_len = len(seg)
+            if 32 <= seg_len <= 524288:
+                key = (seg_len, hashlib.blake2b(seg.encode("utf-8"), digest_size=16).digest())
+                with lock:
+                    hit = cache.get(key)
+                    if hit is not None and hit[0] == seg:
+                        cache.move_to_end(key)
+                        s_ids, s_csv = hit[1], hit[2]
+                    else:
+                        s_ids = s_csv = None
+                if s_ids is None:
+                    s_ids = self.tok.encode(seg, parse_special=True)
+                    s_csv = ",".join(map(str, s_ids))
+                    with lock:
+                        cache[key] = (seg, s_ids, s_csv)
+                        cache.move_to_end(key)
+                        if len(cache) > 2048:
+                            cache.popitem(last=False)
+            else:
+                s_ids = self.tok.encode(seg, parse_special=True)
+                s_csv = ",".join(map(str, s_ids))
+            out_ids.extend(s_ids)
+            if s_csv:
+                out_csv.append(s_csv)
+        return _TokenIds(out_ids, csv=",".join(out_csv))
+
     def prepare(self, messages, tools, kwargs, max_new=None):
         """-> (ids, thinking, max_new). An unset or non-positive max_new (some clients send -1) means "unlimited":
         the rest of the context."""
         kwargs = self.ds_kwargs(kwargs)   # [SSE merge 2026-10-26] DS effort words -> numbers / "none" -> no thinking
+        if self.model_plugin is not None:
+            return self.model_plugin.prepare(self, messages, tools, kwargs, max_new)
         # Compute the image sources from the original messages: sanitizing must not touch a data URL or
         # base64 blob.  Then escape control-token literals so the model cannot emit a real EOS by quoting.
         images = images_of(messages)
+        if self.model_plugin is None:
+            # legacy behaviour for text/image models: audio parts are ignored by the template (a model
+            # plugin, e.g. MiniCPM-o, receives the original messages and handles audio/video itself)
+            from serve.frontend import strip_audio_parts
+            for _m in messages:
+                _c = _m.get("content")
+                if isinstance(_c, list) and any(isinstance(_p, dict) and _p.get("type") in
+                                               ("video", "video_url", "input_video") for _p in _c):
+                    raise ValueError("video input requires a model plugin that expands video frames (e.g. minicpmo)")
+            messages = strip_audio_parts(messages)
         messages, tools = self.sanitize_prompt_inputs(messages, tools)
         prompt = self.template.render(messages, tools=tools, **kwargs)
-        ids = self.tok.encode(prompt, parse_special=True)
+        ids = self.encode_prompt(prompt)
         self.embeddings.path = None
         if images:
             if self.vision is None:
@@ -726,6 +811,43 @@ class Service:
             max_new = max(1, room)          # --fit-max-tokens: a shorter completion beats a 400
         return ids, kwargs.get("enable_thinking", True) is not False, max_new
 
+    def fit_thinking_near_limit(self, req, kw, messages, tools, ids, thinking, max_new, max_req):
+        """#6460: Claude Code's auto-compaction summary omits `thinking` and runs near the context limit.
+        Unasked thinking can burn the little remaining output room and produce an empty summary
+        ("summarization produced empty response").  Near the ceiling, turn unasked thinking off (re-rendering the
+        prompt without it), and cap an explicit budget so the wrap-up and a real answer still fit."""
+        ctx = int(getattr(self.engine, "max_context", 0) or 0)
+        if not thinking or ctx < 32768 or len(ids) < int(ctx * 0.85):
+            return req, kw, ids, thinking, max_new
+        effort = (req.get("output_config") or {}).get("effort") if isinstance(req.get("output_config"), dict) else None
+        reasoning = req.get("reasoning") if isinstance(req.get("reasoning"), dict) else {}
+        ctk = req.get("chat_template_kwargs") if isinstance(req.get("chat_template_kwargs"), dict) else {}
+        asked = (req.get("thinking") is not None or bool(effort) or bool(req.get("reasoning_effort"))
+                 or bool(reasoning.get("effort")) or bool(ctk.get("reasoning_effort"))
+                 or ctk.get("enable_thinking") is True)
+        budget = self.reasoning_budget(req) if asked else None
+        if asked and not budget:
+            return req, kw, ids, thinking, max_new
+        if asked and budget:
+            reserve = min(4096, max(1, max_new // 3))
+            wrap = len(self.tok.encode(REASONING_WRAP_UP, parse_special=True))
+            allowed = max_new - reserve - wrap
+            if allowed >= 1:
+                if budget > allowed:
+                    req = dict(req)
+                    req["reasoning_budget_tokens"] = allowed
+                return req, kw, ids, thinking, max_new
+        kw_no = {**kw, "enable_thinking": False}
+        try:
+            ids2, thinking2, max_new2 = self.prepare(messages, tools, kw_no, max_req)
+        except ValueError:
+            return req, kw, ids, thinking, max_new
+        if thinking2:
+            return req, kw, ids, thinking, max_new
+        req2 = dict(req)
+        req2.pop("reasoning_budget_tokens", None)
+        return req2, kw_no, ids2, thinking2, max_new2
+
     def _note(self, n, evs):
         with self.status_lock:
             s = self.status
@@ -761,6 +883,51 @@ class Service:
             print(f"[strata] {s['phase']}: {s['generated']} of max {s.get('max_tokens')} tokens, {rate:.1f} tok/s, "
                   f"{el:.0f} s", flush=True)
         return now
+
+    def generate_raw(self, ids, max_new, sampling=None, embeddings=None, hidden_out=None, cancel=None,
+                     stop_ids=None, stop_box=None, on_token=None):
+        """Run one generation for protocol plugins -> (generated ids without stop tokens, finish).
+        Serialized through the same FIFO as the OpenAI/Anthropic paths; respects EOS/stop ids.
+        ``stop_ids`` overrides the default stop set; when ``stop_box`` is a list the matched stop id is appended.
+        ``on_token(token, index)`` is called for every accepted (non-stop) token as it arrives (streaming protocols)."""
+        cancel = cancel or threading.Event()
+        stops = self.stop_ids if stop_ids is None else set(stop_ids)
+        self.ensure_loaded()
+        tokens: list[int] = []
+        finish = "length"
+        with self.fifo:
+            kw = {}
+            if embeddings:
+                kw["embeddings"] = embeddings
+            if hidden_out:
+                kw["hidden_out"] = hidden_out
+            gen = self.engine.generate(list(ids), int(max_new), sampling or {}, cancel, **kw)
+            try:
+                for t in gen:
+                    if t is None:
+                        continue
+                    if t in stops:
+                        finish = "stop"
+                        if stop_box is not None:
+                            stop_box.append(t)
+                        break
+                    tokens.append(t)
+                    if on_token is not None:
+                        try:
+                            on_token(t, len(tokens) - 1)
+                        except Exception:
+                            pass
+                    if len(tokens) >= int(max_new):
+                        finish = "length"
+                        break
+                if cancel.is_set():
+                    finish = "cancel"
+            finally:
+                try:
+                    gen.close()
+                except Exception:
+                    pass
+        return tokens, finish
 
     def run(self, ids, thinking, tools, max_new, sampling, cancel) -> Iterator[tuple[str, object]]:
         """Yields ("event", Event) as text arrives, then ("done", {"finish": .., "completion_tokens": ..})."""
@@ -1241,6 +1408,14 @@ def make_handler(svc: Service):
 
         def do_GET(self):
             path = self.path.split("?")[0].rstrip("/")
+            if self.headers.get("Upgrade", "").lower() == "websocket":
+                for p in getattr(svc, "protocol_plugins", []):
+                    if p.handles_ws(svc, path):
+                        p.handle_ws(self, svc, path)
+                        return
+            for p in getattr(svc, "protocol_plugins", []):
+                if p.handles_http(svc, "GET", path) and p.handle_http(self, svc, "GET", path):
+                    return
             if path.startswith("/fonts/"):
                 # the web app's font (Outfit, OFL: serve/web/fonts); the page falls back to the system font
                 name = path[len("/fonts/"):]
@@ -1387,6 +1562,9 @@ def make_handler(svc: Service):
                 req = json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))) or b"{}")
                 if not isinstance(req, dict):
                     raise ValueError("send a JSON object")
+                for p in getattr(svc, "protocol_plugins", []):
+                    if p.handles_http(svc, "POST", path) and p.handle_http(self, svc, "POST", path, req):
+                        return
                 if path in ("/v1/load", "/v1/unload"):
                     if not self._own_page("the model can be loaded or unloaded"):
                         return
@@ -1605,6 +1783,189 @@ def make_handler(svc: Service):
             self._json(200, {"object": "list", "model": model or (items[0].get("model") if isinstance(items[0], dict) else None),
                              "data": out, "usage": usage})
 
+        def _openai_audio(self, req, ids, max_new, cancel, audio_req):
+            """OpenAI chat/completions with audio output (modalities=["text","audio"] / audio={format})."""
+            import array as _array
+            import base64 as _b64
+            import socket as _socket
+            import wave as _wave
+            from maas.llm.plugins.protocols.common import decode_text as _decode_text
+            from maas.llm.plugins.minicpmo.tts_stream import StreamingTTS
+
+            plugin = svc.model_plugin
+            if plugin is None or not hasattr(plugin, "ensure_workers") or not hasattr(plugin, "synthesize_speech"):
+                raise ValueError("this model does not support audio output")
+            workers = plugin.ensure_workers(svc)
+            fmt = str((audio_req or {}).get("format") or "wav").lower()
+            if fmt not in ("wav", "pcm", "pcm16"):
+                raise ValueError("audio.format must be wav, pcm or pcm16")
+            hid = str(workers.dir / f"openai-audio-{uuid.uuid4().hex[:12]}.hid")
+            defaults = {**svc.sampling_defaults, **getattr(svc, "shared", {})}
+            keys = ("temperature", "top_p", "top_k", "min_p", "repetition_penalty",
+                    "frequency_penalty", "presence_penalty", "seed", "penalty_last_n")
+            for k in keys:
+                if req.get(k) is not None:
+                    defaults[k] = req[k]
+            sampling = defaults
+            cid, created = "chatcmpl-" + uuid.uuid4().hex[:24], int(time.time())
+            model = svc.model_for(req)
+            audio_id = "audio_" + uuid.uuid4().hex[:16]
+            ev, eb = svc.engine_version(), svc.engine_identity()
+
+            def f32_to_pcm16(raw: bytes) -> bytes:
+                vals = _array.array("f")
+                vals.frombytes(raw[: len(raw) // 4 * 4])
+                out = _array.array("h", (max(-32767, min(32767, int(round(x * 32767.0)))) for x in vals))
+                return out.tobytes()
+
+            def writer_wav(raw: bytes) -> bytes:
+                import io as _io
+                vals = _array.array("f")
+                vals.frombytes(raw[: len(raw) // 4 * 4])
+                buf = _io.BytesIO()
+                with _wave.open(buf, "wb") as w:
+                    w.setnchannels(1)
+                    w.setsampwidth(2)
+                    w.setframerate(24000)
+                    out = _array.array("h", (max(-32767, min(32767, int(round(x * 32767.0)))) for x in vals))
+                    w.writeframes(out.tobytes())
+                return buf.getvalue()
+
+            if not req.get("stream"):
+                tokens, finish = svc.generate_raw(ids, max_new, sampling=sampling, hidden_out=hid,
+                                                  cancel=cancel, on_token=None)
+                text = _decode_text(svc, tokens)
+                wav = workers.dir / f"openai-audio-{uuid.uuid4().hex[:12]}.wav"
+                tts_info = plugin.synthesize_speech(svc, hid, wav)
+                raw = wav.read_bytes()
+                # re-encode from the 24 kHz WAV payload
+                import io as _io
+                with _wave.open(str(wav), "rb") as w:
+                    pcm16 = w.readframes(w.getnframes())
+                wav.unlink(missing_ok=True)
+                Path(hid).unlink(missing_ok=True)
+                if fmt == "wav":
+                    data_b64 = _b64.b64encode(raw).decode("ascii")
+                    afmt = "wav"
+                else:
+                    data_b64 = _b64.b64encode(pcm16).decode("ascii")
+                    afmt = "pcm16"
+                msg = {"role": "assistant", "content": text,
+                       "audio": {"id": audio_id, "data": data_b64, "format": afmt,
+                                 "sample_rate": 24000, "transcript": text}}
+                out = {"id": cid, "object": "chat.completion", "created": created, "model": model,
+                       "choices": [{"index": 0, "message": msg, "finish_reason": finish}],
+                       "usage": {"prompt_tokens": len(ids), "completion_tokens": len(tokens),
+                                 "total_tokens": len(ids) + len(tokens)},
+                       "engine_version": ev, "engine_build": eb}
+                return self._json(200, out)
+
+            tts = StreamingTTS(svc, "simplex", workers.seed)
+            try:
+                tts.begin(hid)
+            except Exception:
+                try:
+                    Path(hid).unlink(missing_ok=True)
+                except OSError:
+                    pass
+                raise
+            self._sse()
+            cid2 = cid
+
+            def chunk(delta, finish=None):
+                return {"id": cid2, "object": "chat.completion.chunk", "created": created,
+                        "model": model, "choices": [{"index": 0, "delta": delta, "finish_reason": finish}]}
+
+            def write_chunk(c):
+                self.wfile.write(b"data: " + json.dumps(c, ensure_ascii=False).encode() + b"\n\n")
+                self.wfile.flush()
+
+            first = chunk({"role": "assistant", "content": ""})
+            first["engine_version"], first["engine_build"] = ev, eb
+            write_chunk(first)
+            stream_tokens: list[int] = []
+            emitted = {"text": ""}
+            closed = {"v": False}
+            failed = {"v": False}
+            try:
+                def on_pcm(data: bytes):
+                    if closed["v"] or not data:
+                        return
+                    pcm16 = f32_to_pcm16(data)
+                    write_chunk(chunk({"audio": {"id": audio_id, "data": _b64.b64encode(pcm16).decode("ascii"),
+                                                 "format": "pcm16", "sample_rate": 24000}}))
+
+                def on_token(tok, idx):
+                    if closed["v"]:
+                        return
+                    stream_tokens.append(tok)
+                    full = _decode_text(svc, stream_tokens)
+                    prev = emitted["text"]
+                    if full != prev:
+                        piece = full[len(prev):] if full.startswith(prev) else full
+                        emitted["text"] = full
+                        if piece:
+                            write_chunk(chunk({"content": piece}))
+                    if tts.open:
+                        try:
+                            tts.drain(wait_s=0.0)
+                            tts.maybe_flush(on_pcm=on_pcm)
+                        except Exception:
+                            pass
+
+                tokens, finish = svc.generate_raw(ids, max_new, sampling=sampling, hidden_out=hid,
+                                                  cancel=cancel, on_token=on_token)
+                text = _decode_text(svc, tokens)
+                prev = emitted["text"]
+                if text != prev:
+                    piece = text[len(prev):] if text.startswith(prev) else text
+                    if piece:
+                        write_chunk(chunk({"content": piece}))
+                try:
+                    tts.finish(on_pcm=on_pcm)
+                except Exception:
+                    pass
+                last = chunk({}, finish)
+                last["usage"] = {"prompt_tokens": len(ids), "completion_tokens": len(tokens),
+                                 "total_tokens": len(ids) + len(tokens)}
+                last["audio"] = {"id": audio_id, "transcript": text, "format": "pcm16", "sample_rate": 24000}
+                write_chunk(last)
+                self.wfile.write(b"data: [DONE]\n\n")
+                self.wfile.flush()
+            except (OSError, _socket.error):
+                closed["v"] = True
+                cancel.set()
+                try:
+                    tts.abort()
+                except Exception:
+                    pass
+            except Exception as e:
+                # stream has already begun (SSE): surface the error inside the stream and stop
+                closed["v"] = True
+                failed["v"] = True
+                cancel.set()
+                try:
+                    tts.abort()
+                except Exception:
+                    pass
+                try:
+                    err = {"error": {"type": "server_error", "message": str(e)}}
+                    self.wfile.write(b"data: " + json.dumps(err, ensure_ascii=False).encode() + b"\n\ndata: [DONE]\n\n")
+                    self.wfile.flush()
+                except Exception:
+                    pass
+            finally:
+                if tts.open:
+                    try:
+                        tts.abort()
+                    except Exception:
+                        pass
+                try:
+                    Path(hid).unlink(missing_ok=True)
+                except OSError:
+                    pass
+            return
+
         def _openai(self, req):
             req = svc.with_shared(req, "openai")
             messages, tools, kw = openai_to_messages(req)
@@ -1624,6 +1985,17 @@ def make_handler(svc: Service):
                 tools = (tools or []) + extra or None
             svc.reasoning_budget(req)                         # a bad value is a 400 before anything is sent
             ids, thinking, max_new = svc.prepare(messages, tools, kw, max_new)
+            audio_req = req.get("audio") if isinstance(req.get("audio"), dict) else None
+            modalities = req.get("modalities")
+            want_audio = (isinstance(modalities, list) and "audio" in modalities) or audio_req is not None
+            if want_audio:
+                if validator is not None or use_mcp or tools:
+                    raise ValueError("audio output with structured output or tools is not supported")
+                cancel = threading.Event()
+                self._watch_client(cancel)
+                return self._openai_audio(req, ids, max_new, cancel, audio_req)
+            req, kw, ids, thinking, max_new = svc.fit_thinking_near_limit(
+                req, kw, messages, tools, ids, thinking, max_new, max_req)
             _debug_req("openai", req, messages, tools, max_new, thinking, len(ids))
             cancel = threading.Event()
             self._watch_client(cancel)                       # #430 #431
@@ -1676,15 +2048,17 @@ def make_handler(svc: Service):
                 messages, tools, kw = anthropic_to_messages(req, svc.anthropic_think_unasked)
             messages, tools = svc.sanitize_prompt_inputs(messages, tools, count=False)
             prompt = svc.template.render(messages, tools=tools, **svc.ds_kwargs(kw))  # [SSE] same effort mapping as prepare()
-            self._json(200, {"input_tokens": len(svc.tok.encode(prompt, parse_special=True))})
+            self._json(200, {"input_tokens": len(svc.encode_prompt(prompt))})
 
         def _anthropic(self, req):
             svc.load()
             req = svc.with_shared(req, "anthropic")
             messages, tools, kw = anthropic_to_messages(req, svc.anthropic_think_unasked)
-            max_new = int(req.get("max_tokens") or 0)                  # 0/-1: the rest of the context
+            max_req = max_new = int(req.get("max_tokens") or 0)        # 0/-1: the rest of the context
             svc.reasoning_budget(req)                         # a bad value is a 400 before anything is sent
             ids, thinking, max_new = svc.prepare(messages, tools, kw, max_new)
+            req, kw, ids, thinking, max_new = svc.fit_thinking_near_limit(
+                req, kw, messages, tools, ids, thinking, max_new, max_req)
             _debug_req("anthropic", req, messages, tools, max_new, thinking, len(ids))
             cancel = threading.Event()
             self._watch_client(cancel)                       # #430 #431
@@ -1727,7 +2101,14 @@ class Server(ThreadingHTTPServer):
     # [SSE] HTTPServer defaults request_queue_size to 5 -> a burst of connections (agent parallel tool calls, many
     # users) overflows the accept queue and the client gets ECONNREFUSED ("Connection refused" -> proxy 502 -> the
     # hung agent step).  A public gateway needs a real backlog.
-    request_queue_size = 256
+    request_queue_size = 512
+
+    def process_request(self, request, client_address):
+        try:
+            request.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        except OSError:
+            pass
+        super().process_request(request, client_address)
 
     def handle_error(self, request, client_address):
         if not isinstance(sys.exc_info()[1], ConnectionError):   # a client that hangs up needs no stack trace
@@ -1823,12 +2204,14 @@ def main() -> int:
         except (OSError, ValueError):
             pass
         tok = ST.Tokenizer(tokens, merges, types, tcfg.get("pre") or "qwen35", tcfg.get("special_ids") or None)
+    plugin_env = None
     hub = hub_from_config(cfg, a.mcp_config)            # before the minutes of loading: a bad entry stops here
     if a.engine == "strata":
         if not cfg:
             ap.error("--engine strata needs --config")
         vision = None
         env = child_env(cfg)
+        plugin_env = env
         # [SSE merge 2026-10-26] DeepSeek-V4.1 lane (config "arch": "deepseek41"): the engine keeps parked
         # conversations in ds4-slots next to the run log (upstream serve/server.py 3489-3513); "ds4_slots": false
         # in the config turns the persistence off.  Nothing here touches the Qwen lanes' environment.
@@ -1862,7 +2245,26 @@ def main() -> int:
             silence = engine_silence_s(cfg)             # #481: checked before the (minutes-long) start
         except ValueError as e:
             raise SystemExit(f"[strata] config {e}")
-        engine = StrataEngine(exe, engine_args(cfg), cwd=cfg.get("cwd"), log=cfg.get("log"), env=env, lazy=lazy)
+        e_args = engine_args(cfg)
+        try:
+            from maas.llm.plugins import registry as _plugin_registry
+            _mp_probe = _plugin_registry.create_model_plugin(cfg, tok)
+            if _mp_probe is not None and getattr(_mp_probe, "requires_single_request", False):
+                _filtered, _skip = [], False
+                for _x in e_args:
+                    if _skip:
+                        _skip = False
+                        continue
+                    if _x in ("--batch", "--slots"):
+                        _skip = True
+                        continue
+                    _filtered.append(_x)
+                if len(_filtered) != len(e_args):
+                    print("[strata] model plugin needs hidden_out: single-request lane (batch disabled)", flush=True)
+                    e_args = _filtered
+        except Exception:
+            pass
+        engine = StrataEngine(exe, e_args, cwd=cfg.get("cwd"), log=cfg.get("log"), env=env, lazy=lazy)
         engine.silence_s = silence                      # an attribute of its own: restart() keeps it
         warn_tight_ram(engine.info.get("arena_mib"))
         note = desktop_vram_note(cfg.get("backend"), engine.info.get("vram_free_mib"), engine.spawn[1],
@@ -1885,6 +2287,22 @@ def main() -> int:
                   model_name=cfg.get("model_name", "qwen3.8-flash-next"), vision=vision,
                   sampling_defaults=sampling_defaults,
                   fit_max_tokens=a.fit_max_tokens or cfg.get("fit_max_tokens") is True)
+    try:
+        from maas.llm.plugins import registry as plugin_registry
+        mp = plugin_registry.create_model_plugin(cfg, tok)
+        if mp is not None:
+            svc.model_plugin = mp
+            svc.plugin_config = cfg
+            svc.plugin_env = plugin_env
+            mp.on_attach(svc)
+            names = cfg.get("protocols")
+            if names is None:
+                names = mp.default_protocols()
+            svc.protocol_plugins = plugin_registry.create_protocol_plugins(list(names))
+            print(f"[strata] model plugin {mp.name} (protocols: {', '.join(p.name for p in svc.protocol_plugins) or 'none'})",
+                  flush=True)
+    except Exception as e:
+        raise SystemExit(f"[strata] plugin load failed: {e}") from e
     try:
         svc.set_aliases(cfg.get("aliases"))             # #297: other names the model answers to
     except ValueError as e:
@@ -1991,6 +2409,12 @@ def main() -> int:
     try:
         signal.signal(signal.SIGTERM, on_sigterm)
     except (ValueError, OSError, AttributeError):         # not the main thread
+        pass
+    # [SSE 2026-12-27] health-watchdog captures thread stacks on a stall: sending SIGUSR1 dumps every thread
+    # of this process to stderr (deploy/logs/strata-a.err.log) without ptrace (py-spy is blocked by yama).
+    try:
+        faulthandler.register(signal.SIGUSR1, all_threads=True)
+    except (ValueError, OSError, AttributeError, RuntimeError):
         pass
     try:
         while True:

@@ -1,0 +1,202 @@
+# MiniCPM-o 5.5 主干与插件化改造（2026-12-30）
+
+## 1. 目标与边界
+
+目标：把 MiniCPM-o 5.5 全模态能力接入**现有 Strata qwen35 引擎 + MaaS runtime**，不替换入口、
+路由和主推理引擎；主干只保留模型无关的通用契约，其余拆为可插拔插件：
+
+- **主干（Strata C++ core / MaaS runtime）**
+  - 通用多模态 embedding 流 MME1（SVE1 兼容）+ 通用 `PromptPlan`/`MediaRecord` 契约；
+  - 通用 ModalityPlugin 注册表（按模型元数据匹配、提供 PromptPlanner）；
+  - 通用 HID1 hidden-state 流与 serve `hidden_out=<path>`；
+  - MaaS `Service.prepare` / `generate_raw` 插件挂载点；协议插件 HTTP/WS 路由钩子；
+  - `StrataEngine.generate(..., hidden_out=...)`；frontend 保留音频 content part。
+- **模型插件 `minicpmo`（`maas/llm/plugins/minicpmo/` + Strata `src/models/minicpmo/`）**
+  - MiniCPM-o 5.5 识别、prompt 布局、canvas M-RoPE 规划（C++ `plugin.hpp`）；
+  - 原生模态 worker `strata-omni-plugin`：vision encoder → MME1、Whisper audio encoder →
+    MME1、20 层 ggml talker + Token2Wav → 24 kHz WAV；
+  - Python 插件：chat template 渲染/placeholder 展开、worker 进程管理、HID1 过滤与 TTS 调用。
+- **协议插件（`maas/llm/plugins/protocols/`）**
+  - `omni_http`：`/v1/stream/{omni_init,prefill,decode,break}` + `/v1/health` `/live`；
+  - `realtime`：WebSocket `/backend`（`session.init` / `input.append` / `session.close`），
+    `turn_based` / `full_duplex` / FC 事件框架；
+  - `duplex.py`：模型无关的 `ConversationSession`（历史、unit、TTS、事件生成）；
+  - 主干 OpenAI `/v1/chat/completions`、Anthropic `/v1/messages` 继续可用；同一模型可同时挂多个协议插件。
+
+## 2. 关键文件
+
+### Strata worktree `/home/cloud/wt/minicpmo55-adapt`（`feat/minicpmo55-adapt`）
+- 主干：
+  - `include/strata/core/multimodal_prompt.hpp`、`modality_plugin.hpp`、`hidden_stream.hpp`
+  - `include/strata/artifact/gguf_reader.hpp`：`qwen35moe.nextn_predict_layers` 可缺省（0 MTP）
+  - `src/models/qwen35/q36_engine.cu`：MME1/SVE1 通用 planner、MiniCPM prompt 插件调用、Q4_K 反量化、
+    `hidden_out` HID1 导出
+- MiniCPM 模型插件：
+  - `include/strata/models/minicpmo/plugin.hpp`（prompt/canvas M-RoPE/能力位）
+  - `src/models/minicpmo/plugin/`（`omni_plugin.*`、`vision.cpp`、`audition.cpp`、`tts_engine.*`、
+    `token2wav/`、`media_io.cpp`、`mme1.h`、`omni_plugin_main.cpp`）
+  - `src/vision/CMakeLists.txt` 增加 `strata-omni-plugin` 目标
+- 测试：`tests/core/model_family_test.cpp`、`tests/core/multimodal_prompt_test.cpp`、
+  `tests/integration/minicpmo_strata_harness.py`
+
+### MaaS `/home/cloud/maas/llm`
+- 主干接线：`runtime/serve/server.py`（model/protocol 插件装载与路由钩子、`generate_raw`）、
+  `runtime/serve/frontend.py`（音频 content part）、`adapters/strata_serve/engine_ipc.py`（`hidden_out`）
+- 插件：`plugins/{__init__,registry,mme1}.py`、`plugins/minicpmo/{model,prompt,workers,hidden}.py`、
+  `plugins/protocols/{common,duplex,omni_http,realtime,wsutil}.py`
+- 测试：`plugins/tests/test_minicpmo_plugins.py`、`plugins/tests/minicpmo_maas_harness.py`
+- 配置模板：`profiles/minicpmo-o55.example.json`、说明 `plugins/README.md`
+
+## 3. 实现要点
+
+- **Vision**：native worker 解码图片 → llama.cpp-omni 移植的 SigLIP + vit_merger + DownsampleMLP（ggml CUDA）
+  → MME1（缩略图 + slices + canvas/offset/flags）。与 llama-omni 参考 MME1 fixture 逐 float 位对比：
+  `test.png`/`wide.png` headers 与 tensor 数据 `maxdiff=0.0`。
+- **Audio**：Whisper encoder + audio projector → MME1；CPU 与 CUDA 结果一致（cos≈0.99999）；
+  与 Strata 引擎注入后对自生成中文语音转写正确。
+- **TTS**：默认从主引擎 `hidden_out` 读取 HID1，过滤普通文本 token（GGUF token_type==1），
+  `emb_text(token) + L2Norm(projector_semantic(hidden))` 构造 condition；ggml 20 层 talker
+  （RoPE/RMSNorm/SwiGLU/KV cache + head_code）采样 0..6561 audio token；`Token2WavSession`
+  输出 24 kHz PCM/WAV（16-bit mono）。测试：6 text tokens → 100 audio tokens / 99,840 samples
+  (4.16 s)，talker 302 ms、T2W 508 ms；闭环音频编码 + Strata 转写得到「噢，你好，今天过得怎么样？」。
+- **协议插件**：`omni_http` 复用 `Service.generate_raw` 与 TTS side files（`wav_0.wav` /
+  `tts_output_merged.wav` / `generation_done.flag`）；`realtime` 用通用 `ConversationSession`
+  维护历史、unit 计数和事件，支持 turn-based text/image/audio/TTS、full_duplex 单位/视频帧/TTS、
+  FC 事件帧与错误关闭。
+
+## 4. 验证结果
+
+| 测试 | 结果 |
+| --- | --- |
+| C++ `model_family_test` / `multimodal_prompt_test`（default-geometry build） | ALL PASSED |
+| Strata GPU harness（文本/视觉单图/宽图 slices/音频/hidden_out+GENI） | 5/5 PASS（此前窗口） |
+| `strata-omni-plugin` vision 输出 vs llama-omni 参考 MME1（test/wide） | headers + 数值 maxdiff=0.0 |
+| TTS talker+Token2Wav 闭环（Strata hidden → WAV → audio encoder → Strata） | 转写正确；4.16 s @ 24kHz rms≈0.08 |
+| MaaS plugin unit tests（MME1/HID1/prompt/registry/events） | 5/5 PASS |
+| MaaS 全栈 harness（OpenAI text/image/audio + omni_http 9 项 + realtime WS 6 项） | **15/15 PASS**（`/home/cloud/logs/minicpmo-server/maas_harness.log`） |
+| 既有 MaaS `test_server`/`test_lifecycle`/`test_silence`（148 tests） | 既有失败与本次无关（web 静态资源名、fake engine 缺 `ctl`） |
+
+## 5. 已知边界
+
+- 当前 `realtime` 的 `full_duplex` 是**单位级状态机 + 每单位走现有 Strata 请求/响应推理路径**
+  （累积历史、带媒体/TTS、FC 事件框架），不是 llama-omni 的增量 KV 滑动窗口 +
+  `<|listen|>/<|speak|>` 同步决策 + FC 约束解码；真正的同时听/说需要给 Strata q36 serve
+  增加增量音频 prefill / KV 滑动窗口/保留接口。插件边界（protocol `duplex.py` + model plugin
+  capability）已按此预留。
+- 模型原生 `MiniCPM-o` 的 `<image_id>` 未启用（O5.5 模板 `use_image_id=false`），与参考一致；
+  audio 1 秒小片段的质量受音频内容与 prompt 影响，自生成中文语音闭环验证正常。
+- 生产未切换：当前生产仍为 Qwen4 release；测试结束恢复 `strata-a` + `health-watchdog` 并复验契约。
+
+## 6. 补充：生产基线合并与线上验收版本（2026-12-30 晚）
+
+- 基线差异说明：生产 release `qwen4-opt-main-20261217` 来自 MaaS-Infra main `20144aaf` 的 `engine/` 子树 `8dfc283`（含 DEC-3 serve 拆分/qwen4 plugin）；原内层 worktree 基点 `c9db8e20e` 虽 `q36_engine.cu` 等文件一致，但整树不同。
+- 已在外层仓库新建 worktree `/home/cloud/wt/maas-minicpmo-prod`（分支 `feat/minicpmo55-prod`，基于 `20144aaf`），把多模态主干改动移植到 20144aaf 的 engine 子树，构建通过：
+  - `strata`、`strata-q36`、`multimodal_prompt_test`、`plugin_kernel_registry_test`、`qwen4_plugin_test` 全部 PASS。
+- 新不可变 release：`/home/cloud/maas/llm/releases/qwen4-minicpmo-20261230`（`strata` sha256 `84b00de122f52e8eb6ef2a2be76462af37a614ca74b0aa2f9a86d192393439e1`；`strata-vision` 未改沿用原文件）。
+- 已走生产门禁切线上：停 `health-watchdog` → 停 `strata-a` → 切 `releases/current` → 启 `strata-a` → `verify_contract.py` **20/20 PASS** → 重启 watchdog；线上 `/health` 显示 `engine_version=strata-qwen4-0.1.61-sha.84b00de1`，模型 Q8_0 Uncensored 3-GPU（profile 的 `model_name` 显示字符串仍为旧 `qwen4-35b-iq3_xxs`，实际权重为 Q8_0 路径，PLE 沿用 base IQ4_NL 表）。
+- 回滚：`ln -sfn /home/cloud/maas/llm/releases/qwen4-opt-main-20261217 /home/cloud/maas/llm/releases/current && supervisorctl -c /home/cloud/deploy/supervisord.conf restart strata-a`。
+- 额外缺口修复：audio worker >30s 改走 `audition_offline_encode_chunked`（33.3s 测试 330 tokens），vision worker 支持 `SETMAX`，`omni_http` 透传 `max_slice_nums`；realtime WebSocket 增加 `/v1/realtime` 别名。
+- 仍未完成：模型原生同步全双工（增量 KV/滑动窗口 + listen/speak + FC 约束解码）、TTS 生成中流式 PCM、OpenAI 普通模式音频输出、视频文件解码抽帧、完整发布包与 soak 回归。
+
+
+## 7. 2026-12-30 收尾：真·全双工、FC 约束解码、流式 TTS、标准协议、视频与发布
+
+### 7.1 真·全双工（O5 原生）
+- **Prompt 对齐 llama-omni O5**：`<|im_start|>system\nStreaming Duplex Conversation! <system>\n<|audio_start|>` +
+  参考音频 embedding + `<|audio_end|><|im_end|>\n`；unit 前缀累积
+  `<unit> [<user_video_slot>…] [<user_audio_slot>…] <ai_spoken_slot>`，生成后追加
+  `<stop></ai_spoken_slot></unit>`（`<stop>` = `<|listen|>` / `<|chunk_eos|>` / `<|chunk_tts_eos|>`，max_new 时补 `chunk_eos`）。
+- **采样约束**：`ban_ids` 屏蔽 slot/event 协议 token 与 `<|tts_pad|>`（`<|chunk_eos|>` 保留为自然停）；`<|turn_eos|>` 作为回合边界可继续生成。
+- **C++ 规划修复**：duplex 音频记录（`kMediaDuplexUnit`）仅在 `<unk>` 占位单元处消费，修复此前在 `<unit>` 标记处误报
+  “placeholder cell is not <unk>”。
+- **KV 前缀复用**：engine 日志验证跨 unit `reused 127/175、179/295`，新增视频帧 unit `179/295 -> 116 fresh` 正常。
+- **验证**：WS `/backend` 多 unit（listen→speak→视频帧 speak）；响应变为流式逐 token text delta；unit 音频按 Token2Wav 窗口流式推送。
+
+### 7.2 FC（Function Calling）约束解码与工具事件
+- 新增 `mechanism`：
+  - `plugins/protocols/fc_protocol.py`：O5 slot 协议 Sym 表、`FcFsm`（BeforeSystem→BetweenUnits→UnitOpen→Prefilled→Spoken/NonSpoken→…）、
+    `model_constraints()`（allow_ordinary 时屏蔽非文本/协议 token；否则只允许指定符号）、tool call XML 解析与 JSON Schema 参数类型转换。
+  - `plugins/minicpmo/fc.py`：FC system prompt（`<|im_start|>system\n` + text/audio segments + tools 块 + `<|im_end|>`）、
+    unit 媒体 prefill、`<input_event_slot>` 编解码（tool_started/tool_response/standalone_event）、spoken/non-spoken 双 slot 驱动、
+    约束贪心解码（每步 `max_new=1` + `ban_ids/allow_ids`，KV 前缀增量复用）、完整事件流
+    `response.unit.started / spoken.delta / spoken.end / think.* / tool_call.* / non_spoken.end / unit.committed / warning`。
+  - **引擎通用接口**：`q36 serve` GEN 支持 `ban_ids=a,b,c`、`allow_ids=a,b,c`（`sampling_keys` 透传），不内含任何模型协议逻辑。
+- **验证**：FC unit 生成 tool_call → `get_weather({"city":"北京"})`（`arguments` 结构化解析正确）；
+  `tool_result.delta/done` + `standalone_event` 进入下一 unit，`tool_events=[tool_started/tool_response]`、`standalone_events=[ev1]`；
+  think 流事件、non-spoken budget 与跨 unit carry 正常；FC + TTS 语音流式输出（两 unit 产出 PCM delta）。
+
+### 7.3 TTS 流式化
+- 引擎 HID1 每条记录 `fflush`，供 Python 增量 tail。
+- `strata-omni-plugin tts` 新增流式命令：`TSB <duplex|simplex> <seed>`、`TSU <chunk.hid> <eot> <pcm_prefix>`、`TSA`；
+  talker KV 跨 chunk 续用；Token2Wav 通过 `feed_unit` 增量产 PCM，并逐块写 `<prefix>.<k>.f32` 并输出 `PIECE` 行。
+- 新增 `plugins/minicpmo/tts_stream.py`：增量读取 HID、过滤普通文本/turn_eos、按 chunk 驱动 worker（simplex 用于 OpenAI/omni_http/turn-based，
+  duplex 用于全双工/FC 按 turn 内 chunk 续用），逐 PCM 块回调协议层推送 audio delta；取消/断连时 `TSA` 立即丢弃。
+- **验证**：omni_http SSE 逐 token 文本 + 音频 event（3 块）并落盘 `wav_0.wav`/`generation_done.flag`，闭环转写「你好，今天过得怎么样？」；
+  OpenAI 流式音频 pcm16 转写同样正确；全双工/FC 音频按窗口推送（28-token T2W 窗口，turn_eos 时 finalize）。
+
+### 7.4 普通 OpenAI / 标准协议
+- `/v1/chat/completions` 支持音频输出：`modalities:["text","audio"]` 或 `audio:{format:"wav"|"pcm16"}`；
+  非流式返回 `message.audio={id,data,format,sample_rate,transcript}`（wav 或 pcm16 base64）；
+  流式逐 token `delta.content` + 逐块 `delta.audio.data`（pcm16 24k）；文本 SSE 仍逐 token 低延迟。
+- `/v1/realtime` 增加标准 OpenAI Realtime 事件兼容：`session.created/updated`、
+  `input_audio_buffer.append/commit/clear`、`conversation.item.create`、`response.create` →
+  `response.created/output_item.added/content_part.added/audio_transcript.delta/audio.delta/*.done/response.done`；
+  pcm16 输入自动封装 WAV；`/backend` 自定义 `session.init` 协议保留，且 `/v1/realtime` 仍兼容 `session.init`。
+- 普通思考/工具调用模板路径未改；`verify_contract.py` 20/20。
+
+### 7.5 视频 / 多模态 / 资源
+- OpenAI/Anthropic/WS content part 支持 `video`/`video_url`/`input_video`：ffmpeg（`/shared/opt/ffmpeg/7/bin/ffmpeg`）抽帧（默认 1fps、≤8 帧）转为多图组进入 MME1。
+- 多图 + 音频组合验证（两张图 + 音频：转写与图像描述均正确）。
+- `max_slice_nums`：vision worker `SETMAX` 生效并在后续默认请求恢复 `max_slices`（缓存键区分切片数）。
+- 模态 worker 支持 `idle_unload_s` 定时卸载与下次按需启动（线程守护）。
+- TTS `hidden_out` 与 batch 共存策略：模型插件声明 `requires_single_request=True`，服务启动自动剥离 `--batch/--slots`，
+  `generate_raw` 经 FIFO 串行；保证隐藏态单请求 lane 正确性。
+
+### 7.6 发布与验证汇总
+- 新不可变 release：`/home/cloud/maas/llm/releases/qwen4-minicpmo-20261230b`
+  - `strata` sha256 `b3e48ab4cf82e8c054cb07be10c81982d74f6e934d43a10f4d0bcddbb906d8ce`
+  - `strata-q36` sha256 `723263102b1d9f99d2d894dd686c24b93e0b9abdfe5ebb3f45087ab139ed9ef2`
+  - `strata-omni-plugin` sha256 `096ef5cf0b2ed7e55f44904171412292694aa9b5ecb90c5ed0959f0dd4cc1dcd`
+  - `strata-vision` 沿用 `acae4a1d...`；内置 tokenizer pack、`profiles/minicpmo-o55.json`、`BUILD.json`/`RELEASE.json`
+  - 生产门禁：停 watchdog → 切 `releases/current` → 启 `strata-a` → `/health` = `strata-qwen4+strata-q36+strata-omni-plugin-0.1.61-sha.b3e48ab4` → `verify_contract.py` **20/20 PASS** → 启 watchdog。
+  - 回滚：`ln -sfn /home/cloud/maas/llm/releases/qwen4-minicpmo-20261230 /home/cloud/maas/llm/releases/current && supervisorctl -c /home/cloud/deploy/supervisord.conf restart strata-a`（或再回滚 `qwen4-opt-main-20261217`）。
+- 代码提交（2026-12-30 更新为 `Sakjijdidji55 <3238499590@qq.com>`）：
+- 外层 worktree `feat/minicpmo55-prod`：`c6d57423`（薄主干+插件）→ `e6648db4`（README）；已推送 `origin/feat/minicpmo55-prod`（MaaS-Infra）。
+- 内层 worktree `feat/minicpmo55-adapt`：`73c427e8f`（C++ 主干/插件/流式 TTS）→ `c721902b8`（README）；远端未配置可写 remote（upstream DISABLED），待配置 `Sakjijdidji55/Strata` fork 后推送。
+- 测试汇总：
+  | 测试 | 结果 |
+  | --- | --- |
+  | MaaS 全栈 harness（release 产物） | **22/22 PASS**（`docs/reports/evidence-20261230/maas-plugins-final/maas_harness_report.json`） |
+  | 插件 CPU 单测（含 FC FSM/工具解析/空闲卸载） | 8/8 OK |
+  | strata_serve 单测 | 13/13 OK |
+  | serve test_server（137 tests） | 136 pass；1 既有 web 静态资源名失败（与本次无关） |
+  | C++ multimodal_prompt_test / plugin_kernel_registry_test / qwen4_plugin_test | ALL PASS |
+  | 生产契约 verify_contract | 20/20 PASS |
+
+### 7.7 已知限制
+- 全双工非 FC 采样为 temperature 0.7（模型 listen/speak 决策存在随机性）；FC 为约束贪心。
+- Token2Wav 以 28 个 audio token 窗口流式出 PCM（与参考实现一致），短 unit 的音频会延迟到后续 unit 累积或 turn_eos 冲刷。
+- FC 每步一次 GEN（`max_new=1`）实现逐 token 约束，计算量约为常规解码 2×；后续可在引擎加入逐 step mask 脚本优化。
+- OpenAI 音频输出暂不支持与 tools / structured response_format 组合；视频默认 1fps、最多 8 帧。
+
+
+## 8. 2026-12-30 后续：分支推送与 CPU 强化测试 / 缺陷修复
+
+- **分支推送**（身份 `Sakjijdidji55 <3238499590@qq.com>`，SSH 认证 Sakjijdidji55）：
+  - 外层 `feat/minicpmo55-prod` 已推送到 `origin`（`SysuMirror/MaaS-Infra`），提交 `c6d57423` → `e6648db4`。
+  - 内层 `feat/minicpmo55-adapt` 已本地重写同一身份（`73c427e8f` → `c721902b8`）；该仓库仅有 `upstream`（push DISABLED），在添加 `Sakjijdidji55/Strata` 远端的推送步骤被自动模式权限拦截，待用户批准/配置远端后推送。
+  - 主树 MaaS Python 插件改动（`maas/llm/plugins/`、`runtime/serve/server.py`、`frontend.py`、`engine_ipc.py`）仍留在主树工作区，未并入上述分支（主树 `master` 与 `origin/main` 历史分叉且含大量无关未提交改动）。
+- **新增 CPU 强化测试**（不占 GPU、不影响生产推理）：
+  - `plugins/tests/test_minicpmo_stress.py`：真实 tokenizer 协议 token 解析、FC FSM 120 轮回放（4 unit/回、随机合法路径 + 掩码不变量）、tool XML/JSON Schema 边界与 2000 条随机 fuzz、视频 part 归一化与抽帧展开、StreamingTTS 状态机（空数据/分块/增量 HID）。
+  - `plugins/tests/minicpmo_protocol_stress.py`：MockEngine+minicpmo 插件协议压测（OpenAI 流式/非流式、Anthropic、OpenAI Realtime 文本、自定义 WS turn_based、错误帧与半开连接、omni_http 错误、流中断取消），30s 并发 soak：700 次操作 0 失败，进程 fd 数保持 17。
+  - C++ `qwen35_sampling_test` 新增 `ban_ids/allow_ids` 约束用例：282 checks passed。
+- **本轮修复**：
+  - `fc_protocol`：可空 union schema（`["string","null"]`）参数转换（此前 `null` 被当字符串）。
+  - `StreamingTTS`：无任何条件 token 时 `finish()` 改为 `abort`，避免对空条件合成随机音频；异常路径统一 abort。
+  - `omni_http`：SSE 已开始后异常改为 SSE error 事件（不再试图写 JSON 500）。
+  - OpenAI 音频流：TTS 启动移到 SSE 头之前；流异常时终止 TTS 并发送流内错误；非流式/流式临时 hid/wav 清理。
+  - `workers.maybe_idle_unload`：持全部模态锁再卸载，消除与在途请求的竞态；编码结果缓存加 LRU 上限（默认 256）并删除淘汰文件；`close()` 清理临时目录。
+  - 请求级临时文件清理：duplex 每 unit 的合并 MME1/hid/wav、FC 每步 hid 与每 unit MME1、omni_http/openai 的 hid/wav、向量化临时文件，避免长期运行 `/tmp` 增长。
+  - 非插件模型收到视频输入时明确 400 拒绝，避免输出内部 sentinel 文本。
+  - `test_minicpmo_plugins.py` FakeWorkers 补齐 `max_slices` 签名（既有测试修复）。
+- **生产状态**：本轮所有强化测试均在 CPU/mock 完成，未停止或重启生产 `strata-a`，未发起 GPU 负载；生产仍为 release `qwen4-minicpmo-20261230b`（`/health` sha.b3e48ab4），`strata-a`/`health-watchdog`/`rag-proxy` RUNNING。
