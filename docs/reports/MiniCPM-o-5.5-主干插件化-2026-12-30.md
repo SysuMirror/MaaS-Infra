@@ -245,3 +245,37 @@
   - `strata-vision` `acae4a1d...`；tokenizer；`profiles/minicpmo-o55.json`（Q8 + peer-device 1 + hybrid-rows 512 + gpu [0,1] + worker_gpu 2）
 - 提交：主树 `feat/minicpmo55-plugins` `e21b72e5`；外层 `feat/minicpmo55-prod` `e0d89af4`；内层 `feat/minicpmo55-adapt` `914958bec`。
 - 生产已切 `current -> qwen4-minicpmo-20261230c`，`strata-a` 恢复，`verify_contract.py` **20/20 PASS**，`health-watchdog` 已恢复；测试进程全部清理。
+
+
+## 10. 2026-12-30 晚：Q8 多卡吞吐与混合协议并发实测
+
+测量环境：release `qwen4-minicpmo-20261230c`，Q8_0，GPU0+GPU1 主干（peer 专家层）+ GPU2 模态 worker；`max_context=8192`；服务 measure 结果见 `docs/reports/evidence-20261230/maas-plugins-q8-final/bench-mixed.json`。
+
+### 10.1 单请求/单会话基线
+| 场景 | TTFT | 总耗时 | 解码速度 |
+| --- | --- | --- | --- |
+| OpenAI `/v1/chat/completions` stream，62 tokens | 0.060s（中位） | 0.63–0.69s | **104.1–107.2 tok/s**（engine 106.5） |
+| Anthropic `/v1/messages` non-stream，62 tokens | – | 0.63s | **98.4 tok/s**（engine 109.0） |
+| OpenAI Realtime `/v1/realtime` text，61 tokens | 0.074s | 0.635s | engine 108.9 tok/s |
+| omni_http SSE，61 tokens | 0.075s | 0.636s | engine 108.7 tok/s |
+| 全双工 `/backend` 单会话 20 units（无 TTS） | p50 **0.238s** / p95 0.331s | 4.77s | 16 listen / 8 text events；KV reuse **11023/12061 (91.4%)** |
+
+### 10.2 混合协议并发（全双工 + 普通 API 同时跑）
+场景 B：1 条全双工 WS 流（40 units） + 2 路 OpenAI 流式（各 4 个 30-token 请求） + Anthropic（3 个 30-token） + OpenAI Realtime text（3 个）同时发起：
+- **0 服务器错误、0 协议错误**，总耗时 14.77s；
+- OpenAI 流式 decode **106.6–115.5 tok/s**（与单请求基本一致）；但 TTFT 排队升高到 **0.107–1.37s**；
+- Anthropic 30 tokens 用时 1.0–1.56s（端到端 19–30 tok/s）；Realtime TTFT 1.0–1.3s；
+- 全双工 p50 0.256s、p95 **1.568s**、max 1.62s（solo p95 0.331s）；
+- engine 汇总：54 requests / 510 generated / 119.0 tok/s；KV reuse **41202/44120 = 93.4%**，全量重置 4 次（协议切换时）。
+
+场景 C：全双工带 TTS（20 units + audio delta） + 4 个 OpenAI 30-token 流：
+- 0 errors，总耗时 6.15s；全双工 p50 0.22s / p95 0.712s，音频 3 events / 257KB；OpenAI decode 106.6–112.9 tok/s，TTFT 0.066–0.39s。
+
+场景 D：2 路并发 OpenAI 流式（各 3 个 30-token）：
+- 0 errors，总耗时 1.95s；单请求 decode ~106 tok/s，TTFT ~0.37s（单引擎 FIFO 串行排队）。
+
+### 10.3 结论与已知限制
+- 混合协议并发**不会出现协议错乱或 5xx**；Q8 2-card 解码速度在并发下保持 ~105–115 tok/s。
+- 单引擎单 KV 会话 + FIFO 的代价：跨协议切换/并发时 TTFT 排队约 0.1–1.4s、少量 full reset（全双工重读前缀；滑窗 trim 后重读 <1s）；全双工在重后台流下 p95 延迟由 0.33s 升到 ~1.57s。
+- 若需更低混合延迟，需要多会话 KV slots（引擎 `n_sess` 单请求模式）或在 TTS hidden_out 单请求 lane 内做请求级调度；当前部署可用、正确性无问题。
+- 同时修复测试客户端 WSClient 握手时未保留与 101 响应同包到达的 WebSocket 首帧（并发高负载下偶发 Realtime 测试漏 `session.created`；服务端无此问题）。

@@ -88,6 +88,10 @@ class WSClient:
             head += c
         if b" 101 " not in head.split(b"\r\n", 1)[0]:
             raise ConnectionError("websocket upgrade failed: " + head[:200].decode("latin1"))
+        # keep any WebSocket frames that arrived in the same recv() as the HTTP upgrade headers
+        sep = head.find(b"\r\n\r\n")
+        if sep >= 0:
+            self.buf = head[sep + 4:]
 
     def _exact(self, n):
         while len(self.buf) < n:
