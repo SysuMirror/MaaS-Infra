@@ -1,0 +1,46 @@
+{
+  "exe": "/home/cloud/maas/llm/releases/qwen4-minicpmo-20261230b/strata-q36",
+  "args": [
+    "--model",
+    "/shared/weights/MiniCPM-o-5_5-gguf/MiniCPM-o-5_5-Q4_K_M.gguf",
+    "--max-context",
+    "8192",
+    "--chunk",
+    "512",
+    "--vision"
+  ],
+  "cwd": "/home/cloud/maas/llm/releases/qwen4-minicpmo-20261230b",
+  "tokenizer": "/home/cloud/maas/llm/releases/qwen4-minicpmo-20261230b/tokenizer",
+  "model_name": "MiniCPM-o-5.5",
+  "log": "/home/cloud/logs/minicpmo-server/engine.log",
+  "port": 8093,
+  "gpu": [
+    0
+  ],
+  "model_plugin": "minicpmo",
+  "protocols": [
+    "omni_http",
+    "realtime"
+  ],
+  "lib_dirs": [
+    "/usr/local/cuda/bin",
+    "/usr/local/cuda/lib64"
+  ],
+  "fit_max_tokens": true,
+  "sampling": {
+    "temperature": 0.0
+  },
+  "plugins": {
+    "minicpmo": {
+      "worker_exe": "/home/cloud/maas/llm/releases/qwen4-minicpmo-20261230b/strata-omni-plugin",
+      "vision_gguf": "/shared/weights/MiniCPM-o-5_5-gguf/vision/MiniCPM-o-5_5-vision-F16.gguf",
+      "audio_gguf": "/shared/weights/MiniCPM-o-5_5-gguf/audio/MiniCPM-o-5_5-audio-F16.gguf",
+      "tts_gguf": "/shared/weights/MiniCPM-o-5_5-gguf/tts/MiniCPM-o-5_5-tts-F16.gguf",
+      "projector_gguf": "/shared/weights/MiniCPM-o-5_5-gguf/tts/MiniCPM-o-5_5-projector-F16.gguf",
+      "token2wav_dir": "/shared/weights/MiniCPM-o-5_5-gguf/token2wav-gguf",
+      "worker_gpu": 1,
+      "threads": 4,
+      "max_slices": 9
+    }
+  }
+}

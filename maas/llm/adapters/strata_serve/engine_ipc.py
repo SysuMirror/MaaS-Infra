@@ -40,6 +40,44 @@ def _ids_csv(ids) -> str:
     return ",".join(map(str, ids))
 
 
+# [SSE 2026-12-27] Slot packing policy (OPT-3 follow-up from the bottleneck audit).
+# A group window reads dense weights + the 540 MB output head once regardless of how many slots are
+# active, but a 3-stage layer split also needs all 3 groups in flight to keep every stage fed (2 groups
+# cap stage occupancy at 2/3; measured p4 stage-busy 50-63%, starved ticks on s1/s2).  Packing two
+# groups to 3 rows first raised rows/window but left the 3rd stage idle for n=3..6, so arrivals are
+# now balanced over min(groups, n) groups: target shapes for 3 groups of 3:
+#   n=1 [1,0,0], n=2 [1,1,0], n=3 [1,1,1], n=4 [2,1,1], n=5 [2,2,1], n=6 [2,2,2],
+#   n=7 [3,2,2], n=8 [3,3,2], n=9 [3,3,3].
+# Long-context isolation is kept: among eligible groups we prefer the lightest by active tokens and
+# avoid adding to a group whose context is >4x the lightest / >8K tokens when another group can take it.
+def _packing_slot_order(groups: int, gs: int) -> list[int]:
+    """Slot order for balanced group packing: one row in every group before any group takes a second.
+
+    With 3 groups of 3: 0,3,6,1,4,7,2,5,8.  Filling two groups to 3 rows first (0,3,1,4,2,5,6,7,8) packed
+    denser windows but left the 3rd pipeline stage idle for n=3..6; a 3-stage layer split needs all groups
+    in flight to keep its stages fed (2 groups cap stage occupancy at 2/3).
+    """
+    if groups <= 0 or gs <= 0:
+        return []
+    out: list[int] = []
+    for t in range(gs):
+        for g in range(groups):
+            out.append(g * gs + t)
+    return out
+
+
+def _packing_group_targets(n: int, groups: int, gs: int) -> list[int]:
+    """Balanced row targets over min(groups, n) groups (every active group feeds a pipeline stage)."""
+    targets = [0] * groups
+    if n <= 0 or groups <= 0 or gs <= 0:
+        return targets
+    k = min(groups, n)
+    base, rem = divmod(n, k)
+    for g in range(k):
+        targets[g] = min(gs, base + (1 if g < rem else 0))
+    return targets
+
+
 class Engine(Protocol):
     max_context: int
     def generate(self, ids: list[int], max_new: int, sampling: dict, cancel: threading.Event) -> Iterator[int]: ...
@@ -352,8 +390,9 @@ class StrataEngine:
         self.batch_groups = groups
         self.group_size = self.batch // groups if self.batch else 0
         gs = self.group_size
-        # slots in the order that spreads requests over the pipeline's groups first: 0, gs, 2gs, .., 1, gs+1, ..
-        self.slot_order = [g * gs + t for t in range(gs) for g in range(groups)]
+        # [SSE 2026-12-27] expected selection order for 3 groups of 3: 0,3,6,1,4,7,2,5,8 (balanced across
+        # all groups so the 3-stage pipeline stays fed for n>=3) - see _packing_slot_order/_pick_slot_locked.
+        self.slot_order = _packing_slot_order(groups, gs)
         self.slot_q = [queue.Queue() for _ in range(self.batch)]
         self.slot_busy = [False] * self.batch
         self.kv_queued = 0
@@ -444,7 +483,14 @@ class StrataEngine:
         return used
 
     def _pick_slot_locked(self, skip: set[int], now: float) -> int | None:
-        """Pick a free slot balancing pipeline groups (fewest busy slots, then fewest active tokens)."""
+        """Pick a free slot, balancing rows across all groups needed to keep the layer-split pipeline fed.
+
+        With batch9/groups3 a 3-stage layer split only keeps every stage busy when all 3 groups have a
+        request in flight (2 groups cap stage occupancy at 2/3), so arrivals n>=3 are spread across all
+        groups and rows are balanced within them (n=3: 1/1/1, n=6: 2/2/2, n=8: 3/3/2).  The lightest
+        group by active tokens is preferred (long-context isolation); heavy/over-target groups are only
+        fallbacks when no light group has a free slot.
+        """
         cands = [b for b in self.slot_order if not self.slot_busy[b] and b not in skip
                  and self.slot_retry_after.get(b, 0.0) <= now]
         if not cands:
@@ -464,8 +510,39 @@ class StrataEngine:
                 inf = self.slot_info[b] if b < len(self.slot_info) else None
                 if isinstance(inf, dict):
                     g_toks[g] += int(inf.get("prompt_tokens") or 0) + int(inf.get("generated") or 0)
+        active = sum(g_busy)
+        targets = _packing_group_targets(active + 1, groups, gs)
         order_idx = {b: idx for idx, b in enumerate(self.slot_order)}
-        return min(cands, key=lambda b: (g_busy[b // gs], g_toks[b // gs], order_idx.get(b, b)))
+        by_group: dict[int, list[int]] = {}
+        for b in cands:
+            g = b // gs
+            if 0 <= g < groups:
+                by_group.setdefault(g, []).append(b)
+        for lst in by_group.values():
+            lst.sort(key=lambda b: order_idx.get(b, b))
+        avail = sorted(by_group.keys())
+        if not avail:
+            return cands[0]
+        min_tok = min(g_toks[g] for g in avail)
+        heavy_thresh = max(8192, 4 * min_tok)
+
+        def choose(gs_list: list[int]) -> int | None:
+            allowed = [g for g in gs_list if g in by_group]
+            if not allowed:
+                return None
+            g = min(allowed, key=lambda gg: (g_toks[gg], -max(0, targets[gg] - g_busy[gg]), gg))
+            return by_group[g][0]
+
+        below = [g for g in avail if g_busy[g] < targets[g] and g_busy[g] < gs]
+        nonheavy = [g for g in avail if g_toks[g] <= heavy_thresh]
+        picked = choose([g for g in below if g in nonheavy])
+        if picked is None:
+            picked = choose([g for g in nonheavy])
+        if picked is None:
+            picked = choose(below)
+        if picked is None:
+            picked = choose(avail)
+        return picked if picked is not None else cands[0]
 
     def _kv_budget_allows_locked(self, incoming_tokens: int, *, exclude_ticket: int | None = None) -> bool:
         budget = int(getattr(self, "kv_budget_tokens", 0) or 0)
@@ -644,6 +721,12 @@ class StrataEngine:
         seed = sampling.get("seed")
         if isinstance(seed, int) and seed > 0:
             keys += f" seed={seed}"
+        # generic token constraints (model-agnostic): ban_ids force logits to -inf, allow_ids restrict to a set
+        for name in ("ban_ids", "allow_ids"):
+            ids = sampling.get(name)
+            if isinstance(ids, (list, tuple)) and ids:
+                csv = ",".join(str(int(x)) for x in ids)
+                keys += f" {name}={csv}"
         # setup's calibration (tools/calibrate.py): engine settings for this request only, measured without a restart
         tune = sampling.get("strata_tune")
         if isinstance(tune, dict):
@@ -1334,18 +1417,23 @@ class StrataEngine:
                         self.slot_mtp[slot] = None           # [SSE 2026-12-02] drop the engine's last MTP line too
                         self.slot_cv.notify_all()
 
-    def generate(self, ids, max_new, sampling, cancel, embeddings=None):
+    def generate(self, ids, max_new, sampling, cancel, embeddings=None, hidden_out=None):
         """Yields token ids, and None as a heartbeat every 10 s while the engine is quiet (reading a long prompt):
         the HTTP layer turns it into an SSE comment, which keeps clients' watchdogs calm and notices a client that
-        has gone.  A consumer that stops early (or `cancel`) makes the engine STOP, so it does not run to max_new."""
+        has gone.  A consumer that stops early (or `cancel`) makes the engine STOP, so it does not run to max_new.
+        ``hidden_out`` asks the qwen35 single-request path to write every fed prompt/generated token's hidden state
+        to a HID1 stream (model plugins such as MiniCPM-o TTS consume it)."""
         if getattr(self, "batch", 0):
+            if hidden_out:
+                raise ValueError("hidden_out needs a single-request engine (batch=0)")
             yield from self.generate_batched(ids, max_new, sampling, cancel, embeddings)
             return
         self.progress = None
         self.prefill_tok_s_mean = None
+        extra = f" hidden_out={hidden_out}" if hidden_out else ""
         # an image request takes the same sampling keys as text (#75: it used to decode greedily whatever was asked)
-        head = f"GENI {int(max_new)}{self.sampling_keys(sampling or {})} {embeddings}" if embeddings else \
-            f"GEN {int(max_new)}{self.sampling_keys(sampling or {})}"
+        head = f"GENI {int(max_new)}{self.sampling_keys(sampling or {})}{extra} {embeddings}" if embeddings else \
+            f"GEN {int(max_new)}{self.sampling_keys(sampling or {})}{extra}"
         try:
             self.proc.stdin.write(f"{head} {_ids_csv(ids)}\n")
             self.proc.stdin.flush()
