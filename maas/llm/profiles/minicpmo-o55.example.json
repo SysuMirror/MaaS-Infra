@@ -1,5 +1,5 @@
 {
-  "exe": "/home/cloud/maas/llm/releases/qwen4-minicpmo-20261230c/strata-q36",
+  "exe": "/home/cloud/maas/llm/releases/qwen4-minicpmo-20261230d/strata-q36",
   "args": [
     "--model",
     "/shared/weights/MiniCPM-o-5_5-gguf/MiniCPM-o-5_5-Q8_0.gguf",
@@ -11,10 +11,12 @@
     "--peer-device",
     "1",
     "--hybrid-rows",
-    "512"
+    "512",
+    "--batch",
+    "4"
   ],
-  "cwd": "/home/cloud/maas/llm/releases/qwen4-minicpmo-20261230c",
-  "tokenizer": "/home/cloud/maas/llm/releases/qwen4-minicpmo-20261230c/tokenizer",
+  "cwd": "/home/cloud/maas/llm/releases/qwen4-minicpmo-20261230d",
+  "tokenizer": "/home/cloud/maas/llm/releases/qwen4-minicpmo-20261230d/tokenizer",
   "model_name": "MiniCPM-o-5.5",
   "log": "/home/cloud/logs/minicpmo-server/engine.log",
   "port": 8093,
@@ -37,7 +39,7 @@
   },
   "plugins": {
     "minicpmo": {
-      "worker_exe": "/home/cloud/maas/llm/releases/qwen4-minicpmo-20261230c/strata-omni-plugin",
+      "worker_exe": "/home/cloud/maas/llm/releases/qwen4-minicpmo-20261230d/strata-omni-plugin",
       "vision_gguf": "/shared/weights/MiniCPM-o-5_5-gguf/vision/MiniCPM-o-5_5-vision-F16.gguf",
       "audio_gguf": "/shared/weights/MiniCPM-o-5_5-gguf/audio/MiniCPM-o-5_5-audio-F16.gguf",
       "tts_gguf": "/shared/weights/MiniCPM-o-5_5-gguf/tts/MiniCPM-o-5_5-tts-F16.gguf",

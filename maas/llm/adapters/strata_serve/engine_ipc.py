@@ -954,7 +954,7 @@ class StrataEngine:
                 self.slot_cv.notify_all()
         threading.Thread(target=wait, daemon=True).start()
 
-    def generate_batched(self, ids, max_new, sampling, cancel, embeddings=None):
+    def generate_batched(self, ids, max_new, sampling, cancel, embeddings=None, hidden_out=None):
         """--batch.  Alone (no slot busy, nobody waiting): the solo path (GEN, with drafts: the fastest stream)
         - and when another request arrives meanwhile, this one is STOPped and continues in a batch slot (BGEN with
         its prompt + what it generated: the engine reuses that prefix).  Otherwise: BGEN into a free slot, then the
@@ -1090,8 +1090,8 @@ class StrataEngine:
                 self.slot_cv.notify_all()
 
         def _make_yield_state(slot_value, total):
-            if not (preempt_on and not embeddings and preempt_max_yields > 0
-                    and yield_count < preempt_max_yields and total >= preempt_min_prompt):
+            if (hidden_out or not (preempt_on and not embeddings and preempt_max_yields > 0
+                    and yield_count < preempt_max_yields and total >= preempt_min_prompt)):
                 return None
             chunk = int(getattr(self, "prefill_chunk", 0) or 0)
             if chunk <= 0:
@@ -1140,11 +1140,13 @@ class StrataEngine:
 
         phase = "none"            # solo -> (admit -> slot) ; "done" once the engine has finished with this request
         stop_sent = False
+        extra = f" hidden_out={hidden_out}" if hidden_out else ""
         try:
             with self.slot_cv:
                 alone = not any(self.slot_busy) and self.waiting == 0
             if alone and left > 1:
-                head = f"GENI {left}{keys} {embeddings}" if embeddings else f"GEN {left}{keys}"
+                head = (f"GENI {left}{keys}{extra} {embeddings}" if embeddings
+                        else f"GEN {left}{keys}{extra}")
                 self._send(f"{head} {_ids_csv(prompt)}", epoch=epoch0)
                 phase = "solo"
                 self._ctl_mode, self._ctl_result = "solo", None
@@ -1247,7 +1249,8 @@ class StrataEngine:
                 sq = self.slot_q[slot]                   # captured: after a restart its None (old pump) ends us
                 while not sq.empty():
                     sq.get_nowait()
-                head = f"BGENI {slot} {left}{keys} {embeddings}" if embeddings else f"BGEN {slot} {left}{keys}"
+                head = (f"BGENI {slot} {left}{keys}{extra} {embeddings}" if embeddings
+                        else f"BGEN {slot} {left}{keys}{extra}")
                 self._send(f"{head} {_ids_csv(prompt)}", epoch=epoch0)
                 phase = "admit"
                 self._ctl_mode, self._ctl_result = "batch", None
@@ -1424,9 +1427,7 @@ class StrataEngine:
         ``hidden_out`` asks the qwen35 single-request path to write every fed prompt/generated token's hidden state
         to a HID1 stream (model plugins such as MiniCPM-o TTS consume it)."""
         if getattr(self, "batch", 0):
-            if hidden_out:
-                raise ValueError("hidden_out needs a single-request engine (batch=0)")
-            yield from self.generate_batched(ids, max_new, sampling, cancel, embeddings)
+            yield from self.generate_batched(ids, max_new, sampling, cancel, embeddings, hidden_out=hidden_out)
             return
         self.progress = None
         self.prefill_tok_s_mean = None
