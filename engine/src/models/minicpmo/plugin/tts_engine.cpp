@@ -973,6 +973,15 @@ bool TtsEngine::stream_chunk(const std::vector<int32_t>& text_ids, const std::ve
     if (!I.load_emb_text_row(kTtsAudioBos, row.data())) { err = "emb_text lookup failed for audio_bos"; return false; }
     cond.insert(cond.end(), row.begin(), row.end());
     const int cond_rows = (int) (cond.size() / kTtsEmbd);
+    // Long turns: the talker KV cache is bounded (kTalkerCtx).  Reset the talker (and Token2Wav turn)
+    // before overflowing instead of failing the chunk; the next chunk starts a fresh streaming context.
+    if (I.kv_pos + cond_rows + 32 > kTalkerCtx) {
+        std::fprintf(stderr, "tts_engine: talker KV full (kv_pos=%d cond=%d), resetting stream\n", I.kv_pos, cond_rows);
+        I.kv_pos = 0;
+        I.stream_all_gen.clear();
+        I.stream_first_token = true;
+        if (I.t2w_session) I.t2w_session->begin_turn();
+    }
     const int pos0 = I.kv_pos;
     std::vector<float> logits(kAudioVocab);
     if (!I.run_talker(cond.data(), cond_rows, pos0, logits.data(), err)) return false;
