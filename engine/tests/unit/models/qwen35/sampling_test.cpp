@@ -2,6 +2,7 @@
 // #3911: a history token outside a short logit row (--draft-vocab N) must not write past the row.
 #include "strata/qwen35/sampling.hpp"
 
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -133,6 +134,39 @@ int main() {
         t.freq = 0.5f;
         apply_penalties(c, t, hr);
         check(c[900] == -(1.5f + 2 * 0.5f) && c[12] == 0.f, "default: the reply's own repeats are still penalised");
+    }
+
+    // generic token constraints: allow_ids restricts to the set, ban_ids masks tokens to -inf, out-of-range ignored
+    {
+        Sampling c;
+        check(!c.constrained() && !c.needs_logits(), "no constraints: neutral sampling flags");
+        c.ban_ids = {2, 4, -1, 999};
+        check(c.constrained() && c.needs_logits(), "ban_ids turns on the host-logit constrained path");
+        std::vector<float> row = {1.f, 2.f, 3.f, 4.f, 5.f, 6.f};
+        strata::qwen35::apply_constraints(row, c);
+        check(row[0] == 1.f && row[1] == 2.f && std::isinf(row[2]) && row[2] < 0 && row[3] == 4.f &&
+                  std::isinf(row[4]) && row[4] < 0 && row[5] == 6.f, "ban_ids masks only valid banned ids");
+        Sampling a;
+        a.allow_ids = {1, 4, 77};
+        std::vector<float> row2 = {1.f, 9.f, 3.f, 4.f, 5.f};
+        strata::qwen35::apply_constraints(row2, a);
+        check(std::isinf(row2[0]) && row2[0] < 0 && row2[1] == 9.f && std::isinf(row2[2]) && row2[2] < 0 &&
+                  std::isinf(row2[3]) && row2[3] < 0 && row2[4] == 5.f, "allow_ids keeps only allowed ids");
+        // allow then ban: ban wins
+        Sampling ab;
+        ab.allow_ids = {0, 1, 2};
+        ab.ban_ids = {1};
+        std::vector<float> row3 = {1.f, 2.f, 3.f};
+        strata::qwen35::apply_constraints(row3, ab);
+        check(row3[0] == 1.f && std::isinf(row3[1]) && row3[2] == 3.f, "ban_ids applies after allow_ids");
+        // constraints after penalties keep -inf absorbing
+        std::vector<float> row4 = {10.f, 10.f, 10.f};
+        Sampling p;
+        p.ban_ids = {1};
+        p.repeat = 1.5f; p.last_n = 16;
+        apply_penalties(row4, p, {1});
+        strata::qwen35::apply_constraints(row4, p);
+        check(std::isinf(row4[1]) && row4[1] < 0 && row4[0] == 10.f, "constrained token stays banned after penalties");
     }
 
     std::printf("qwen35_sampling_test: %d checks passed\n", checks);
