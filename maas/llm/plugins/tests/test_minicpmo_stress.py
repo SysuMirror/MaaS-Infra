@@ -242,6 +242,90 @@ class ToolCallStress(unittest.TestCase):
                 self.assertIsInstance(c.arguments, dict)
 
 
+class SchemaAndTrimTests(unittest.TestCase):
+    def test_schema_enum_const_anyof_ref(self):
+        tools = [{"type": "function", "function": {
+            "name": "f", "parameters": {
+                "type": "object",
+                "$defs": {"city": {"type": "string", "enum": ["北京", "上海"]}},
+                "properties": {
+                    "city": {"$ref": "#/$defs/city"},
+                    "mode": {"type": "string", "enum": ["a", "b"]},
+                    "fixed": {"type": "integer", "const": 3},
+                    "maybe": {"anyOf": [{"type": "integer"}, {"type": "boolean"}]},
+                },
+                "required": ["city", "mode", "fixed", "maybe"]}}}]
+        schemas = fc.parse_tool_schemas(json.dumps(tools))
+        ok = fc.parse_tool_call(
+            '<function name="f"><param name="city">北京</param><param name="mode">a</param>'
+            '<param name="fixed">3</param><param name="maybe">true</param></function>', schemas)
+        self.assertTrue(ok.ok, ok.error)
+        self.assertEqual(ok.arguments, {"city": "北京", "mode": "a", "fixed": 3, "maybe": True})
+        bad_enum = fc.parse_tool_call(
+            '<function name="f"><param name="city">广州</param><param name="mode">a</param>'
+            '<param name="fixed">3</param><param name="maybe">true</param></function>', schemas)
+        self.assertFalse(bad_enum.ok)
+        bad_const = fc.parse_tool_call(
+            '<function name="f"><param name="city">北京</param><param name="mode">a</param>'
+            '<param name="fixed">4</param><param name="maybe">true</param></function>', schemas)
+        self.assertFalse(bad_const.ok)
+        bad_any = fc.parse_tool_call(
+            '<function name="f"><param name="city">北京</param><param name="mode">a</param>'
+            '<param name="fixed">3</param><param name="maybe">nope</param></function>', schemas)
+        self.assertFalse(bad_any.ok)
+
+    def test_duplex_trim_keeps_system_and_recent(self):
+        from plugins.minicpmo.duplex import MiniCPMDuplexSession, MiniCPMDuplexState
+        from plugins.mme1 import MediaStream
+        s = MiniCPMDuplexSession.__new__(MiniCPMDuplexSession)
+        s.state = MiniCPMDuplexState()
+        s.trim_count = 0
+        s.state.system_ids = [1, 2, 3]
+        s.state.system_streams = [MediaStream()]
+        s.state.units = [{"tokens": [100] * 20, "streams": []} for _ in range(5)]
+        s.state.prefix_ids = [1, 2, 3] + [100] * 100
+        s.state.streams = list(s.state.system_streams)
+        class Eng:
+            max_context = 100
+        svc = SimpleNamespace(engine=Eng())
+        # unit needs 10 tokens; system 3 -> budget ~100-8-64=28 (reserve=max(max_new+64,128)=128?) -> use larger ctx
+        Eng.max_context = 300
+        s._trim_for_unit(svc, [7] * 10, max_new=20)
+        # budget = 300-8-128 = 164; total=3+10+100=113 <= 164 no trim
+        self.assertEqual(s.trim_count, 0)
+        Eng.max_context = 150
+        s._trim_for_unit(svc, [7] * 10, max_new=20)
+        # budget has a 64-token floor: retained prefix stays within budget (system + recent units)
+        self.assertLessEqual(len(s.state.prefix_ids), 64)
+        self.assertGreaterEqual(s.trim_count, 1)
+        self.assertEqual(s.state.prefix_ids[:3], [1, 2, 3])
+        Eng.max_context = 150
+        with self.assertRaises(ValueError):
+            s._trim_for_unit(svc, [7] * 100, max_new=20)
+
+    def test_fc_trim_keeps_system_and_recent(self):
+        from plugins.minicpmo.fc import MiniCPMFCState
+        from plugins.mme1 import MediaStream
+        st = MiniCPMFCState.__new__(MiniCPMFCState)
+        st.system_ids = [1, 2, 3]
+        st.system_streams = [MediaStream()]
+        st.units = [{"tokens": [200] * 30, "streams": []} for _ in range(4)]
+        st.prefix_ids = [1, 2, 3] + [200] * 120
+        st.streams = list(st.system_streams)
+        st.max_spoken = 12
+        st.speak_budgets = [25]
+        st.listen_budgets = [45]
+        st.trim_count = 0
+        class Eng:
+            max_context = 300
+        svc = SimpleNamespace(engine=Eng())
+        st._trim_for_unit(svc, [9] * 10)
+        # reserve = 512 -> min(512, max(256,150)) = 256; budget = 300-8-256=36; system+unit=13 fits; units trimmed
+        self.assertTrue(st.trim_count >= 1)
+        self.assertEqual(st.prefix_ids[:3], [1, 2, 3])
+        self.assertLessEqual(len(st.prefix_ids), 36)
+
+
 class ToolManagerTests(unittest.TestCase):
     def test_queue_and_error_paths(self):
         # reuse _ToolCallManager via fc module helper

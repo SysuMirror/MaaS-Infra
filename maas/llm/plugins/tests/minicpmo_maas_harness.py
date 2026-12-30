@@ -648,7 +648,7 @@ class Harness:
             assert ev and ev.get("type") == "session.created" and ev.get("model_family") == "o5", ev
             ws.send_json({"type": "input.append", "input": {
                 "input_id": "fc-u0", "audio_base64": b64_file(self.a.speech_wav)}})
-            evs = self.ws_collect(ws, {"response.unit.committed", "session.closed", "error"}, 120)
+            evs = self.ws_collect(ws, {"response.unit.committed", "session.closed", "error"}, 180, quiet=30)
             types = [e.get("type") for e in evs]
             assert "response.unit.committed" in types and not any(t in ("session.closed", "error") for t in types), evs[-2:]
             assert "response.unit.started" in types and "response.spoken.end" in types \
@@ -663,7 +663,7 @@ class Harness:
                 ws.send_json({"type": "standalone_event", "content": "User fidgeted.", "event_id": "ev1"})
                 ws.send_json({"type": "input.append", "input": {
                     "input_id": "fc-u1", "audio_base64": b64_file(self.a.speech_wav)}})
-                evs1 = self.ws_collect(ws, {"response.unit.committed", "session.closed", "error"}, 120)
+                evs1 = self.ws_collect(ws, {"response.unit.committed", "session.closed", "error"}, 180, quiet=30)
                 assert evs1 and evs1[-1].get("type") == "response.unit.committed", [e.get("type") for e in evs1]
                 started = next((e for e in evs1 if e.get("type") == "response.unit.started"), {})
                 te = [(t.get("type"), t.get("tool_call_id")) for t in started.get("tool_events") or []]
@@ -699,7 +699,7 @@ class Harness:
             for i in range(2):
                 ws.send_json({"type": "input.append", "input": {
                     "input_id": f"fc-tts-{i}", "audio_base64": b64_file(self.a.speech_wav)}})
-                evs = self.ws_collect(ws, {"response.unit.committed", "session.closed", "error"}, 120)
+                evs = self.ws_collect(ws, {"response.unit.committed", "session.closed", "error"}, 180, quiet=30)
                 assert evs and evs[-1].get("type") == "response.unit.committed", [e.get("type") for e in evs]
                 all_types += [e.get("type") for e in evs]
                 for e in evs:

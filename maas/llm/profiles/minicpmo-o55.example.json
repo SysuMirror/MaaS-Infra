@@ -1,21 +1,26 @@
 {
-  "exe": "/home/cloud/maas/llm/releases/qwen4-minicpmo-20261230b/strata-q36",
+  "exe": "/home/cloud/maas/llm/releases/qwen4-minicpmo-20261230c/strata-q36",
   "args": [
     "--model",
-    "/shared/weights/MiniCPM-o-5_5-gguf/MiniCPM-o-5_5-Q4_K_M.gguf",
+    "/shared/weights/MiniCPM-o-5_5-gguf/MiniCPM-o-5_5-Q8_0.gguf",
     "--max-context",
     "8192",
     "--chunk",
     "512",
-    "--vision"
+    "--vision",
+    "--peer-device",
+    "1",
+    "--hybrid-rows",
+    "512"
   ],
-  "cwd": "/home/cloud/maas/llm/releases/qwen4-minicpmo-20261230b",
-  "tokenizer": "/home/cloud/maas/llm/releases/qwen4-minicpmo-20261230b/tokenizer",
+  "cwd": "/home/cloud/maas/llm/releases/qwen4-minicpmo-20261230c",
+  "tokenizer": "/home/cloud/maas/llm/releases/qwen4-minicpmo-20261230c/tokenizer",
   "model_name": "MiniCPM-o-5.5",
   "log": "/home/cloud/logs/minicpmo-server/engine.log",
   "port": 8093,
   "gpu": [
-    0
+    0,
+    1
   ],
   "model_plugin": "minicpmo",
   "protocols": [
@@ -32,15 +37,17 @@
   },
   "plugins": {
     "minicpmo": {
-      "worker_exe": "/home/cloud/maas/llm/releases/qwen4-minicpmo-20261230b/strata-omni-plugin",
+      "worker_exe": "/home/cloud/maas/llm/releases/qwen4-minicpmo-20261230c/strata-omni-plugin",
       "vision_gguf": "/shared/weights/MiniCPM-o-5_5-gguf/vision/MiniCPM-o-5_5-vision-F16.gguf",
       "audio_gguf": "/shared/weights/MiniCPM-o-5_5-gguf/audio/MiniCPM-o-5_5-audio-F16.gguf",
       "tts_gguf": "/shared/weights/MiniCPM-o-5_5-gguf/tts/MiniCPM-o-5_5-tts-F16.gguf",
       "projector_gguf": "/shared/weights/MiniCPM-o-5_5-gguf/tts/MiniCPM-o-5_5-projector-F16.gguf",
       "token2wav_dir": "/shared/weights/MiniCPM-o-5_5-gguf/token2wav-gguf",
-      "worker_gpu": 1,
+      "worker_gpu": 2,
       "threads": 4,
-      "max_slices": 9
+      "max_slices": 9,
+      "ref_audio_wav": "/home/cloud/maas/llm/engines/llama-omni/tools/omni/assets/default_ref_audio/default_ref_audio.wav",
+      "idle_unload_s": 0
     }
   }
 }

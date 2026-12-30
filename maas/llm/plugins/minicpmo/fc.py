@@ -146,6 +146,10 @@ class MiniCPMFCState:
         self.system_done = False
         self.prefix_ids: list[int] = []
         self.streams: list[MediaStream] = []
+        self.system_ids: list[int] = []
+        self.system_streams: list[MediaStream] = []
+        self.units: list[dict] = []
+        self.trim_count = 0
         self.unit_emb_path: str | None = None
         self._build_system()
 
@@ -195,6 +199,9 @@ class MiniCPMFCState:
             ids += self._encode_ordinary(FC.render_tool_system_block(self.tools))
         ids.append(K_IM_END)
         self.prefix_ids = ids
+        self.system_ids = list(ids)
+        self.system_streams = list(self.streams)
+        self.units = []
 
     # ------------------------------------------------------------------ engine helpers
     def _is_ordinary(self, token: int) -> bool:
@@ -211,7 +218,47 @@ class MiniCPMFCState:
         ban, allow = model_constraints(opts, self.table, self.non_ordinary, set())
         return ban, allow, None
 
+    def _trim_for_unit(self, svc, unit_tokens: list[int]) -> None:
+        """Sliding window over complete FC units (system prompt/tools/audio always kept)."""
+        ctx = int(getattr(getattr(svc, "engine", None), "max_context", 0) or 0)
+        if ctx <= 0:
+            return
+        budgets = [int(x) for x in (self.speak_budgets + self.listen_budgets) if isinstance(x, (int, float)) and x > 0]
+        max_budget = max(budgets) if budgets else 256
+        reserve = max(self.max_spoken * 2 + max_budget + 128, 512)
+        reserve = min(reserve, max(256, ctx // 2))
+        budget = max(64, ctx - 8 - reserve)
+        sys_len = len(self.system_ids)
+        if sys_len + len(unit_tokens) > budget:
+            raise ValueError(f"FC unit ({sys_len + len(unit_tokens)} tokens incl. system) exceeds the "
+                             f"context budget ({budget} of {ctx})")
+        units = self.units
+
+        def total() -> int:
+            return sys_len + len(unit_tokens) + sum(len(u["tokens"]) for u in units)
+
+        if total() <= budget:
+            return
+        target = max(sys_len + len(unit_tokens), min(int(budget * 0.6), 512))
+        dropped = 0
+        while units:
+            used = total()
+            if used > budget or (used > target and len(units) > 1):
+                units.pop(0)
+                dropped += 1
+            else:
+                break
+        self.prefix_ids = list(self.system_ids) + [t for u in units for t in u["tokens"]]
+        self.streams = list(self.system_streams) + [st for u in units for st in u["streams"]]
+        if dropped:
+            self.trim_count += dropped
+            print(f"[minicpmo] FC context trim: dropped={dropped} kept_units={len(units)} "
+                  f"tokens={len(self.prefix_ids)} budget={budget} ctx={ctx}", flush=True)
+
     def _step_token(self, svc, opts: StepOptions, *, want_hidden: bool = False):
+        ctx = int(getattr(getattr(svc, "engine", None), "max_context", 0) or 0)
+        if ctx > 0 and len(self.prefix_ids) + 1 + 8 > ctx:
+            raise ValueError(f"FC context window exceeded ({len(self.prefix_ids)} prompt tokens, ctx={ctx})")
         ban, allow, forced = self._constraints(opts)
         sampling = {"temperature": 0.0 if self.fc_greedy else 0.7}
         if forced is not None:
@@ -346,62 +393,73 @@ class MiniCPMFCState:
         tokens += self._encode_events(events)
         tokens.append(K_AI_SPOKEN_START)
 
-        self.streams.extend(unit_streams)
-        if self.streams:
-            path = self.workers.dir / f"fc-unit-{uuid.uuid4().hex[:12]}.mme"
-            concatenate(self.streams, path)
-            self.unit_emb_path = str(path)
-        else:
-            self.unit_emb_path = None
+        lock = getattr(svc, "fifo", None)
+        if lock is not None:
+            lock.acquire()
+        try:
+            self._trim_for_unit(svc, tokens)
+            self.streams.extend(unit_streams)
+            if self.streams:
+                path = self.workers.dir / f"fc-unit-{uuid.uuid4().hex[:12]}.mme"
+                concatenate(self.streams, path)
+                self.unit_emb_path = str(path)
+            else:
+                self.unit_emb_path = None
 
-        # ---- FSM bookkeeping for the unit prefill (feeder semantics: skip media/event tokens)
-        if not self.fsm.advance(Sym.UnitStart, "any"):
-            raise ValueError("FC FSM rejected <unit>")
-        self.unit_index = self.fsm.unit_index
-        if not self.fsm.advance(Sym.UnitPrefill, "any"):
-            raise ValueError("FC FSM rejected UnitPrefill")
-        if not self.fsm.advance(Sym.AiSpokenSlotStart, "any"):
-            raise ValueError("FC FSM rejected <ai_spoken_slot>")
-        self.prefix_ids.extend(tokens)
+            # ---- FSM bookkeeping for the unit prefill (feeder semantics: skip media/event tokens)
+            if not self.fsm.advance(Sym.UnitStart, "any"):
+                raise ValueError("FC FSM rejected <unit>")
+            self.unit_index = self.fsm.unit_index
+            if not self.fsm.advance(Sym.UnitPrefill, "any"):
+                raise ValueError("FC FSM rejected UnitPrefill")
+            if not self.fsm.advance(Sym.AiSpokenSlotStart, "any"):
+                raise ValueError("FC FSM rejected <ai_spoken_slot>")
+            unit_start = len(self.prefix_ids)
+            self.prefix_ids.extend(tokens)
 
-        send({"type": "response.unit.started", "input_id": input_id, "unit_index": self.unit_index,
-              "tool_events": processed, "standalone_events": [{"event_id": e} if e else {} for e in standalone_ids]})
+            send({"type": "response.unit.started", "input_id": input_id, "unit_index": self.unit_index,
+                  "tool_events": processed, "standalone_events": [{"event_id": e} if e else {} for e in standalone_ids]})
 
-        want_audio = bool(self.use_tts and self.generate_audio)
-        spk = self._decode_spoken(svc, want_audio, send)
+            want_audio = bool(self.use_tts and self.generate_audio)
+            spk = self._decode_spoken(svc, want_audio, send)
 
-        # ---- framework: close spoken slot, open non-spoken slot
-        self._append_framework(K_AI_SPOKEN_END, Sym.AiSpokenSlotEnd)
-        self._append_framework(K_AI_NON_SPOKEN_START, Sym.AiNonSpokenSlotStart)
+            # ---- framework: close spoken slot, open non-spoken slot
+            self._append_framework(K_AI_SPOKEN_END, Sym.AiSpokenSlotEnd)
+            self._append_framework(K_AI_NON_SPOKEN_START, Sym.AiNonSpokenSlotStart)
 
-        # ---- spoken events + streaming TTS
-        reason = "listen" if spk["listen"] else ("turn_eos" if spk["turn_eos"] else
-                                                 ("tts_pad" if spk["pad"] else "slot_eos"))
-        spoken_end = {"type": "response.spoken.end", "unit_index": self.unit_index, "reason": reason}
-        if reason == "turn_eos":
-            spoken_end["full_text"] = spk["text"]
-        send(spoken_end)
-        if want_audio:
-            if spk["listen"]:
-                if self.tts_turn_open:
-                    self._tts_flush(send)
-            elif spk["text"] or spk["turn_eos"] or self._cur_tts_pairs:
-                self._tts_chunk(send, self._cur_tts_pairs, bool(spk["turn_eos"]))
+            # ---- spoken events + streaming TTS
+            reason = "listen" if spk["listen"] else ("turn_eos" if spk["turn_eos"] else
+                                                     ("tts_pad" if spk["pad"] else "slot_eos"))
+            spoken_end = {"type": "response.spoken.end", "unit_index": self.unit_index, "reason": reason}
+            if reason == "turn_eos":
+                spoken_end["full_text"] = spk["text"]
+            send(spoken_end)
+            if want_audio:
+                if spk["listen"]:
+                    if self.tts_turn_open:
+                        self._tts_flush(send)
+                elif spk["text"] or spk["turn_eos"] or self._cur_tts_pairs:
+                    self._tts_chunk(send, self._cur_tts_pairs, bool(spk["turn_eos"]))
 
-        # ---- non-spoken slot (think / tool calls / no action)
-        ns = self._decode_non_spoken(svc, spk, send)
-        self._append_framework(K_AI_NON_SPOKEN_END, Sym.AiNonSpokenSlotEnd)
-        self._append_framework(K_UNIT_END, Sym.UnitEnd)
+            # ---- non-spoken slot (think / tool calls / no action)
+            ns = self._decode_non_spoken(svc, spk, send)
+            self._append_framework(K_AI_NON_SPOKEN_END, Sym.AiNonSpokenSlotEnd)
+            self._append_framework(K_UNIT_END, Sym.UnitEnd)
 
-        send({"type": "response.non_spoken.end", "unit_index": self.unit_index, "reason": ns["reason"]})
-        send({"type": "response.unit.committed", "unit_index": self.unit_index,
-              "resume": {"status": "unavailable", "reason": "unsupported"}})
-        if self.unit_emb_path:
-            Path(self.unit_emb_path).unlink(missing_ok=True)
-            self.unit_emb_path = None
-        return TurnResult(input_id=input_id, text=spk["text"] if not spk["listen"] else "",
-                          finish="stop", unit_index=self.unit_index, listen=bool(spk["listen"]),
-                          native_events=True)
+            send({"type": "response.non_spoken.end", "unit_index": self.unit_index, "reason": ns["reason"]})
+            send({"type": "response.unit.committed", "unit_index": self.unit_index,
+                  "resume": {"status": "unavailable", "reason": "unsupported"}})
+            self.units.append({"tokens": list(self.prefix_ids[unit_start:]), "streams": list(unit_streams)})
+            if self.unit_emb_path:
+                Path(self.unit_emb_path).unlink(missing_ok=True)
+                self.unit_emb_path = None
+            return TurnResult(input_id=input_id, text=spk["text"] if not spk["listen"] else "",
+                              finish="stop", unit_index=self.unit_index, listen=bool(spk["listen"]),
+                              native_events=True)
+        finally:
+            if lock is not None:
+                lock.release()
+
 
     # ------------------------------------------------------------------ spoken slot
     def _decode_spoken(self, svc, want_audio: bool, send) -> dict:
