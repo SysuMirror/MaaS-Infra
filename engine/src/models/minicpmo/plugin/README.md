@@ -14,6 +14,12 @@ Sources:
   * `vision`: `READY` then `ENC <image> <out.mme>` -> `OK ...`
   * `audio`:  `READY` then `ENC <wav> <out.mme>` -> `OK ...`
   * `tts`:    `READY` then `TTS <hidden.hid> <out.wav> [seed]` -> `OK ...`
+  * streaming TTS (same tts mode):
+    - `TSB <duplex|simplex> <seed>`: begin a streaming turn (talker KV + Token2Wav reset)
+    - `TSU <chunk.hid> <end_of_turn 0|1> <pcm_prefix>`: push a condition chunk; emits
+      `PIECE <k> <pcm_prefix>.<k>.f32 <n_samples>` lines (24 kHz mono float32) as Token2Wav
+      produces windows, then `OK <n_text> <n_audio> <n_samples> <ms>`
+    - `TSA`: abort and discard the current streaming turn
 
 Build: from the repo root configure `src/vision` with `-DSTRATA_VISION_CUDA=ON` and build
 target `strata-omni-plugin` (see `maas/llm/plugins/README.md`).
