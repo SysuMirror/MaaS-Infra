@@ -474,7 +474,8 @@ def parse_tool_schemas(tools_json: str | None) -> list[dict]:
         types = {}
         for pname, pspec in props.items():
             types[pname] = _schema_type(pspec)
-        out.append({"name": name, "types": types, "required": list(params.get("required") or [])})
+        out.append({"name": name, "types": types, "required": list(params.get("required") or []),
+                    "schema": params, "properties": props})
     return out
 
 
@@ -553,6 +554,103 @@ def _cast_param(text: str, is_empty: bool, typ):
     raise ValueError(str(last_error or "empty element but type allows neither null nor string"))
 
 
+def _resolve_ref(root: dict, ref: str) -> dict:
+    if not isinstance(ref, str) or not ref.startswith("#/"):
+        raise ValueError("$ref only supports local JSON Pointer: " + str(ref))
+    node = root
+    for raw in ref[2:].split("/"):
+        part = raw.replace("~1", "/").replace("~0", "~")
+        if not isinstance(node, dict) or part not in node:
+            raise ValueError("cannot resolve $ref " + ref)
+        node = node[part]
+    if not isinstance(node, dict):
+        raise ValueError("$ref " + ref + " does not point to a schema object")
+    return node
+
+
+def _json_equal(a, b) -> bool:
+    if isinstance(a, bool) or isinstance(b, bool):
+        return type(a) is type(b) and a == b
+    if isinstance(a, (int, float)) and isinstance(b, (int, float)):
+        return a == b
+    if type(a) is not type(b):
+        return False
+    if isinstance(a, list):
+        return len(a) == len(b) and all(_json_equal(x, y) for x, y in zip(a, b))
+    if isinstance(a, dict):
+        return set(a) == set(b) and all(_json_equal(a[k], b[k]) for k in a)
+    return a == b
+
+
+def _check_enum_const(value, schema: dict, root: dict, seen: list[str] | None = None) -> None:
+    seen = seen or []
+    node = schema
+    while isinstance(node, dict):
+        if isinstance(node.get("enum"), list):
+            if not any(_json_equal(value, item) for item in node["enum"]):
+                raise ValueError(f"{json.dumps(value, ensure_ascii=False)} is not one of "
+                                 + json.dumps(node["enum"], ensure_ascii=False))
+        if "const" in node and not _json_equal(value, node["const"]):
+            raise ValueError(f"{json.dumps(value, ensure_ascii=False)} was expected to be "
+                             + json.dumps(node["const"], ensure_ascii=False))
+        ref = node.get("$ref")
+        if not isinstance(ref, str) or ref in seen:
+            break
+        seen.append(ref)
+        node = _resolve_ref(root, ref)
+
+
+def _cast_by_schema(text: str, is_none: bool, schema: dict, root: dict,
+                    seen: list[str] | None = None):
+    """Cast a <param> body to the JSON value dictated by a JSON Schema property (mirrors omni_fc.cpp)."""
+    if not isinstance(schema, dict):
+        raise ValueError("schema is not an object")
+    if "$ref" in schema:
+        ref = schema.get("$ref")
+        if isinstance(ref, str) and seen and ref in seen:
+            raise ValueError("cyclic $ref: " + ref)
+        resolved = _resolve_ref(root, ref)
+        sub_seen = list(seen or []) + ([ref] if isinstance(ref, str) else [])
+        return _cast_by_schema(text, is_none, resolved, root, sub_seen)
+    for key in ("anyOf", "oneOf"):
+        if isinstance(schema.get(key), list) and schema[key]:
+            last_error = "no branch"
+            for sub in schema[key]:
+                try:
+                    return _cast_by_schema(text, is_none, sub, root, seen)
+                except Exception as exc:
+                    last_error = str(exc)
+            raise ValueError(f"all {key} branches failed; last error: {last_error}")
+    if "type" not in schema or schema.get("type") is None:
+        raise ValueError("schema has no type")
+    types = _schema_type(schema)
+    if is_none:
+        if "null" in types:
+            return None
+        if "string" in types:
+            return ""
+        raise ValueError("empty element but type allows neither null nor string")
+    if text.strip() == "null" and "null" in types:
+        value = None
+    else:
+        last_error = None
+        value = None
+        ok = False
+        for t in types:
+            if t == "null":
+                continue
+            try:
+                value = _cast_single(text, t)
+                ok = True
+                break
+            except Exception as exc:
+                last_error = exc
+        if not ok:
+            raise ValueError(f"cannot cast to any allowed type; last error: {last_error or 'no type'}")
+    _check_enum_const(value, schema, root, seen)
+    return value
+
+
 def parse_tool_call(wire: str, schemas: list[dict] | None = None) -> ToolCall:
     call = ToolCall(wire=wire)
     text = wire.strip()
@@ -604,9 +702,15 @@ def parse_tool_call(wire: str, schemas: list[dict] | None = None) -> ToolCall:
                 return call
     args: dict = {}
     for pname, raw in params.items():
-        typ = schema["types"].get(pname, "any") if schema is not None else "any"
         try:
-            args[pname] = _cast_param(raw, raw == "", typ)
+            if schema is not None and isinstance(schema.get("schema"), dict):
+                prop = schema.get("properties", {}).get(pname)
+                if not isinstance(prop, dict):
+                    raise ValueError("schema has no type")
+                args[pname] = _cast_by_schema(raw, raw == "", prop, schema["schema"])
+            else:
+                typ = schema["types"].get(pname, "any") if schema is not None else "any"
+                args[pname] = _cast_param(raw, raw == "", typ)
         except Exception as exc:
             call.error = f"param '{pname}': {exc}"
             return call

@@ -172,8 +172,8 @@ def test_ws_errors_and_disconnect(port: int) -> dict:
     # (c) malformed JSON / HTTP requests
     for method, path, data in (("POST", "/v1/chat/completions", b"{bad json"),
                                ("POST", "/v1/messages", b"[]"),
-                               ("POST", "/v1/stream/decode", b"{}"),
-                               ("GET", "/v1/stream/decode", None)):
+                               ("POST", "/v1/stream/prefill", b"{}"),
+                               ("GET", "/v1/stream/prefill", None)):
         req = urllib.request.Request(f"http://127.0.0.1:{port}{path}", data=data,
                                      headers={"Content-Type": "application/json"}, method=method)
         try:
@@ -189,9 +189,9 @@ def test_ws_errors_and_disconnect(port: int) -> dict:
 
 def test_omni_http_errors(port: int) -> dict:
     base = f"http://127.0.0.1:{port}"
-    st, _ = http_json("POST", base + "/v1/stream/decode", {"stream": True})
-    assert st == 400
     st, _ = http_json("POST", base + "/v1/stream/prefill", {"cnt": 1})
+    assert st == 400
+    st, _ = http_json("POST", base + "/v1/stream/omni_init", {})
     assert st == 400
     st, _ = http_json("POST", base + "/sessions/x/close", {})
     assert st == 404

@@ -186,7 +186,7 @@ class Service:
         # and the reasoning_effort words; the Qwen lanes' behavior is unchanged when it is None
         self.family = None
         self.parser_cls = None
-        self.fifo = threading.Lock()
+        self.fifo = threading.RLock()   # re-entrant: multi-step plugin units hold it around nested generate_raw calls
         self.embeddings = threading.local()           # the current request's image embeddings file (GENI)
         self.api_key = ""                              # when set, /v1/* needs it (Bearer or x-api-key)
         # #321: browser pages of these origins may call /v1/* (CORS; "*" = any page - only with an api_key that

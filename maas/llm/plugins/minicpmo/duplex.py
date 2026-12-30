@@ -78,6 +78,11 @@ class MiniCPMDuplexState:
     prefix_ids: list[int] = field(default_factory=list)
     streams: list[MediaStream] = field(default_factory=list)
     opened: bool = False
+    # sliding-window bookkeeping: the system turn is never trimmed; each closed unit keeps its own
+    # token slice + media streams so the oldest units can be dropped when the context fills up.
+    system_ids: list[int] = field(default_factory=list)
+    system_streams: list[MediaStream] = field(default_factory=list)
+    units: list[dict] = field(default_factory=list)
 
 
 class MiniCPMDuplexSession:
@@ -89,6 +94,7 @@ class MiniCPMDuplexSession:
         self.state = MiniCPMDuplexState()
         self.tts_turn_open = False
         self.hidden_n_embd = 2048
+        self.trim_count = 0
         self._open(svc)
 
     def _open(self, svc):
@@ -114,6 +120,9 @@ class MiniCPMDuplexSession:
             self.state.streams.append(ref_stream)
         tokens += tok.encode("<|audio_end|><|im_end|>\n", parse_special=True)
         self.state.prefix_ids = tokens
+        self.state.system_ids = list(tokens)
+        self.state.system_streams = list(self.state.streams)
+        self.state.units = []
         self.state.opened = True
 
     @staticmethod
@@ -170,6 +179,45 @@ class MiniCPMDuplexSession:
         tokens.append(K_AI_SPOKEN_START)
         return tokens, streams
 
+    def _trim_for_unit(self, svc, unit_tokens: list[int], max_new: int) -> None:
+        """Sliding window over complete units when the cumulative duplex prefix would overflow the context.
+
+        The system turn (text + reference audio) is preserved.  When the new prompt diverges after the
+        system prefix, the engine's session match returns 0 and q36 safely resets/re-prefills the trimmed
+        prefix; subsequent units reuse that new prefix again.
+        """
+        ctx = int(getattr(getattr(svc, "engine", None), "max_context", 0) or 0)
+        if ctx <= 0:
+            return
+        reserve = max(int(max_new) + 64, 128)
+        budget = max(64, ctx - 8 - reserve)
+        sys_len = len(self.state.system_ids)
+        if sys_len + len(unit_tokens) > budget:
+            raise ValueError(f"duplex unit ({sys_len + len(unit_tokens)} tokens incl. system) exceeds the "
+                             f"context budget ({budget} of {ctx})")
+        units = self.state.units
+
+        def total() -> int:
+            return sys_len + len(unit_tokens) + sum(len(u["tokens"]) for u in units)
+
+        if total() <= budget:
+            return
+        target = max(sys_len + len(unit_tokens), min(int(budget * 0.6), 512))
+        dropped = 0
+        while units:
+            used = total()
+            if used > budget or (used > target and len(units) > 1):
+                units.pop(0)
+                dropped += 1
+            else:
+                break
+        self.state.prefix_ids = list(self.state.system_ids) + [t for u in units for t in u["tokens"]]
+        self.state.streams = list(self.state.system_streams) + [st for u in units for st in u["streams"]]
+        if dropped:
+            self.trim_count += dropped
+            print(f"[minicpmo] duplex context trim: dropped={dropped} kept_units={len(units)} "
+                  f"tokens={len(self.state.prefix_ids)} budget={budget} ctx={ctx}", flush=True)
+
     def _emit_audio(self, emit, pcm: bytes, input_id: str) -> None:
         if emit is None or not pcm:
             return
@@ -181,6 +229,9 @@ class MiniCPMDuplexSession:
         if emit is not None:
             emit({"type": "response.unit.started", "input_id": input_id})
         unit_tokens, unit_streams = self._unit_tokens(svc, self.workers, inp)
+        gen = inp.get("generation") or {}
+        max_new = int(gen.get("max_new_tokens") or 20)
+        self._trim_for_unit(svc, unit_tokens, max_new)
         prefix = list(self.state.prefix_ids) + unit_tokens
         all_streams = self.state.streams + unit_streams
         emb = None
@@ -188,8 +239,6 @@ class MiniCPMDuplexSession:
             emb = str(self.workers.dir / f"duplex-{uuid.uuid4().hex[:12]}.mme")
             concatenate(all_streams, emb)
         hid = str(self.workers.dir / f"tts-{uuid.uuid4().hex[:12]}.hid") if (want_audio and svc.model_plugin) else None
-        gen = inp.get("generation") or {}
-        max_new = int(gen.get("max_new_tokens") or 20)
         stop_box: list[int] = []
         streamed_text = {"s": ""}
 
@@ -212,8 +261,10 @@ class MiniCPMDuplexSession:
         # llama-omni feeds the stop token (listen / chunk_eos / chunk_tts_eos; chunk_eos at max_new), then the
         # closing slot/unit markers; the next unit's prefix extends this exact sequence (KV prefix reuse).
         stop_tok = stop_box[0] if stop_box else K_CHUNK_EOS
+        unit_slice = unit_tokens + tokens + [stop_tok] + [K_AI_SPOKEN_END, K_UNIT_END]
         self.state.prefix_ids = prefix + tokens + [stop_tok] + [K_AI_SPOKEN_END, K_UNIT_END]
         self.state.streams = all_streams
+        self.state.units.append({"tokens": unit_slice, "streams": list(unit_streams)})
         listen = (stop_tok == K_LISTEN) or (K_LISTEN in tokens)
         text = "" if listen else decode_text(svc, tokens)
         if emit is not None and not listen and text and streamed_text["s"] != text:
