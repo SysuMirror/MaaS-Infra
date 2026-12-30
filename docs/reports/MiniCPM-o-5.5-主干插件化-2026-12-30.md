@@ -149,8 +149,7 @@
 - 多图 + 音频组合验证（两张图 + 音频：转写与图像描述均正确）。
 - `max_slice_nums`：vision worker `SETMAX` 生效并在后续默认请求恢复 `max_slices`（缓存键区分切片数）。
 - 模态 worker 支持 `idle_unload_s` 定时卸载与下次按需启动（线程守护）。
-- TTS `hidden_out` 与 batch 共存策略：模型插件声明 `requires_single_request=True`，服务启动自动剥离 `--batch/--slots`，
-  `generate_raw` 经 FIFO 串行；保证隐藏态单请求 lane 正确性。
+- TTS `hidden_out` 与 batch 共存策略（当时版）：模型插件曾声明 `requires_single_request=True`，服务启动自动剥离 `--batch/--slots`；见第 11 节已升级为 batch 内隐藏态流式导出（`requires_single_request=False`）。
 
 ### 7.6 发布与验证汇总
 - 新不可变 release：`/home/cloud/maas/llm/releases/qwen4-minicpmo-20261230b`
@@ -277,5 +276,56 @@
 ### 10.3 结论与已知限制
 - 混合协议并发**不会出现协议错乱或 5xx**；Q8 2-card 解码速度在并发下保持 ~105–115 tok/s。
 - 单引擎单 KV 会话 + FIFO 的代价：跨协议切换/并发时 TTFT 排队约 0.1–1.4s、少量 full reset（全双工重读前缀；滑窗 trim 后重读 <1s）；全双工在重后台流下 p95 延迟由 0.33s 升到 ~1.57s。
-- 若需更低混合延迟，需要多会话 KV slots（引擎 `n_sess` 单请求模式）或在 TTS hidden_out 单请求 lane 内做请求级调度；当前部署可用、正确性无问题。
+- 若需更低混合延迟，需要多会话 KV slots / 真批处理；第 11 节已实现 `--sessions` 多会话缓存与 `--batch 4` 批槽（含 hidden_out）。
 - 同时修复测试客户端 WSClient 握手时未保留与 101 响应同包到达的 WebSocket 首帧（并发高负载下偶发 Realtime 测试漏 `session.created`；服务端无此问题）。
+
+
+## 11. 2026-12-30 夜：KV 复用、批处理并发与全协议强化（release d）
+
+### 11.1 引擎与调度改造（把原引擎能力补进 MiniCPM 引擎）
+- **多会话 KV 缓存（`--sessions N`）**：单请求模式下保留 N 份会话状态（GDN 递归状态 + K/V + 位置 + 图片映射），
+  `pick_session`/`match_len` 选择最长前缀复用；`--batch 4` 时每个批槽本身就是一份会话缓存，BGEN 准入时可从
+  其它空闲会话 `copy_session` 复制最长匹配前缀（跨协议切换复用对话前缀）。
+- **真批处理 + hidden_out 共存**：`q36 serve` 在 `--batch 4` 下支持 `BGEN/BGENI` 槽位写 HID1（每槽独立
+  `HiddenStreamWriter`）：准入时写 prompt 尾 token 的 hidden，批窗口 `window_plain` 中把每行 `hmain` 写回该槽的
+  HID1（逐条 flush），槽结束/取消时关闭文件；`--batch-mtp` 与 hidden_out 组合显式拒绝。
+- **服务层**：`StrataEngine.generate_batched(..., hidden_out=...)` 将 `hidden_out` 透传到 GEN/GENI/BGEN/BGENI 控制头，
+  隐藏态请求关闭 solo 抢占/让出（`BYIELD`）；`StrataEngine.generate` 不再拒绝 batch 模式下的 hidden_out；
+  MiniCPM 模型插件 `requires_single_request=False`；profile 增加 `--batch 4`（单请求模式仍可用 `--sessions 4`）。
+- **可观测性**：批槽完成/一步结束时输出与单请求相同格式的 `strata serve: session N: prompt ... reused ... generated ...`
+  统计行，benchmark 与线上日志可完整统计批请求的 KV 复用率、fresh read、吞吐。
+- **能力面补全**：OpenAI 工具调用实测可用（非流式 tools 26 tokens 返回 `tool_calls`，`finish_reason=tool_calls`）；
+  原有 FC 约束解码、Realtime、OpenAI 音频输出、视频抽帧、TTS 流式均保留。
+
+### 11.2 并发吞吐与 KV 复用实测（Q8，3 卡，batch 4）
+| 场景 | 结果 |
+| --- | --- |
+| 1 路 OpenAI 流（64 tokens） | decode **106.3–107.5 tok/s**，wall 0.64–0.71s，TTFT 0.05–0.11s |
+| 2 路并发 OpenAI（各 64 tokens） | 每路 decode 79.6–84.9 tok/s，wall 0.875s，聚合 **146.2–146.5 tok/s**（≈1.46×），TTFT 0.055–0.130s |
+| 4 路并发 OpenAI（各 64 tokens） | 每路 decode 58.7–67.6 tok/s，wall 1.18s，聚合 **214.6–216.9 tok/s**（≈2.16×），TTFT 0.055–0.250s |
+| 混合协议（全双工 40 units + OpenAI×2 + Anthropic + Realtime） | 0 errors，13.25s（release c 串行 14.77s）；全双工 p50 0.266s / p95 **1.013s**（原 1.568s）；全双工+API 并发下 OpenAI 每路 26–56 tok/s（4 路共享 GPU），engine 统计 55 请求/514 generated，KV reuse **40940/44146=92.7%**，full reset 5 |
+| 混合协议 + 全双工 TTS（20 units + 4 OpenAI） | 0 errors，6.85s；全双工 p50 0.237s / p95 1.349s，音频 3 events/257KB；OpenAI 54–110 tok/s |
+| 2 路并发 OpenAI（各 30 tokens） | 0 errors，wall 1.40s（原串行 1.95s），每路 74–86 tok/s |
+| **多协议同时并发**（2 条全双工 25 units（其一 TTS）+ FC 20 units + OpenAI 6 + Anthropic 4 + Realtime 4） | **0 errors，24.57s**；全双工 p50 1.05s；FC tool_call 正确、TTS 音频 257KB；OpenAI 23–48 tok/s；Realtime TTFT 0.17–1.98s（共享 2 卡 GPU 竞争代价） |
+| Q8 全栈 harness（release 候选 q36 batch） | **22/22 PASS**（`maas_harness_q8_batch_report.json`） |
+| 协议并发压测（20s，6 workers） | **154 ok / 0 fail / 0 timeout**，7/7 协议错误路径检查 PASS |
+| 长稳（batch 4，TTS+video/20） | 全双工 100 units：0 errors，预热后 p50 0.41s / max 0.48s（首 unit 1.33s 为 worker 懒加载）；FC 40 units TTS：0 errors，p50 0.30s / max 0.33s；长 prompt OpenAI 5419 tokens 200 / 12000 tokens 400，Anthropic 200，omni 200/400 |
+| 插件 CPU 单测 + strata_serve 单测 + C++ sampling | 21/21 OK；13/13 OK；282 checks PASS |
+| GPU 显存 | GPU0 ~23.4GiB / GPU1 ~19.6GiB / GPU2 ~9.8GiB，三卡均实际加载权重 |
+
+### 11.3 发布 d 与生产恢复
+- 新不可变 release：`/home/cloud/maas/llm/releases/qwen4-minicpmo-20261230d`
+  - `strata` `b3e48ab4...`（Qwen4 主干，与 c 相同）
+  - `strata-q36` **`aa657fad70b9a43ecba9e8285a9112d59342e929dd1c5afee4465f70058767d9`**（peer 专家层 + `--sessions` + `--batch` hidden_out + 批槽统计）
+  - `strata-omni-plugin` `f667b640...`、`strata-vision` `acae4a1d...`、tokenizer 同 c
+  - `profiles/minicpmo-o55.json`：Q8_0 + `--peer-device 1 --hybrid-rows 512 --batch 4`，gpu [0,1]，worker_gpu 2
+- 回滚：`ln -sfn /home/cloud/maas/llm/releases/qwen4-minicpmo-20261230c /home/cloud/maas/llm/releases/current && supervisorctl -c /home/cloud/deploy/supervisord.conf restart strata-a`
+- 生产恢复：测试 server/workers 已全部停止；`current -> d`；`strata-a` 启动（按 `active-a.env` 仍跑 Qwen4 3-GPU profile），`health` 正常；
+  `/usr/bin/python3 /home/cloud/tools/verify_contract.py` **20/20 PASS**；`health-watchdog` 已启动运行。MiniCPM profile 已在 release d 中更新为 batch 4，可直接用配置起 18093/8093 测试或切换。
+
+### 11.4 已知限制（更新）
+- 批槽共享同一张 GPU：并发时单流速度下降（4 路约 60–68 tok/s，聚合 216 tok/s）；对延迟敏感的实时对话宜限 1–2 路或单流。
+- 多模态协议请求（duplex/FC/TTS）仍通过 `Service.fifo` 串行保护 KV 单元；普通 OpenAI/Anthropic/Realtime 可与之并行批处理。
+- `--batch-mtp` 与 hidden_out 暂不共存（显式报错）；MiniCPM-o 当前未启用 MTP 头。
+- 多路全双工 + FC 同时高负载时延迟上升明显（如 FC max 2.6s、Realtime TTFT ~2s），但无协议错乱或 5xx。
+- OpenAI 音频输出仍不支持与 tools / structured response_format 组合；视频默认 1fps、最多 8 帧。

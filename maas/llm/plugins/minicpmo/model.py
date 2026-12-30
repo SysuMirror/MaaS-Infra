@@ -13,7 +13,7 @@ from maas.llm.plugins.registry import ModelPlugin, register_model
 
 class MiniCPMModelPlugin(ModelPlugin):
     name = "minicpmo"
-    requires_single_request = True
+    requires_single_request = False
 
     def matches_config(self, cfg: dict, tokenizer=None) -> bool:
         tag = str(cfg.get("model_plugin") or cfg.get("plugin") or cfg.get("arch") or "").strip().lower()
