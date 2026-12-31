@@ -190,6 +190,9 @@ class Service:
         # Priority-aware re-entrant lock: voice/full-duplex (priority 0) > normal (1) > FC non-spoken/think/tool (2).
         # See serve/priority_lock.py; keeps RLock's context-manager / acquire / release API.
         self.fifo = PriorityRLock()
+        # --batch: ordinary OpenAI/Anthropic requests leave one engine slot free for voice/plugin traffic
+        _batch = int(getattr(engine, "batch", 0) or 0)
+        self.normal_gate = threading.Semaphore(max(1, _batch - 1)) if _batch > 0 else None
         self.embeddings = threading.local()           # the current request's image embeddings file (GENI)
         self.api_key = ""                              # when set, /v1/* needs it (Bearer or x-api-key)
         # #321: browser pages of these origins may call /v1/* (CORS; "*" = any page - only with an api_key that
@@ -908,6 +911,8 @@ class Service:
                 kw["embeddings"] = embeddings
             if hidden_out:
                 kw["hidden_out"] = hidden_out
+            if getattr(self.engine, "supports_priority", False):
+                kw["priority"] = priority_of(priority)
             gen = self.engine.generate(list(ids), int(max_new), sampling or {}, cancel, **kw)
             try:
                 for t in gen:
@@ -957,8 +962,10 @@ class Service:
         with self.status_lock:
             self.status["queued"] += 1
         try:
-            # --batch: the engine runs several requests at once (StrataEngine.generate_batched orders them)
-            with (contextlib.nullcontext() if getattr(self.engine, "batch", 0) else self.fifo):
+            # --batch: the engine runs several requests at once (StrataEngine.generate_batched orders them).
+            # normal_gate keeps one slot free for voice/plugin traffic; plugin calls bypass this gate.
+            with (self.normal_gate if (getattr(self.engine, "batch", 0) and self.normal_gate is not None) else
+                  contextlib.nullcontext() if getattr(self.engine, "batch", 0) else self.fifo):
                 try:
                     with self.status_lock:
                         if trace is not None:
@@ -979,8 +986,10 @@ class Service:
                     last_print = time.time()
                     prompt, thought = ids, 0            # thought: the reasoning tokens so far (the budget's count)
                     while True:
-                        gen = self.engine.generate(prompt, max_new - n, sampling, cancel, embeddings=emb) if emb \
-                            else self.engine.generate(prompt, max_new - n, sampling, cancel)
+                        _gkw = {"embeddings": emb} if emb else {}
+                        if getattr(self.engine, "supports_priority", False):
+                            _gkw["priority"] = 1
+                        gen = self.engine.generate(prompt, max_new - n, sampling, cancel, **_gkw)
                         seg, wrap, leaving = [], False, False   # this pass's tokens; the budget is reached; closed
                         try:
                             for t in gen:
@@ -1596,6 +1605,28 @@ def make_handler(svc: Service):
                         result = "loaded"
                     self._json(200, {"status": result, **svc.v1_status()})
                     return
+                if path in ("/v1/sessions/save", "/v1/sessions/load"):
+                    if not self._own_page("session checkpoints can be written"):
+                        return
+                    eng = getattr(svc, "engine", None)
+                    save = path.endswith("/save")
+                    fn = getattr(eng, "session_checkpoint_save" if save else "session_checkpoint_load", None)
+                    if not callable(fn):
+                        raise ValueError("this engine does not support session checkpoints")
+                    ckpt_path = req.get("path")
+                    if not isinstance(ckpt_path, str) or not ckpt_path:
+                        raise ValueError("session checkpoint needs a path")
+                    try:
+                        slot = int(req.get("slot", 0))
+                    except (TypeError, ValueError):
+                        raise ValueError("session checkpoint slot must be an integer") from None
+                    if slot < 0:
+                        raise ValueError("session checkpoint slot must be >= 0")
+                    svc.ensure_loaded()
+                    line = fn(slot, ckpt_path) if save else fn(ckpt_path, slot)
+                    self._json(200, {"status": "saved" if save else "loaded", "slot": slot,
+                                     "path": ckpt_path, "engine": line})
+                    return
                 if path in ("/v1/chat/completions", "/v1/messages", "/v1/chat/completions/batch"):
                     self.record = svc.begin_request(path, req)
                 if path == "/v1/chat/completions/batch":
@@ -1790,13 +1821,15 @@ def make_handler(svc: Service):
             self._json(200, {"object": "list", "model": model or (items[0].get("model") if isinstance(items[0], dict) else None),
                              "data": out, "usage": usage})
 
-        def _openai_audio(self, req, ids, max_new, cancel, audio_req):
+        def _openai_audio(self, req, ids, max_new, cancel, audio_req, tools=None, validator=None, thinking=False):
             """OpenAI chat/completions with audio output (modalities=["text","audio"] / audio={format})."""
             import array as _array
             import base64 as _b64
+            import io as _io
             import socket as _socket
             import wave as _wave
             from maas.llm.plugins.protocols.common import decode_text as _decode_text
+            from maas.llm.adapters.strata_serve.detok import Detokenizer as _Detokenizer
             from maas.llm.plugins.minicpmo.tts_stream import StreamingTTS
 
             plugin = svc.model_plugin
@@ -1804,8 +1837,24 @@ def make_handler(svc: Service):
                 raise ValueError("this model does not support audio output")
             workers = plugin.ensure_workers(svc)
             fmt = str((audio_req or {}).get("format") or "wav").lower()
-            if fmt not in ("wav", "pcm", "pcm16"):
-                raise ValueError("audio.format must be wav, pcm or pcm16")
+            if fmt not in ("wav", "pcm", "pcm16", "mp3"):
+                raise ValueError("audio.format must be wav, pcm, pcm16 or mp3")
+            try:
+                speed = float((audio_req or {}).get("speed") or req.get("speed") or 1.0)
+            except (TypeError, ValueError):
+                speed = 1.0
+            if not (0.5 <= speed <= 2.0):
+                raise ValueError("audio.speed must be between 0.5 and 2.0")
+            voice = (audio_req or {}).get("voice")
+            if voice is None:
+                voice = req.get("voice")
+            if voice is None:
+                tts_seed = int(workers.seed)
+            elif str(voice).lstrip("-").isdigit():
+                tts_seed = int(str(voice))
+            else:
+                import zlib
+                tts_seed = int(zlib.crc32(str(voice).encode("utf-8")) & 0x7FFFFFFF)
             hid = str(workers.dir / f"openai-audio-{uuid.uuid4().hex[:12]}.hid")
             defaults = {**svc.sampling_defaults, **getattr(svc, "shared", {})}
             keys = ("temperature", "top_p", "top_k", "min_p", "repetition_penalty",
@@ -1838,28 +1887,93 @@ def make_handler(svc: Service):
                     w.writeframes(out.tobytes())
                 return buf.getvalue()
 
+            def convert_audio(wav_bytes: bytes, want_fmt: str, rate: float) -> tuple[bytes, str]:
+                """Return (bytes, format) for wav/pcm16/mp3 with optional speech speed (ffmpeg atempo)."""
+                if want_fmt in ("wav", "pcm", "pcm16") and abs(rate - 1.0) < 1e-4:
+                    if want_fmt == "wav":
+                        return wav_bytes, "wav"
+                    with _wave.open(_io.BytesIO(wav_bytes), "rb") as w:
+                        return w.readframes(w.getnframes()), "pcm16"
+                import shutil as _shutil
+                import subprocess as _subprocess
+                exe = "/shared/opt/ffmpeg/7/bin/ffmpeg"
+                if not os.path.exists(exe):
+                    exe = _shutil.which("ffmpeg") or "ffmpeg"
+                tmpdir = workers.dir
+                src = tmpdir / f"openai-audio-{uuid.uuid4().hex[:12]}.wav"
+                src.write_bytes(wav_bytes)
+                atempo = f",atempo={rate:.4f}" if abs(rate - 1.0) >= 1e-4 else ""
+                try:
+                    if want_fmt == "mp3":
+                        out = src.with_suffix(".mp3")
+                        cmd = [exe, "-y", "-v", "error", "-i", str(src), "-filter:a", "atempo=1.0" + atempo,
+                               "-c:a", "libmp3lame", "-b:a", "64k", str(out)]
+                        _subprocess.run(cmd, check=True, timeout=120)
+                        return out.read_bytes(), "mp3"
+                    out = src.with_suffix(".out.wav")
+                    cmd = [exe, "-y", "-v", "error", "-i", str(src), "-filter:a", "atempo=1.0" + atempo,
+                           "-ar", "24000", "-ac", "1", "-c:a", "pcm_s16le", str(out)]
+                    _subprocess.run(cmd, check=True, timeout=120)
+                    raw_wav = out.read_bytes()
+                    if want_fmt == "wav":
+                        out.unlink(missing_ok=True)
+                        return raw_wav, "wav"
+                    with _wave.open(_io.BytesIO(raw_wav), "rb") as w:
+                        pcm = w.readframes(w.getnframes())
+                    out.unlink(missing_ok=True)
+                    return pcm, "pcm16"
+                finally:
+                    src.unlink(missing_ok=True)
+
+            if req.get("stream") and (tools or validator is not None):
+                raise ValueError("audio + tools/structured output currently requires stream=false")
+            if req.get("stream") and (fmt == "mp3" or abs(speed - 1.0) >= 1e-4):
+                raise ValueError("audio.format=mp3 and audio.speed currently require stream=false")
+            _gate = getattr(svc, "normal_gate", None) if getattr(getattr(svc, "engine", None), "batch", 0) else None
             if not req.get("stream"):
-                tokens, finish = svc.generate_raw(ids, max_new, sampling=sampling, hidden_out=hid,
-                                                  cancel=cancel, on_token=None)
-                text = _decode_text(svc, tokens)
+                with (_gate if _gate is not None else contextlib.nullcontext()):
+                    tokens, finish = svc.generate_raw(ids, max_new, sampling=sampling, hidden_out=hid,
+                                                      cancel=cancel, on_token=None)
+                _detok = _Detokenizer(svc.tok)
+                text = "".join(_detok.push(t) for t in tokens)
+                tool_calls = []
+                if tools:
+                    from serve.frontend import OutputParser as _OutputParser
+                    parser = _OutputParser(thinking=bool(thinking), tools=tools, stream_tools=False)
+                    evs = parser.feed(text) + parser.finish()
+                    content = "".join(pev.text for pev in evs if pev.kind == "content")
+                    for pev in evs:
+                        if pev.kind == "tool_call":
+                            tool_calls.append({"id": pev.call.id, "type": "function",
+                                               "function": {"name": pev.call.name,
+                                                            "arguments": json.dumps(pev.call.arguments, ensure_ascii=False)}})
+                    if content != text:
+                        text = content
+                    if tool_calls:
+                        finish = "tool_calls"
+                if validator is not None:
+                    from serve.structured import validated_json as _validated_json
+                    text = _validated_json(text, validator, finish)
+                if tool_calls:
+                    Path(hid).unlink(missing_ok=True)
+                    msg = {"role": "assistant", "content": text or None, "tool_calls": tool_calls}
+                    out = {"id": cid, "object": "chat.completion", "created": created, "model": model,
+                           "choices": [{"index": 0, "message": msg, "finish_reason": finish}],
+                           "usage": {"prompt_tokens": len(ids), "completion_tokens": len(tokens),
+                                     "total_tokens": len(ids) + len(tokens)},
+                           "engine_version": ev, "engine_build": eb}
+                    return self._json(200, out)
                 wav = workers.dir / f"openai-audio-{uuid.uuid4().hex[:12]}.wav"
-                tts_info = plugin.synthesize_speech(svc, hid, wav)
+                tts_info = plugin.synthesize_speech(svc, hid, wav, seed=tts_seed)
                 raw = wav.read_bytes()
-                # re-encode from the 24 kHz WAV payload
-                import io as _io
-                with _wave.open(str(wav), "rb") as w:
-                    pcm16 = w.readframes(w.getnframes())
                 wav.unlink(missing_ok=True)
                 Path(hid).unlink(missing_ok=True)
-                if fmt == "wav":
-                    data_b64 = _b64.b64encode(raw).decode("ascii")
-                    afmt = "wav"
-                else:
-                    data_b64 = _b64.b64encode(pcm16).decode("ascii")
-                    afmt = "pcm16"
+                data, afmt = convert_audio(raw, fmt, speed)
+                data_b64 = _b64.b64encode(data).decode("ascii")
                 msg = {"role": "assistant", "content": text,
                        "audio": {"id": audio_id, "data": data_b64, "format": afmt,
-                                 "sample_rate": 24000, "transcript": text}}
+                                 "sample_rate": 24000, "transcript": text,
+                                 "speed": speed, "voice": voice if voice is not None else str(tts_seed)}}
                 out = {"id": cid, "object": "chat.completion", "created": created, "model": model,
                        "choices": [{"index": 0, "message": msg, "finish_reason": finish}],
                        "usage": {"prompt_tokens": len(ids), "completion_tokens": len(tokens),
@@ -1867,7 +1981,7 @@ def make_handler(svc: Service):
                        "engine_version": ev, "engine_build": eb}
                 return self._json(200, out)
 
-            tts = StreamingTTS(svc, "simplex", workers.seed)
+            tts = StreamingTTS(svc, "simplex", tts_seed)
             try:
                 tts.begin(hid)
             except Exception:
@@ -1920,8 +2034,9 @@ def make_handler(svc: Service):
                         except Exception:
                             pass
 
-                tokens, finish = svc.generate_raw(ids, max_new, sampling=sampling, hidden_out=hid,
-                                                  cancel=cancel, on_token=on_token)
+                with (_gate if _gate is not None else contextlib.nullcontext()):
+                    tokens, finish = svc.generate_raw(ids, max_new, sampling=sampling, hidden_out=hid,
+                                                      cancel=cancel, on_token=on_token)
                 text = _decode_text(svc, tokens)
                 prev = emitted["text"]
                 if text != prev:
@@ -1996,11 +2111,11 @@ def make_handler(svc: Service):
             modalities = req.get("modalities")
             want_audio = (isinstance(modalities, list) and "audio" in modalities) or audio_req is not None
             if want_audio:
-                if validator is not None or use_mcp or tools:
-                    raise ValueError("audio output with structured output or tools is not supported")
+                if use_mcp:
+                    raise ValueError("audio output with MCP tools is not supported")
                 cancel = threading.Event()
                 self._watch_client(cancel)
-                return self._openai_audio(req, ids, max_new, cancel, audio_req)
+                return self._openai_audio(req, ids, max_new, cancel, audio_req, tools=tools, validator=validator, thinking=thinking)
             req, kw, ids, thinking, max_new = svc.fit_thinking_near_limit(
                 req, kw, messages, tools, ids, thinking, max_new, max_req)
             _debug_req("openai", req, messages, tools, max_new, thinking, len(ids))

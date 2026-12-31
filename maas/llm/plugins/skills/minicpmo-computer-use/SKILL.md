@@ -13,9 +13,9 @@ description: 用 MiniCPM-o 5.5 的 WebSocket /backend 全双工接口 + 视频�
 - MiniCPM-o 5.5 输出只有 **文本 + 24kHz 语音 + tool_call**；输入 text/image/audio/video frames；**不能生图/生视频**。
 
 **当前部署注意**：
-- 生产 `strata-a`（:8093）目前跑的是 Qwen4 profile；MiniCPM-o 5.5 已打进不可变 release
-  `/home/cloud/maas/llm/releases/qwen4-minicpmo-20261230e`（`profiles/minicpmo-o55.json`）。
-- 测试/调试 MiniCPM 服务可用：`/home/cloud/logs/minicpmo-server/config-q8-final.json`（端口 18093）。
+- MiniCPM-o 5.5 已打进不可变 release `/home/cloud/maas/llm/releases/qwen4-minicpmo-20261230g`
+  （`profiles/minicpmo-o55.json`；Q8 + batch16 + FP16 paged KV + 3-GPU experts）。
+- 测试/调试 MiniCPM 服务可用：`/home/cloud/logs/minicpmo-server/config-q8-g.json`（端口 18093；最终 3-GPU 配置）。
   启动前确认 GPU0/1 空闲（生产 Qwen4 会占满三卡），测试结束恢复生产，别在生产窗口随意重启。
 - 鉴权：如果服务配置了 `api_key`，WebSocket 握手带 `Authorization: Bearer <key>` 或 `x-api-key: <key>`。
   密钥只放环境变量/密钥管理，不写进代码/git/文档。
@@ -201,6 +201,47 @@ FC 模式下：
 
 ---
 
+## 4.2 同 FC 会话跨 unit 抢占与续跑
+
+FC 会话的 non-spoken（think/tool）unit 运行期间，在同一条 `/backend` WebSocket 上再发 `input.append`（或继续用
+`input.audio.*` 流式音频触发新 unit）时，服务端会把新 unit 路由到**同会话的抢占子会话**：
+
+- 原 FC unit 继续在后台运行并最终照常发出 `response.think.*` / `response.tool_call.*` / `response.unit.committed`；
+- 新 unit 以 `input_id: "preempt_<原input_id>"` 立即得到回复（`response.output.delta` + `response.unit.committed`），
+  通常 ~0.2–0.4s 返回，不会等到 FC unit 结束；
+- 子会话为普通全双工会话（文本 + 可选 TTS），不执行 FC 工具；工具调用仍属于原 FC unit，客户端按 `input_id` 区分事件；
+- 之后在原 FC 会话继续发下一个 unit，或回传 `tool_result`/`standalone_event`，FC 状态机正常续跑；
+- 验证：`plugins/tests/minicpmo_fc_preempt_test.py --port 18093`（长 FC 300-token think 期间注入 voice unit：
+  voice committed 早于 FC committed，随后 f1 unit committed，0 errors）。
+
+## 4.3 视频自动抽帧
+
+`duplex.py` / `fc.py` 的每个 unit 现在直接接受视频源（不再要求客户端自己用 ffmpeg 抽帧）：
+
+- `video_frames`（已有的单帧/base64 列表）保持不变；
+- 顶层 `video` / `video_url` / `input_video` 支持字符串、OpenAI 风格 `{"video_url":{"url":...}}`、或它们的列表；
+- `messages[].content[]` 支持 `{"type":"video"|"video_url"|"input_video", "data"/"source"/"url"/"video_url": ...}`；
+- 源可以是 `data:video/mp4;base64,...`、本地路径、http(s) URL 或裸 base64；服务端用 ffmpeg 以默认 `fps=1.0`、
+  最多 8 帧、长边 ≤896 抽帧后走现有视觉编码器（`workers.video_frames`）。FC `input_mode:"omni"` 仍只保留 1 帧。
+- 验证：全双工 messages/video_url 自动抽帧能正确回答视频中红蓝形状；FC 顶层 `video` 列表不再报错。
+
+## 4.4 会话 checkpoint（paged KV 持久化）
+
+`POST /v1/sessions/save` / `POST /v1/sessions/load`（需 `application/json`，与 `/v1/load` 同样的同源/API key 保护）：
+
+```json
+POST /v1/sessions/save  {"slot": 0, "path": "/tmp/session.ckpt"}
+POST /v1/sessions/load  {"slot": 0, "path": "/tmp/session.ckpt"}
+```
+
+- 保存内容：session 的 paged KV（全部已分配页）、GDN 循环状态（conv + S）、hlast、`live` token 序列、图片 key、
+  `pos` / `rdelta`；文件头带几何/量化校验，不能跨不同 KV 布局或 ctx 加载。
+- 典型用途：长对话在服务重启/换卡/空闲回收后恢复 KV，无需重新 prefill；加载后继续对话能直接复用前缀
+  （实测 1229 token 对话：save 0.065s / load 0.058s，续写只读 23 token、`cache_n=1229`）。
+- 测试：`plugins/tests/minicpmo_checkpoint_test.py --port 18093 --slot 0`。
+
+---
+
 ## 5. 限制与 computer use 实战建议
 
 1. **上下文 8192（release e 默认） + 滑窗裁剪**：duplex/FC 会保留 system + 最近完整 unit，目标约 512 tokens；高分辨率截图一帧可能几百 token，旧截图很快被裁掉。
@@ -210,7 +251,7 @@ FC 模式下：
    - 建议把桌面截图缩到长边 ~1024–1400（参考：1400×700 宽图约 444 visual rows / 总 prompt 484 tokens；640×480 约 324 tokens）。
    - 不需要每步都加音频；纯 computer use 用 `use_tts:false` 可明显降延迟。
 3. **延迟**：全新截图需要 GPU2 vision worker 编码（相同内容有哈希缓存）；首次会懒加载 worker（~1–3s）；全双工无图 unit p50 ~0.2–0.4s（Q8 batch8 profile）。
-4. **并发**：服务端 8 个 batch 槽；共享 GPU，单路实时 computer use 建议 ≤2 路并发。多路高负载会拉长 TTFT/unit 延迟。
+4. **并发**：最终 release g 默认 16 个 batch 槽（`--batch 16`，kVerify 16；FP16 paged KV 省约 2GiB）；短请求可随时插入正在解码的槽（continuous batching）。共享 GPU，单路实时 computer use 建议 ≤2 路并发，多路高负载会拉长 TTFT/unit 延迟。
 5. **listen 事件**：模型可能输出 `kind:"listen"` 表示暂不行动；不要按 100% 必回动作假设，设置客户端超时/重试或下一帧再问。
 6. **错误处理**：
    - `session.closed` + `reason:"invalid_init"`：检查 `mode`/`fc_duplex` 组合（`fc_duplex` 要求 `mode:"full_duplex"`）；
@@ -285,5 +326,5 @@ ws.close()
   ```
 - 代码：`maas/llm/plugins/minicpmo/duplex.py`（O5 全双工）、`maas/llm/plugins/minicpmo/fc.py`（FC）、
   `maas/llm/plugins/protocols/realtime.py`（WS `/backend` 线协议）、`workers.py`（图像/音频/TTS 编码）。
-- 发布 profile：`/home/cloud/maas/llm/releases/qwen4-minicpmo-20261230e/profiles/minicpmo-o55.json`。
-- 性能/限制报告：`docs/reports/MiniCPM-o-5.5-主干插件化-2026-12-30.md` §11–12。
+- 发布 profile：`/home/cloud/maas/llm/releases/qwen4-minicpmo-20261230g/profiles/minicpmo-o55.json`（Q8 + `--batch 16 --kv-fp16` + 3-GPU experts）。
+- 性能/限制报告：`docs/reports/MiniCPM-o-5.5-主干插件化-2026-12-30.md` §11–15。

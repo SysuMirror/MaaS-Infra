@@ -109,7 +109,9 @@ class RealtimeProtocolPlugin(ProtocolPlugin):
         pending_first = first
         st: dict = {"stream": None, "sample_rate": 16000, "vad": True, "chunk_ms": 1000,
                     "vad_params": {}, "seq": 0, "worker": None, "stop": threading.Event(),
-                    "tasks": queue.Queue(), "closed": False}
+                    "tasks": queue.Queue(), "closed": False, "busy": 0,
+                    "busy_lock": threading.Lock(), "preempt_worker": None,
+                    "preempt_session": None, "preempt_tasks": queue.Queue()}
 
         def start_worker() -> None:
             if st["worker"] is not None:
@@ -126,16 +128,75 @@ class RealtimeProtocolPlugin(ProtocolPlugin):
                     try:
                         for ev in prefix:
                             ws.send_json(ev)
-                        if not self._dispatch_custom_input(ws, svc, session, inp):
+                        with st["busy_lock"]:
+                            st["busy"] += 1
+                        try:
+                            ok = self._dispatch_custom_input(ws, svc, session, inp)
+                        finally:
+                            with st["busy_lock"]:
+                                st["busy"] = max(0, st["busy"] - 1)
+                        if not ok:
                             st["stop"].set()
                             break
-                    except Exception:
+                    except Exception as _exc:
+                        import traceback as _tb
+                        _tb.print_exc()
                         st["stop"].set()
                         break
 
             th = threading.Thread(target=run_worker, name="minicpmo-ws-worker", daemon=True)
             th.start()
             st["worker"] = th
+
+        def ensure_preempt_worker() -> bool:
+            """Same FC session: while a long non-spoken unit is running, answer new voice units on
+            a separate full-duplex sub-session so voice stays responsive; the FC unit keeps running
+            and commits afterwards ("preempt now, resume FC in parallel")."""
+            if session is None or not session.fc_duplex:
+                return False
+            if st["preempt_worker"] is not None:
+                return True
+            pre = ConversationSession(session_id=session.session_id, mode="full_duplex",
+                                      use_tts=session.use_tts, generate_audio=session.generate_audio,
+                                      fc_duplex=False, system_text=session.system_text, fc_payload={})
+            st["preempt_session"] = pre
+
+            def run_preempt():
+                while not st["stop"].is_set():
+                    item = st["preempt_tasks"].get()
+                    if item is None:
+                        break
+                    if st["stop"].is_set():
+                        break
+                    inp, prefix = item
+                    try:
+                        for ev in prefix:
+                            ws.send_json(ev)
+                        self._dispatch_custom_input(ws, svc, pre, inp)
+                    except Exception:
+                        import traceback as _tb
+                        _tb.print_exc()
+
+            th = threading.Thread(target=run_preempt, name="minicpmo-fc-preempt", daemon=True)
+            th.start()
+            st["preempt_worker"] = th
+            return True
+
+        def route_input(inp: dict, prefix: list | None = None) -> None:
+            """Route a unit: while a long FC unit is busy, voice/input preempts on the sub-session."""
+            with st["busy_lock"]:
+                busy = st["busy"] > 0 or not st["tasks"].empty()
+            if busy and ensure_preempt_worker():
+                pinp = dict(inp)
+                oid = str(pinp.get("input_id") or f"u{st['seq']}")
+                pinp["input_id"] = oid if oid.startswith("preempt_") else "preempt_" + oid
+                st["preempt_tasks"].put((pinp, list(prefix or [])))
+            else:
+                ensure_worker_if_needed()
+                st["tasks"].put((inp, list(prefix or [])))
+
+        def ensure_worker_if_needed() -> None:
+            start_worker()
 
         def make_stream(sample_rate: int, vad_enabled: bool, chunk_ms: int, vp: dict) -> None:
             st["stream"] = StreamingAudioInput(sample_rate=int(sample_rate), vad=bool(vad_enabled),
@@ -162,7 +223,7 @@ class RealtimeProtocolPlugin(ProtocolPlugin):
                     inp = {"input_id": input_id, "audio_base64": b64}
                     prefix = [{"type": "input.audio.speech_stopped", "session_id": session.session_id,
                                "input_id": input_id, "duration_ms": ev.duration_ms, "reason": ev.reason}]
-                    st["tasks"].put((inp, prefix))
+                    route_input(inp, prefix)
                 elif ev.type == "silence_dropped":
                     ws.send_json({"type": "input.audio.speech_dropped", "session_id": session.session_id,
                                   "duration_ms": ev.duration_ms, "reason": ev.reason})
@@ -202,11 +263,14 @@ class RealtimeProtocolPlugin(ProtocolPlugin):
                     created["model_family"] = "o5"
                     created["fc_duplex"] = True
                 ws.send_json(created)
+                start_worker()
                 continue
             if mtype == "session.close":
                 st["stop"].set()
                 if st["worker"] is not None:
                     st["tasks"].put(None)
+                if st["preempt_worker"] is not None:
+                    st["preempt_tasks"].put(None)
                 if st["stream"] is not None:
                     ws.send_json({"type": "input.audio.stopped", "session_id": session.session_id})
                 ws.send_json({"type": "session.closed", "reason": "client_close", "session_id": session.session_id})
@@ -304,7 +368,7 @@ class RealtimeProtocolPlugin(ProtocolPlugin):
                 return
             inp = msg.get("input") or {}
             if st["worker"] is not None:
-                st["tasks"].put((inp, []))
+                route_input(inp)
                 continue
             if not self._dispatch_custom_input(ws, svc, session, inp):
                 return
