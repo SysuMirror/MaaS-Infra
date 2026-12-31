@@ -681,3 +681,13 @@
 - 发布：`qwen4-minicpmo-20261231i`（base h，profile 仍为 h 参数不启用 dense split；strata-q36 sha `d924a4d5...`）；已备份报告/发布元数据到 MinIO 桶 `qwen-3.8-flash`。
 - 生产：本轮经用户明确同意临时停 `strata-a` + `health-watchdog` 做真实 MiniCPM 测试；测试后已恢复 `strata-a`（Qwen4，pid 3084827）与 `health-watchdog`，`/usr/bin/python3 /home/cloud/tools/verify_contract.py` **20/20 PASS**。
 - 仍未完成/边界：真正跨卡 layer pipeline（按层分 stage，状态/权重按层放置）未做——其单流串行阶段不减少 dense 计算时间，主要面向多流吞吐；dense split 受本机无 P2P 的 PCIe 往返延迟限制未在生产启用；OpenAI realtime 异步取消在 CPU mock 实测，GPU 端真流式尚未单独复测（native /backend 场景已实测）；共享专家整卡放 peer（非 3 卡 row-split）是性能取舍。
+
+## 19. Skill 完善与 Web 接入页（2026-12-31 20:29 北京时间）
+
+- **Skill 更新**：`maas/llm/plugins/skills/minicpmo-computer-use/SKILL.md` 按 release i 重新整理：模型能力/限制、release i 与 profile 路径（已修正 release i profile 内 exe/cwd/tokenizer/worker_exe 指回 i 目录，profile sha `f992e331…`）、协议矩阵（OpenAI/Anthropic/omni_http/native `/backend`/OpenAI `/v1/realtime`/checkpoint）、FC 抢占子会话已更新为 FC fork（tools/历史/独立 call_id 段 + `owns_call`）、video_options/音轨/FC omni 多帧、TTS 参考音色、OpenAI 音频流式组合/MCP、原生与 realtime barge-in、dense split 实验边界与性能/验证命令。
+- **Web 接入页**：主站（ai.ssemarket.cn，`maas/llm/runtime/serve/webapp`）新增「接入」标签页（`#skill`，`src/views/SkillView.vue`）：
+  - Vite 构建时把 `SKILL.md` 内嵌进前端包（`vite.config.js` 读取 skill 文件并通过 define 注入），页面渲染完整 Skill 文档；
+  - 页面顶部展示动态接入地址（OpenAI/Anthropic/TTS `/v1`、WebSocket `/backend` `/v1/realtime`）与部署说明（当前 8093 生产为 Qwen4，MiniCPM 需 release i 的 minicpmo-o55 profile 单独/切换部署）；
+  - 按钮：复制 Skill Markdown、下载 `minicpmo-computer-use.SKILL.md`、安装到「我的工作空间」Skill（复用 `/workspace/skill`，未登录/无 token 时跳登录）；
+  - `store.js` 注册 `skill` tab（中文「接入」/英文 Access），更新 `smoke.mjs`/`verify-live.mjs` 标签页断言；构建产物已发布到 `serve/web`（前端静态文件热加载，无需重启引擎）。
+- **部署/验证**：`vite build` 成功、构建 JS 全量 `node --check` 通过、新旧静态资源差异仅为哈希 chunk 更新（tokens/components/app.css/logo/sprite 不变）、`infra-guide.js` 保留引用；本地 8093 与公网 `https://ai.ssemarket.cn/` 均返回新 `index.html` 与新 `app-CGuhbBxu.js`；`verify_contract.py` **20/20 PASS**。Puppeteer smoke 因容器缺 `libglib-2.0.so.0` 无法在当前环境启动浏览器（构建/语法/HTTP 已验证）。
