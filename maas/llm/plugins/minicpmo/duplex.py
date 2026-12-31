@@ -14,6 +14,7 @@ from pathlib import Path
 
 from maas.llm.plugins.minicpmo import hidden as hidden_mod
 from maas.llm.plugins.minicpmo.workers import video_sources as _video_sources
+from maas.llm.plugins.minicpmo.workers import video_options as _video_options
 from maas.llm.plugins.minicpmo import prompt as prompt_mod
 from maas.llm.plugins.mme1 import MediaRecord, MediaStream, concatenate
 from maas.llm.plugins.protocols.common import decode_text, wav_to_f32_b64
@@ -146,10 +147,12 @@ class MiniCPMDuplexSession:
         streams: list[MediaStream] = []
         frames = inp.get("video_frames") or []
         audio = inp.get("audio_base64")
-        video_srcs = []
+        video_tasks = []
+        top_vopts = _video_options(inp)
         for key in ("video", "video_url", "input_video"):
             if inp.get(key):
-                video_srcs.extend(_video_sources(inp.get(key)))
+                for src in _video_sources(inp.get(key)):
+                    video_tasks.append((src, top_vopts))
         if not frames and not audio and inp.get("messages"):
             # tolerate text-only / turn-shaped payloads on a full-duplex session
             for m in inp["messages"]:
@@ -164,13 +167,26 @@ class MiniCPMDuplexSession:
                             src = it.get("data") or it.get("source") or ""
                             frames.append(src)
                         elif isinstance(it, dict) and it.get("type") in ("video", "video_url", "input_video"):
-                            video_srcs.extend(_video_sources(it))
+                            for src in _video_sources(it):
+                                video_tasks.append((src, _video_options(inp, it)))
                         elif isinstance(it, dict) and it.get("type") == "audio":
                             audio = it.get("data") or audio
-        if video_srcs:
-            for src in video_srcs:
-                for raw in workers.video_frames(src):
+        if video_tasks:
+            for src, vopts in video_tasks:
+                for raw in workers.video_frames(src, max_frames=vopts["max_frames"], fps=vopts["fps"],
+                                                max_side=vopts["max_side"]):
                     frames.append(base64.b64encode(raw).decode("ascii"))
+            if not audio:
+                for src, vopts in video_tasks:
+                    if not vopts.get("extract_audio", True):
+                        continue
+                    try:
+                        wav = workers.video_audio(src)
+                    except Exception:
+                        wav = None
+                    if wav:
+                        audio = wav
+                        break
         if frames:
             tokens.append(K_USER_VIDEO_START)
             for fr in frames:
@@ -179,7 +195,7 @@ class MiniCPMDuplexSession:
                 tokens += prompt_mod._image_tokens(em.stream, tok)
             tokens.append(K_USER_VIDEO_END)
         if audio:
-            em = workers.encode_audio(str(audio))
+            em = workers.encode_audio(audio if isinstance(audio, (bytes, bytearray)) else str(audio))
             rec = em.stream.records[0]
             flagged = MediaStream([MediaRecord(rec.kind, rec.n_tokens, rec.n_embd, rec.group,
                                                rec.grid_h, rec.grid_w, rec.canvas_h, rec.canvas_w,
@@ -235,7 +251,7 @@ class MiniCPMDuplexSession:
         emit({"type": "response.output.delta", "input_id": input_id, "kind": "audio",
               "audio": base64.b64encode(pcm).decode("ascii"), "sample_rate": 24000})
 
-    def step(self, svc, inp: dict, want_audio: bool, emit=None) -> TurnResult:
+    def step(self, svc, inp: dict, want_audio: bool, emit=None, cancel=None) -> TurnResult:
         input_id = str(inp.get("input_id") or "unit")
         if emit is not None:
             emit({"type": "response.unit.started", "input_id": input_id})
@@ -268,7 +284,16 @@ class MiniCPMDuplexSession:
 
         tokens, finish = svc.generate_raw(prefix, max_new, sampling=self._sampling(svc), embeddings=emb,
                                           hidden_out=hid, stop_ids=set(DUPLEX_STOPS), stop_box=stop_box,
-                                          on_token=on_token if emit is not None else None, priority="voice")
+                                          on_token=on_token if emit is not None else None, priority="voice",
+                                          cancel=cancel)
+        if cancel is not None and cancel.is_set():
+            # barge-in: a new speech/input arrived while this unit was generating; drop the partial unit
+            if emb:
+                Path(emb).unlink(missing_ok=True)
+            if hid:
+                Path(hid).unlink(missing_ok=True)
+            return TurnResult(input_id=input_id, text=streamed_text.get("s", ""), finish="interrupted",
+                              unit_index=0, native_events=(emit is not None), interrupted=True)
         # llama-omni feeds the stop token (listen / chunk_eos / chunk_tts_eos; chunk_eos at max_new), then the
         # closing slot/unit markers; the next unit's prefix extends this exact sequence (KV prefix reuse).
         stop_tok = stop_box[0] if stop_box else K_CHUNK_EOS
@@ -294,8 +319,11 @@ class MiniCPMDuplexSession:
                 Path(wav).unlink(missing_ok=True)
             except Exception:
                 audio_b64 = ""
+        interrupted_tts = False
         if want_audio and emit is not None:
-            if listen:
+            if cancel is not None and cancel.is_set():
+                interrupted_tts = True
+            elif listen:
                 if self.tts_turn_open:
                     try:
                         self.workers.tts_stream_chunk([], self.hidden_n_embd, True,
@@ -316,7 +344,7 @@ class MiniCPMDuplexSession:
                             self.workers.tts_stream_begin(True, self.workers.seed)
                             self.tts_turn_open = True
                         self.workers.tts_stream_chunk(pairs, ne, eot,
-                                                      on_pcm=lambda d: self._emit_audio(emit, d, input_id))
+                                                      on_pcm=lambda d: (not (cancel is not None and cancel.is_set())) and self._emit_audio(emit, d, input_id))
                         if eot:
                             self.tts_turn_open = False
                 except Exception:
@@ -326,5 +354,8 @@ class MiniCPMDuplexSession:
             Path(emb).unlink(missing_ok=True)
         if hid:
             Path(hid).unlink(missing_ok=True)
-        return TurnResult(input_id=input_id, text=text, audio_b64=audio_b64, finish=finish,
-                          unit_index=0, listen=listen, native_events=(emit is not None))
+        if cancel is not None and cancel.is_set():
+            interrupted_tts = True
+        return TurnResult(input_id=input_id, text=text, audio_b64=audio_b64,
+                          finish=("interrupted" if interrupted_tts else finish),
+                          unit_index=0, listen=listen, native_events=(emit is not None), interrupted=interrupted_tts)

@@ -941,7 +941,7 @@ class Service:
                     pass
         return tokens, finish
 
-    def run(self, ids, thinking, tools, max_new, sampling, cancel) -> Iterator[tuple[str, object]]:
+    def run(self, ids, thinking, tools, max_new, sampling, cancel, hidden_out=None) -> Iterator[tuple[str, object]]:
         """Yields ("event", Event) as text arrives, then ("done", {"finish": .., "completion_tokens": ..})."""
         budget = self.reasoning_budget(sampling) if thinking else None   # #123: opt-in, off by default
         defaults = {**self.sampling_defaults, **self.shared}   # the config's, then the Chat settings shared with apps
@@ -987,6 +987,8 @@ class Service:
                     prompt, thought = ids, 0            # thought: the reasoning tokens so far (the budget's count)
                     while True:
                         _gkw = {"embeddings": emb} if emb else {}
+                        if hidden_out:
+                            _gkw["hidden_out"] = hidden_out
                         if getattr(self.engine, "supports_priority", False):
                             _gkw["priority"] = 1
                         gen = self.engine.generate(prompt, max_new - n, sampling, cancel, **_gkw)
@@ -1195,8 +1197,77 @@ def _debug_req(api, req, messages, tools, max_new, thinking, prompt_tokens):
 
 
 # ------------------------------------------------------------------------------------------------ MCP tool loop
+def resolve_audio_voice(svc, voice, default_seed: int | None = None):
+    """Resolve audio.voice -> (reference_audio_source|None, seed, display_name, kind).
+
+    Named presets come from config `voices` / `plugins.minicpmo.voices` (name -> path/URL/data URL or
+    {"reference_audio": ..., "seed": ...}); a direct audio path/URL/data URL is treated as a reference voice;
+    numeric or unknown names keep the deterministic seed behaviour.
+    """
+    import zlib
+    cfg = getattr(svc, "plugin_config", None) or {}
+    nested = (cfg.get("plugins") or {}).get("minicpmo") if isinstance(cfg.get("plugins"), dict) else None
+    merged = {**cfg, **(nested or {})}
+    voices = merged.get("voices") if isinstance(merged.get("voices"), dict) else {}
+    if default_seed is None:
+        try:
+            default_seed = int(merged.get("tts_seed", 42))
+        except (TypeError, ValueError):
+            default_seed = 42
+
+    def _seed(name):
+        s = str(name).lstrip("-")
+        if s.isdigit():
+            return int(s)
+        return int(zlib.crc32(str(name).encode("utf-8")) & 0x7FFFFFFF)
+
+    if isinstance(voice, dict):
+        ref = (voice.get("reference_audio") or voice.get("ref_audio") or voice.get("audio") or
+               voice.get("data") or voice.get("path") or voice.get("url"))
+        name = voice.get("name") or voice.get("id") or (str(ref)[:32] if ref else str(default_seed))
+        sd = voice.get("seed")
+        seed = int(sd) if isinstance(sd, (int, float)) or (isinstance(sd, str) and sd.isdigit()) else _seed(name)
+        return (str(ref) if ref else None), seed, str(name), ("reference" if ref else "seed")
+    if voice is None:
+        return None, int(default_seed), str(default_seed), "seed"
+    vstr = str(voice)
+    if vstr in voices:
+        val = voices[vstr]
+        if isinstance(val, dict):
+            ref = (val.get("reference_audio") or val.get("ref_audio") or val.get("audio") or
+                   val.get("data") or val.get("path") or val.get("url"))
+            sd = val.get("seed")
+            seed = int(sd) if isinstance(sd, (int, float)) or (isinstance(sd, str) and sd.isdigit()) else _seed(vstr)
+            return (str(ref) if ref else None), seed, vstr, ("reference" if ref else "seed")
+        if isinstance(val, str) and val:
+            return val, _seed(vstr), vstr, "reference"
+    if vstr.startswith(("data:audio/", "http://", "https://")) or os.path.isfile(vstr):
+        return vstr, _seed(vstr), vstr, "reference"
+    return None, _seed(vstr), vstr, "seed"
+
+
+def _messages_with_voice_ref(messages: list[dict], ref_source: str) -> list[dict]:
+    """Prepend a voice-clone system turn carrying the reference audio (llama-omni turn-based prompt style)."""
+    sys_parts = [
+        {"type": "text", "text": "Clone the voice in the provided audio prompt."},
+        {"type": "audio", "source": ref_source},
+        {"type": "text", "text": "Please assist users while maintaining this voice style. Please answer the user's "
+                                 "questions seriously and in a high quality. Please chat with the user in a highly "
+                                 "human-like and oral style."},
+    ]
+    msgs = list(messages)
+    if msgs and msgs[0].get("role") == "system":
+        existing = msgs[0].get("content")
+        if isinstance(existing, str) and existing.strip():
+            sys_parts.append({"type": "text", "text": existing})
+        elif isinstance(existing, list):
+            sys_parts.extend(existing)
+        msgs = msgs[1:]
+    return [{"role": "system", "content": sys_parts}] + msgs
+
+
 def run_with_mcp(svc: Service, hub, messages, tools, kw, ids, thinking, max_new, max_req, sampling, cancel,
-                 mcp_names):
+                 mcp_names, audio_state=None):
     """Service.run with the MCP tools executed here: the model writes a call to an MCP tool, the server runs it, adds
     the call and its result to the conversation and lets the model continue - up to `max_rounds` times.  Yields what
     Service.run yields (text, thinking, the request's own tool calls) plus ("mcp", {...}) for the tool activity, and
@@ -1210,7 +1281,17 @@ def run_with_mcp(svc: Service, hub, messages, tools, kw, ids, thinking, max_new,
     messages = list(messages)
     while True:
         text, reasoning, calls, own_calls = [], [], [], 0
-        for kind, x in svc.run(ids, thinking, tools, max_new, sampling, cancel):
+        round_hid = None
+        if audio_state is not None:
+            old_hid = audio_state.get("hid")
+            if old_hid:
+                try:
+                    Path(old_hid).unlink(missing_ok=True)
+                except OSError:
+                    pass
+            round_hid = f"{audio_state['prefix']}.r{rounds}.hid"
+            audio_state["hid"] = round_hid
+        for kind, x in svc.run(ids, thinking, tools, max_new, sampling, cancel, hidden_out=round_hid):
             if kind == "done":
                 done = x
                 continue
@@ -1230,6 +1311,12 @@ def run_with_mcp(svc: Service, hub, messages, tools, kw, ids, thinking, max_new,
                     reasoning.append(ev.text)
             yield kind, x
         total += done["completion_tokens"]
+        if audio_state is not None:
+            audio_state.update({"text": "".join(text), "reasoning": "".join(reasoning),
+                                "finish": done["finish"], "own_calls": own_calls,
+                                "mcp_calls": len(calls), "round_text": "".join(text),
+                                "completion_tokens": total, "final_round": rounds,
+                                "prompt_tokens": len(ids)})
         run_them = calls and not own_calls and done["finish"] == "stop" and not cancel.is_set()
         if run_them and rounds >= max_rounds:
             yield "mcp", {"event": "limit", "max_rounds": max_rounds}
@@ -1821,8 +1908,14 @@ def make_handler(svc: Service):
             self._json(200, {"object": "list", "model": model or (items[0].get("model") if isinstance(items[0], dict) else None),
                              "data": out, "usage": usage})
 
-        def _openai_audio(self, req, ids, max_new, cancel, audio_req, tools=None, validator=None, thinking=False):
-            """OpenAI chat/completions with audio output (modalities=["text","audio"] / audio={format})."""
+        def _openai_audio(self, req, ids, max_new, cancel, audio_req, tools=None, validator=None,
+                          thinking=False, mcp_ctx=None, embeddings=None):
+            """OpenAI chat/completions with audio output (modalities=["text","audio"] / audio={format}).
+
+            Supports non-stream and SSE stream, wav/pcm16/mp3, speed 0.5-2.0, deterministic voice seeds or
+            reference-audio voice cloning, tools/structured output and MCP tool rounds.  The incremental
+            StreamingTTS path serves plain pcm16/wav streams; combinations that need final text validation or
+            conversion stream text/tool events and deliver audio at the end of the SSE stream."""
             import array as _array
             import base64 as _b64
             import io as _io
@@ -1848,13 +1941,7 @@ def make_handler(svc: Service):
             voice = (audio_req or {}).get("voice")
             if voice is None:
                 voice = req.get("voice")
-            if voice is None:
-                tts_seed = int(workers.seed)
-            elif str(voice).lstrip("-").isdigit():
-                tts_seed = int(str(voice))
-            else:
-                import zlib
-                tts_seed = int(zlib.crc32(str(voice).encode("utf-8")) & 0x7FFFFFFF)
+            vref, tts_seed, voice_display, voice_kind = resolve_audio_voice(svc, voice, int(workers.seed))
             hid = str(workers.dir / f"openai-audio-{uuid.uuid4().hex[:12]}.hid")
             defaults = {**svc.sampling_defaults, **getattr(svc, "shared", {})}
             keys = ("temperature", "top_p", "top_k", "min_p", "repetition_penalty",
@@ -1867,6 +1954,7 @@ def make_handler(svc: Service):
             model = svc.model_for(req)
             audio_id = "audio_" + uuid.uuid4().hex[:16]
             ev, eb = svc.engine_version(), svc.engine_identity()
+            stream = bool(req.get("stream"))
 
             def f32_to_pcm16(raw: bytes) -> bytes:
                 vals = _array.array("f")
@@ -1874,17 +1962,14 @@ def make_handler(svc: Service):
                 out = _array.array("h", (max(-32767, min(32767, int(round(x * 32767.0)))) for x in vals))
                 return out.tobytes()
 
-            def writer_wav(raw: bytes) -> bytes:
-                import io as _io
-                vals = _array.array("f")
-                vals.frombytes(raw[: len(raw) // 4 * 4])
-                buf = _io.BytesIO()
+            def pcm16_to_wav(pcm: bytes) -> bytes:
+                import io as _io2
+                buf = _io2.BytesIO()
                 with _wave.open(buf, "wb") as w:
                     w.setnchannels(1)
                     w.setsampwidth(2)
                     w.setframerate(24000)
-                    out = _array.array("h", (max(-32767, min(32767, int(round(x * 32767.0)))) for x in vals))
-                    w.writeframes(out.tobytes())
+                    w.writeframes(pcm)
                 return buf.getvalue()
 
             def convert_audio(wav_bytes: bytes, want_fmt: str, rate: float) -> tuple[bytes, str]:
@@ -1899,8 +1984,7 @@ def make_handler(svc: Service):
                 exe = "/shared/opt/ffmpeg/7/bin/ffmpeg"
                 if not os.path.exists(exe):
                     exe = _shutil.which("ffmpeg") or "ffmpeg"
-                tmpdir = workers.dir
-                src = tmpdir / f"openai-audio-{uuid.uuid4().hex[:12]}.wav"
+                src = workers.dir / f"openai-audio-{uuid.uuid4().hex[:12]}.wav"
                 src.write_bytes(wav_bytes)
                 atempo = f",atempo={rate:.4f}" if abs(rate - 1.0) >= 1e-4 else ""
                 try:
@@ -1925,14 +2009,179 @@ def make_handler(svc: Service):
                 finally:
                     src.unlink(missing_ok=True)
 
-            if req.get("stream") and (tools or validator is not None):
-                raise ValueError("audio + tools/structured output currently requires stream=false")
-            if req.get("stream") and (fmt == "mp3" or abs(speed - 1.0) >= 1e-4):
-                raise ValueError("audio.format=mp3 and audio.speed currently require stream=false")
+            def audio_meta(afmt, text: str) -> dict:
+                return {"id": audio_id, "format": afmt, "sample_rate": 24000, "transcript": text,
+                        "speed": speed, "voice": voice_display, "voice_type": voice_kind}
+
+            def synthesize_full(hid_path: str, text: str) -> tuple[bytes, str]:
+                wav = workers.dir / f"openai-audio-{uuid.uuid4().hex[:12]}.wav"
+                try:
+                    plugin.synthesize_speech(svc, hid_path, wav, seed=tts_seed)
+                    raw = wav.read_bytes()
+                finally:
+                    wav.unlink(missing_ok=True)
+                    try:
+                        Path(hid_path).unlink(missing_ok=True)
+                    except OSError:
+                        pass
+                return convert_audio(raw, fmt, speed)
+
+            def cleanup_hid(*paths):
+                for hp in paths:
+                    if hp:
+                        try:
+                            Path(hp).unlink(missing_ok=True)
+                        except OSError:
+                            pass
+
             _gate = getattr(svc, "normal_gate", None) if getattr(getattr(svc, "engine", None), "batch", 0) else None
-            if not req.get("stream"):
-                with (_gate if _gate is not None else contextlib.nullcontext()):
-                    tokens, finish = svc.generate_raw(ids, max_new, sampling=sampling, hidden_out=hid,
+            gate_ctx = _gate if _gate is not None else contextlib.nullcontext()
+
+            # ---------------- MCP audio path (non-stream and stream) ----------------
+            if mcp_ctx is not None:
+                mcp_names = mcp_ctx["mcp_names"]
+                audio_state = {"prefix": str(workers.dir / f"openai-mcp-{uuid.uuid4().hex[:12]}")}
+                if not stream:
+                    own_calls = []
+                    mcp_events = []
+                    with gate_ctx:
+                        for kind, x in run_with_mcp(svc, mcp_ctx["hub"], mcp_ctx["messages"], mcp_ctx["tools"],
+                                                    mcp_ctx["kw"], ids, thinking, max_new, mcp_ctx["max_req"],
+                                                    sampling, cancel, mcp_names, audio_state=audio_state):
+                            if kind == "mcp":
+                                mcp_events.append(x)
+                            elif kind == "event" and getattr(x, "kind", "") == "tool_call" and x.call is not None:
+                                own_calls.append({"id": x.call.id, "type": "function",
+                                                  "function": {"name": x.call.name,
+                                                               "arguments": json.dumps(x.call.arguments, ensure_ascii=False)}})
+                    text = audio_state.get("text", "")
+                    finish = audio_state.get("finish", "stop")
+                    total_completion = int(audio_state.get("completion_tokens") or 0)
+                    prompt_tok = int(audio_state.get("prompt_tokens") or len(ids))
+                    if own_calls:
+                        finish = "tool_calls"
+                        cleanup_hid(audio_state.get("hid"))
+                        msg = {"role": "assistant", "content": text or None, "tool_calls": own_calls}
+                        if mcp_events:
+                            msg["strata_mcp"] = mcp_events
+                        out = {"id": cid, "object": "chat.completion", "created": created, "model": model,
+                               "choices": [{"index": 0, "message": msg, "finish_reason": finish}],
+                               "usage": {"prompt_tokens": prompt_tok, "completion_tokens": total_completion,
+                                         "total_tokens": prompt_tok + total_completion},
+                               "engine_version": ev, "engine_build": eb}
+                        return self._json(200, out)
+                    data, afmt = synthesize_full(audio_state.get("hid") or hid, text)
+                    msg = {"role": "assistant", "content": text, "audio": audio_meta(afmt, text)}
+                    msg["audio"]["data"] = _b64.b64encode(data).decode("ascii")
+                    if mcp_events:
+                        msg["strata_mcp"] = mcp_events
+                    out = {"id": cid, "object": "chat.completion", "created": created, "model": model,
+                           "choices": [{"index": 0, "message": msg, "finish_reason": finish}],
+                           "usage": {"prompt_tokens": prompt_tok, "completion_tokens": total_completion,
+                                     "total_tokens": prompt_tok + total_completion},
+                           "engine_version": ev, "engine_build": eb}
+                    return self._json(200, out)
+                # streaming MCP: stream text / mcp activity, audio at the end from final round hidden
+                self._sse()
+                def chunk(delta, finish=None):
+                    return {"id": cid, "object": "chat.completion.chunk", "created": created,
+                            "model": model, "choices": [{"index": 0, "delta": delta, "finish_reason": finish}]}
+                def write_chunk(c):
+                    self.wfile.write(b"data: " + json.dumps(c, ensure_ascii=False).encode() + b"\n\n")
+                    self.wfile.flush()
+                first = chunk({"role": "assistant", "content": ""})
+                first["engine_version"], first["engine_build"] = ev, eb
+                write_chunk(first)
+                own_calls = []
+                calls_n = 0
+                tool_fin = set()
+                idx_by_id = {}
+                try:
+                    with gate_ctx:
+                        for kind, x in run_with_mcp(svc, mcp_ctx["hub"], mcp_ctx["messages"], mcp_ctx["tools"],
+                                                    mcp_ctx["kw"], ids, thinking, max_new, mcp_ctx["max_req"],
+                                                    sampling, cancel, mcp_names, audio_state=audio_state):
+                            if kind == "ping":
+                                self.wfile.write(b": keep-alive\n\n")
+                                self.wfile.flush()
+                            elif kind == "mcp":
+                                c = chunk({})
+                                c["strata_mcp"] = x
+                                write_chunk(c)
+                            elif kind == "event":
+                                e = x
+                                if e.kind == "content" and e.text:
+                                    write_chunk(chunk({"content": e.text}))
+                                elif e.kind == "reasoning" and e.text:
+                                    write_chunk(chunk({"reasoning_content": e.text}))
+                                elif e.kind == "tool_start" and e.call is not None:
+                                    idx_by_id[e.call.id] = calls_n
+                                    own_calls.append({"id": e.call.id, "type": "function",
+                                                      "function": {"name": e.call.name, "arguments": ""}})
+                                    write_chunk(chunk({"tool_calls": [{"index": calls_n, "id": e.call.id,
+                                                                       "type": "function",
+                                                                       "function": {"name": e.call.name,
+                                                                                    "arguments": ""}}]}))
+                                    calls_n += 1
+                                elif e.kind == "tool_args" and e.call is not None:
+                                    write_chunk(chunk({"tool_calls": [{"index": idx_by_id.get(e.call.id, 0),
+                                                                       "function": {"arguments": e.text}}]}))
+                                elif e.kind == "tool_call" and e.call is not None:
+                                    if e.call.id in idx_by_id:
+                                        tool_fin.add(e.call.id)
+                                    else:
+                                        own_calls.append({"id": e.call.id, "type": "function",
+                                                          "function": {"name": e.call.name,
+                                                                       "arguments": json.dumps(e.call.arguments,
+                                                                                               ensure_ascii=False)}})
+                                        write_chunk(chunk({"tool_calls": [{"index": calls_n, "id": e.call.id,
+                                                                           "type": "function",
+                                                                           "function": {"name": e.call.name,
+                                                                                        "arguments": json.dumps(e.call.arguments, ensure_ascii=False)}}]}))
+                                        tool_fin.add(e.call.id)
+                                        calls_n += 1
+                    text = audio_state.get("text", "")
+                    finish = audio_state.get("finish", "stop")
+                    total_completion = int(audio_state.get("completion_tokens") or 0)
+                    prompt_tok = int(audio_state.get("prompt_tokens") or len(ids))
+                    if calls_n:
+                        finish = "tool_calls" if (finish == "stop" and len(tool_fin) >= calls_n) else finish
+                        cleanup_hid(audio_state.get("hid"))
+                        last = chunk({}, finish)
+                        last["usage"] = {"prompt_tokens": prompt_tok, "completion_tokens": total_completion,
+                                         "total_tokens": prompt_tok + total_completion}
+                        write_chunk(last)
+                        self.wfile.write(b"data: [DONE]\n\n")
+                        self.wfile.flush()
+                        return
+                    data, afmt = synthesize_full(audio_state.get("hid") or hid, text)
+                    write_chunk(chunk({"audio": {**audio_meta(afmt, text),
+                                                 "data": _b64.b64encode(data).decode("ascii")}}))
+                    last = chunk({}, finish)
+                    last["usage"] = {"prompt_tokens": prompt_tok, "completion_tokens": total_completion,
+                                     "total_tokens": prompt_tok + total_completion}
+                    last["audio"] = audio_meta(afmt, text)
+                    write_chunk(last)
+                    self.wfile.write(b"data: [DONE]\n\n")
+                    self.wfile.flush()
+                except (OSError, _socket.error):
+                    cancel.set()
+                    cleanup_hid(audio_state.get("hid"))
+                except Exception as e:
+                    cancel.set()
+                    cleanup_hid(audio_state.get("hid"))
+                    try:
+                        err = {"error": {"type": "server_error", "message": str(e)}}
+                        self.wfile.write(b"data: " + json.dumps(err, ensure_ascii=False).encode() + b"\n\ndata: [DONE]\n\n")
+                        self.wfile.flush()
+                    except Exception:
+                        pass
+                return
+
+            # ---------------- plain non-stream path (no MCP) ----------------
+            if not stream:
+                with gate_ctx:
+                    tokens, finish = svc.generate_raw(ids, max_new, sampling=sampling, hidden_out=hid, embeddings=embeddings,
                                                       cancel=cancel, on_token=None)
                 _detok = _Detokenizer(svc.tok)
                 text = "".join(_detok.push(t) for t in tokens)
@@ -1955,7 +2204,7 @@ def make_handler(svc: Service):
                     from serve.structured import validated_json as _validated_json
                     text = _validated_json(text, validator, finish)
                 if tool_calls:
-                    Path(hid).unlink(missing_ok=True)
+                    cleanup_hid(hid)
                     msg = {"role": "assistant", "content": text or None, "tool_calls": tool_calls}
                     out = {"id": cid, "object": "chat.completion", "created": created, "model": model,
                            "choices": [{"index": 0, "message": msg, "finish_reason": finish}],
@@ -1963,17 +2212,9 @@ def make_handler(svc: Service):
                                      "total_tokens": len(ids) + len(tokens)},
                            "engine_version": ev, "engine_build": eb}
                     return self._json(200, out)
-                wav = workers.dir / f"openai-audio-{uuid.uuid4().hex[:12]}.wav"
-                tts_info = plugin.synthesize_speech(svc, hid, wav, seed=tts_seed)
-                raw = wav.read_bytes()
-                wav.unlink(missing_ok=True)
-                Path(hid).unlink(missing_ok=True)
-                data, afmt = convert_audio(raw, fmt, speed)
-                data_b64 = _b64.b64encode(data).decode("ascii")
-                msg = {"role": "assistant", "content": text,
-                       "audio": {"id": audio_id, "data": data_b64, "format": afmt,
-                                 "sample_rate": 24000, "transcript": text,
-                                 "speed": speed, "voice": voice if voice is not None else str(tts_seed)}}
+                data, afmt = synthesize_full(hid, text)
+                msg = {"role": "assistant", "content": text, "audio": audio_meta(afmt, text)}
+                msg["audio"]["data"] = _b64.b64encode(data).decode("ascii")
                 out = {"id": cid, "object": "chat.completion", "created": created, "model": model,
                        "choices": [{"index": 0, "message": msg, "finish_reason": finish}],
                        "usage": {"prompt_tokens": len(ids), "completion_tokens": len(tokens),
@@ -1981,110 +2222,235 @@ def make_handler(svc: Service):
                        "engine_version": ev, "engine_build": eb}
                 return self._json(200, out)
 
-            tts = StreamingTTS(svc, "simplex", tts_seed)
-            try:
-                tts.begin(hid)
-            except Exception:
+            # ---------------- streaming: plain incremental pcm16/wav (existing fast path) ----------------
+            incremental = (tools is None and validator is None and mcp_ctx is None
+                           and fmt in ("pcm", "pcm16", "wav") and abs(speed - 1.0) < 1e-4)
+            if incremental:
+                tts = StreamingTTS(svc, "simplex", tts_seed)
                 try:
-                    Path(hid).unlink(missing_ok=True)
-                except OSError:
-                    pass
-                raise
+                    tts.begin(hid)
+                except Exception:
+                    cleanup_hid(hid)
+                    raise
+                self._sse()
+                def chunk(delta, finish=None):
+                    return {"id": cid, "object": "chat.completion.chunk", "created": created,
+                            "model": model, "choices": [{"index": 0, "delta": delta, "finish_reason": finish}]}
+                def write_chunk(c):
+                    self.wfile.write(b"data: " + json.dumps(c, ensure_ascii=False).encode() + b"\n\n")
+                    self.wfile.flush()
+                first = chunk({"role": "assistant", "content": ""})
+                first["engine_version"], first["engine_build"] = ev, eb
+                write_chunk(first)
+                stream_tokens: list[int] = []
+                emitted = {"text": ""}
+                closed = {"v": False}
+                try:
+                    def on_pcm(data: bytes):
+                        if closed["v"] or not data:
+                            return
+                        pcm16 = f32_to_pcm16(data)
+                        write_chunk(chunk({"audio": {"id": audio_id, "data": _b64.b64encode(pcm16).decode("ascii"),
+                                                     "format": "pcm16", "sample_rate": 24000,
+                                                     "voice": voice_display, "voice_type": voice_kind}}))
+                    def on_token(tok, idx):
+                        if closed["v"]:
+                            return
+                        stream_tokens.append(tok)
+                        full = _decode_text(svc, stream_tokens)
+                        prev = emitted["text"]
+                        if full != prev:
+                            piece = full[len(prev):] if full.startswith(prev) else full
+                            emitted["text"] = full
+                            if piece:
+                                write_chunk(chunk({"content": piece}))
+                        if tts.open:
+                            try:
+                                tts.drain(wait_s=0.0)
+                                tts.maybe_flush(on_pcm=on_pcm)
+                            except Exception:
+                                pass
+                    with gate_ctx:
+                        tokens, finish = svc.generate_raw(ids, max_new, sampling=sampling, hidden_out=hid, embeddings=embeddings,
+                                                          cancel=cancel, on_token=on_token)
+                    text = _decode_text(svc, tokens)
+                    prev = emitted["text"]
+                    if text != prev:
+                        piece = text[len(prev):] if text.startswith(prev) else text
+                        if piece:
+                            write_chunk(chunk({"content": piece}))
+                    try:
+                        tts.finish(on_pcm=on_pcm)
+                    except Exception:
+                        pass
+                    last = chunk({}, finish)
+                    last["usage"] = {"prompt_tokens": len(ids), "completion_tokens": len(tokens),
+                                     "total_tokens": len(ids) + len(tokens)}
+                    last["audio"] = {"id": audio_id, "transcript": text, "format": "pcm16", "sample_rate": 24000,
+                                     "voice": voice_display, "voice_type": voice_kind}
+                    write_chunk(last)
+                    self.wfile.write(b"data: [DONE]\n\n")
+                    self.wfile.flush()
+                except (OSError, _socket.error):
+                    closed["v"] = True
+                    cancel.set()
+                    try:
+                        tts.abort()
+                    except Exception:
+                        pass
+                except Exception as e:
+                    closed["v"] = True
+                    cancel.set()
+                    try:
+                        tts.abort()
+                    except Exception:
+                        pass
+                    try:
+                        err = {"error": {"type": "server_error", "message": str(e)}}
+                        self.wfile.write(b"data: " + json.dumps(err, ensure_ascii=False).encode() + b"\n\ndata: [DONE]\n\n")
+                        self.wfile.flush()
+                    except Exception:
+                        pass
+                finally:
+                    if tts.open:
+                        try:
+                            tts.abort()
+                        except Exception:
+                            pass
+                    cleanup_hid(hid)
+                return
+
+            # ---------------- streaming: tools / structured / mp3 / speed (delayed audio at end) ----------------
             self._sse()
-            cid2 = cid
-
             def chunk(delta, finish=None):
-                return {"id": cid2, "object": "chat.completion.chunk", "created": created,
+                return {"id": cid, "object": "chat.completion.chunk", "created": created,
                         "model": model, "choices": [{"index": 0, "delta": delta, "finish_reason": finish}]}
-
             def write_chunk(c):
                 self.wfile.write(b"data: " + json.dumps(c, ensure_ascii=False).encode() + b"\n\n")
                 self.wfile.flush()
-
             first = chunk({"role": "assistant", "content": ""})
             first["engine_version"], first["engine_build"] = ev, eb
             write_chunk(first)
-            stream_tokens: list[int] = []
-            emitted = {"text": ""}
-            closed = {"v": False}
-            failed = {"v": False}
+            tool_calls_seen: dict[str, int] = {}
+            tool_calls_done: set[str] = set()
+            calls_n = 0
+            sse_text: list[str] = []
             try:
-                def on_pcm(data: bytes):
-                    if closed["v"] or not data:
+                if validator is not None:
+                    with gate_ctx:
+                        tokens, finish = svc.generate_raw(ids, max_new, sampling=sampling, hidden_out=hid,
+                                                          embeddings=embeddings, cancel=cancel, on_token=None)
+                    _detok = _Detokenizer(svc.tok)
+                    raw_text = "".join(_detok.push(t) for t in tokens)
+                    from serve.structured import validated_json as _validated_json, StructuredOutputError as _SOE
+                    try:
+                        canonical = _validated_json(raw_text, validator, finish)
+                    except _SOE as se:
+                        cleanup_hid(hid)
+                        err = {"error": {"type": "structured_output_failed",
+                                         "code": "structured_output_failed", "message": str(se)}}
+                        self.wfile.write(b"data: " + json.dumps(err, ensure_ascii=False).encode() + b"\n\ndata: [DONE]\n\n")
+                        self.wfile.flush()
                         return
-                    pcm16 = f32_to_pcm16(data)
-                    write_chunk(chunk({"audio": {"id": audio_id, "data": _b64.b64encode(pcm16).decode("ascii"),
-                                                 "format": "pcm16", "sample_rate": 24000}}))
+                    write_chunk(chunk({"content": canonical}))
+                    data, afmt = synthesize_full(hid, canonical)
+                    write_chunk(chunk({"audio": {**audio_meta(afmt, canonical),
+                                                 "data": _b64.b64encode(data).decode("ascii")}}))
+                    last = chunk({}, finish)
+                    last["usage"] = {"prompt_tokens": len(ids), "completion_tokens": len(tokens),
+                                     "total_tokens": len(ids) + len(tokens)}
+                    last["audio"] = audio_meta(afmt, canonical)
+                    write_chunk(last)
+                    self.wfile.write(b"data: [DONE]\n\n")
+                    self.wfile.flush()
+                    return
+                detok = _Detokenizer(svc.tok)
+                parser = None
+                if tools:
+                    from serve.frontend import OutputParser as _OutputParser
+                    parser = _OutputParser(thinking=bool(thinking), tools=tools, stream_tools=True)
+
+                def handle_ev(e):
+                    nonlocal calls_n
+                    if parser is None:
+                        if e.kind == "content" and e.text:
+                            sse_text.append(e.text)
+                            write_chunk(chunk({"content": e.text}))
+                        elif e.kind == "reasoning" and e.text:
+                            write_chunk(chunk({"reasoning_content": e.text}))
+                        return
+                    if e.kind == "content" and e.text:
+                        sse_text.append(e.text)
+                        write_chunk(chunk({"content": e.text}))
+                    elif e.kind == "reasoning" and e.text:
+                        write_chunk(chunk({"reasoning_content": e.text}))
+                    elif e.kind == "tool_start" and e.call is not None:
+                        tool_calls_seen[e.call.id] = calls_n
+                        write_chunk(chunk({"tool_calls": [{"index": calls_n, "id": e.call.id, "type": "function",
+                                                           "function": {"name": e.call.name, "arguments": ""}}]}))
+                        calls_n += 1
+                    elif e.kind == "tool_args" and e.call is not None:
+                        write_chunk(chunk({"tool_calls": [{"index": tool_calls_seen.get(e.call.id, 0),
+                                                           "function": {"arguments": e.text}}]}))
+                    elif e.kind == "tool_call" and e.call is not None:
+                        if e.call.id in tool_calls_seen:
+                            tool_calls_done.add(e.call.id)
+                        else:
+                            tool_calls_seen[e.call.id] = calls_n
+                            tool_calls_done.add(e.call.id)
+                            write_chunk(chunk({"tool_calls": [{"index": calls_n, "id": e.call.id, "type": "function",
+                                                               "function": {"name": e.call.name,
+                                                                            "arguments": json.dumps(e.call.arguments, ensure_ascii=False)}}]}))
+                            calls_n += 1
 
                 def on_token(tok, idx):
-                    if closed["v"]:
-                        return
-                    stream_tokens.append(tok)
-                    full = _decode_text(svc, stream_tokens)
-                    prev = emitted["text"]
-                    if full != prev:
-                        piece = full[len(prev):] if full.startswith(prev) else full
-                        emitted["text"] = full
-                        if piece:
-                            write_chunk(chunk({"content": piece}))
-                    if tts.open:
-                        try:
-                            tts.drain(wait_s=0.0)
-                            tts.maybe_flush(on_pcm=on_pcm)
-                        except Exception:
-                            pass
+                    txt = detok.push(tok)
+                    if parser is not None:
+                        for e in parser.feed(txt):
+                            handle_ev(e)
+                    else:
+                        if txt:
+                            sse_text.append(txt)
+                            write_chunk(chunk({"content": txt}))
 
-                with (_gate if _gate is not None else contextlib.nullcontext()):
-                    tokens, finish = svc.generate_raw(ids, max_new, sampling=sampling, hidden_out=hid,
+                with gate_ctx:
+                    tokens, finish = svc.generate_raw(ids, max_new, sampling=sampling, hidden_out=hid, embeddings=embeddings,
                                                       cancel=cancel, on_token=on_token)
-                text = _decode_text(svc, tokens)
-                prev = emitted["text"]
-                if text != prev:
-                    piece = text[len(prev):] if text.startswith(prev) else text
-                    if piece:
-                        write_chunk(chunk({"content": piece}))
-                try:
-                    tts.finish(on_pcm=on_pcm)
-                except Exception:
-                    pass
+                if parser is not None:
+                    for e in parser.finish():
+                        handle_ev(e)
+                if calls_n:
+                    finish = "tool_calls" if (finish == "stop" and len(tool_calls_done) >= calls_n) else finish
+                    cleanup_hid(hid)
+                    last = chunk({}, finish)
+                    last["usage"] = {"prompt_tokens": len(ids), "completion_tokens": len(tokens),
+                                     "total_tokens": len(ids) + len(tokens)}
+                    write_chunk(last)
+                    self.wfile.write(b"data: [DONE]\n\n")
+                    self.wfile.flush()
+                    return
+                text = "".join(sse_text)
+                data, afmt = synthesize_full(hid, text)
+                write_chunk(chunk({"audio": {**audio_meta(afmt, text),
+                                             "data": _b64.b64encode(data).decode("ascii")}}))
                 last = chunk({}, finish)
                 last["usage"] = {"prompt_tokens": len(ids), "completion_tokens": len(tokens),
                                  "total_tokens": len(ids) + len(tokens)}
-                last["audio"] = {"id": audio_id, "transcript": text, "format": "pcm16", "sample_rate": 24000}
+                last["audio"] = audio_meta(afmt, text)
                 write_chunk(last)
                 self.wfile.write(b"data: [DONE]\n\n")
                 self.wfile.flush()
             except (OSError, _socket.error):
-                closed["v"] = True
                 cancel.set()
-                try:
-                    tts.abort()
-                except Exception:
-                    pass
+                cleanup_hid(hid)
             except Exception as e:
-                # stream has already begun (SSE): surface the error inside the stream and stop
-                closed["v"] = True
-                failed["v"] = True
                 cancel.set()
-                try:
-                    tts.abort()
-                except Exception:
-                    pass
+                cleanup_hid(hid)
                 try:
                     err = {"error": {"type": "server_error", "message": str(e)}}
                     self.wfile.write(b"data: " + json.dumps(err, ensure_ascii=False).encode() + b"\n\ndata: [DONE]\n\n")
                     self.wfile.flush()
                 except Exception:
-                    pass
-            finally:
-                if tts.open:
-                    try:
-                        tts.abort()
-                    except Exception:
-                        pass
-                try:
-                    Path(hid).unlink(missing_ok=True)
-                except OSError:
                     pass
             return
 
@@ -2106,16 +2472,34 @@ def make_handler(svc: Service):
                 use_mcp = bool(extra)
                 tools = (tools or []) + extra or None
             svc.reasoning_budget(req)                         # a bad value is a 400 before anything is sent
-            ids, thinking, max_new = svc.prepare(messages, tools, kw, max_new)
+            _vo = dict(req.get("video_options") or {}) if isinstance(req.get("video_options"), dict) else {}
+            for _k in ("fps", "max_frames", "max_side", "extract_audio"):
+                if req.get("video_" + _k) is not None:
+                    _vo[_k] = req.get("video_" + _k)
+            if _vo:
+                kw = {**kw, "video_options": _vo}
             audio_req = req.get("audio") if isinstance(req.get("audio"), dict) else None
             modalities = req.get("modalities")
             want_audio = (isinstance(modalities, list) and "audio" in modalities) or audio_req is not None
             if want_audio:
+                voice_arg = (audio_req or {}).get("voice")
+                if voice_arg is None:
+                    voice_arg = req.get("voice")
+                vref, _vs, _vd, _vk = resolve_audio_voice(svc, voice_arg)
+                plugin = getattr(svc, "model_plugin", None)
+                if vref and plugin is not None and hasattr(plugin, "synthesize_speech"):
+                    messages = _messages_with_voice_ref(messages, vref)
+            ids, thinking, max_new = svc.prepare(messages, tools, kw, max_new)
+            emb = getattr(svc.embeddings, "path", None)
+            if want_audio:
+                mcp_ctx = None
                 if use_mcp:
-                    raise ValueError("audio output with MCP tools is not supported")
+                    mcp_ctx = {"hub": svc.mcp, "messages": messages, "tools": tools, "kw": kw,
+                               "max_req": max_req, "mcp_names": {t["name"] for t in extra}}
                 cancel = threading.Event()
                 self._watch_client(cancel)
-                return self._openai_audio(req, ids, max_new, cancel, audio_req, tools=tools, validator=validator, thinking=thinking)
+                return self._openai_audio(req, ids, max_new, cancel, audio_req, tools=tools, validator=validator,
+                                          thinking=thinking, mcp_ctx=mcp_ctx, embeddings=emb)
             req, kw, ids, thinking, max_new = svc.fit_thinking_near_limit(
                 req, kw, messages, tools, ids, thinking, max_new, max_req)
             _debug_req("openai", req, messages, tools, max_new, thinking, len(ids))

@@ -311,10 +311,16 @@ class MiniCPMWorkers:
             self._cache_put(key, em)
             return em
 
-    def video_frames(self, source: str | bytes, max_frames: int = 8, fps: float = 1.0) -> list[bytes]:
+    def video_frames(self, source: str | bytes, max_frames: int = 8, fps: float = 1.0,
+                     max_side: int = 896) -> list[bytes]:
         """Decode a video source into PNG frame bytes (ffmpeg); see module-level video_frames."""
         self.last_used = time.time()
-        return _decode_video_frames(source, max_frames=max_frames, fps=fps)
+        return _decode_video_frames(source, max_frames=max_frames, fps=fps, max_side=max_side)
+
+    def video_audio(self, source: str | bytes) -> bytes | None:
+        """Extract the first audio track of a video as 16 kHz mono WAV bytes (None when the video has no audio)."""
+        self.last_used = time.time()
+        return _extract_video_audio(source)
 
     def _cache_put(self, key: str, em: EncodedMedia) -> None:
         self._cache[key] = em
@@ -441,12 +447,54 @@ class MiniCPMWorkers:
             pass
 
 
-def _decode_video_frames(source: str | bytes, max_frames: int = 8, fps: float = 1.0,
+def video_options(inp: dict | None = None, item: dict | None = None) -> dict:
+    """Video extraction knobs: {fps, max_frames, max_side, extract_audio} from request/item fields."""
+    out = {"fps": 1.0, "max_frames": 8, "max_side": 896, "extract_audio": True}
+    srcs = []
+    if isinstance(inp, dict):
+        if isinstance(inp.get("video_options"), dict):
+            srcs.append(inp["video_options"])
+        srcs.append({k: inp.get("video_" + k) for k in ("fps", "max_frames", "max_side", "extract_audio")
+                     if inp.get("video_" + k) is not None})
+    if isinstance(item, dict):
+        srcs.append({k: item.get(k) for k in ("fps", "max_frames", "max_side", "extract_audio")
+                     if item.get(k) is not None})
+        if isinstance(item.get("video_options"), dict):
+            srcs.append(item["video_options"])
+    for src in srcs:
+        for k, v in src.items():
+            if v is None:
+                continue
+            if k == "extract_audio":
+                if isinstance(v, str):
+                    out[k] = v.strip().lower() not in ("0", "false", "no", "off", "")
+                else:
+                    out[k] = bool(v)
+            elif k in ("fps", "max_frames", "max_side"):
+                try:
+                    out[k] = float(v) if k == "fps" else int(v)
+                except (TypeError, ValueError):
+                    pass
+    out["fps"] = max(0.05, min(10.0, float(out["fps"])))
+    out["max_frames"] = max(1, min(64, int(out["max_frames"])))
+    out["max_side"] = max(128, min(2048, int(out["max_side"])))
+    return out
+
+
+def _ffmpeg_exe(ffmpeg: str = "/shared/opt/ffmpeg/7/bin/ffmpeg") -> str:
+    import shutil
+    return ffmpeg if os.path.exists(ffmpeg) else (shutil.which("ffmpeg") or "ffmpeg")
+
+
+def _decode_video_frames(source: str | bytes, max_frames: int = 8, fps: float = 1.0, max_side: int = 896,
                          ffmpeg: str = "/shared/opt/ffmpeg/7/bin/ffmpeg") -> list[bytes]:
     """Decode a video file / URL / base64 blob into up to ``max_frames`` PNG frames (ffmpeg)."""
     import shutil
     import subprocess
-    exe = ffmpeg if os.path.exists(ffmpeg) else (shutil.which("ffmpeg") or "ffmpeg")
+    exe = _ffmpeg_exe(ffmpeg)
+    max_frames = max(1, min(64, int(max_frames)))
+    fps = max(0.05, min(10.0, float(fps)))
+    max_side = max(128, min(2048, int(max_side)))
     data = _load_media_bytes(source)
     tmp = Path(tempfile.mkdtemp(prefix="minicpmo-video-"))
     try:
@@ -454,14 +502,15 @@ def _decode_video_frames(source: str | bytes, max_frames: int = 8, fps: float = 
         src.write_bytes(data)
         outdir = tmp / "frames"
         outdir.mkdir()
-        # sample at fps but cap at max_frames evenly (select frames by index after fps sampling)
-        cmd = [exe, "-v", "error", "-i", str(src), "-vf", f"fps={fps},scale='min(896,iw)':-2",
-               "-frames:v", str(int(max_frames)), str(outdir / "f_%04d.png")]
+        # sample at fps and cap at max_frames; width capped to max_side (height keeps aspect, even)
+        vf = f"fps={fps},scale='min({max_side},iw)':-2"
+        cmd = [exe, "-v", "error", "-i", str(src), "-vf", vf,
+               "-frames:v", str(max_frames), str(outdir / "f_%04d.png")]
         subprocess.run(cmd, check=True, timeout=120)
         frames = [p.read_bytes() for p in sorted(outdir.glob("f_*.png"))]
         if not frames:
             # try a single frame at t=0 (very short videos / odd fps)
-            cmd = [exe, "-v", "error", "-i", str(src), "-vf", "scale='min(896,iw)':-2",
+            cmd = [exe, "-v", "error", "-i", str(src), "-vf", f"scale='min({max_side},iw)':-2",
                    "-frames:v", "1", str(outdir / "one.png")]
             subprocess.run(cmd, check=True, timeout=60)
             one = outdir / "one.png"
@@ -474,4 +523,32 @@ def _decode_video_frames(source: str | bytes, max_frames: int = 8, fps: float = 
         shutil.rmtree(tmp, ignore_errors=True)
 
 
+def _extract_video_audio(source: str | bytes, ffmpeg: str = "/shared/opt/ffmpeg/7/bin/ffmpeg") -> bytes | None:
+    """Extract the first audio stream of a video to 16 kHz mono WAV bytes; None when there is no audio track."""
+    import shutil
+    import subprocess
+    exe = _ffmpeg_exe(ffmpeg)
+    try:
+        data = _load_media_bytes(source)
+    except Exception:
+        return None
+    tmp = Path(tempfile.mkdtemp(prefix="minicpmo-video-audio-"))
+    try:
+        src = tmp / "in.video"
+        out = tmp / "audio.wav"
+        src.write_bytes(data)
+        cmd = [exe, "-y", "-v", "error", "-i", str(src), "-vn", "-ac", "1", "-ar", "16000",
+               "-c:a", "pcm_s16le", str(out)]
+        p = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=120)
+        if p.returncode == 0 and out.exists() and out.stat().st_size > 44:
+            return out.read_bytes()
+        return None
+    except Exception:
+        return None
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
 video_frames = _decode_video_frames
+
+video_audio = _extract_video_audio

@@ -11,6 +11,7 @@ Constrained decoding reuses the engine's generic ``ban_ids`` / ``allow_ids`` sam
 from __future__ import annotations
 
 import base64
+import copy
 import json
 import time
 import uuid
@@ -18,6 +19,7 @@ from pathlib import Path
 
 from maas.llm.plugins.minicpmo import hidden as hidden_mod
 from maas.llm.plugins.minicpmo.workers import video_sources as _video_sources
+from maas.llm.plugins.minicpmo.workers import video_options as _video_options
 from maas.llm.plugins.minicpmo import prompt as prompt_mod
 from maas.llm.plugins.minicpmo.duplex import (
     DEFAULT_REF_AUDIO, K_AI_NON_SPOKEN_END, K_AI_NON_SPOKEN_START, K_AI_SPOKEN_END,
@@ -35,12 +37,12 @@ from maas.llm.plugins.protocols.fc_protocol import Sym, FcFsm, StepOptions, mode
 
 
 class _ToolCallManager:
-    def __init__(self):
+    def __init__(self, id_start: int = 1):
         self.states: dict[str, dict] = {}
         self.pending_started: list[str] = []
         self.pending_errors: list[dict] = []
         self.pending_client: list[dict] = []
-        self.next_id = 1
+        self.next_id = max(1, int(id_start))
 
     def next_call_id(self) -> str:
         cid = f"tc_{self.next_id:06d}"
@@ -169,6 +171,52 @@ class MiniCPMFCState:
         self.tts_turn_open = False
         self.unit_index = 0
         self._cur_tts_pairs: list[tuple[int, list[float]]] = []
+        self._committed: dict | None = None
+        self._snapshot_committed()
+
+    def _snapshot_committed(self) -> None:
+        # committed state for a forked preempt session: only complete units (never the in-progress unit)
+        self._committed = {
+            "prefix_ids": list(self.prefix_ids),
+            "streams": list(self.streams),
+            "units": [{"tokens": list(u["tokens"]), "streams": list(u["streams"])} for u in self.units],
+            "system_ids": list(self.system_ids),
+            "system_streams": list(self.system_streams),
+            "unit_index": self.unit_index,
+            "system_done": self.system_done,
+            "fsm": copy.deepcopy(self.fsm),
+            "tts_turn_open": self.tts_turn_open,
+            "trim_count": self.trim_count,
+        }
+
+    def fork_committed(self, session_id: str = "") -> "MiniCPMFCState":
+        """Clone this FC session's committed history (system, tools, prior units, FSM) for a preempt sub-session.
+
+        The fork keeps FC protocol + tools + history context and uses a disjoint tool_call_id range so calls
+        made by the two branches never collide.
+        """
+        snap = self._committed or {}
+        sid = session_id or self.session_id
+        child = MiniCPMFCState(self.svc, self.plugin, self.payload, session_id=sid)
+        if snap:
+            child.prefix_ids = list(snap["prefix_ids"])
+            child.streams = list(snap["streams"])
+            child.units = [{"tokens": list(u["tokens"]), "streams": list(u["streams"])} for u in snap["units"]]
+            child.unit_index = int(snap["unit_index"])
+            child.system_done = bool(snap["system_done"])
+            child.fsm = copy.deepcopy(snap["fsm"])
+            child.tts_turn_open = bool(snap["tts_turn_open"])
+            child.trim_count = int(snap.get("trim_count") or 0)
+        import time as _time
+        import zlib as _zlib
+        base = 1_000_000 + (int(_time.time() * 1000) % 100000 + (_zlib.crc32(sid.encode("utf-8")) % 1000)) * 1000
+        child.calls = _ToolCallManager(id_start=base)
+        child._forked = True
+        child._snapshot_committed()
+        return child
+
+    def owns_call(self, call_id: str) -> bool:
+        return call_id in self.calls.states or call_id in self.tool_deltas
 
     # ------------------------------------------------------------------ prompt
     def _encode_ordinary(self, text: str) -> list[int]:
@@ -368,10 +416,12 @@ class MiniCPMFCState:
         unit_streams: list[MediaStream] = []
         tokens: list[int] = [K_UNIT]
         frames = inp.get("video_frames") or []
-        video_srcs = []
+        video_tasks = []
+        top_vopts = _video_options(inp)
         for key in ("video", "video_url", "input_video"):
             if inp.get(key):
-                video_srcs.extend(_video_sources(inp.get(key)))
+                for src in _video_sources(inp.get(key)):
+                    video_tasks.append((src, top_vopts))
         if not frames and inp.get("messages"):
             # tolerate turn-shaped payloads on an FC session: only media parts are meaningful
             for m in inp.get("messages") or []:
@@ -380,16 +430,28 @@ class MiniCPMFCState:
                         if it.get("type") == "image":
                             frames.append(it.get("data") or it.get("source") or "")
                         elif it.get("type") in ("video", "video_url", "input_video"):
-                            video_srcs.extend(_video_sources(it))
+                            for src in _video_sources(it):
+                                video_tasks.append((src, _video_options(inp, it)))
                         elif it.get("type") == "audio":
                             inp = dict(inp)
                             inp["audio_base64"] = it.get("data") or inp.get("audio_base64")
-        if video_srcs:
-            for src in video_srcs:
-                for raw in self.workers.video_frames(src):
+        audio = inp.get("audio_base64")
+        if video_tasks:
+            for src, vopts in video_tasks:
+                for raw in self.workers.video_frames(src, max_frames=vopts["max_frames"], fps=vopts["fps"],
+                                                     max_side=vopts["max_side"]):
                     frames.append(base64.b64encode(raw).decode("ascii"))
-        if self.input_mode == "omni" and len(frames) > 1:
-            frames = frames[:1]
+            if not audio:
+                for src, vopts in video_tasks:
+                    if not vopts.get("extract_audio", True):
+                        continue
+                    try:
+                        wav = self.workers.video_audio(src)
+                    except Exception:
+                        wav = None
+                    if wav:
+                        audio = wav
+                        break
         if frames:
             ms = self.max_slice_nums if isinstance(self.max_slice_nums, int) and self.max_slice_nums > 0 else None
             # only 1 frame is supported in omni mode; extra frames concatenate as additional image groups
@@ -399,9 +461,8 @@ class MiniCPMFCState:
                 unit_streams.append(em.stream)
                 img_tokens += prompt_mod._image_tokens(em.stream, self.tok)
             tokens += [K_USER_VIDEO_START] + img_tokens + [K_USER_VIDEO_END]
-        audio = inp.get("audio_base64")
         if audio:
-            em = self.workers.encode_audio(str(audio))
+            em = self.workers.encode_audio(audio if isinstance(audio, (bytes, bytearray)) else str(audio))
             rec = em.stream.records[0]
             flagged = MediaStream([MediaRecord(rec.kind, rec.n_tokens, rec.n_embd, rec.group,
                                                rec.grid_h, rec.grid_w, rec.canvas_h, rec.canvas_w,
@@ -475,6 +536,7 @@ class MiniCPMFCState:
             if self.unit_emb_path:
                 Path(self.unit_emb_path).unlink(missing_ok=True)
                 self.unit_emb_path = None
+            self._snapshot_committed()
             return TurnResult(input_id=input_id, text=spk["text"] if not spk["listen"] else "",
                               finish="stop", unit_index=self.unit_index, listen=bool(spk["listen"]),
                               native_events=True)

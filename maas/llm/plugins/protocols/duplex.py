@@ -24,6 +24,7 @@ class TurnResult:
     unit_index: int = 0
     listen: bool = False
     native_events: bool = False
+    interrupted: bool = False
 
 
 @dataclass
@@ -65,11 +66,17 @@ class ConversationSession:
             return self._native.queue_upstream(kind, payload)
         return False, "not a function-calling session"
 
-    def handle_input(self, svc, inp: dict, emit=None) -> TurnResult:
+    def ensure_native(self, svc):
+        if self._native is None and self.mode == "full_duplex" and self.fc_duplex and \
+                svc is not None and getattr(svc, "model_plugin", None) is not None and \
+                hasattr(svc.model_plugin, "fc_open"):
+            self._native = svc.model_plugin.fc_open(svc, self.fc_payload, self.session_id)
+        return self._native
+
+    def handle_input(self, svc, inp: dict, emit=None, cancel=None) -> TurnResult:
         if self.mode == "full_duplex" and self.fc_duplex and svc.model_plugin is not None \
                 and hasattr(svc.model_plugin, "fc_open"):
-            if self._native is None:
-                self._native = svc.model_plugin.fc_open(svc, self.fc_payload, self.session_id)
+            self.ensure_native(svc)
             res = svc.model_plugin.fc_step(svc, self._native, inp, emit=emit)
             self.unit_index = int(getattr(res, "unit_index", self.unit_index)) + 1
             ref = self._native
@@ -93,7 +100,7 @@ class ConversationSession:
                     emit(ev)
 
             res = svc.model_plugin.duplex_step(svc, self._native, inp, want_audio,
-                                               emit=_emit if emit is not None else None)
+                                               emit=_emit if emit is not None else None, cancel=cancel)
             res.unit_index = self.unit_index
             self.unit_index += 1
             return res
@@ -153,7 +160,8 @@ class ConversationSession:
             try:
                 tokens, finish = svc.generate_raw(ids, max_new, sampling=sampling, embeddings=emb,
                                                   hidden_out=hid, on_token=on_token,
-                                                  priority="voice" if self.mode == "full_duplex" else "normal")
+                                                  priority="voice" if self.mode == "full_duplex" else "normal",
+                                                  cancel=cancel)
             except Exception:
                 if tts is not None:
                     tts.abort()
@@ -187,7 +195,8 @@ class ConversationSession:
             return res
         tokens, finish = svc.generate_raw(ids, max_new, sampling=sampling, embeddings=emb,
                                           hidden_out=hid,
-                                          priority="voice" if self.mode == "full_duplex" else "normal")
+                                          priority="voice" if self.mode == "full_duplex" else "normal",
+                                          cancel=cancel)
         text = decode_text(svc, tokens)
         self.messages.append({"role": "assistant", "content": text})
         audio_b64 = ""

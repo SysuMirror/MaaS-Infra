@@ -238,6 +238,10 @@ POST /v1/sessions/load  {"slot": 0, "path": "/tmp/session.ckpt"}
   `pos` / `rdelta`；文件头带几何/量化校验，不能跨不同 KV 布局或 ctx 加载。
 - 典型用途：长对话在服务重启/换卡/空闲回收后恢复 KV，无需重新 prefill；加载后继续对话能直接复用前缀
   （实测 1229 token 对话：save 0.065s / load 0.058s，续写只读 23 token、`cache_n=1229`；INT8 KV 版本 2 checkpoint 跨重启恢复同样命中）。
+- 流式 OpenAI 音频组合（stream=true）：mp3/speed、audio+tools、audio+structured、audio+MCP 均已支持（文本/tool_calls 实时 SSE，mp3/speed/structured 音频在末尾以对应格式返回；audio+tools 调用时 finish=tool_calls 无音频）。
+- 参考音色：`audio.voice` 可填配置 `voices` 名、直接音频 path/http/data URL 或 `{name,reference_audio,seed}`；参考音经 voice-clone system prompt 注入，`audio.voice_type="reference"`（无参考仍为 seed）。
+- 视频：`video_options`/`video_fps`/`video_max_frames`/`video_max_side`/`video_extract_audio` 可调（默认 fps1/8帧/896，extract_audio=true 自动抽取首条音轨）；FC `input_mode:"omni"` 支持多帧。
+- 实时打断：`/backend` 全双工支持 barge-in（新语音/新 input 取消当前 partial unit，发 `response.interrupted(reason=barge_in)`，不写入前缀，TTS 后续片段不再发送）；场景测试见 `plugins/tests/minicpmo_full_duplex_scenarios_test.py`（打电话/computer use/watch 网课）。
 - 测试：`plugins/tests/minicpmo_checkpoint_test.py --port 18093 --slot 0`。
 
 ---

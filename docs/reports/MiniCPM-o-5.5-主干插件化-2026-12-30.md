@@ -601,3 +601,56 @@
 - 回滚：release g（`qwen4-minicpmo-20261230g`）/ 生产原 f。
 - 提交：outer `99ab5561`（feat/minicpmo55-prod）、inner `5684e91f7`（feat/minicpmo55-adapt）、main（feat/minicpmo55-plugins）见下一条 commit。
 - 生产状态不变：`current` 仍指向 f，`strata-a`/`health-watchdog` 仍 STOPPED（共享 MPS fault + 权限门禁，需用户确认恢复方式）。
+
+
+## 17. 2026-12-31 下午续：协议/功能细节补齐 + 全双工真实场景与实时打断（runtime）
+
+### 17.1 OpenAI 音频全组合（流式 + MCP）
+- `_openai_audio` 重写：保留 plain pcm16/wav 的 `StreamingTTS` 增量路径；新增通用流式路径支持 **audio+tools、audio+structured、mp3、speed、MCP 工具轮次**（stream=true）。
+  - mp3/speed/tools/structured 流式：文本/tool_calls/reasoning 事件实时 SSE；音频在生成/校验结束后合成、转码并以正确格式（wav/pcm16/mp3 + speed）作为音频 chunk 返回；structured 失败输出 `structured_output_failed` SSE 错误。
+  - audio+tools 流式：OutputParser(stream_tools=True) 输出标准 OpenAI `tool_calls` delta（id/name/arguments 分片），finish_reason=tool_calls，无音频；纯文本回复仍流式返回音频。
+  - **audio+MCP**：`_openai` 不再拒绝；`run_with_mcp` 增加 audio_state，逐轮将 hidden_out 写入 HID 文件，只在最终回答轮合成 TTS；流式同样先流文本/tool/mcp 事件，末尾返回音频；own tool_calls 照常返回 finish=tool_calls。
+  - 修复 audio 路径 `embeddings` 传递（图片/音频参考输入）；`Service.run` 增加 hidden_out 参数供 MCP 轮次写 HID。
+- 实测（release h profile，Q8 3 卡）：
+  - stream mp3+speed1.5：0.85s，文本「你好，很高兴见到你！」，音频 mp3(ID3) 16,364B；
+  - stream structured(json_object)+wav：1.10s，内容 `{"city":"Paris","country":"France"}` + wav 311KB；
+  - stream tools（天气）：0.47s，8 个 tool_calls delta 合并 `{"city":"Beijing"}`，finish=tool_calls，0 audio；
+  - stream tools 纯文本「你好。」：0.59s，1 个 pcm16 audio chunk 115,200B，finish=stop；
+  - 非流式 audio+tools/structured（此前已测）+ CPU mock 测试 MCP 非流式/流式（含 mcp 事件、最终 audio）全部 200。
+
+### 17.2 同 FC 会话抢占子会话：FC 协议 + 历史上下文 + 工具路由
+- `MiniCPMFCState` 维护每个已提交 unit 边界的 `_committed` 快照；新增 `fork_committed()`：克隆 system/tools/prior units/prefix_ids/streams/fsm/unit_index 到抢占子会话，并给 fork 分配不冲突的 `tool_call_id` 段；`owns_call()` 支持按 call_id 路由 tool_result/delta/done。
+- `realtime.ensure_preempt_worker` 的抢占子会话改为 `fc_duplex=True` 并用 `fork_committed` 初始化，因此抢占 unit 走完整 FC 槽协议（spoken slot + non-spoken think/tool_call + `response.spoken.end/non_spoken.end/unit.committed`），并携带提交历史与 tools；原 FC unit 继续运行并提交，之后主会话继续。
+- `ConversationSession.ensure_native` 修复首 unit 前发送 `standalone_event`/`tool_result` 报 `not a function-calling session` 的 bug。
+- 实测：tools_only FC 单元 f0 与抢占 v1 均输出 FC 协议事件（think + tool_call）；f0 call_id `tc_000001`、抢占 call_id 落在独立段（如 `tc_96201000`/`tc_10254000`）；客户端用抢占 call_id 回传 `tool_result` 不报错、不关闭主会话，后续 v2 正常 committed；computer_use 场景 3 步分别拿到 `tc_000001..3` 并完成 tool_result 回传。
+
+### 17.3 视频：可配置抽帧 + 自动抽音轨 + FC omni 多帧
+- `workers.video_frames` 新增 `max_side`（默认 896，128–2048 clamp）；`video_options()` 统一解析 `video_options`/`video_fps`/`video_max_frames`/`video_max_side`/`video_extract_audio` 与 item 字段：`{fps:0.05–10, max_frames:1–64, max_side, extract_audio:true}`。
+- 新增 `workers.video_audio()`：ffmpeg 抽取视频首条音轨为 16 kHz 单声道 WAV；`duplex.py`/`fc.py`/`prompt.py` 在无显式音频时自动把视频音轨送入音频编码器，可 `extract_audio:false` 关闭；显式音频优先。
+- FC `input_mode:"omni"` 不再截断为 1 帧，支持多帧编码（与 duplex 一致）。
+- 实测：duplex 带音频视频+`video_options`（fps2/4帧/max_side320）→ 回答画面红框；关闭音轨仍正常；FC omni 3 帧视频 committed 且输出 spoken/think/tool_call；CPU 单测验证 3 帧抽取、音轨 WAV 64KB、无音轨返回 None。
+
+### 17.4 TTS API 真实参考音色
+- `audio.voice` 支持：`voices`/`plugins.minicpmo.voices` 配置映射（名字→路径/URL/data URL 或 `{reference_audio, seed}`）、直接音频 path/http/data URL、`{name, reference_audio, seed}` 对象；缺失时保留确定性 seed 兼容。
+- 参考音色通过 **llama-omni turn-based voice-clone prompt** 注入：system 消息携带 `"Clone the voice in the provided audio prompt." + <audio ref> + 风格说明`，经模型生成 hidden states 再 TTS；响应 audio 元数据增加 `voice_type: "reference" | "seed"`。
+- 实测（同一文本/seed）：无参考（seed）文本「我是MiniCPM系列模型…」wav 361KB；参考 `default_ref_audio.wav` 文本「你好呀，我是面壁智能助手小钢炮…」wav 245KB；参考 `out.wav` wav 299KB；参考 `audio_test_case_0000.wav` wav 226KB；均 voice_type=reference、格式正确。说明：音色差异来自参考音频条件化，未引入外部 speaker embedding 评分。
+
+### 17.5 全双工实时打断（barge-in）与场景测试
+- 新增取消链路：`TurnResult.interrupted`；`ConversationSession.handle_input(..., cancel=)` → `duplex_step(..., cancel)` → `generate_raw(..., cancel=cancel)`；中断的 partial unit 不写入前缀，输出 `response.interrupted(reason=barge_in)` 后仍发 metrics/committed(interrupted=true)（兼容等待 committed 的客户端），TTS 回调在中止后不再发送 audio delta。
+- `realtime.py` worker 每个 unit 维护 `st["cancel"]`；同 `/backend` 全双工会话在 worker busy 时：
+  - VAD `speech_started` 检测到新语音 → 立即 set 取消当前回答；
+  - 新 `input.append` 到达 → 取消当前回答并排队新 unit；
+  - FC 会话仍走抢占子会话（fork FC）逻辑，不影响 FC 工具协议。
+- 新增场景测试 `plugins/tests/minicpmo_full_duplex_scenarios_test.py`：
+  1. **打电话**：`/backend` 全双工 + `use_tts/generate_audio` + streaming PCM VAD；连续 caller 语音，在 assistant 响应途中发送下一句 → `stream_1..4` committed，`stream_3` 在 0.507s 收到 `response.interrupted`，无 late audio、0 errors；
+  2. **computer use**：FC + `computer_action` + 截图 + tool_result 3 步循环 → 3 步全部 committed 且分别返回 `tc_000001..3`，tool_result 路由成功；同会话长 FC unit 期间新截图触发抢占子会话（FC 协议事件 committed），0 errors；
+  3. **watch 网课**：全双工 + 视频帧/视频音轨自动抽取 + TTS；`lesson0/1/2` committed，`lesson1` 在回答中被 `lesson2` 打断（0.691s `response.interrupted`），0 errors。
+  - 结果：`/tmp/minicpmo_full_duplex_scenarios.json`，三个场景 ok=true。
+- 回归：最终 runtime 下 full harness **22/22 PASS**、stream audio **3/3 PASS**；CPU 单测 plugins 8/8、priority 6/6、stream_audio 7/7、stress 13/13、新增 protocol_gaps 4/4 PASS。
+
+### 17.6 仍未完成 / 边界
+- **dense 层内多卡切分 / 真跨卡 layer pipeline 仍未实现**：目前多卡切分仍只有 release h 的 LM head 词表行切分 + routed experts 分摊；每层 attention/GDN/shared-expert dense 权重仍在 GPU0。
+- OpenAI `/v1/realtime` `server_vad` 的响应仍为读循环内同步生成（VAD 3/3 通过，但未实现服务端 speech_started 异步取消 barge-in）；实时打断在原生 `/backend` 全双工验证。
+- audio+MCP 的真实 MCP 服务端到端（非 mock）尚未在 GPU 服务上跑；CPU mock 已覆盖非流式/流式事件与音频。FC 抢占子会话的 committed unit 未回并到主 FC 历史（fork 读取主历史，主分支继续时不含抢占分支）。
+- 视频自动音轨只取首个视频首条音轨；视频 options 有 clamp；TTS 参考音色未接外部 speaker 验证。
+- 生产恢复：测试完成后已重启 `strata-a` + `health-watchdog`，`verify_contract.py` **20/20 PASS**（Qwen4 在线）。
