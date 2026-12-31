@@ -480,3 +480,85 @@
 - 新增集成测试 `plugins/tests/minicpmo_stream_audio_test.py`：**3/3 PASS**（原生 VAD / 原生固定切片 / OpenAI server_vad），结果 `docs/reports/evidence-20261230/maas-plugins-q8-final/stream-audio-report.json`。
 - 原全栈 harness 在流式改动后重跑：**22/22 PASS**（`maas_harness_q8_streaming_report.json`）。
 - 本次为 runtime/Python 改动，引擎 release f 二进制不变；生产已恢复 `strata-a` Qwen4 + watchdog 并复验 20/20。
+
+
+## 15. 2026-12-31 下午：剩余特性全量补齐（release g；引擎 paged KV/SharedKV/FP16/offload/checkpoint + batch16 + runtime 补齐）
+
+### 15.1 同 FC 会话跨 unit 抢占/续跑
+- `protocols/realtime.py`：`/backend` 会话初始化后即启动异步 worker；FC unit 运行期间（`st["busy"]>0` 或队列非空）同 WS 新到的 `input.append`/流式 audio unit 路由到**同会话抢占子会话**（非 FC 全双工 `ConversationSession`，共享 session_id/system prompt；`input_id` 前缀 `preempt_`），原 FC unit 继续运行并最终发出 `response.think.* / tool_call.* / response.unit.committed`；子会话可立即输出文本/可选 TTS 并 `response.unit.committed`；之后 FC 会话继续下一 unit 或 tool_result 正常续跑。FC 事件补齐 `input_id`，便于客户端区分事件归属。
+- 实测（`plugins/tests/minicpmo_fc_preempt_test.py`，最终配置）：
+  - f0（长 FC unit）`0.115s` 开始输出、`f0_committed=3.843s`，305 events（含 think/tool）；
+  - 期间同 WS 注入 voice unit v1：`0.250s` 首事件、`preempt_v1 committed=0.415s`，早于 f0 committed；
+  - f0 完成后发 f1（后续 FC unit）：正常 think/spoken + committed=7.833s；0 errors，ok=true。
+- 旧路径下同会话第二 unit 需等当前 FC unit 完整 committed；现在语音/新 unit 在 0.4s 内返回，FC 继续。
+
+### 15.2 普通 OpenAI/Anthropic 请求纳入全局语音优先调度
+- `server.py`：`Service.normal_gate = Semaphore(batch-1)`（仅 batch 引擎），普通 OpenAI/Anthropic（含 OpenAI audio 生成段）占用最多 batch-1 个槽，保留 1 个槽给语音/插件流量；`Service.run` 与 `generate_raw` 向引擎传递 priority（普通=1、voice=0、low=2）。
+- `engine_ipc.py` `_CtlPriorityLock`：等待队列 `[seq, prompt_tokens, arrived, priority]`，排序键 `(priority, score, seq)`；`StrataEngine.supports_priority=True`；`generate/generate_batched` 接收 priority。
+- 实测（`minicpmo_global_priority_test.py`，7 路普通长流：6 OpenAI + 1 Anthropic，各 600 tokens，8.9s 跑完，0 errors）：
+  - 期间全双工 voice 3 units：`0.286s / 0.196s / 0.224s`（与空载 0.2–0.3s 持平）；ok=true。
+- 单测/回归：`test_minicpmo_priority.py` 6/6；`minicpmo_priority_bench.py` 长 FC 3.79s/289 think deltas，voice 0.294/0.214/0.248s，`voice_wait_max_ms=16.9ms`、`low_yields=98`。
+
+### 15.3 >8 槽与 continuous batching（batch 16）
+- 根因修复：`q36_engine.cu` 的行暂存 `hrow` 各字段原来硬编码 8 行偏移（T>8 时 token/cell/slot/delta 相互覆盖 → illegal memory access）；改为 `kVerify` 动态分段（8 段 × kVerify）；同时 batch rows 在 `T>8` 时不再走单会话 prompt GEMM 分支（该分支不支持多会话 RowSel），改走 paged split-K attention（每 256-cell page 一个 block）。`kVerify = strata::kernels::kWindowMaxT`，16 宽构建需 `-DSTRATA_WINDOW_MAX_T=16` 与 kernels 一致。CMake `engine-build` 以 `-DSTRATA_WINDOW_MAX_T=16` 重配重编。
+- continuous batching 由现有 `generate_batched`（solo→batch 晋升、空闲槽 BGEN、槽内 BT 流式、空闲槽随时接纳新请求）保证；batch16 下实测（`minicpmo_batch16_test.py`，最终配置）：
+  - 16 路并发 OpenAI 64 tok：`1.0s`，16/16 成功，聚合 `212–215 tok/s`；
+  - continuous：8 路长请求（300 tok）运行中 0.3s 后插入 8 路短请求（16 tok）：短请求 `1.10s` 全部完成（103 tok），长请求 `5.29s` 完成 2366 tok，聚合 **447 tok/s**；
+  - 24 路并发（>16 槽排队）：`1.01s`，24/24 成功，0 errors；
+  - 正确性对拍：batch16 与 solo greedy 输出完全一致（Paris）；16 路首都问答全部正确。
+- 启动显存（batch16，8192 ctx）：FP32 paged KV 512 页×10MiB（5.0GiB）+ GDN 状态 ~0.94GiB（3.44GiB 初始估算/会话总 5.94GiB）；FP16 页 5MiB，总 3.44GiB，初始化后 GPU0 余量 11.44→**13.44 GiB**。
+
+### 15.4 paged KV / SharedKV / KV 量化 / host offload / 会话 checkpoint
+- **paged KV**：q36 新增 256-cell 页（每页含全部 10 个 attention 层的 K/V；`--kv-fp16` 时 5MiB/页，FP32 10MiB/页）；每会话 `kv_page[]` 页表 + 设备端 `d_page_tabs[n_sess][page_blocks]`；`k_attn_prep / k_attn_part / k_kv_f16` 模板化按页寻址；页按需分配/释放，`--kv-pages` 可限页数。
+- **SharedKV**：`copy_session(src,dst)` 对完整 256-cell 前缀块**引用共享（refs++，零拷贝）**，仅对末尾 partial 块做私有拷贝（COW）；目标会话后续追加写入新页不污染源会话。实测（强制跨槽复制）`session 0 <- 2 SharedKV: pos=785 shared=3 copied=1`；续写请求只读 20 token、`cache_n=785`、回答 OK；0 errors。
+- **KV 量化 `--kv-fp16`**：KV cache 存 FP16（加载/写/读转换在 kernel 内模板完成），页大小/显存减半；精度验证（14 条 greedy 文本用例 + 长对话）对 FP32：**13/14 输出逐字一致**（1 条同义词 animals→creatures），速度基本持平（205.0 vs 205.8 tok/s 平均单请求口径）。最终 profile 启用 `--kv-fp16`。
+- **host offload `--offload-idle`**：请求结束（BDONE / solo DONE）后把空闲会话的私有页 D2H 到 pinned host 内存并 `cudaFree` 设备页（共享页保留），下次使用时 `ensure_session_pages` 自动 H2D 恢复；实测长 prompt（1227 token）完成后 GPU0 显存回落（多次累计 16074→15906 MiB；单次约 72MiB），续写请求仍命中 `cache_n=1229`、0.059s 返回 APPLE；0 errors。默认 profile 未开启，可按需加 `--offload-idle`。
+- **会话 checkpoint**：引擎 serve 新增 `SNAP <slot> <path>` / `REST <slot> <path>`；Python `StrataEngine.session_checkpoint_save/load` + HTTP `POST /v1/sessions/save|load`（同源/API key 保护）。文件含头校验（KV 类型/ctx/层数/页大小）、live tokens、img keys、GDN conv+S、hlast、全部 KV 页；支持跨引擎重启恢复。
+  - 实测：1227-token 对话 checkpoint 88MB（FP16 KV 25MB + GDN 状态 ~60MB）；save 0.065s / load 0.058s；**重启引擎进程后 load**，续写 `cache_n=1229`、只读 23 token、0.057s 返回 APPLE；不存在路径返回 400。测试脚本 `plugins/tests/minicpmo_checkpoint_test.py` 通过。
+
+### 15.5 OpenAI 音频+tools/structured、TTS API、FC max_new=1、视频自动抽帧
+- **TTS API**（`server.py _openai_audio`）：
+  - `audio.format`: `wav` / `pcm16` / **`mp3`**（ffmpeg libmp3lame 64k；实测 96KB、magic ID3）；`audio.speed` 0.5–2.0（atempo；1.5× 时长/字节数下降）；`audio.voice` 字符串或整数 → 确定性 TTS seed（alice 两次输出字节完全相同，bob 不同）；返回 `audio.speed/voice` 元信息。
+  - 实测：wav 576KB RIFF、mp3 96KB ID3、speed1.5 384KB RIFF、alice 562604B×2 一致、bob 462764B。
+- **音频+tools / structured**（非流式）：`_openai_audio` 支持 tools（OutputParser 解析 function call，返回 `finish_reason=tool_calls`、不合成音频）与 `response_format` schema（`validated_json` 校验后合成音频）。实测：
+  - audio+tools → `tool_calls=[get_weather({"city":"Beijing"})]`、finish=tool_calls；
+  - audio+structured+mp3+speed1.2 → `{"city":"Paris","country":"France"}` + ID3 mp3 135020B。
+  - 修复：音频路径改用 `Detokenizer` 解码（原 `decode_text` 过滤 USER_DEFINED `<tool_call>` 导致无法解析）；修复 Event 变量遮蔽；`stream=true` 与 audio+tools/structured 或 mp3/speed 组合返回明确 400。
+- **FC 每步 max_new=1 优化**：`engine_ipc` 单请求 `alone and left>=1` 走 solo GEN（不再强制 BGEN 槽），`_make_yield_state` 对 `max_new<=1` 关闭 BYIELD；FC 单步约束解码减少槽准入开销；priority bench / preempt 测试 FC 3.79–5.18s 正常。
+- **duplex/FC 视频自动抽帧**：`workers.MiniCPMWorkers.video_frames` + `video_sources()` 规范化顶层 `video/video_url/input_video`（字符串/列表/嵌套 `{"video_url":{"url":...}}`）与 `messages[].content` 视频 part；ffmpeg 默认 fps=1 最多 8 帧、长边≤896。实测 duplex `messages/video` 返回「A red square frame and a blue circle.」，`video_url` 正常；FC 顶层 `video:[data:...]` 不再报 media input 错误。
+
+### 15.6 混合量化模型（Q4_K_M dense + Q8_0 experts）精度验证与默认决策
+- 用 `--tokens/--force/--dump-full-logits` 在 140-prompt + 120-target tokens 的 held-out 中英混合文本上计算 NLL（相同 paged KV/peer 配置）：
+  - Q8_0 基线：NLL **1.7228**，PPL **5.600**，bits/token **2.486**，top-1 **60.0%**（72/120）；
+  - 混合 Q4-dense+Q8-exp：NLL **1.7660**，PPL **5.847**（+4.4%），bits/token **2.548**，top-1 **59.2%**（71/120）；
+  - 同机 standalone 本次测量 prefill/decode 451.5/117.9 vs Q8 690.5/128.9 tok/s（不同加载/缓存状态有波动；此前 harness 曾测 ~167 tok/s 单流），且既有全栈 harness 该模型 21/22（`ws_fc_tts` 行为变化）。
+- **决策：混合量化不设为默认**，继续以 Q8_0 为默认发布；混合 GGUF 保留为实验模型/profile 备选，待更完整的行为回归（尤其 FC/TTS）与更大样本 PPL 通过后再评估。KV FP16 则已验证 13/14 greedy 逐字一致且省 2GiB，默认启用。
+
+### 15.7 最终配置回归汇总（Q8，3 卡，batch16 + FP16 paged KV）
+| 测试 | 结果 |
+| --- | --- |
+| 全栈 harness (`minicpmo_maas_harness.py`) | **22/22 PASS** |
+| 流式音频/VAD (`minicpmo_stream_audio_test.py`) | **3/3 PASS**（native VAD 0.323s / fixed / OpenAI VAD 0.673s） |
+| 单测 plugins / priority / stream_audio / stress | **8/8, 6/6, 7/7, 13/13 PASS** |
+| 协议并发压测（45s / 6 workers） | **473 ok / 0 fail / 0 timeout**，7 protocol checks pass |
+| 长稳（duplex100 + FC40 TTS/video + long prompts 5419） | **0 errors**；duplex p50 0.37s max 0.42s；FC 40 units 40 audio events；long 5419 tok 200 / over 400；context_trims 0 |
+| FC 同会话抢占 (`minicpmo_fc_preempt_test.py`) | **ok=true**（v1 0.415s < f0 3.843s，f1 续跑 committed） |
+| 全局语音优先（7 普通长流并发） | voice 0.286/0.196/0.224s；7 长流全部 200/0 errors |
+| batch16 / continuous / 24 并发 | 16/16 ok；short 1.10s / long 5.29s 447 tok/s；24/24 ok |
+| SharedKV / checkpoint / offload | shared=3 copied=1；跨重启 load cache_n=1229 + APPLE；显存回落 ~72MiB；0 errors |
+| TTS mp3/speed/voice + audio tools/structured + video auto | 全部 200 且字段/格式正确（见 §15.5） |
+| 混合量化精度（120 tok NLL） | PPL 5.847 vs 5.600（+4.4%）→ 不默认 |
+
+### 15.8 发布 g、回滚与生产状态
+- 新不可变 release：`/home/cloud/maas/llm/releases/qwen4-minicpmo-20261230g`
+  - `strata` `b3e48ab4...`（Qwen4 主干不变）；`strata-q36` **`c0d11283cf5128de9efd6ba78051421d741eaf5c503073a87ef25d0cbb621110`**（16-wide build）；`strata-omni-plugin` `f667b640...`；`strata-vision` `acae4a1d...`；tokenizer 同前；`BUILD.json` version `0.1.61-minicpmo-20261230g`；
+  - `profiles/minicpmo-o55.json` sha `27658c4a...`：Q8_0 + `--max-context 8192 --chunk 512 --vision --peer-devices 1,2 --peer-slots 130,95 --hybrid-rows 512 --batch 16 --expert-slots 31 --cpu-assist-pct 2 --cpu-assist-min-rows 8 --kv-fp16`，`gpu:[0,1,2]`，`STRATA_Q36_PEER_THREADS=1`。
+- 回滚 f：`ln -sfn /home/cloud/maas/llm/releases/qwen4-minicpmo-20261230f /home/cloud/maas/llm/releases/current && supervisorctl -c /home/cloud/deploy/supervisord.conf restart strata-a`
+- 代码提交：main `537ff807`（feat/minicpmo55-plugins，runtime+plugins+skills+tests）；outer `9a3e7201`（feat/minicpmo55-prod，q36_engine.cu）；inner `819675a27`（feat/minicpmo55-adapt，同步 q36_engine.cu）。
+- **生产状态（需用户确认后恢复）**：测试 server/workers 已停止；生产 `strata-a` / `health-watchdog` 自 05:49 UTC 起仍 STOPPED；`releases/current` 仍指向 **f**（未切 g）。原因：此前 batch16 非法访存把宿主机共享 MPS server（host PID 158911）打到 FAULT（`cudaSetDevice` 返回 807 MPS server is not ready；`/var/log/nvidia-mps/server.log` 有 failed accept status 807 / unable to shutdown due 5 active clients）；直接 CUDA（`CUDA_MPS_PIPE_DIRECTORY=/tmp/no-mps CUDA_MPS_LOG_DIRECTORY=/tmp/no-mps-log`）实测正常。恢复生产二选一：① 管理员重启宿主机 MPS server 后按原 active-a.env 启动；② 用户批准修改 `~/deploy/engines/active-a.env` 加直接 CUDA env（并选择 current=f 或 g）后启动 `strata-a` + `health-watchdog` 并跑 `verify_contract.py` 20/20。由于权限门禁拦截了生产 release 切换/active-a.env 修改，本会话未越权执行。
+
+### 15.9 未完成/边界（明确列出）
+- **dense 多卡切分 / 真跨卡 pipeline 未实现**：当前三卡分摊的是 routed experts（每层 peer tier + 多卡并发 expert 计算）；GPU0 dense（注意力/GDN/共享专家投影 ~2.65GiB/token）仍在 GPU0，单流仍受其带宽限制。真正把 dense 层/权重切到 GPU1/GPU2 或做跨卡层间 pipeline 需要重写 `forward/layer` 的多设备缓冲区与同步（q36 无 P2P，需 pinned host 中继），并重新放置每层 attention KV 页与 GDN 状态；本次未完成，不应声称已支持。
+- KV 量化实现的是 **FP16 KV**（`--kv-fp16`），未做 int8/Q8 KV；paged KV 目前仅覆盖 attention KV，GDN 循环状态仍每会话常驻显存（checkpoint/offload 随会话状态单独搬运）。
+- `--offload-idle` 只 offload 空闲会话的私有页（共享页保留），且默认 profile 未开启。
+- 生产 `strata-a` 恢复被共享 MPS fault 与权限门禁阻塞（见 §15.8），需用户确认恢复方式；当前 `releases/current` 仍指向 release f，release g 已创建待切换。
