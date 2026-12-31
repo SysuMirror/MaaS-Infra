@@ -433,10 +433,14 @@ class RealtimeProtocolPlugin(ProtocolPlugin):
         pending_text: list[str] = []
         seq = {"ev": 0}
         vad_state = {"stream": None, "rate": 24000, "item_id": None}
+        resp_state = {"thread": None, "cancel": None, "rid": None}
+        seq_lock = threading.Lock()
 
         def nid(prefix: str) -> str:
-            seq["ev"] += 1
-            return f"{prefix}_{seq['ev']:06d}_{uuid.uuid4().hex[:8]}"
+            with seq_lock:
+                seq["ev"] += 1
+                n = seq["ev"]
+            return f"{prefix}_{n:06d}_{uuid.uuid4().hex[:8]}"
 
         def send(ev: dict) -> None:
             ev.setdefault("event_id", nid("event"))
@@ -469,6 +473,8 @@ class RealtimeProtocolPlugin(ProtocolPlugin):
                 if ev.type == "speech_started":
                     item_id = nid("item")
                     vad_state["item_id"] = item_id
+                    if resp_state.get("cancel") is not None:
+                        resp_state["cancel"].set()   # server_vad barge-in: cancel in-flight response
                     send({"type": "input_audio_buffer.speech_started", "audio_start_ms": 0, "item_id": item_id})
                 elif ev.type == "utterance":
                     item_id = vad_state["item_id"] or nid("item")
@@ -508,6 +514,11 @@ class RealtimeProtocolPlugin(ProtocolPlugin):
             pending_text.clear()
             if pcm_override is None:
                 vad_state["item_id"] = None
+            # cancel/join any response still running; server_vad barge-in must not leave two writers
+            if resp_state.get("thread") is not None and resp_state["thread"].is_alive():
+                if resp_state.get("cancel") is not None:
+                    resp_state["cancel"].set()
+                resp_state["thread"].join(timeout=3.0)
             rid = nid("resp")
             item_id = nid("item")
             modalities = cfg.get("modalities") or ["audio", "text"]
@@ -515,6 +526,9 @@ class RealtimeProtocolPlugin(ProtocolPlugin):
             session.use_tts = want_audio
             session.generate_audio = want_audio
             session.system_text = str(cfg.get("instructions") or "You are a helpful assistant.")
+            cancel_ev = threading.Event()
+            resp_state["cancel"] = cancel_ev
+            resp_state["rid"] = rid
             send({"type": "response.created",
                   "response": {"id": rid, "object": "realtime.response", "status": "in_progress",
                                "output": []}})
@@ -527,63 +541,90 @@ class RealtimeProtocolPlugin(ProtocolPlugin):
                   "part": {"type": part_type, "transcript": ""} if want_audio else {"type": "text", "text": ""}})
             emitted = {"text": ""}
 
-            def emit(ev: dict) -> None:
-                kind = ev.get("kind")
-                if kind == "text":
-                    piece = str(ev.get("text") or "")
-                    if not piece:
+            def worker():
+                def emit(ev: dict) -> None:
+                    kind = ev.get("kind")
+                    if cancel_ev.is_set():
                         return
-                    emitted["text"] += piece
-                    if want_audio:
-                        send({"type": "response.audio_transcript.delta", "response_id": rid,
-                              "item_id": item_id, "output_index": 0, "content_index": 0, "delta": piece})
-                    else:
-                        send({"type": "response.output_text.delta", "response_id": rid,
-                              "item_id": item_id, "output_index": 0, "content_index": 0, "delta": piece})
-                elif kind == "audio":
-                    raw_b64 = str(ev.get("audio") or "")
-                    if not raw_b64 or not want_audio:
+                    if kind == "text":
+                        piece = str(ev.get("text") or "")
+                        if not piece:
+                            return
+                        emitted["text"] += piece
+                        if want_audio:
+                            send({"type": "response.audio_transcript.delta", "response_id": rid,
+                                  "item_id": item_id, "output_index": 0, "content_index": 0, "delta": piece})
+                        else:
+                            send({"type": "response.output_text.delta", "response_id": rid,
+                                  "item_id": item_id, "output_index": 0, "content_index": 0, "delta": piece})
+                    elif kind == "audio":
+                        raw_b64 = str(ev.get("audio") or "")
+                        if not raw_b64 or not want_audio:
+                            return
+                        try:
+                            raw = base64.b64decode(raw_b64)
+                        except Exception:
+                            return
+                        vals = array.array("f")
+                        vals.frombytes(raw[: len(raw) // 4 * 4])
+                        pcm16 = array.array("h", (max(-32767, min(32767, int(round(x * 32767.0))))
+                                                  for x in vals)).tobytes()
+                        if not pcm16:
+                            return
+                        send({"type": "response.audio.delta", "response_id": rid, "item_id": item_id,
+                              "output_index": 0, "content_index": 0,
+                              "delta": base64.b64encode(pcm16).decode("ascii")})
+
+                inp = {"input_id": f"item_{uuid.uuid4().hex[:8]}", "streaming": True,
+                       "messages": messages, "generation": {"max_new_tokens": 256}}
+                try:
+                    res = session.handle_input(svc, inp, emit=emit, cancel=cancel_ev)
+                except Exception as exc:
+                    if cancel_ev.is_set():
+                        try:
+                            send({"type": "response.done",
+                                  "response": {"id": rid, "object": "realtime.response", "status": "cancelled",
+                                               "output": []}})
+                        except Exception:
+                            pass
                         return
                     try:
-                        raw = base64.b64decode(raw_b64)
+                        send({"type": "error", "error": {"type": "server_error", "message": str(exc)}})
+                        send({"type": "response.done", "response": {"id": rid, "status": "failed", "output": []}})
                     except Exception:
+                        pass
+                    return
+                try:
+                    if getattr(res, "interrupted", False) or cancel_ev.is_set():
+                        send({"type": "response.done",
+                              "response": {"id": rid, "object": "realtime.response", "status": "cancelled",
+                                           "output": []}})
                         return
-                    vals = array.array("f")
-                    vals.frombytes(raw[: len(raw) // 4 * 4])
-                    pcm16 = array.array("h", (max(-32767, min(32767, int(round(x * 32767.0))))
-                                              for x in vals)).tobytes()
-                    if not pcm16:
-                        return
-                    send({"type": "response.audio.delta", "response_id": rid, "item_id": item_id,
-                          "output_index": 0, "content_index": 0,
-                          "delta": base64.b64encode(pcm16).decode("ascii")})
+                    text = getattr(res, "text", emitted["text"])
+                    if not want_audio:
+                        send({"type": "response.output_text.done", "response_id": rid, "item_id": item_id,
+                              "output_index": 0, "content_index": 0, "text": text})
+                        part = {"type": "text", "text": text}
+                    else:
+                        send({"type": "response.audio_transcript.done", "response_id": rid, "item_id": item_id,
+                              "output_index": 0, "content_index": 0, "transcript": text})
+                        part = {"type": "audio", "transcript": text}
+                    send({"type": "response.content_part.done", "response_id": rid, "item_id": item_id,
+                          "output_index": 0, "content_index": 0, "part": part})
+                    item = {"id": item_id, "type": "message", "role": "assistant", "status": "completed",
+                            "content": [part]}
+                    send({"type": "response.output_item.done", "response_id": rid, "output_index": 0, "item": item})
+                    send({"type": "response.done",
+                          "response": {"id": rid, "object": "realtime.response", "status": "completed",
+                                       "output": [item],
+                                       "usage": {"total_tokens": 0, "input_tokens": 0, "output_tokens": 0}}})
+                except Exception:
+                    # the websocket closed while the response was flushing: nothing left to deliver
+                    return
 
-            inp = {"input_id": f"item_{uuid.uuid4().hex[:8]}", "streaming": True,
-                   "messages": messages, "generation": {"max_new_tokens": 256}}
-            try:
-                res = session.handle_input(svc, inp, emit=emit)
-            except Exception as exc:
-                send({"type": "error", "error": {"type": "server_error", "message": str(exc)}})
-                send({"type": "response.done", "response": {"id": rid, "status": "failed", "output": []}})
-                return
-            text = getattr(res, "text", emitted["text"])
-            if not want_audio:
-                send({"type": "response.output_text.done", "response_id": rid, "item_id": item_id,
-                      "output_index": 0, "content_index": 0, "text": text})
-                part = {"type": "text", "text": text}
-            else:
-                send({"type": "response.audio_transcript.done", "response_id": rid, "item_id": item_id,
-                      "output_index": 0, "content_index": 0, "transcript": text})
-                part = {"type": "audio", "transcript": text}
-            send({"type": "response.content_part.done", "response_id": rid, "item_id": item_id,
-                  "output_index": 0, "content_index": 0, "part": part})
-            item = {"id": item_id, "type": "message", "role": "assistant", "status": "completed",
-                    "content": [part]}
-            send({"type": "response.output_item.done", "response_id": rid, "output_index": 0, "item": item})
-            send({"type": "response.done",
-                  "response": {"id": rid, "object": "realtime.response", "status": "completed",
-                               "output": [item],
-                               "usage": {"total_tokens": 0, "input_tokens": 0, "output_tokens": 0}}})
+            th = threading.Thread(target=worker, name="openai-realtime-response", daemon=True)
+            resp_state["thread"] = th
+            th.start()
 
         send_session_created()
         msg = first_msg
@@ -597,6 +638,8 @@ class RealtimeProtocolPlugin(ProtocolPlugin):
                 self._loop_custom(ws, svc, msg)
                 return
             if mtype == "session.close" or mtype == "disconnect":
+                if resp_state.get("cancel") is not None:
+                    resp_state["cancel"].set()
                 return
             if mtype == "session.update":
                 upd = msg.get("session") if isinstance(msg.get("session"), dict) else {}
