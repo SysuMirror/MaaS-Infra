@@ -11,9 +11,14 @@ from __future__ import annotations
 import array
 import base64
 import io
+import queue
+import threading
+import time
 import uuid
 import wave
 
+from maas.llm.plugins.protocols.audio_stream import (StreamingAudioInput, pcm16_duration_ms,
+                                                     pcm16_to_wav, wav_to_pcm16)
 from maas.llm.plugins.protocols.common import extract_system_text
 from maas.llm.plugins.protocols.duplex import ConversationSession
 from maas.llm.plugins.protocols.wsutil import WSConn
@@ -62,13 +67,111 @@ class RealtimeProtocolPlugin(ProtocolPlugin):
             return
         self._loop_custom(ws, svc, first)
 
+    def _dispatch_custom_input(self, ws: WSConn, svc, session, inp: dict) -> bool:
+        """Run one unit on the conversation session; returns False if the session must close."""
+        def emit(ev):
+            ev = dict(ev)
+            ev.setdefault("session_id", session.session_id)
+            ws.send_json(ev)
+        try:
+            res = session.handle_input(svc, inp, emit=emit)
+        except Exception as e:
+            if session.fc_duplex:
+                ws.send_json({"type": "session.closed", "reason": "model_protocol_error",
+                              "message": str(e), "session_id": session.session_id})
+                return False
+            ws.send_json({"type": "error", "message": str(e), "session_id": session.session_id,
+                          "input_id": str(inp.get("input_id") or "")})
+            return True
+        if getattr(res, "native_events", False):
+            base = {"session_id": session.session_id, "input_id": res.input_id,
+                    "unit_index": res.unit_index}
+            if session.mode == "turn_based":
+                done = {"type": "response.done", "session_id": session.session_id,
+                        "input_id": res.input_id, "text": res.text, "finish_reason": res.finish}
+                if res.audio_b64:
+                    done["audio"] = res.audio_b64
+                ws.send_json(done)
+            elif not session.fc_duplex:
+                ws.send_json({"type": "response.unit.metrics", **base})
+                ws.send_json({"type": "response.unit.committed", **base, "text": res.text})
+            else:
+                if not getattr(res, "metrics_sent", False):
+                    ws.send_json({"type": "response.unit.metrics", **base, "status": "ok"})
+            return True
+        events = session.turn_events(res) if session.mode == "turn_based" else session.unit_events(res)
+        for ev in events:
+            ws.send_json(ev)
+        return True
+
     def _loop_custom(self, ws: WSConn, svc, first) -> None:
         session: ConversationSession | None = None
         pending_first = first
+        st: dict = {"stream": None, "sample_rate": 16000, "vad": True, "chunk_ms": 1000,
+                    "vad_params": {}, "seq": 0, "worker": None, "stop": threading.Event(),
+                    "tasks": queue.Queue(), "closed": False}
+
+        def start_worker() -> None:
+            if st["worker"] is not None:
+                return
+
+            def run_worker():
+                while not st["stop"].is_set():
+                    item = st["tasks"].get()
+                    if item is None:
+                        break
+                    if st["stop"].is_set():
+                        break
+                    inp, prefix = item
+                    try:
+                        for ev in prefix:
+                            ws.send_json(ev)
+                        if not self._dispatch_custom_input(ws, svc, session, inp):
+                            st["stop"].set()
+                            break
+                    except Exception:
+                        st["stop"].set()
+                        break
+
+            th = threading.Thread(target=run_worker, name="minicpmo-ws-worker", daemon=True)
+            th.start()
+            st["worker"] = th
+
+        def make_stream(sample_rate: int, vad_enabled: bool, chunk_ms: int, vp: dict) -> None:
+            st["stream"] = StreamingAudioInput(sample_rate=int(sample_rate), vad=bool(vad_enabled),
+                                               chunk_ms=int(chunk_ms), vad_params=vp or {})
+            st["sample_rate"] = int(sample_rate)
+            st["vad"] = bool(vad_enabled)
+            st["chunk_ms"] = int(chunk_ms)
+            st["vad_params"] = dict(vp or {})
+            start_worker()
+            ws.send_json({"type": "input.audio.started", "session_id": session.session_id,
+                          "sample_rate": int(sample_rate), "vad": bool(vad_enabled),
+                          "chunk_ms": int(chunk_ms) if not vad_enabled else None})
+
+        def handle_stream_events(events) -> None:
+            for ev in events:
+                if ev.type == "speech_started":
+                    ws.send_json({"type": "input.audio.speech_started", "session_id": session.session_id,
+                                  "stream_id": st["seq"] + 1})
+                elif ev.type == "utterance":
+                    st["seq"] += 1
+                    input_id = f"stream_{st['seq']}"
+                    wav = pcm16_to_wav(ev.pcm, ev.sample_rate)
+                    b64 = base64.b64encode(wav).decode("ascii")
+                    inp = {"input_id": input_id, "audio_base64": b64}
+                    prefix = [{"type": "input.audio.speech_stopped", "session_id": session.session_id,
+                               "input_id": input_id, "duration_ms": ev.duration_ms, "reason": ev.reason}]
+                    st["tasks"].put((inp, prefix))
+                elif ev.type == "silence_dropped":
+                    ws.send_json({"type": "input.audio.speech_dropped", "session_id": session.session_id,
+                                  "duration_ms": ev.duration_ms, "reason": ev.reason})
+
         while True:
             msg = pending_first if pending_first is not None else ws.recv_json()
             pending_first = None
             if msg is None:
+                st["stop"].set()
                 return
             mtype = msg.get("type")
             if session is None:
@@ -101,12 +204,76 @@ class RealtimeProtocolPlugin(ProtocolPlugin):
                 ws.send_json(created)
                 continue
             if mtype == "session.close":
+                st["stop"].set()
+                if st["worker"] is not None:
+                    st["tasks"].put(None)
+                if st["stream"] is not None:
+                    ws.send_json({"type": "input.audio.stopped", "session_id": session.session_id})
                 ws.send_json({"type": "session.closed", "reason": "client_close", "session_id": session.session_id})
                 return
             if mtype == "session.init":
                 ws.send_json({"type": "session.closed", "reason": "already_initialized",
                               "session_id": session.session_id})
                 return
+
+            # ---- streaming PCM input / VAD (native full-duplex or turn-based)
+            if mtype in ("input.audio.start", "audio.start", "input_audio.start"):
+                p = msg.get("input") if isinstance(msg.get("input"), dict) else msg
+                sr = int(p.get("sample_rate") or msg.get("sample_rate") or 16000)
+                vad_opt = p.get("vad", msg.get("vad", True))
+                spread = p.get("vad_config") or (vad_opt if isinstance(vad_opt, dict) else None) or {}
+                mode_s = str(p.get("mode") or msg.get("mode") or "").lower()
+                vad_enabled = (vad_opt not in (False, 0, "0", "false", "off", "none")
+                               and mode_s not in ("fixed", "chunk", "none"))
+                chunk_ms = int(p.get("chunk_ms") or msg.get("chunk_ms") or 1000)
+                make_stream(sr, vad_enabled, chunk_ms, spread)
+                continue
+            if mtype in ("input.audio.append", "audio.append", "input_audio.append", "input.audio"):
+                p = msg.get("input") if isinstance(msg.get("input"), dict) else msg
+                if st["stream"] is None:
+                    sr = int(p.get("sample_rate") or msg.get("sample_rate") or 16000)
+                    vad_opt = p.get("vad", msg.get("vad", True))
+                    spread = p.get("vad_config") or (vad_opt if isinstance(vad_opt, dict) else None) or {}
+                    mode_s = str(p.get("mode") or msg.get("mode") or "").lower()
+                    vad_enabled = (vad_opt not in (False, 0, "0", "false", "off", "none")
+                                   and mode_s not in ("fixed", "chunk", "none"))
+                    chunk_ms = int(p.get("chunk_ms") or msg.get("chunk_ms") or 1000)
+                    make_stream(sr, vad_enabled, chunk_ms, spread)
+                raw_b64 = (msg.get("audio") or msg.get("pcm16") or msg.get("audio_base64")
+                           or p.get("audio") or p.get("pcm16") or p.get("audio_base64") or "")
+                try:
+                    raw = base64.b64decode(str(raw_b64))
+                except Exception as exc:
+                    ws.send_json({"type": "error", "message": f"bad base64 audio: {exc}",
+                                  "session_id": session.session_id})
+                    continue
+                if raw[:4] == b"RIFF":
+                    try:
+                        pcm, wav_sr = wav_to_pcm16(raw)
+                    except Exception as exc:
+                        ws.send_json({"type": "error", "message": f"bad WAV chunk: {exc}",
+                                      "session_id": session.session_id})
+                        continue
+                    if wav_sr != st["sample_rate"]:
+                        make_stream(wav_sr, st["vad"], st["chunk_ms"], st["vad_params"])
+                else:
+                    pcm = raw
+                events = st["stream"].process(pcm)
+                handle_stream_events(events)
+                continue
+            if mtype in ("input.audio.commit", "audio.commit"):
+                if st["stream"] is not None:
+                    events = st["stream"].commit()
+                    handle_stream_events(events)
+                continue
+            if mtype in ("input.audio.stop", "audio.stop"):
+                if st["stream"] is not None:
+                    events = st["stream"].commit()
+                    handle_stream_events(events)
+                    st["stream"] = None
+                ws.send_json({"type": "input.audio.stopped", "session_id": session.session_id})
+                continue
+
             # FC upstream events (tool_result / standalone_event) -> queued for the next unit's input_event_slot
             up_type = mtype
             up_payload = msg
@@ -136,40 +303,12 @@ class RealtimeProtocolPlugin(ProtocolPlugin):
                               "session_id": session.session_id})
                 return
             inp = msg.get("input") or {}
-            def emit(ev):
-                ev = dict(ev)
-                ev.setdefault("session_id", session.session_id)
-                ws.send_json(ev)
-            try:
-                res = session.handle_input(svc, inp, emit=emit)
-            except Exception as e:
-                if session.fc_duplex:
-                    ws.send_json({"type": "session.closed", "reason": "model_protocol_error",
-                                  "message": str(e), "session_id": session.session_id})
-                    return
-                ws.send_json({"type": "error", "message": str(e), "session_id": session.session_id,
-                              "input_id": str(inp.get("input_id") or "")})
+            if st["worker"] is not None:
+                st["tasks"].put((inp, []))
                 continue
-            if getattr(res, "native_events", False):
-                base = {"session_id": session.session_id, "input_id": res.input_id,
-                        "unit_index": res.unit_index}
-                if session.mode == "turn_based":
-                    done = {"type": "response.done", "session_id": session.session_id,
-                            "input_id": res.input_id, "text": res.text, "finish_reason": res.finish}
-                    if res.audio_b64:
-                        done["audio"] = res.audio_b64
-                    ws.send_json(done)
-                elif not session.fc_duplex:
-                    ws.send_json({"type": "response.unit.metrics", **base})
-                    ws.send_json({"type": "response.unit.committed", **base, "text": res.text})
-                else:
-                    if not getattr(res, "metrics_sent", False):
-                        ws.send_json({"type": "response.unit.metrics", **base, "status": "ok"})
-                continue
-            events = session.turn_events(res) if session.mode == "turn_based" else session.unit_events(res)
-            for ev in events:
-                ws.send_json(ev)
-
+            if not self._dispatch_custom_input(ws, svc, session, inp):
+                return
+            continue
 
     def _loop_openai(self, ws: WSConn, svc, first_msg: dict) -> None:
         """OpenAI Realtime API compatible event loop (pcm16 24 kHz, session.update / input_audio_buffer.* /
@@ -190,6 +329,7 @@ class RealtimeProtocolPlugin(ProtocolPlugin):
         audio_pcm = bytearray()
         pending_text: list[str] = []
         seq = {"ev": 0}
+        vad_state = {"stream": None, "rate": 24000, "item_id": None}
 
         def nid(prefix: str) -> str:
             seq["ev"] += 1
@@ -200,13 +340,44 @@ class RealtimeProtocolPlugin(ProtocolPlugin):
             ws.send_json(ev)
 
         def make_wav(pcm: bytes, rate: int = 24000) -> bytes:
-            buf = io.BytesIO()
-            with wave.open(buf, "wb") as w:
-                w.setnchannels(1)
-                w.setsampwidth(2)
-                w.setframerate(rate)
-                w.writeframes(pcm)
-            return buf.getvalue()
+            return pcm16_to_wav(pcm, rate)
+
+        def setup_vad(td) -> None:
+            if isinstance(td, dict) and str(td.get("type") or "") in ("server_vad", "semantic_vad"):
+                sr = int(td.get("sample_rate") or 24000)
+                try:
+                    th = float(td.get("threshold", 0.5))
+                except Exception:
+                    th = 0.5
+                th = max(0.0, min(1.0, th))
+                vp = {
+                    "threshold_dbfs": -60.0 + 40.0 * th,
+                    "silence_ms": int(td.get("silence_duration_ms") or 500),
+                    "pre_roll_ms": int(td.get("prefix_padding_ms") or 200),
+                    "min_speech_ms": int(td.get("min_speech_ms") or 120),
+                }
+                vad_state["rate"] = sr
+                vad_state["stream"] = StreamingAudioInput(sample_rate=sr, vad=True, vad_params=vp)
+            else:
+                vad_state["stream"] = None
+
+        def handle_openai_stream_events(events) -> None:
+            for ev in events:
+                if ev.type == "speech_started":
+                    item_id = nid("item")
+                    vad_state["item_id"] = item_id
+                    send({"type": "input_audio_buffer.speech_started", "audio_start_ms": 0, "item_id": item_id})
+                elif ev.type == "utterance":
+                    item_id = vad_state["item_id"] or nid("item")
+                    send({"type": "input_audio_buffer.speech_stopped", "audio_end_ms": 0, "item_id": item_id})
+                    send({"type": "input_audio_buffer.committed", "previous_item_id": None, "item_id": item_id})
+                    send({"type": "conversation.item.created", "previous_item_id": None,
+                          "item": {"id": item_id, "type": "message", "role": "user", "status": "completed",
+                                   "content": [{"type": "input_audio"}]}})
+                    vad_state["item_id"] = None
+                    respond(pcm_override=ev.pcm, input_rate=ev.sample_rate)
+                elif ev.type == "silence_dropped":
+                    vad_state["item_id"] = None
 
         def public_session() -> dict:
             return {"id": sid, "object": "realtime.session", "model": model, **cfg}
@@ -214,10 +385,12 @@ class RealtimeProtocolPlugin(ProtocolPlugin):
         def send_session_created() -> None:
             send({"type": "session.created", "session": public_session()})
 
-        def respond() -> None:
+        def respond(pcm_override: bytes | None = None, input_rate: int | None = None) -> None:
             # OpenAI realtime input_audio_format defaults to raw pcm16 24 kHz mono; the model plugin's
             # audio worker expects a WAV container, so wrap the accumulated PCM.
-            audio_b64 = base64.b64encode(make_wav(bytes(audio_pcm))).decode("ascii") if audio_pcm else ""
+            src_pcm = bytes(pcm_override) if pcm_override is not None else bytes(audio_pcm)
+            rate = int(input_rate or vad_state["rate"] or 24000)
+            audio_b64 = base64.b64encode(make_wav(src_pcm, rate)).decode("ascii") if src_pcm else ""
             parts = []
             if pending_text:
                 parts.append({"type": "text", "text": "\n".join(pending_text)})
@@ -230,6 +403,8 @@ class RealtimeProtocolPlugin(ProtocolPlugin):
             messages = [{"role": "user", "content": parts}]
             audio_pcm.clear()
             pending_text.clear()
+            if pcm_override is None:
+                vad_state["item_id"] = None
             rid = nid("resp")
             item_id = nid("item")
             modalities = cfg.get("modalities") or ["audio", "text"]
@@ -327,32 +502,54 @@ class RealtimeProtocolPlugin(ProtocolPlugin):
                     if k in upd:
                         cfg[k] = upd[k]
                 session.system_text = str(cfg.get("instructions") or "You are a helpful assistant.")
+                if "turn_detection" in upd:
+                    setup_vad(cfg.get("turn_detection"))
                 send({"type": "session.updated", "session": public_session()})
             elif mtype == "input_audio_buffer.append":
                 data = msg.get("audio") or msg.get("delta") or ""
                 try:
                     raw = base64.b64decode(str(data))
+                    rate = vad_state["rate"] or 24000
                     if raw[:4] == b"RIFF":
-                        with wave.open(io.BytesIO(raw), "rb") as w:
-                            if w.getsampwidth() != 2:
-                                raise ValueError("only 16-bit PCM audio is supported")
-                            audio_pcm.extend(w.readframes(w.getnframes()))
+                        pcm_chunk, rate = wav_to_pcm16(raw)
+                        vad_state["rate"] = rate
                     else:
-                        audio_pcm.extend(raw)
+                        pcm_chunk = raw
+                    if vad_state["stream"] is not None:
+                        events = vad_state["stream"].process(pcm_chunk)
+                        handle_openai_stream_events(events)
+                    else:
+                        audio_pcm.extend(pcm_chunk)
                 except Exception as exc:
                     send({"type": "error", "error": {"type": "invalid_request_error", "message": str(exc)}})
             elif mtype == "input_audio_buffer.clear":
                 audio_pcm.clear()
+                if vad_state["stream"] is not None:
+                    vad_state["stream"].reset()
+                vad_state["item_id"] = None
                 send({"type": "input_audio_buffer.cleared"})
             elif mtype == "input_audio_buffer.commit":
-                item_id = nid("item")
-                send({"type": "input_audio_buffer.committed", "previous_item_id": None, "item_id": item_id})
-                send({"type": "conversation.item.created", "previous_item_id": None,
-                      "item": {"id": item_id, "type": "message", "role": "user", "status": "completed",
-                               "content": [{"type": "input_audio"}]}})
-                td = cfg.get("turn_detection")
-                if isinstance(td, dict) and td.get("type") not in (None, "none"):
-                    respond()
+                if vad_state["stream"] is not None:
+                    events = vad_state["stream"].commit()
+                    handled = any(ev.type == "utterance" for ev in events)
+                    if handled:
+                        handle_openai_stream_events(events)
+                    else:
+                        item_id = nid("item")
+                        send({"type": "input_audio_buffer.committed", "previous_item_id": None, "item_id": item_id})
+                        send({"type": "conversation.item.created", "previous_item_id": None,
+                              "item": {"id": item_id, "type": "message", "role": "user", "status": "completed",
+                                       "content": [{"type": "input_audio"}]}})
+                        handle_openai_stream_events(events)
+                else:
+                    item_id = nid("item")
+                    send({"type": "input_audio_buffer.committed", "previous_item_id": None, "item_id": item_id})
+                    send({"type": "conversation.item.created", "previous_item_id": None,
+                          "item": {"id": item_id, "type": "message", "role": "user", "status": "completed",
+                                   "content": [{"type": "input_audio"}]}})
+                    td = cfg.get("turn_detection")
+                    if isinstance(td, dict) and td.get("type") not in (None, "none"):
+                        respond()
             elif mtype == "conversation.item.create":
                 item = msg.get("item") if isinstance(msg.get("item"), dict) else {}
                 if item.get("type") == "message" and item.get("role") in (None, "user"):

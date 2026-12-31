@@ -163,6 +163,44 @@ FC 模式下：
 
 ---
 
+## 4.1 流式 PCM 音频输入 + 服务端 VAD（连续语音/全双工）
+
+**原生 `/backend`**（无需每次自己切 unit）：
+
+1. 启动流：
+```json
+{"type":"input.audio.start","sample_rate":16000,
+ "vad":{"threshold_dbfs":-45,"silence_ms":500,"min_speech_ms":120,
+        "max_utterance_ms":10000,"pre_roll_ms":200}}
+```
+返回 `input.audio.started`。`vad` 可设 `false` 走固定切片模式：`{"sample_rate":24000,"vad":false,"chunk_ms":1000}`。
+2. 连续发 PCM16 单声道小片（base64；20–100ms 一片，也接受 WAV 片段）：
+```json
+{"type":"input.audio.append","audio":"<base64 raw pcm16>"}
+```
+服务端在 WS 读线程持续接收、VAD 检测：
+- 检测到说话：`input.audio.speech_started`
+- 静音达到 `silence_ms`（或达到 `max_utterance_ms`）：自动生成一个 unit，发 `input.audio.speech_stopped`，随后照常输出 `response.unit.started / response.output.delta / response.unit.committed`；推理在独立 worker 线程进行，不阻塞后续 PCM 帧接收。
+- 太短的噪声脉冲：`input.audio.speech_dropped`（不会送给模型）。
+3. 手动冲刷/结束：
+```json
+{"type":"input.audio.commit"}
+{"type":"input.audio.stop"}
+```
+返回 `input.audio.stopped`。VAD 参数：`threshold_dbfs`（默认 -45）、`noise_mult`（自适应噪声乘数 3）、`min_speech_ms`、`silence_ms`、`min_utterance_ms`（默认 200，短于此丢弃）、`max_utterance_ms`、`pre_roll_ms`（默认 200）。采样率支持 16k/24k/48k 等，编码 worker 会自动重采样到 16k。
+
+**OpenAI `/v1/realtime`** 服务端 VAD：
+```json
+{"type":"session.update","session":{"modalities":["text"],
+ "turn_detection":{"type":"server_vad","threshold":0.5,
+                   "silence_duration_ms":500,"prefix_padding_ms":200}}}
+```
+然后连续发 `{"type":"input_audio_buffer.append","audio":"<base64 pcm16>"}`（pcm16 默认 24kHz；也接受 WAV 片段）。服务端自动发 `input_audio_buffer.speech_started`、`speech_stopped`、`committed`、`conversation.item.created`，并触发 `response.created ... response.done`。`turn_detection:null` 保持手动 `input_audio_buffer.commit` / `response.create` 老流程。
+
+**测试**：`plugins/tests/minicpmo_stream_audio_test.py`（原生 VAD、固定切块、OpenAI server_vad）；CPU 单测 `plugins/tests/test_minicpmo_stream_audio.py`。
+
+---
+
 ## 5. 限制与 computer use 实战建议
 
 1. **上下文 8192（release e 默认） + 滑窗裁剪**：duplex/FC 会保留 system + 最近完整 unit，目标约 512 tokens；高分辨率截图一帧可能几百 token，旧截图很快被裁掉。
