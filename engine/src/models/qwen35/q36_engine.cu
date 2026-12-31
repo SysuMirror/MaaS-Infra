@@ -18,9 +18,14 @@
 // [--force IDS] [--dump-full-logits F] (tools/qwen35/kl.py's reference interface), --bench-pp N / --bench-tg N.
 #include "strata/artifact/gguf_reader.hpp"
 #include "strata/core/family_layout.hpp"
+#include "strata/core/modality_plugin.hpp"
+#include "strata/core/multimodal_prompt.hpp"
+#include "strata/core/hidden_stream.hpp"
+#include "strata/models/minicpmo/plugin.hpp"
 #include "strata/kernels/fused_gdn.hpp"
 #include "strata/kernels/iq_kernels.hpp"
 #include "strata/kernels/native_mmvq.hpp"
+#include "strata/kernels/window_limits.hpp"
 #include "strata/kernels/native_moe.hpp"
 #include "strata/kernels/native_router.hpp"
 #include "strata/kernels/q36_prompt_route.hpp"
@@ -54,6 +59,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <deque>
+#include <fstream>
 #include <functional>
 #include <iostream>
 #include <map>
@@ -87,6 +93,7 @@ double ms_since(Clock::time_point t) { return std::chrono::duration<double, std:
 
 constexpr int kThreads = 256;
 constexpr int kChunkCells = 256;   // attention split-K chunk
+constexpr int kPageCells = kChunkCells;   // paged KV: cells per page (one split-K chunk)
 constexpr int kConvTile = 16;     // tokens per block of the prompt conv (k_conv_seq tile mode)
 
 // ------------------------------------------------------------------------------------------------ small kernels
@@ -252,18 +259,40 @@ struct RowSel {
     const int32_t* cell = nullptr;   // device [T]
     const int32_t* slot = nullptr;   // device [T]
     const int32_t* delta = nullptr;  // device [T]
-    float* const* kc = nullptr;      // device [n_sessions]: this layer's K / V base of each session
-    float* const* vc = nullptr;
+    // Paged KV: device page tables ([n_sess][page_blocks] for batch rows, one session's row otherwise),
+    // device array of page base pointers, and this layer's K / V offsets inside a page.
+    const int32_t* page_tabs = nullptr;
+    int page_blocks = 0;
+    void* const* kv_ptrs = nullptr;
+    size_t layer_k_off = 0, layer_v_off = 0;
+    size_t layer_ks_off = 0, layer_vs_off = 0;   // INT8 KV: per-(head, cell) scales inside the page
 };
 
+constexpr int KV_F32 = 0, KV_F16 = 1, KV_I8 = 2;
+template<int KV> struct KvTraits;
+template<> struct KvTraits<KV_F32> { using type = float; };
+template<> struct KvTraits<KV_F16> { using type = __half; };
+template<> struct KvTraits<KV_I8> { using type = int8_t; };
+template<int KV> __device__ inline float kv_load(typename KvTraits<KV>::type v) {
+    if constexpr (KV == KV_F16) return __half2float(v);
+    else if constexpr (KV == KV_I8) return (float) v;
+    else return v;
+}
+template<int KV> __device__ inline typename KvTraits<KV>::type kv_store_val(float v) {
+    if constexpr (KV == KV_F16) return __float2half(v);
+    else if constexpr (KV == KV_I8) return (int8_t) v;
+    else return v;
+}
+
 /// The attention layer's per-token preparation for T rows at positions *pos0 + t: q (from the [q | gate] pairs) and k
-/// RMS-normed per head with their weights, NEOX RoPE over the first n_rot dims, k / v into the cache, the gate kept.
+/// RMS-normed per head with their weights, NEOX RoPE over the first n_rot dims, k / v into the paged cache, the gate kept.
 /// Rotary position of a cell: the cell itself (text) plus *rdelta (what the pictures before a text run did not use
 /// of their cells, see mrope), or, with `mtab` (a request's prompt cells, device int32 [cell][3] = t, h, w), the
 /// interleaved M-RoPE position (llama.cpp's IMROPE with sections 11 / 11 / 10: pair p takes stream p % 3).
 /// grid (H + HKV, T), block 256 (HD <= 256).
+template<int KV>
 __global__ void k_attn_prep(const float* qg, const float* kx, const float* vx, const float* qw, const float* kw,
-                            float* q, float* gate, float* kc, float* vc, int H, int HKV, int HD, int n_rot,
+                            float* q, float* gate, int H, int HKV, int HD, int n_rot,
                             const int32_t* pos0, int ctx, float base, float eps, const int32_t* rdelta,
                             const int32_t* mtab, RowSel rs) {
     __shared__ float sh[kThreads];
@@ -271,10 +300,6 @@ __global__ void k_attn_prep(const float* qg, const float* kx, const float* vx, c
     const int head = blockIdx.x, t = blockIdx.y;
     const int pos = rs.cell ? rs.cell[t] : *pos0 + t;
     const int dl = rs.delta ? rs.delta[t] : (rdelta ? *rdelta : 0);
-    if (rs.kc) {
-        kc = rs.kc[rs.slot[t]];
-        vc = rs.vc[rs.slot[t]];
-    }
     const bool isq = head < H;
     const float* src = isq ? qg + ((size_t) t * H + head) * 2 * HD : kx + ((size_t) t * HKV + head - H) * HD;
     const int i = threadIdx.x;
@@ -299,46 +324,90 @@ __global__ void k_attn_prep(const float* qg, const float* kx, const float* vx, c
         gate[((size_t) t * H + head) * HD + i] = qg[((size_t) t * H + head) * 2 * HD + HD + i];
     } else {
         const int kh = head - H;
-        kc[((size_t) kh * ctx + pos) * HD + i] = v;
-        vc[((size_t) kh * ctx + pos) * HD + i] = vx[((size_t) t * HKV + kh) * HD + i];
+        const int block = pos / kPageCells, inpage = pos % kPageCells;
+        const int32_t* tab = rs.slot ? (rs.page_tabs + (size_t) rs.slot[t] * rs.page_blocks) : rs.page_tabs;
+        const int32_t pid = tab ? tab[block] : -1;
+        const uint8_t* base_p = (pid >= 0 && rs.kv_ptrs) ? (const uint8_t*) rs.kv_ptrs[pid] : nullptr;
+        if (base_p) {
+            const size_t off = ((size_t) kh * kPageCells + inpage) * HD + i;
+            const float vv = vx[((size_t) t * HKV + kh) * HD + i];
+            if constexpr (KV == KV_I8) {
+                // per-(head, cell) symmetric INT8 scales; blockDim == HD == 256 (checked at startup)
+                const float kmax = block_max(fabsf(v), sh);
+                const float vmax = block_max(fabsf(vv), sh);
+                const float ks = kmax > 0.f ? kmax / 127.f : 1.f;
+                const float vs = vmax > 0.f ? vmax / 127.f : 1.f;
+                int kq = (int) lrintf(v / ks);
+                int vq = (int) lrintf(vv / vs);
+                kq = kq < -127 ? -127 : kq > 127 ? 127 : kq;
+                vq = vq < -127 ? -127 : vq > 127 ? 127 : vq;
+                ((int8_t*) (base_p + rs.layer_k_off))[off] = (int8_t) kq;
+                ((int8_t*) (base_p + rs.layer_v_off))[off] = (int8_t) vq;
+                if (i == 0) {
+                    const size_t sidx = (size_t) kh * kPageCells + inpage;
+                    ((float*) (base_p + rs.layer_ks_off))[sidx] = ks;
+                    ((float*) (base_p + rs.layer_vs_off))[sidx] = vs;
+                }
+            } else {
+                using T = typename KvTraits<KV>::type;
+                ((T*) (base_p + rs.layer_k_off))[off] = kv_store_val<KV>(v);
+                ((T*) (base_p + rs.layer_v_off))[off] = kv_store_val<KV>(vv);
+            }
+        }
     }
 }
 
-/// Split-K attention, one block per (chunk of 256 cells, query row): query row qi = t * H + h (t from t0) sees the
-/// cells [0, *pos0 + t].  Writes the chunk's partial accumulator, max and sum; chunks past the query's cells write
+/// Split-K paged attention, one block per (page of 256 cells, query row): query row qi = t * H + h (t from t0) sees the
+/// cells [0, *pos0 + t].  Writes the page's partial accumulator, max and sum; pages past the query's cells write
 /// nothing (the merge stops before them).  grid (n_chunk, n_rows), block 256, HD == 256.
-__global__ void k_attn_part(const float* q, const float* kc, const float* vc, const int32_t* pos0, int t0, int H,
-                            int HKV, int ctx, float scale, int n_chunk, float* pacc, float* pm, float* pl, RowSel rs) {
+template<int KV>
+__global__ void k_attn_part(const float* q, const int32_t* pos0, int t0, int H, int HKV, int ctx,
+                            float scale, int n_chunk, float* pacc, float* pm, float* pl, RowSel rs) {
     constexpr int HD = 256;
     __shared__ float qs[HD], sc[kChunkCells], sh[kThreads];
     const int c = blockIdx.x, row = blockIdx.y;
     const int t = t0 + row / H, h = row % H, kvh = h / (H / HKV);
     const int npos = (rs.cell ? rs.cell[t] : *pos0 + t) + 1;
-    if (rs.kc) {
-        kc = rs.kc[rs.slot[t]];
-        vc = rs.vc[rs.slot[t]];
-    }
-    const int p0 = c * kChunkCells;
+    const int p0 = c * kPageCells;
     if (p0 >= npos) return;
     const int j = threadIdx.x;
     qs[j] = q[((size_t) t * H + h) * HD + j];
     __syncthreads();
+    const int32_t* tab = rs.slot ? (rs.page_tabs + (size_t) rs.slot[t] * rs.page_blocks) : rs.page_tabs;
+    const int32_t pid = tab ? tab[c] : -1;
+    const uint8_t* page = (pid >= 0 && rs.kv_ptrs) ? (const uint8_t*) rs.kv_ptrs[pid] : nullptr;
     const int p = p0 + j;
     float s = -INFINITY;
-    if (p < npos) {
-        const float* kp = kc + ((size_t) kvh * ctx + p) * HD;
+    if (p < npos && page) {
         float a = 0.f;
-        for (int i = 0; i < HD; ++i) a += qs[i] * kp[i];
+        if constexpr (KV == KV_I8) {
+            const int8_t* kr = ((const int8_t*) (page + rs.layer_k_off)) + ((size_t) kvh * kPageCells + j) * HD;
+            const float ks = ((const float*) (page + rs.layer_ks_off))[(size_t) kvh * kPageCells + j];
+            for (int i = 0; i < HD; ++i) a += qs[i] * ((float) kr[i] * ks);
+        } else {
+            using T = typename KvTraits<KV>::type;
+            const T* kr = ((const T*) (page + rs.layer_k_off)) + ((size_t) kvh * kPageCells + j) * HD;
+            for (int i = 0; i < HD; ++i) a += qs[i] * kv_load<KV>(kr[i]);
+        }
         s = a * scale;
     }
     const float m = block_max(s, sh);
     const float e = p < npos ? expf(s - m) : 0.f;
     sc[j] = e;
     const float l = block_sum(e, sh);
-    const int n = min(kChunkCells, npos - p0);
+    const int n = min(kPageCells, npos - p0);
     float acc = 0.f;
-    const float* vp = vc + ((size_t) kvh * ctx + p0) * HD + j;
-    for (int k = 0; k < n; ++k) acc += sc[k] * vp[(size_t) k * HD];
+    if (page) {
+        if constexpr (KV == KV_I8) {
+            const int8_t* vb = ((const int8_t*) (page + rs.layer_v_off)) + (size_t) kvh * kPageCells * HD + j;
+            const float* vsc = ((const float*) (page + rs.layer_vs_off)) + (size_t) kvh * kPageCells;
+            for (int k = 0; k < n; ++k) acc += sc[k] * ((float) vb[(size_t) k * HD] * vsc[k]);
+        } else {
+            using T = typename KvTraits<KV>::type;
+            const T* vr = ((const T*) (page + rs.layer_v_off)) + (size_t) kvh * kPageCells * HD + j;
+            for (int k = 0; k < n; ++k) acc += sc[k] * kv_load<KV>(vr[(size_t) k * HD]);
+        }
+    }
     const size_t o = (size_t) row * n_chunk + c;
     pacc[o * HD + j] = acc;
     if (j == 0) {
@@ -346,6 +415,7 @@ __global__ void k_attn_part(const float* q, const float* kc, const float* vc, co
         pl[o] = l;
     }
 }
+
 /// The chunks merged, times sigmoid(gate): grid (n_rows), block HD.
 __global__ void k_attn_merge(const float* pacc, const float* pm, const float* pl, const float* gate,
                              const int32_t* pos0, int t0, int H, int n_chunk, float* out, RowSel rs) {
@@ -432,16 +502,37 @@ __global__ void k_merge_cpu(float* parts, const float* cpu, const int32_t* miss,
     if (!miss[e]) return;
     for (int i = threadIdx.x; i < n; i += blockDim.x) parts[(size_t) e * n + i] = cpu[(size_t) e * n + i];
 }
-/// The prompt attention's FP16 operands: cells [0, P) of each KV head's K / V (cache rows ctx apart) into compact
+/// The prompt attention's FP16 operands: cells [0, P) of each KV head's K / V (from the paged cache) into compact
 /// [kvh][P][HD] halves.  grid1(HKV * P * HD).
-__global__ void k_kv_f16(const float* kc, const float* vc, __half* k16, __half* v16, int ctx, int P, int HD, int HKV) {
+template<int KV>
+__global__ void k_kv_f16(const int32_t* page_tab, void* const* kv_ptrs, size_t k_off, size_t v_off,
+                         size_t ks_off, size_t vs_off, __half* k16, __half* v16, int P, int HD, int HKV) {
     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
-    if (i >= (int64_t) HKV * P * HD) return;
+    const int64_t total = (int64_t) HKV * P * HD;
+    if (i >= total) return;
     const int64_t per = (int64_t) P * HD;
     const int64_t kvh = i / per, rest = i % per;
-    const size_t src = (size_t) kvh * ctx * HD + rest;
-    k16[i] = __float2half(kc[src]);
-    v16[i] = __float2half(vc[src]);
+    const int64_t cell = rest / HD, dim = rest % HD;
+    const int block = (int) (cell / kPageCells), inpage = (int) (cell % kPageCells);
+    const int32_t pid = page_tab ? page_tab[block] : -1;
+    const uint8_t* page = (pid >= 0 && kv_ptrs) ? (const uint8_t*) kv_ptrs[pid] : nullptr;
+    if (!page) {
+        k16[i] = __float2half(0.f);
+        v16[i] = __float2half(0.f);
+        return;
+    }
+    const size_t off = ((size_t) kvh * kPageCells + inpage) * HD + dim;
+    if constexpr (KV == KV_I8) {
+        const size_t sidx = (size_t) kvh * kPageCells + inpage;
+        const float ks = ((const float*) (page + ks_off))[sidx];
+        const float vs = ((const float*) (page + vs_off))[sidx];
+        k16[i] = __float2half((float) ((const int8_t*) (page + k_off))[off] * ks);
+        v16[i] = __float2half((float) ((const int8_t*) (page + v_off))[off] * vs);
+    } else {
+        using T = typename KvTraits<KV>::type;
+        k16[i] = __float2half(kv_load<KV>(((const T*) (page + k_off))[off]));
+        v16[i] = __float2half(kv_load<KV>(((const T*) (page + v_off))[off]));
+    }
 }
 /// The prompt's causal softmax: row (h, t) of S (ld floats, P cells) -> softmax(S * scale) over the cells
 /// [0, pos0 + t], 0 past them, as FP16 probabilities (S16, the same row offsets, ld halves).  grid (T, H), block 256.
@@ -460,6 +551,37 @@ __global__ void k_attn_softmax16(const float* S, __half* S16, int ld, int T, int
     const float inv = 1.0f / sum;
     for (int p = threadIdx.x; p < P; p += blockDim.x) out[p] = __float2half(p < n ? expf(row[p] * scale - mx) * inv : 0.f);
 }
+/// Per-row argmax over one output-head slice (vocabulary rows [row0, row0+rows)); out value/index on the caller's
+/// device, used to combine the slices of --head-split without gathering the full logits.
+__global__ void k_head_max(const float* x, int rows, float* ov, int32_t* oi) {
+    __shared__ float bv[kThreads];
+    __shared__ int bi[kThreads];
+    const int row = blockIdx.x;
+    const float* xr = x + (size_t) row * rows;
+    float v = -INFINITY;
+    int id = 0x7fffffff;
+    for (int i = threadIdx.x; i < rows; i += blockDim.x)
+        if (xr[i] > v) { v = xr[i]; id = i; }
+    bv[threadIdx.x] = v;
+    bi[threadIdx.x] = id;
+    __syncthreads();
+    for (int s = kThreads / 2; s > 0; s >>= 1) {
+        if ((int) threadIdx.x < s) {
+            const float ovv = bv[threadIdx.x + s];
+            const int oii = bi[threadIdx.x + s];
+            if (ovv > bv[threadIdx.x] || (ovv == bv[threadIdx.x] && oii < bi[threadIdx.x])) {
+                bv[threadIdx.x] = ovv;
+                bi[threadIdx.x] = oii;
+            }
+        }
+        __syncthreads();
+    }
+    if (threadIdx.x == 0) {
+        ov[row] = bv[0];
+        oi[row] = bi[0];
+    }
+}
+
 /// att *= sigmoid(gate) (the attention output gate), n values.
 __global__ void k_gate_mul(float* att, const float* gate, int64_t n) {
     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
@@ -835,10 +957,23 @@ __global__ void __launch_bounds__(128) k_gdn_norm(const float* o_raw, const floa
 }
 
 // ------------------------------------------------------------------------------------------------ the model
+struct MatSlice {
+    int device = 0;
+    int row0 = 0, rows = 0;
+    uint8_t* d = nullptr;         // device slice, GGUF blocks
+};
 struct Mat {
-    const uint8_t* d = nullptr;   // device, GGUF blocks
+    const uint8_t* d = nullptr;   // device, GGUF blocks (the first slice when split)
     int type = -1;
     int n_in = 0, n_out = 0;
+    std::vector<MatSlice> slices; // --dense-split: output-row slices on several GPUs (empty: one device)
+    bool split() const { return !slices.empty(); }
+};
+struct PackedCopy {
+    const uint8_t* d = nullptr;
+    uint8_t* pd = nullptr;
+    size_t bytes = 0;
+    int device = 0;
 };
 
 struct Layer {
@@ -871,7 +1006,13 @@ struct Model {
     std::shared_ptr<strata::GgufModel> file;   // kept mapped: the experts are placed after the engine's buffers
     bool hybrid = false;                       // not every expert fits in VRAM: slots + the CPU pool
     // the packed Q8_0 decode copies (gguf weights, packed copy, bytes): given back when that lets every expert fit
-    std::vector<std::tuple<const uint8_t*, uint8_t*, size_t>> packed;
+    std::vector<PackedCopy> packed;
+    // --dense-split: every dense layer matrix (GDN / attention / shared expert / MTP eh_proj) is split by output rows
+    // across several GPUs; the peers' slices are dispatched on their own streams against the GPU0 activation image.
+    bool dense_split = false;
+    std::vector<int> dense_devs;
+    std::vector<double> dense_weights;
+    int dense_shared_dev = -1;   // --dense-split: the shared expert lives whole on this peer card (off GPU0)
     // the GGUF-native MTP block (blk.<n_layers>, loaded with --mtp): eh_proj over [enorm(e) | hnorm(h)], then an
     // attention + MoE layer, shared_head_norm, the main head
     bool has_mtp = false;
@@ -884,6 +1025,9 @@ struct Model {
     std::vector<Layer> layers;
     const float* out_norm = nullptr;
     Mat head;
+    struct HeadPart { Mat w; int row0 = 0, rows = 0; };
+    std::vector<HeadPart> head_parts;   // --head-split: vocabulary-row slices on several GPUs
+    std::vector<int> head_devs;
     const uint8_t* embd = nullptr;
     int embd_type = -1;
     size_t embd_row = 0;
@@ -955,8 +1099,38 @@ float* upload_f32(const strata::TensorInfo& t, const uint8_t* src) {
             const float d = f16_to_f32((uint16_t) (q[0] | (q[1] << 8)));
             for (int j = 0; j < 32; ++j) h[b * 32 + j] = d * (float) (int8_t) q[2 + j];
         }
+    } else if (t.type == 12 && h.size() % 256 == 0) {
+        // Q4_K (Q4_K_M stores ssm_alpha / ssm_beta as Q4_K): 144-byte blocks of 256 values, widened here
+        const uint8_t* p = src;
+        size_t out = 0;
+        for (size_t b = 0; b < h.size() / 256; ++b, p += 144) {
+            const float d = f16_to_f32((uint16_t) (p[0] | (p[1] << 8)));
+            const float mn = f16_to_f32((uint16_t) (p[2] | (p[3] << 8)));
+            const uint8_t* scales = p + 4;
+            const uint8_t* q = p + 16;
+            auto get_scale_min = [&](int j, uint8_t& sc, uint8_t& m) {
+                if (j < 4) {
+                    sc = scales[j] & 63;
+                    m = scales[j + 4] & 63;
+                } else {
+                    sc = (uint8_t) ((scales[j + 4] & 0xF) | ((scales[j - 4] >> 6) << 4));
+                    m = (uint8_t) ((scales[j + 4] >> 4) | ((scales[j] >> 6) << 4));
+                }
+            };
+            int is = 0;
+            for (int j = 0; j < 256; j += 64) {
+                uint8_t sc1, m1, sc2, m2;
+                get_scale_min(is, sc1, m1);
+                get_scale_min(is + 1, sc2, m2);
+                const float d1 = d * sc1, mn1 = mn * m1, d2 = d * sc2, mn2 = mn * m2;
+                for (int l = 0; l < 32; ++l) h[out++] = d1 * (float) (q[l] & 0xF) - mn1;
+                for (int l = 0; l < 32; ++l) h[out++] = d2 * (float) (q[l] >> 4) - mn2;
+                q += 32;
+                is += 2;
+            }
+        }
     } else {
-        std::fprintf(stderr, "strata-q36: %s is %s, expected F32, BF16, F16 or Q8_0\n", t.name.c_str(), t.type_name());
+        std::fprintf(stderr, "strata-q36: %s is %s, expected F32, BF16, F16, Q8_0 or Q4_K\n", t.name.c_str(), t.type_name());
         std::exit(1);
     }
     float* d = nullptr;
@@ -965,8 +1139,13 @@ float* upload_f32(const strata::TensorInfo& t, const uint8_t* src) {
     return d;
 }
 
-bool load(const std::string& path, Model& m, std::string& err, bool want_mtp) {
+bool load(const std::string& path, Model& m, std::string& err, bool want_mtp, const std::vector<int>& head_devs = {},
+          const std::vector<int>& dense_devs = {}, const std::vector<double>& dense_weights = {}) {
     const auto t0 = Clock::now();
+    m.dense_split = !dense_devs.empty();
+    m.dense_devs = dense_devs;
+    m.dense_weights = dense_weights;
+    m.dense_shared_dev = dense_devs.size() >= 2 ? dense_devs.back() : -1;
     m.file = std::make_shared<strata::GgufModel>(strata::GgufModel::open(path));
     const strata::GgufModel& gm = *m.file;
     if (!strata::core::geometry_from_gguf(gm.meta(), m.g, m.top_k, err)) return false;
@@ -1012,21 +1191,113 @@ bool load(const std::string& path, Model& m, std::string& err, bool want_mtp) {
             std::exit(1);
         }
         const uint64_t nb = strata::tensor_payload_bytes(*t);
+        const uint8_t* src = gm.shard(s).tensor_data(*t);
+        const bool shexp = name.find("_shexp.") != std::string::npos;
+        if (m.dense_split && name != "output.weight" && shexp && m.dense_shared_dev > 0) {
+            const size_t rb = row_bytes(w.type, w.n_in);
+            if (!rb) {
+                std::fprintf(stderr, "strata-q36: %s row size unknown for dense split\n", name.c_str());
+                std::exit(1);
+            }
+            const int dev = m.dense_shared_dev;
+            const size_t sb = (size_t) w.n_out * rb;
+            CK(cudaSetDevice(dev));
+            uint8_t* d = nullptr;
+            CK(cudaMalloc((void**) &d, sb));
+            CK(cudaMemcpy(d, src, sb, cudaMemcpyHostToDevice));
+            bytes += sb;
+            if (w.type == 8 && K::native_q8_0_packed_enabled() && K::native_q8_0_packed_eligible(w.n_in, w.n_out)) {
+                std::vector<uint8_t> packed(sb);
+                K::native_q8_0_pack_host(src, packed.data(), w.n_in, w.n_out);
+                uint8_t* pd = nullptr;
+                CK(cudaMalloc((void**) &pd, sb));
+                CK(cudaMemcpy(pd, packed.data(), sb, cudaMemcpyHostToDevice));
+                K::native_q8_0_packed_register(d, pd, w.n_in, w.n_out);
+                m.packed.push_back(PackedCopy{d, pd, sb, dev});
+                bytes += sb;
+            }
+            CK(cudaSetDevice(0));
+            w.slices.push_back(MatSlice{dev, 0, w.n_out, d});
+            w.d = d;
+            return w;
+        }
+        const bool dense_skip = name == "output.weight";
+        if (m.dense_split && !dense_skip) {
+            const size_t rb = row_bytes(w.type, w.n_in);
+            if (!rb) {
+                std::fprintf(stderr, "strata-q36: %s row size unknown for dense split\n", name.c_str());
+                std::exit(1);
+            }
+            const int nd = (int) m.dense_devs.size();
+            std::vector<double> wts((size_t) nd, 1.0);
+            if (m.dense_weights.size() == (size_t) nd) {
+                bool ok = true;
+                for (double v : m.dense_weights) ok = ok && v > 0.0;
+                if (ok) wts = m.dense_weights;
+            }
+            double sw = 0.0;
+            for (double v : wts) sw += v;
+            std::vector<int> rows((size_t) nd, 0);
+            int left = w.n_out;
+            for (int i = 0; i < nd; ++i) {
+                if (i + 1 == nd) {
+                    rows[(size_t) i] = left;
+                } else {
+                    int r = (int) std::floor((double) w.n_out * wts[(size_t) i] / sw);
+                    if (r < 1 && w.n_out >= nd) r = 1;
+                    const int later = nd - 1 - i;
+                    if (r > left - later) r = std::max(0, left - later);
+                    rows[(size_t) i] = r;
+                    left -= r;
+                }
+            }
+            int row0 = 0;
+            for (int i = 0; i < nd; ++i) {
+                const int r = rows[(size_t) i];
+                if (r <= 0) continue;
+                const int dev = m.dense_devs[(size_t) i];
+                CK(cudaSetDevice(dev));
+                uint8_t* d = nullptr;
+                const size_t sb = (size_t) r * rb;
+                CK(cudaMalloc((void**) &d, sb));
+                CK(cudaMemcpy(d, src + (size_t) row0 * rb, sb, cudaMemcpyHostToDevice));
+                bytes += sb;
+                if (w.type == 8 && K::native_q8_0_packed_enabled() && K::native_q8_0_packed_eligible(w.n_in, r)) {
+                    std::vector<uint8_t> packed(sb);
+                    K::native_q8_0_pack_host(src + (size_t) row0 * rb, packed.data(), w.n_in, r);
+                    uint8_t* pd = nullptr;
+                    CK(cudaMalloc((void**) &pd, sb));
+                    CK(cudaMemcpy(pd, packed.data(), sb, cudaMemcpyHostToDevice));
+                    K::native_q8_0_packed_register(d, pd, w.n_in, r);
+                    m.packed.push_back(PackedCopy{d, pd, sb, dev});
+                    bytes += sb;
+                }
+                w.slices.push_back(MatSlice{dev, row0, r, d});
+                row0 += r;
+            }
+            CK(cudaSetDevice(0));
+            if (w.slices.empty()) {
+                std::fprintf(stderr, "strata-q36: %s: dense split produced no slices\n", name.c_str());
+                std::exit(1);
+            }
+            w.d = w.slices[0].d;
+            return w;
+        }
         uint8_t* d = nullptr;
         CK(cudaMalloc(&d, nb));
-        CK(cudaMemcpy(d, gm.shard(s).tensor_data(*t), nb, cudaMemcpyHostToDevice));
+        CK(cudaMemcpy(d, src, nb, cudaMemcpyHostToDevice));
         bytes += nb;
         w.d = d;
         // STRATA_Q8_PACKED (on by default here): the lossless qs / d plane copy the Q8_0 decode kernels read instead,
         // bitwise the same outputs
         if (w.type == 8 && K::native_q8_0_packed_enabled() && K::native_q8_0_packed_eligible(w.n_in, w.n_out)) {
             std::vector<uint8_t> packed(nb);
-            K::native_q8_0_pack_host(gm.shard(s).tensor_data(*t), packed.data(), w.n_in, w.n_out);
+            K::native_q8_0_pack_host(src, packed.data(), w.n_in, w.n_out);
             uint8_t* pd = nullptr;
             CK(cudaMalloc(&pd, nb));
             CK(cudaMemcpy(pd, packed.data(), nb, cudaMemcpyHostToDevice));
             K::native_q8_0_packed_register(d, pd, w.n_in, w.n_out);
-            m.packed.emplace_back(d, pd, (size_t) nb);
+            m.packed.push_back(PackedCopy{d, pd, (size_t) nb, 0});
             bytes += nb;
         }
         return w;
@@ -1104,7 +1375,57 @@ bool load(const std::string& path, Model& m, std::string& err, bool want_mtp) {
         m.mtp_shnorm = f32(L(l, "nextn.shared_head_norm.weight"));
     }
     m.out_norm = f32("output_norm.weight");
-    m.head = mat("output.weight");
+    if (head_devs.size() >= 2 && !m.has_mtp) {
+        size_t hs = 0;
+        const strata::TensorInfo* ht = find("output.weight", hs);
+        Mat base;
+        base.type = (int) ht->type;
+        base.n_in = (int) ht->shape[0];
+        const int n_out = (int) ht->shape[1];
+        if (!K::native_mmvq_supported(base.type) || base.n_in != (int) g.n_embd) {
+            err = "output.weight is not a native MMVQ matrix of n_embd inputs";
+            return false;
+        }
+        const int be = 0, bb = 0;
+        (void) be; (void) bb;
+        const size_t rb = row_bytes(base.type, base.n_in);
+        if (!rb) { err = "output.weight row size unknown"; return false; }
+        const uint8_t* src = gm.shard(hs).tensor_data(*ht);
+        const int nd = (int) head_devs.size();
+        int row0 = 0;
+        for (int i = 0; i < nd; ++i) {
+            const int rows = n_out / nd + (i < n_out % nd ? 1 : 0);
+            if (rows <= 0) continue;
+            const int dev = head_devs[(size_t) i];
+            CK(cudaSetDevice(dev));
+            uint8_t* d = nullptr;
+            CK(cudaMalloc((void**) &d, (size_t) rows * rb));
+            CK(cudaMemcpy(d, src + (size_t) row0 * rb, (size_t) rows * rb, cudaMemcpyHostToDevice));
+            if (base.type == 8 && K::native_q8_0_packed_enabled() && K::native_q8_0_packed_eligible(base.n_in, rows)) {
+                const size_t nb = (size_t) rows * rb;
+                std::vector<uint8_t> packed(nb);
+                K::native_q8_0_pack_host(src + (size_t) row0 * rb, packed.data(), base.n_in, rows);
+                uint8_t* pd = nullptr;
+                CK(cudaMalloc((void**) &pd, nb));
+                CK(cudaMemcpy(pd, packed.data(), nb, cudaMemcpyHostToDevice));
+                K::native_q8_0_packed_register(d, pd, base.n_in, rows);
+            }
+            CK(cudaSetDevice(0));
+            Model::HeadPart hp;
+            hp.w = base;
+            hp.w.d = d;
+            hp.w.n_out = rows;
+            hp.row0 = row0;
+            hp.rows = rows;
+            m.head_parts.push_back(hp);
+            row0 += rows;
+            bytes += (size_t) rows * rb;
+        }
+        m.head_devs = head_devs;
+        m.head = m.head_parts[0].w;
+    } else {
+        m.head = mat("output.weight");
+    }
     {
         size_t s = 0;
         const strata::TensorInfo* t = find("token_embd.weight", s);
@@ -1170,7 +1491,9 @@ struct Engine {
     int n_chunk = 0, att_rows = 0;   // attention partials: att_rows query rows x n_chunk chunks
     std::vector<float*> conv, S, kc, vc;   // per layer; the MTP block's K / V at index n_layers: the CURRENT session's (select)
     // verify windows (T <= kVerify): the GDN inputs of every row per layer, kept for the commit
-    static constexpr int kVerify = 8;
+    // rows per decode window / batch slots: follows the build's STRATA_WINDOW_MAX_T (8, 12 or 16;
+    // build with -DSTRATA_WINDOW_MAX_T=16 for --batch 16; must match the kernels' STRATA_VERIFY_MAX_T).
+    static constexpr int kVerify = strata::kernels::kWindowMaxT;
     std::vector<float*> v_qkv, v_hc, v_alpha, v_beta;
     // the MTP block (when loaded)
     float *mtp_cat = nullptr, *hmtp = nullptr, *logits_m = nullptr;
@@ -1218,17 +1541,107 @@ struct Engine {
     // recurrent state and KV cache, so N requests run at once: their rows share one decode window (forward_rows).  The
     // members conv / S / kc / vc / pos / hlast above are the CURRENT session's (select() swaps them).
     struct Sess {
-        std::vector<float*> conv, S, kc, vc;
+        std::vector<float*> conv, S;
         float* hlast = nullptr;
         int64_t pos = 0;
         int32_t rdelta = 0;                 // rotary offset of the text after the last picture (see k_attn_prep)
         std::vector<int32_t> live;          // the tokens whose state it holds (cell i = live[i])
         std::vector<ImgKey> imgs;           // the pictures among them
+        std::vector<int> kv_page;           // page id per 256-cell block (-1: not allocated)
+        std::vector<void*> conv_h, S_h;     // pinned host copies of the GDN states (--offload-idle)
+        bool state_host = false;            // the GDN conv / S states are currently parked in host memory
         bool active = false;                // a batch slot is decoding in it
         uint64_t used = 0;                  // when it was last used (the LRU pick)
     };
     std::vector<Sess> sess;
+    // ---- paged KV cache: each page holds 256 cells of every attention layer's K and V.  Sessions reference pages
+    // through per-session page tables (device d_page_tabs); full prefix blocks are shared on copy_session (SharedKV)
+    // and reference-counted; idle private pages can be parked in pinned host memory (--offload-idle).
+    struct KvPage {
+        uint8_t* dev = nullptr;
+        uint8_t* host = nullptr;            // pinned host copy while offloaded
+        int refs = 0;
+    };
+    std::vector<KvPage> kv_pages;
+    std::vector<int> kv_free;
+    void** d_kv_ptrs = nullptr;             // device [max_pages]: page base pointers
+    int32_t* d_page_tabs = nullptr;         // device [n_sess][page_blocks]
+    int page_blocks = 0, max_pages = 0;
+    std::vector<size_t> kv_koff, kv_voff;   // per state index: K / V byte offset inside a page
+    std::vector<size_t> kv_ksoff, kv_vsoff; // INT8 KV: per state index K / V scale offsets
+    size_t kv_page_bytes = 0;
+    bool kv_fp16 = false;
+    bool kv_q8 = false;
+    bool offload_idle = false;
+    struct HeadDev {
+        int device = 0, row0 = 0, rows = 0;
+        cudaStream_t stream = nullptr;
+        void* q8_dev = nullptr;
+        float* logits = nullptr;
+        float* max_v = nullptr;
+        int32_t* max_i = nullptr;
+        float* max_v_h = nullptr;
+        int32_t* max_i_h = nullptr;
+        Mat w;
+    };
+    std::vector<HeadDev> head_devs;
+    bool head_inited = false, head_fail = false;
+    void* head_q8_host = nullptr;
+    size_t head_q8_host_bytes = 0;
+    int32_t* head_pick_host = nullptr;
+    int head_max_rows = 0;
+    int kv_pages_arg = 0;
+    // ---- dense multi-GPU split (--dense-split): the dense matrices' output-row slices live on m->dense_devs (the
+    // first slice on GPU0, the others on the peer cards).  Each peer has its own input image, output buffer and stream;
+    // the partial outputs come back through pinned host slots and are scattered into the GPU0 full output with 2D copies.
+    struct DensePeer {
+        int device = -1;
+        cudaStream_t stream = nullptr;
+        void* q8_in = nullptr;
+        __half* x16_in = nullptr;
+        float* part = nullptr;
+        // shared expert run whole on this peer card (dense_shared_dev): local scratch buffers
+        void* sh_q8 = nullptr;
+        void* sh_x16 = nullptr;
+        void* sh_hq = nullptr;
+        float *sh_g = nullptr, *sh_u = nullptr, *sh_h = nullptr, *sh_sy = nullptr;
+        std::unique_ptr<strata::prefill::Gemm> gemm;
+        struct Slot {
+            void* host = nullptr;
+            cudaEvent_t ready = nullptr, free = nullptr;
+        };
+        std::vector<Slot> slots;
+        int slot_next = 0;
+        int max_rows = 0;
+        uint64_t staged_gen = 0;
+    };
+    std::vector<DensePeer> dense_peers;
+    bool dense_mode = false;
+    uint64_t dense_gen = 1, dense_pub_gen = 0;
+    size_t dense_pub_bytes = 0;
+    bool dense_pub_q8 = true;
+    void* dense_in_host = nullptr;
+    size_t dense_in_bytes = 0;
+    float* dense_part0 = nullptr;
+    size_t dense_part0_bytes = 0;
+    int dense0_rows = 0;
+    cudaEvent_t dense_ev_in = nullptr;
+    int dense_shared_pi = -1;
+    void* sh_in_host = nullptr;
+    size_t sh_in_bytes = 0;
+    float* sh_out_host = nullptr;
+    cudaEvent_t sh_ev_in = nullptr, sh_ready = nullptr, sh_out_free = nullptr;
+    static constexpr int kDenseSlots = 4;
+    int kv_type() const { return kv_q8 ? KV_I8 : (kv_fp16 ? KV_F16 : KV_F32); }
+    size_t kv_elem_bytes() const { return kv_fp16 ? 2 : 4; }
+    size_t kv_bytes_per_cell(size_t n_attn) const {
+        const auto& g = m->g;
+        const size_t hkv = (size_t) g.n_head_kv, hd = (size_t) g.head_dim;
+        const size_t per_layer = kv_q8 ? 2 * (hkv * hd + hkv * 4) : (2 * hkv * hd * kv_elem_bytes());
+        return per_layer * n_attn;
+    }
     int n_sess = 1, cur = 0;
+    bool advertise_batch = false;   // --batch: advertise batch slots to the server; --sessions is single-request multi-cache
     uint64_t use_clock = 0;
     // device tables for batch rows: per state index (layer, then the MTP block) the session pointers
     float **d_conv_tab = nullptr, **d_S_tab = nullptr, **d_kc_tab = nullptr, **d_vc_tab = nullptr;
@@ -1237,6 +1650,16 @@ struct Engine {
     int32_t *d_gslot = nullptr, *d_grow0 = nullptr, *d_gcnt = nullptr;
     int rows_G = 0;                                                        // groups of the rows being run
     int32_t* hrow = nullptr;                                                // pinned staging for the rows
+    // hrow layout: 8 sections of kVerify int32 (tokens | cells | slots | deltas | picks | gslot | grow0 | gcnt)
+    static constexpr int kRowStride = kVerify;
+    int32_t* hrow_tok()   { return hrow + 0 * kRowStride; }
+    int32_t* hrow_cell()  { return hrow + 1 * kRowStride; }
+    int32_t* hrow_slot()  { return hrow + 2 * kRowStride; }
+    int32_t* hrow_delta() { return hrow + 3 * kRowStride; }
+    int32_t* hrow_pick()  { return hrow + 4 * kRowStride; }
+    int32_t* hrow_gslot() { return hrow + 5 * kRowStride; }
+    int32_t* hrow_grow0() { return hrow + 6 * kRowStride; }
+    int32_t* hrow_gcnt()  { return hrow + 7 * kRowStride; }
     bool rows_mode = false;                                                 // layer(): the rows are sessions' (not consecutive cells)
     bool bmtp = false;                                                      // --batch-mtp: batch windows verify MTP proposals
     int64_t rows_pmax = 0;                                                  // (eager) the highest cell of the rows
@@ -1265,8 +1688,95 @@ struct Engine {
 #endif
     };
     std::vector<Hy> hy;
+    // --peer-device N: routed experts on a second CUDA card (Q8_0 etc. that overflow one card).  Mirrors the
+    // upstream qwen35 peer-expert tier: an expert arena on the peer card and per-layer slot tables; the batch
+    // (rows) path computes the peer's entries on that card, writing rows straight into the pinned cpu_out buffer.
+    struct PeerTier {
+        int device = -1;
+        int slots = 0;
+        int64_t resident = 0;
+        uint8_t* arena = nullptr;
+        size_t bytes = 0;
+        std::vector<size_t> off, stride;
+        std::vector<std::vector<int>> slot_of, exp_in_slot;
+        bool has(int li, int64_t e) const {
+            return li >= 0 && (size_t) li < slot_of.size() && e >= 0 && (size_t) e < slot_of[(size_t) li].size() &&
+                   slot_of[(size_t) li][(size_t) e] >= 0;
+        }
+        const uint8_t* slot_ptr(int li, int64_t e) const {
+            if (!has(li, e)) return nullptr;
+            const size_t s = (size_t) slot_of[(size_t) li][(size_t) e];
+            return arena + off[(size_t) li] + s * stride[(size_t) li];
+        }
+        cudaStream_t comp = nullptr;          // peer card stream
+        cudaStream_t cpy = nullptr;           // card 0 copy stream for xq staging (no P2P on GeForce)
+        cudaEvent_t ev_xq = nullptr, ev_done = nullptr, ev_xq_staged = nullptr;
+        void* xq = nullptr;
+        size_t xq_bytes = 0;
+        void* xq_stage = nullptr;
+        void* escr = nullptr;
+        size_t escr_bytes = 0;
+        void* tab = nullptr;
+        void* tab_h = nullptr;
+        size_t off_ng = 0, off_gs = 0, off_ed = 0, off_et = 0, off_gp = 0, tab_bytes = 0;
+        int64_t cap_ent = 0, cap_groups = 0;
+        int64_t entries = 0, launches = 0;
+        bool xq_peer_copy = true;
+    };
+    std::vector<PeerTier> peers;
+    std::vector<int> peer_devices, peer_slots_arg;
+    int peer_reserve_mib = 600;
+    struct PeerRunner {
+        Engine* E = nullptr;
+        int pidx = 0;
+        std::atomic<int> state{0};   // 0 idle, 1 job pending, 2 launched, 3 quit
+        std::atomic<size_t> li{0};
+        std::atomic<int> T{0};
+        std::atomic<int> last_n{0};
+        std::thread thread;
+    };
+    std::vector<std::unique_ptr<PeerRunner>> peer_runners;
+    ~Engine() {
+        for (auto& R : peer_runners) {
+            if (!R) continue;
+            R->state.store(3, std::memory_order_release);
+            if (R->thread.joinable()) R->thread.join();
+        }
+        for (DensePeer& dp : dense_peers) {
+            if (dp.device > 0 && cudaSetDevice(dp.device) != cudaSuccess) {
+                (void) cudaGetLastError();
+                continue;
+            }
+            dp.gemm.reset();
+            for (auto& sl : dp.slots) {
+                if (sl.ready) (void) cudaEventDestroy(sl.ready);
+                if (sl.free) (void) cudaEventDestroy(sl.free);
+                if (sl.host) (void) cudaFreeHost(sl.host);
+            }
+            if (dp.stream) (void) cudaStreamDestroy(dp.stream);
+            if (dp.part) (void) cudaFree(dp.part);
+            if (dp.q8_in) (void) cudaFree(dp.q8_in);
+            if (dp.x16_in) (void) cudaFree(dp.x16_in);
+            if (dp.device > 0) (void) cudaSetDevice(0);
+        }
+    }
+    std::vector<std::vector<int8_t>> peer_owner;   // [layer][expert] -> peer tier index (-1: none); built after placement
+    bool peer_has(int li, int x) const {
+        for (const PeerTier& P : peers)
+            if (P.comp != nullptr && P.has(li, x)) return true;
+        return false;
+    }
+    std::vector<int8_t> h_kind;
+    std::vector<int> peer_ent;
+    // Shared prefill/decode expert-input prefetch: xq is staged once for all peer tiers on a card-0 copy stream,
+    // and h_h (CPU tail input) is copied on its own stream in parallel with the GPU0 expert kernel.
+    cudaStream_t xq_cpy = nullptr, h_cpy = nullptr;
+    cudaEvent_t ev_xq_ready = nullptr, ev_xq_staged = nullptr, ev_h_ready = nullptr, ev_h_staged = nullptr;
+    void* xq_stage_shared = nullptr;
     int hybrid_t = 32;
+    int cpu_assist_pct = 0, cpu_assist_min_rows = 4;   // route a slice of peer-owned entries to the CPU pool for T>=min_rows
     bool main_hybrid = false;   // some main layer is hybrid (else only the MTP block is: the decode graph stays)
+    bool peer_all_covered = false;   // GPU0 slots + peer slots cover every main-layer expert (CPU pool idle)
     bool mtp_graph = true;      // the MTP draft step may be a graph (not when its layer is hybrid)
     /// state index li's layer runs hybrid (its experts not all in VRAM)
     bool lhy(size_t li) const {
@@ -1289,6 +1799,9 @@ struct Engine {
     int stream_pos = 0;
     long long hy_cpu = 0, hy_gpu = 0, hy_swaps = 0;   // entries computed on the CPU / GPU, slot replacements
     double hy_cpu_ms = 0;
+    bool prof_on = false;
+    double prof_route_wait_ms = 0, prof_peer_build_ms = 0, prof_peer_wait_ms = 0, prof_merge_ms = 0, prof_gpu_func_ms = 0;
+    long long prof_layers = 0;
     // decode / verify rows: their routing is counted once the rows are kept (commit), so a verify window's rejected
     // drafts never move the slots; the slots follow the counts at every kRebalanceEvery-th position exactly (a
     // window never steps over one), so plain and speculative decoding see the same slot tables at every position
@@ -1317,21 +1830,16 @@ struct Engine {
             if (L.attn) {
                 ss.conv.push_back(nullptr);
                 ss.S.push_back(nullptr);
-                ss.kc.push_back(dalloc((size_t) g.n_head_kv * ctx * g.head_dim));
-                ss.vc.push_back(dalloc((size_t) g.n_head_kv * ctx * g.head_dim));
             } else {
                 ss.conv.push_back(dalloc(C * (g.ssm_d_conv - 1)));
                 ss.S.push_back(dalloc((size_t) g.ssm_v_heads * g.ssm_state_size * g.ssm_state_size));
-                ss.kc.push_back(nullptr);
-                ss.vc.push_back(nullptr);
             }
         }
-        if (m->has_mtp) {   // the MTP block's own K / V (an attention layer at index n_layers)
+        if (m->has_mtp) {   // the MTP block's own state (its K / V live in the paged cache)
             ss.conv.push_back(nullptr);
             ss.S.push_back(nullptr);
-            ss.kc.push_back(dalloc((size_t) g.n_head_kv * ctx * g.head_dim));
-            ss.vc.push_back(dalloc((size_t) g.n_head_kv * ctx * g.head_dim));
         }
+        ss.kv_page.assign((size_t) ((ctx + kPageCells - 1) / kPageCells), -1);
         ss.hlast = dalloc((size_t) g.n_embd);
     }
 
@@ -1344,7 +1852,7 @@ struct Engine {
     }
     void load_cur() {
         Sess& ss = sess[(size_t) cur];
-        conv = ss.conv; S = ss.S; kc = ss.kc; vc = ss.vc;
+        conv = ss.conv; S = ss.S;
         hlast = ss.hlast;
         pos = ss.pos;
         ss.used = ++use_clock;
@@ -1357,6 +1865,351 @@ struct Engine {
         hpin[60] = d;
         CK(cudaMemcpyAsync(d_delta, hpin + 60, 4, cudaMemcpyHostToDevice, st));
         CK(cudaStreamSynchronize(st));   // (the pinned word is reused)
+    }
+
+    // ---- paged KV helpers
+    void kv_upload_page_row(int s, bool sync = false) {
+        if (!d_page_tabs || s < 0 || s >= n_sess) return;
+        Sess& ss = sess[(size_t) s];
+        void* dst = (uint8_t*) d_page_tabs + (size_t) s * page_blocks * 4;
+        if (sync) CK(cudaMemcpy(dst, ss.kv_page.data(), (size_t) page_blocks * 4, cudaMemcpyHostToDevice));
+        else CK(cudaMemcpyAsync(dst, ss.kv_page.data(), (size_t) page_blocks * 4, cudaMemcpyHostToDevice, st));
+    }
+    void kv_ptr_set(int pid) {
+        void* p = kv_pages[(size_t) pid].dev;
+        CK(cudaMemcpy(d_kv_ptrs + pid, &p, sizeof(void*), cudaMemcpyHostToDevice));
+    }
+    void kv_ensure_dev(int pid) {
+        if (pid < 0 || pid >= (int) kv_pages.size()) return;
+        KvPage& pg = kv_pages[(size_t) pid];
+        if (pg.dev) return;
+        CK(cudaMalloc((void**) &pg.dev, kv_page_bytes));
+        if (pg.host) {
+            CK(cudaMemcpy(pg.dev, pg.host, kv_page_bytes, cudaMemcpyHostToDevice));
+            CK(cudaFreeHost(pg.host));
+            pg.host = nullptr;
+        }
+        kv_ptr_set(pid);
+    }
+    int kv_take_page() {
+        if (kv_free.empty()) return -1;
+        const int pid = kv_free.back();
+        kv_free.pop_back();
+        KvPage& pg = kv_pages[(size_t) pid];
+        pg.refs = 1;
+        kv_ensure_dev(pid);
+        return pid;
+    }
+    void kv_release_page(int pid) {
+        if (pid < 0 || pid >= (int) kv_pages.size()) return;
+        KvPage& pg = kv_pages[(size_t) pid];
+        if (pg.refs > 0) --pg.refs;
+        if (pg.refs == 0) {
+            if (pg.host) {
+                CK(cudaFreeHost(pg.host));
+                pg.host = nullptr;
+            }
+            kv_free.push_back(pid);
+        }
+    }
+    void release_session_pages(int s) {
+        if (s < 0 || s >= n_sess) return;
+        Sess& ss = sess[(size_t) s];
+        for (int& pid : ss.kv_page) {
+            if (pid >= 0) kv_release_page(pid);
+            pid = -1;
+        }
+        kv_upload_page_row(s, true);
+    }
+    /// Make sure the session has pages for cells [0, cells_needed) resident on the GPU.
+    void ensure_session_pages(int s, int64_t cells_needed) {
+        if (s < 0 || s >= n_sess) return;
+        ensure_session_state(s);
+        Sess& ss = sess[(size_t) s];
+        const int nb = (int) std::min<int64_t>((int64_t) page_blocks, (cells_needed + kPageCells - 1) / kPageCells);
+        bool changed = false;
+        for (int b = 0; b < nb; ++b) {
+            if (ss.kv_page[(size_t) b] < 0) {
+                if (kv_free.empty()) {
+                    if (!evict_idle_pages(s)) {
+                        std::fprintf(stderr, "strata-q36: paged KV pool exhausted (%d pages)\n", max_pages);
+                        std::exit(1);
+                    }
+                }
+                const int pid = kv_take_page();
+                if (pid < 0) {
+                    std::fprintf(stderr, "strata-q36: paged KV pool exhausted (%d pages)\n", max_pages);
+                    std::exit(1);
+                }
+                ss.kv_page[(size_t) b] = pid;
+                changed = true;
+            } else {
+                const int pid = ss.kv_page[(size_t) b];
+                if (!kv_pages[(size_t) pid].dev) { kv_ensure_dev(pid); }
+            }
+        }
+        if (changed) kv_upload_page_row(s, false);
+    }
+    /// Update this session's conv / S pointers in the batch-row device tables (--batch).
+    void sync_gdn_tables(int s) {
+        if (n_sess <= 1 || !d_conv_tab || !d_S_tab) return;
+        const size_t ns = sess[(size_t) s].conv.size();
+        for (size_t li = 0; li < ns; ++li) {
+            float* c = sess[(size_t) s].conv[li];
+            float* st = sess[(size_t) s].S[li];
+            CK(cudaMemcpy(d_conv_tab + li * (size_t) n_sess + (size_t) s, &c, sizeof(float*),
+                          cudaMemcpyHostToDevice));
+            CK(cudaMemcpy(d_S_tab + li * (size_t) n_sess + (size_t) s, &st, sizeof(float*),
+                          cudaMemcpyHostToDevice));
+        }
+    }
+    /// Bring a session's GDN conv / S states back to the GPU (from pinned host memory after --offload-idle).
+    void ensure_session_state(int s) {
+        if (s < 0 || s >= n_sess) return;
+        Sess& ss = sess[(size_t) s];
+        if (!ss.state_host) return;
+        const auto& g = m->g;
+        const size_t cbytes = (size_t) g.ssm_conv_channels * (g.ssm_d_conv - 1) * 4;
+        const size_t sbytes = (size_t) g.ssm_v_heads * g.ssm_state_size * g.ssm_state_size * 4;
+        CK(cudaStreamSynchronize(st));
+        if (ss.conv_h.size() < ss.conv.size()) {
+            ss.conv_h.resize(ss.conv.size(), nullptr);
+            ss.S_h.resize(ss.S.size(), nullptr);
+        }
+        for (size_t l = 0; l < ss.conv.size(); ++l) {
+            if (!ss.conv_h[l] && !ss.S_h[l]) continue;   // attention layer (no GDN state)
+            if (!ss.conv[l]) CK(cudaMalloc((void**) &ss.conv[l], cbytes));
+            if (!ss.S[l]) CK(cudaMalloc((void**) &ss.S[l], sbytes));
+            if (ss.conv_h[l]) CK(cudaMemcpy(ss.conv[l], ss.conv_h[l], cbytes, cudaMemcpyHostToDevice));
+            if (ss.S_h[l]) CK(cudaMemcpy(ss.S[l], ss.S_h[l], sbytes, cudaMemcpyHostToDevice));
+        }
+        ss.state_host = false;
+        sync_gdn_tables(s);
+        if (s == cur) load_cur();
+        CK(cudaStreamSynchronize(st));
+    }
+    /// Park a session's GDN conv / S states in pinned host memory and free the device copies (--offload-idle).
+    void offload_session_state(int s) {
+        if (s < 0 || s >= n_sess) return;
+        Sess& ss = sess[(size_t) s];
+        if (ss.active || ss.state_host) return;
+        const auto& g = m->g;
+        const size_t cbytes = (size_t) g.ssm_conv_channels * (g.ssm_d_conv - 1) * 4;
+        const size_t sbytes = (size_t) g.ssm_v_heads * g.ssm_state_size * g.ssm_state_size * 4;
+        if (s == cur) ss.pos = pos;
+        CK(cudaStreamSynchronize(st));
+        if (ss.conv_h.size() < ss.conv.size()) {
+            ss.conv_h.resize(ss.conv.size(), nullptr);
+            ss.S_h.resize(ss.S.size(), nullptr);
+        }
+        bool any = false;
+        for (size_t l = 0; l < ss.conv.size(); ++l) {
+            if (!ss.conv[l] && !ss.S[l]) continue;
+            if (!ss.conv_h[l]) CK(cudaHostAlloc(&ss.conv_h[l], cbytes, cudaHostAllocDefault));
+            if (!ss.S_h[l]) CK(cudaHostAlloc(&ss.S_h[l], sbytes, cudaHostAllocDefault));
+            if (ss.conv[l]) {
+                CK(cudaMemcpy(ss.conv_h[l], ss.conv[l], cbytes, cudaMemcpyDeviceToHost));
+                CK(cudaFree(ss.conv[l]));
+                ss.conv[l] = nullptr;
+            }
+            if (ss.S[l]) {
+                CK(cudaMemcpy(ss.S_h[l], ss.S[l], sbytes, cudaMemcpyDeviceToHost));
+                CK(cudaFree(ss.S[l]));
+                ss.S[l] = nullptr;
+            }
+            any = true;
+        }
+        if (!any) return;
+        ss.state_host = true;
+        sync_gdn_tables(s);
+        if (s == cur) load_cur();
+        CK(cudaStreamSynchronize(st));
+    }
+
+    /// Move private pages of an inactive session to pinned host memory (frees VRAM).
+    void offload_session_pages(int s) {
+        if (s < 0 || s >= n_sess) return;
+        Sess& ss = sess[(size_t) s];
+        if (ss.active) return;
+        CK(cudaStreamSynchronize(st));
+        bool any = false;
+        for (int& pid : ss.kv_page) {
+            if (pid < 0) continue;
+            KvPage& pg = kv_pages[(size_t) pid];
+            if (pg.refs != 1 || !pg.dev) continue;
+            if (!pg.host) CK(cudaHostAlloc((void**) &pg.host, kv_page_bytes, cudaHostAllocDefault));
+            CK(cudaMemcpy(pg.host, pg.dev, kv_page_bytes, cudaMemcpyDeviceToHost));
+            CK(cudaFree(pg.dev));
+            pg.dev = nullptr;
+            kv_ptr_set(pid);
+            any = true;
+        }
+        (void) any;
+        offload_session_state(s);
+    }
+    /// On pool exhaustion: offload private pages of an inactive session; returns true when something was freed.
+    bool evict_idle_pages(int except_s) {
+        int victim = -1;
+        size_t best_live = SIZE_MAX;
+        for (int i = 0; i < n_sess; ++i) {
+            if (i == except_s || i == cur) continue;
+            const Sess& ss = sess[(size_t) i];
+            if (ss.active || ss.kv_page.empty()) continue;
+            int owned = 0;
+            for (int pid : ss.kv_page) if (pid >= 0 && kv_pages[(size_t) pid].refs == 1) ++owned;
+            if (owned > 0 && (victim < 0 || ss.live.size() < best_live)) { victim = i; best_live = ss.live.size(); }
+        }
+        if (victim < 0) return false;
+        // drop the victim's private pages (its prefix state cannot continue; it is reset on next use)
+        Sess& ss = sess[(size_t) victim];
+        for (int& pid : ss.kv_page) {
+            if (pid >= 0 && kv_pages[(size_t) pid].refs == 1) { kv_release_page(pid); pid = -1; }
+        }
+        ss.live.clear();
+        ss.imgs.clear();
+        ss.pos = 0;
+        kv_upload_page_row(victim, true);
+        return true;
+    }
+
+    void dense_touch() {
+        if (dense_mode) ++dense_gen;
+    }
+    void dense_init() {
+        dense_peers.clear();
+        dense_mode = m && m->dense_split && !m->dense_devs.empty();
+        if (!dense_mode) return;
+        if (m->dense_devs[0] != 0) {
+            std::fprintf(stderr, "strata-q36: dense split needs GPU0 as its first device\n");
+            std::exit(1);
+        }
+        const auto& g = m->g;
+        const size_t T = (size_t) tmax;
+        const size_t max_in = (size_t) std::max<int64_t>({2 * g.n_embd, g.ssm_value_dim, g.n_head * g.head_dim, g.n_ff_shexp});
+        const size_t qmax = K::native_q8_1_bytes((int) max_in, 1) * T;
+        const size_t xmax = max_in * T * 2;
+        dense_in_bytes = std::max(qmax, xmax);
+        CK(cudaHostAlloc(&dense_in_host, dense_in_bytes, cudaHostAllocDefault));
+        CK(cudaEventCreateWithFlags(&dense_ev_in, cudaEventDisableTiming));
+        const int nd = (int) m->dense_devs.size();
+        std::vector<size_t> max_rows((size_t) nd, 0), max_elems((size_t) nd, 0);
+        auto scan = [&](const Mat& w) {
+            if (!w.split()) return;
+            for (const MatSlice& sl : w.slices) {
+                int di = -1;
+                for (int i = 0; i < nd; ++i)
+                    if (m->dense_devs[(size_t) i] == sl.device) { di = i; break; }
+                if (di < 0) continue;
+                max_rows[(size_t) di] = std::max(max_rows[(size_t) di], (size_t) sl.rows);
+                max_elems[(size_t) di] = std::max(max_elems[(size_t) di], (size_t) w.n_in * (size_t) sl.rows);
+            }
+        };
+        auto scan_layer = [&](const Layer& L) {
+            for (const Mat* w : {&L.qkv, &L.zg, &L.ssm_out, &L.wq, &L.wk, &L.wv, &L.wo, &L.sh_gate, &L.sh_up, &L.sh_down})
+                scan(*w);
+        };
+        for (const Layer& L : m->layers) scan_layer(L);
+        if (m->has_mtp) {
+            scan_layer(m->mtp);
+            scan(m->eh_proj);
+        }
+        scan(m->head);
+        std::vector<size_t> group_rows((size_t) nd, 0);
+        auto srows_dev = [&](const Mat& w, int dev) -> size_t {
+            if (!w.split()) return 0;
+            for (const MatSlice& sl : w.slices)
+                if (sl.device == dev) return (size_t) sl.rows;
+            return 0;
+        };
+        auto scan_groups = [&](const Layer& L) {
+            for (int di = 0; di < nd; ++di) {
+                const int dev = m->dense_devs[(size_t) di];
+                const size_t g1 = srows_dev(L.qkv, dev) + srows_dev(L.zg, dev);
+                const size_t g2 = srows_dev(L.wq, dev) + srows_dev(L.wk, dev) + srows_dev(L.wv, dev);
+                group_rows[(size_t) di] = std::max(group_rows[(size_t) di], std::max(g1, g2));
+            }
+        };
+        for (const Layer& L : m->layers) scan_groups(L);
+        if (m->has_mtp) scan_groups(m->mtp);
+        dense0_rows = (int) max_rows[0];
+        dense_part0_bytes = T * (size_t) std::max(1, dense0_rows) * 4;
+        CK(cudaMalloc((void**) &dense_part0, dense_part0_bytes));
+        CK(cudaMemset(dense_part0, 0, dense_part0_bytes));
+        int prev = 0;
+        if (cudaGetDevice(&prev) != cudaSuccess) { (void) cudaGetLastError(); prev = 0; }
+        std::string desc;
+        for (int i = 1; i < nd; ++i) {
+            DensePeer dp;
+            dp.device = m->dense_devs[(size_t) i];
+            dp.max_rows = (int) std::max(max_rows[(size_t) i], group_rows[(size_t) i]);
+            const size_t rows = (size_t) std::max(1, dp.max_rows);
+            const size_t outb = T * rows * 4;
+            CK(cudaSetDevice(dp.device));
+            CK(cudaStreamCreateWithFlags(&dp.stream, cudaStreamNonBlocking));
+            CK(cudaMalloc(&dp.q8_in, qmax));
+            CK(cudaMalloc((void**) &dp.x16_in, xmax));
+            CK(cudaMalloc((void**) &dp.part, outb));
+            CK(cudaMemset(dp.part, 0, outb));
+            dp.gemm = std::make_unique<strata::prefill::Gemm>();
+            std::string gerr;
+            if (!dp.gemm->init(dp.stream, (int64_t) max_elems[(size_t) i], gerr)) {
+                std::fprintf(stderr, "strata-q36: dense split GEMM on CUDA%d: %s\n", dp.device, gerr.c_str());
+                std::exit(1);
+            }
+            for (int s = 0; s < kDenseSlots; ++s) {
+                DensePeer::Slot slot;
+                CK(cudaHostAlloc(&slot.host, outb, cudaHostAllocDefault));
+                CK(cudaEventCreateWithFlags(&slot.ready, cudaEventDisableTiming));
+                CK(cudaSetDevice(0));
+                CK(cudaEventCreateWithFlags(&slot.free, cudaEventDisableTiming));
+                CK(cudaEventRecord(slot.free, st));
+                CK(cudaSetDevice(dp.device));
+                dp.slots.push_back(slot);
+            }
+            CK(cudaSetDevice(prev));
+            if (i > 1) desc += ", ";
+            desc += "CUDA" + std::to_string(dp.device) + "(" + std::to_string(dp.max_rows) + " rows)";
+            dense_peers.push_back(std::move(dp));
+        }
+        CK(cudaSetDevice(0));
+        if (dense_part0 && dense0_rows <= 0) {
+            std::fprintf(stderr, "strata-q36: dense split has no GPU0 slice\n");
+            std::exit(1);
+        }
+        dense_shared_pi = -1;
+        if (m->dense_shared_dev > 0) {
+            for (int i = 0; i < (int) dense_peers.size(); ++i)
+                if (dense_peers[(size_t) i].device == m->dense_shared_dev) { dense_shared_pi = i; break; }
+            if (dense_shared_pi >= 0) {
+                DensePeer& dp = dense_peers[(size_t) dense_shared_pi];
+                const size_t N = (size_t) g.n_embd, FS = (size_t) g.n_ff_shexp;
+                const size_t shq = K::native_q8_1_bytes((int) N, 1) * T;
+                const size_t shx = N * T * 2;
+                const size_t shhq = K::native_q8_1_bytes((int) FS, 1) * T;
+                CK(cudaSetDevice(dp.device));
+                CK(cudaMalloc(&dp.sh_q8, shq));
+                CK(cudaMalloc(&dp.sh_x16, shx));
+                CK(cudaMalloc(&dp.sh_hq, shhq));
+                CK(cudaMalloc((void**) &dp.sh_g, T * FS * 4));
+                CK(cudaMalloc((void**) &dp.sh_u, T * FS * 4));
+                CK(cudaMalloc((void**) &dp.sh_h, T * FS * 4));
+                CK(cudaMalloc((void**) &dp.sh_sy, T * N * 4));
+                CK(cudaMemset(dp.sh_sy, 0, T * N * 4));
+                CK(cudaSetDevice(0));
+                sh_in_bytes = std::max(shq, shx);
+                CK(cudaHostAlloc(&sh_in_host, sh_in_bytes, cudaHostAllocDefault));
+                CK(cudaHostAlloc((void**) &sh_out_host, T * N * 4, cudaHostAllocDefault));
+                CK(cudaEventCreateWithFlags(&sh_ev_in, cudaEventDisableTiming));
+                CK(cudaSetDevice(dp.device));
+                CK(cudaEventCreateWithFlags(&sh_ready, cudaEventDisableTiming));
+                CK(cudaSetDevice(0));
+                CK(cudaEventCreateWithFlags(&sh_out_free, cudaEventDisableTiming));
+                CK(cudaEventRecord(sh_out_free, st));
+            }
+        }
+        std::fprintf(stderr, "strata-q36: dense split across %d GPUs: CUDA0(%d rows), %s "
+                     "(attention/GDN row slices; shared expert on CUDA%d; MTP eh_proj)\n",
+                     nd, dense0_rows, desc.c_str(), m->dense_shared_dev);
     }
 
     void init(const Model& model, int ctx_, int tmax_, int n_sessions = 1, bool vision_ = false) {
@@ -1539,18 +2392,50 @@ struct Engine {
         }
         sess.resize((size_t) n_sess);
         gsets.resize((size_t) n_sess);
-        {   // the sessions' caches: said before they fail (a slot's K / V at the context, fp32, for the attention layers and
-            // the MTP block, and its recurrent state)
+        // paged KV layout: a page holds 256 cells of every attention layer's K and V
+        page_blocks = (ctx + kPageCells - 1) / kPageCells;
+        max_pages = std::max(1, n_sess * page_blocks);
+        if (kv_pages_arg > 0) max_pages = std::min(max_pages, kv_pages_arg);
+        {
+            const size_t elem = kv_elem_bytes();
+            const size_t nb_states = m->layers.size() + (m->has_mtp ? 1 : 0);
+            kv_koff.assign(nb_states, 0);
+            kv_voff.assign(nb_states, 0);
+            kv_ksoff.assign(nb_states, 0);
+            kv_vsoff.assign(nb_states, 0);
+            size_t off = 0;
+            auto add_layer = [&](size_t li, bool attn) {
+                if (!attn) return;
+                if (kv_q8) {
+                    const size_t vals = (size_t) g.n_head_kv * kPageCells * g.head_dim;   // int8 bytes
+                    const size_t sc = (size_t) g.n_head_kv * kPageCells * 4;
+                    kv_koff[li] = off; off += vals;
+                    kv_ksoff[li] = off; off += sc;
+                    kv_voff[li] = off; off += vals;
+                    kv_vsoff[li] = off; off += sc;
+                } else {
+                    const size_t sz = (size_t) g.n_head_kv * kPageCells * g.head_dim * elem;
+                    kv_koff[li] = off; off += sz;
+                    kv_voff[li] = off; off += sz;
+                }
+            };
+            for (size_t li = 0; li < m->layers.size(); ++li) add_layer(li, m->layers[li].attn);
+            if (m->has_mtp) add_layer(m->layers.size(), m->mtp.attn);
+            kv_page_bytes = off;
+        }
+        {   // the sessions' caches: said before they fail (a slot's paged K / V at the context, for the attention
+            // layers and the MTP block, and its recurrent state)
             size_t n_attn = m->has_mtp ? 1 : 0, n_gdn = 0;
             for (const Layer& L : m->layers) (L.attn ? n_attn : n_gdn) += 1;
-            const size_t per = (size_t) (g.n_head_kv * g.head_dim * 2 * 4) * (size_t) ctx * n_attn +
+            const size_t per = kv_bytes_per_cell(n_attn) * (size_t) ctx +
                                (size_t) g.ssm_v_heads * g.ssm_state_size * g.ssm_state_size * 4 * n_gdn;
             size_t fr0 = 0, tot0 = 0;
             CK(cudaMemGetInfo(&fr0, &tot0));
             if (n_sess > 1)
                 std::fprintf(stderr, "strata-q36: %d sessions (--batch): %.2f GiB of VRAM each at a context of %d (%.2f GiB in "
-                             "all), %.2f GiB free before them\n", n_sess, (double) per / (1 << 30), ctx,
-                             (double) per * n_sess / (1 << 30), (double) fr0 / (1 << 30));
+                             "all), paged KV %d pages x %.2f MiB, %.2f GiB free before them\n", n_sess, (double) per / (1 << 30), ctx,
+                             (double) per * n_sess / (1 << 30), max_pages, (double) kv_page_bytes / (1024.0 * 1024.0),
+                             (double) fr0 / (1 << 30));
             if (n_sess > 1 && per * (size_t) n_sess + ((size_t) 1 << 30) > fr0) {
                 std::fprintf(stderr, "strata-q36: not enough VRAM for %d slots at a context of %d (%.2f GiB each, %.2f GiB "
                              "free): use fewer slots (\"parallel\" / --batch) or a shorter --max-context\n", n_sess, ctx,
@@ -1559,7 +2444,7 @@ struct Engine {
             }
             if (n_sess == 1) {   // #5715: one session whose context cannot fit, said in words before the allocation fails
                 const size_t shared_tok = (size_t) g.n_head_kv * g.head_dim * 2 * 2;   // the fp16 K / V copy (k16 / v16 above)
-                const size_t kv_tok = (size_t) (g.n_head_kv * g.head_dim * 2 * 4) * n_attn;
+                const size_t kv_tok = kv_bytes_per_cell(n_attn);
                 const size_t ne = (size_t) g.n_expert;
                 size_t total_main = 0, max_layer = 0, packed = 0;
                 for (const Layer& L : m->layers) {
@@ -1567,7 +2452,7 @@ struct Engine {
                     max_layer = std::max(max_layer, L.stride * ne);
                 }
                 if (m->has_mtp) max_layer = std::max(max_layer, m->mtp.stride * ne);
-                for (const auto& pk : m->packed) packed += std::get<2>(pk);
+                for (const auto& pk : m->packed) packed += pk.bytes;
                 const strata::qwen35::OneSessionFit f = strata::qwen35::one_session_fit(
                     {(size_t) ctx, kv_tok, shared_tok, per - kv_tok * (size_t) ctx, fr0, total_main, packed,
                      kAttScoreFloats > ((size_t) 16 << 20) ? (kAttScoreFloats - ((size_t) 16 << 20)) * 6 : 0,
@@ -1580,18 +2465,32 @@ struct Engine {
             }
         }
         for (Sess& ss : sess) alloc_session(ss);
+        {   // the paged KV pool: every page allocated up front (the same VRAM the per-session caches took), then
+            // assigned to sessions on demand; pages move to pinned host memory when offloaded.
+            kv_pages.assign((size_t) max_pages, KvPage{});
+            kv_free.clear();
+            kv_free.reserve((size_t) max_pages);
+            std::vector<void*> ptrs((size_t) max_pages, nullptr);
+            for (int pid = 0; pid < max_pages; ++pid) {
+                CK(cudaMalloc((void**) &kv_pages[(size_t) pid].dev, kv_page_bytes));
+                ptrs[(size_t) pid] = kv_pages[(size_t) pid].dev;
+                kv_free.push_back(pid);
+            }
+            CK(cudaMalloc((void**) &d_kv_ptrs, (size_t) max_pages * sizeof(void*)));
+            CK(cudaMemcpy(d_kv_ptrs, ptrs.data(), ptrs.size() * sizeof(void*), cudaMemcpyHostToDevice));
+            std::vector<int32_t> tabs((size_t) n_sess * page_blocks, -1);
+            CK(cudaMalloc((void**) &d_page_tabs, tabs.size() * 4));
+            CK(cudaMemcpy(d_page_tabs, tabs.data(), tabs.size() * 4, cudaMemcpyHostToDevice));
+        }
         if (n_sess > 1) {   // the batch rows' tables: per state index the session pointers, on the device
             const size_t ns = sess[0].conv.size();
-            std::vector<float*> hc(ns * (size_t) n_sess), hs(hc), hk(hc), hv(hc);
+            std::vector<float*> hc(ns * (size_t) n_sess), hs(hc);
             for (size_t li = 0; li < ns; ++li)
                 for (int s_ = 0; s_ < n_sess; ++s_) {
                     hc[li * n_sess + s_] = sess[(size_t) s_].conv[li];
                     hs[li * n_sess + s_] = sess[(size_t) s_].S[li];
-                    hk[li * n_sess + s_] = sess[(size_t) s_].kc[li];
-                    hv[li * n_sess + s_] = sess[(size_t) s_].vc[li];
                 }
-            const std::pair<float***, std::vector<float*>*> tabs[4] = {{&d_conv_tab, &hc}, {&d_S_tab, &hs},
-                                                                          {&d_kc_tab, &hk}, {&d_vc_tab, &hv}};
+            const std::pair<float***, std::vector<float*>*> tabs[2] = {{&d_conv_tab, &hc}, {&d_S_tab, &hs}};
             for (const auto& tb : tabs) {
                 CK(cudaMalloc((void**) tb.first, tb.second->size() * sizeof(float*)));
                 CK(cudaMemcpy((void*) *tb.first, tb.second->data(), tb.second->size() * sizeof(float*),
@@ -1603,7 +2502,7 @@ struct Engine {
             d_gslot = dalloc_t<int32_t>(kVerify);
             d_grow0 = dalloc_t<int32_t>(kVerify);
             d_gcnt = dalloc_t<int32_t>(kVerify);
-            CK(cudaHostAlloc((void**) &hrow, 128 * sizeof(int32_t), cudaHostAllocDefault));
+            CK(cudaHostAlloc((void**) &hrow, (size_t) 8 * kVerify * 2 * sizeof(int32_t), cudaHostAllocDefault));
         }
         if (vision) {
             d_mtab = dalloc_t<int32_t>((size_t) ctx * 3);
@@ -1611,18 +2510,22 @@ struct Engine {
             CK(cudaHostAlloc((void**) &h_map, T * sizeof(int32_t), cudaHostAllocDefault));
         }
         d_delta = dalloc_t<int32_t>(1);
+        dense_init();
         cur = 0;
         load_cur();
         CK(cudaDeviceSynchronize());   // every legacy-stream cudaMemset of the buffers above is done
         size_t fr = 0, tot = 0;
         CK(cudaMemGetInfo(&fr, &tot));
-        std::fprintf(stderr, "strata-q36: context %d cells, prompt chunk %d%s, %.2f GiB of VRAM free\n", ctx, tmax,
-                     m->has_mtp ? ", MTP block loaded" : "", (double) fr / (1 << 30));
+        std::fprintf(stderr, "strata-q36: context %d cells, prompt chunk %d%s, KV %s paged%s, %.2f GiB of VRAM free\n", ctx, tmax,
+                     m->has_mtp ? ", MTP block loaded" : "", kv_q8 ? "INT8" : (kv_fp16 ? "FP16" : "FP32"),
+                     offload_idle ? " (offload-idle)" : "", (double) fr / (1 << 30));
     }
 
     /// The recurrent state and the cache to a fresh sequence.
     void reset() {
         const auto& g = m->g;
+        if (cur >= 0 && cur < n_sess) ensure_session_state(cur);
+        if (cur >= 0 && cur < n_sess && !sess[(size_t) cur].kv_page.empty()) release_session_pages(cur);
         for (size_t l = 0; l < conv.size(); ++l) {
             if (conv[l]) CK(cudaMemsetAsync(conv[l], 0, (size_t) g.ssm_conv_channels * (g.ssm_d_conv - 1) * 4, st));
             if (S[l]) CK(cudaMemsetAsync(S[l], 0, (size_t) g.ssm_v_heads * g.ssm_state_size * g.ssm_state_size * 4, st));
@@ -1634,6 +2537,220 @@ struct Engine {
         set_delta(0);
     }
 
+    /// Prepare the peers' input image for the next dense matmul group: GPU0's q8_1 (T <= kGemmT) or FP16 (prompt)
+    /// image is copied to pinned host memory once per input generation, then each peer copies it on its own stream.
+    void dense_prepare(const void* src, int n, int T) {
+        if (!dense_mode) return;
+        if (dense_pub_gen == dense_gen) return;
+        const bool q8 = T <= kGemmT;
+        const size_t bytes = q8 ? K::native_q8_1_bytes(n, 1) * (size_t) T : (size_t) n * (size_t) T * 2;
+        if (bytes > dense_in_bytes) {
+            std::fprintf(stderr, "strata-q36: dense split input %zu bytes exceeds staging %zu\n", bytes, dense_in_bytes);
+            std::exit(1);
+        }
+        CK(cudaMemcpyAsync(dense_in_host, src, bytes, cudaMemcpyDeviceToHost, st));
+        CK(cudaEventRecord(dense_ev_in, st));
+        dense_pub_bytes = bytes;
+        dense_pub_q8 = q8;
+        dense_pub_gen = dense_gen;
+    }
+    void dense_launch_slice(const Mat& w, const MatSlice& sl, const void* inp, float* dst, int T,
+                            cudaStream_t stream, strata::prefill::Gemm* g) {
+        if (T > kGemmT) {
+            g->native((const uint16_t*) inp, w.type, sl.d, dst, T, sl.rows, w.n_in);
+            return;
+        }
+        const size_t qb = K::native_q8_1_bytes(w.n_in, 1);
+        for (int c0 = 0; c0 < T; c0 += 8) {
+            const int nc = std::min(8, T - c0);
+            K::native_mmvq(w.type, sl.d, (const char*) inp + (size_t) c0 * qb,
+                           dst + (size_t) c0 * sl.rows, w.n_in, sl.rows, nc, stream);
+        }
+    }
+    void dense_mmq_slice(const Mat& w, const MatSlice& sl, const void* inp, float* out, int T, cudaStream_t stream) {
+        const size_t qb = K::native_q8_1_bytes(w.n_in, 1);
+        for (int c0 = 0; c0 < T; c0 += 8) {
+            const int nc = std::min(8, T - c0);
+            K::native_mmvq(w.type, sl.d, (const char*) inp + (size_t) c0 * qb,
+                           out + (size_t) c0 * sl.rows, w.n_in, sl.rows, nc, stream);
+        }
+    }
+    /// y [T][n_out] = W x with W's output rows split across dense_devs: each card computes its row slice, the peers'
+    /// slices return through pinned host slots and are written into the full GPU0 output with 2D copies.
+    void dense_apply(const Mat& w, const void* q, float* out, int T) {
+        const bool q8 = T <= kGemmT;
+        const void* in0 = q8 ? q : (const void*) x16;
+        const MatSlice& s0 = w.slices[0];
+        if (dense_peers.empty()) {
+            dense_launch_slice(w, s0, in0, out, T, st, &gemm);
+            return;
+        }
+        dense_prepare(in0, w.n_in, T);
+        dense_launch_slice(w, s0, in0, dense_part0, T, st, &gemm);
+        CK(cudaMemcpy2DAsync(out + s0.row0, (size_t) w.n_out * 4, dense_part0, (size_t) s0.rows * 4,
+                             (size_t) s0.rows * 4, (size_t) T, cudaMemcpyDeviceToDevice, st));
+        for (DensePeer& dp : dense_peers) {
+            const MatSlice* ps = nullptr;
+            for (const MatSlice& sl : w.slices)
+                if (sl.device == dp.device) { ps = &sl; break; }
+            if (!ps) continue;
+            CK(cudaSetDevice(dp.device));
+            if (dp.staged_gen != dense_pub_gen) {
+                CK(cudaStreamWaitEvent(dp.stream, dense_ev_in, 0));
+                void* idst = dense_pub_q8 ? dp.q8_in : (void*) dp.x16_in;
+                CK(cudaMemcpyAsync(idst, dense_in_host, dense_pub_bytes, cudaMemcpyHostToDevice, dp.stream));
+                dp.staged_gen = dense_pub_gen;
+            }
+            const void* pinp = dense_pub_q8 ? (const void*) dp.q8_in : (const void*) dp.x16_in;
+            DensePeer::Slot& slot = dp.slots[(size_t) (dp.slot_next++ % (int) dp.slots.size())];
+            dense_launch_slice(w, *ps, pinp, dp.part, T, dp.stream, dp.gemm.get());
+            CK(cudaStreamWaitEvent(dp.stream, slot.free, 0));
+            const size_t sb = (size_t) T * (size_t) ps->rows * 4;
+            CK(cudaMemcpyAsync(slot.host, dp.part, sb, cudaMemcpyDeviceToHost, dp.stream));
+            CK(cudaEventRecord(slot.ready, dp.stream));
+            CK(cudaSetDevice(0));
+            CK(cudaStreamWaitEvent(st, slot.ready, 0));
+            CK(cudaMemcpy2DAsync(out + ps->row0, (size_t) w.n_out * 4, slot.host, (size_t) ps->rows * 4,
+                                 (size_t) ps->rows * 4, (size_t) T, cudaMemcpyHostToDevice, st));
+            CK(cudaEventRecord(slot.free, st));
+        }
+        CK(cudaSetDevice(0));
+    }
+    /// A group of matrices sharing one input (qkv + gate, or q + k + v): one peer input staging, one output D2H
+    /// and one ready event per peer for the whole group.
+    void dense_apply_group(const Mat* const* ws, float* const* outs, int cnt, const void* q, int T) {
+        if (cnt <= 0) return;
+        bool ok = dense_mode && !dense_peers.empty();
+        for (int i = 0; i < cnt && ok; ++i) {
+            if (!ws[i] || !ws[i]->split() || ws[i]->n_in != ws[0]->n_in) ok = false;
+        }
+        if (ok) {
+            for (const DensePeer& dp : dense_peers) {
+                for (int i = 0; i < cnt && ok; ++i) {
+                    bool found = false;
+                    for (const MatSlice& sl : ws[i]->slices)
+                        if (sl.device == dp.device) found = true;
+                    if (!found) ok = false;
+                }
+            }
+        }
+        if (!ok) {
+            for (int i = 0; i < cnt; ++i)
+                if (ws[i] && ws[i]->split()) dense_apply(*ws[i], q, outs[i], T);
+                else if (ws[i]) apply(*ws[i], q, outs[i], T);
+            return;
+        }
+        const bool q8 = T <= kGemmT;
+        const void* in0 = q8 ? q : (const void*) x16;
+        dense_prepare(in0, ws[0]->n_in, T);
+        for (int i = 0; i < cnt; ++i) {
+            const MatSlice& s0 = ws[i]->slices[0];
+            dense_launch_slice(*ws[i], s0, in0, dense_part0, T, st, &gemm);
+            CK(cudaMemcpy2DAsync(outs[i] + s0.row0, (size_t) ws[i]->n_out * 4, dense_part0,
+                                 (size_t) s0.rows * 4, (size_t) s0.rows * 4, (size_t) T,
+                                 cudaMemcpyDeviceToDevice, st));
+        }
+        for (DensePeer& dp : dense_peers) {
+            CK(cudaSetDevice(dp.device));
+            if (dp.staged_gen != dense_pub_gen) {
+                CK(cudaStreamWaitEvent(dp.stream, dense_ev_in, 0));
+                void* idst = dense_pub_q8 ? dp.q8_in : (void*) dp.x16_in;
+                CK(cudaMemcpyAsync(idst, dense_in_host, dense_pub_bytes, cudaMemcpyHostToDevice, dp.stream));
+                dp.staged_gen = dense_pub_gen;
+            }
+            const void* pinp = dense_pub_q8 ? (const void*) dp.q8_in : (const void*) dp.x16_in;
+            const MatSlice* ps[8] = {};
+            size_t off_f[8] = {};
+            int idx[8] = {};
+            int n = 0;
+            size_t total_f = 0;
+            for (int i = 0; i < cnt; ++i) {
+                for (const MatSlice& sl : ws[i]->slices)
+                    if (sl.device == dp.device) {
+                        ps[n] = &sl;
+                        idx[n] = i;
+                        off_f[n] = total_f;
+                        total_f += (size_t) T * (size_t) sl.rows;
+                        ++n;
+                        break;
+                    }
+            }
+            if (n == 0) {
+                CK(cudaSetDevice(0));
+                continue;
+            }
+            DensePeer::Slot& slot = dp.slots[(size_t) (dp.slot_next++ % (int) dp.slots.size())];
+            for (int j = 0; j < n; ++j)
+                dense_launch_slice(*ws[idx[j]], *ps[j], pinp, dp.part + off_f[j], T, dp.stream, dp.gemm.get());
+            CK(cudaStreamWaitEvent(dp.stream, slot.free, 0));
+            const size_t sb = total_f * 4;
+            CK(cudaMemcpyAsync(slot.host, dp.part, sb, cudaMemcpyDeviceToHost, dp.stream));
+            CK(cudaEventRecord(slot.ready, dp.stream));
+            CK(cudaSetDevice(0));
+            CK(cudaStreamWaitEvent(st, slot.ready, 0));
+            for (int j = 0; j < n; ++j) {
+                const size_t offb = off_f[j] * 4;
+                CK(cudaMemcpy2DAsync(outs[idx[j]] + ps[j]->row0, (size_t) ws[idx[j]]->n_out * 4,
+                                     (const uint8_t*) slot.host + offb, (size_t) ps[j]->rows * 4,
+                                     (size_t) ps[j]->rows * 4, (size_t) T, cudaMemcpyHostToDevice, st));
+            }
+            CK(cudaEventRecord(slot.free, st));
+        }
+        CK(cudaSetDevice(0));
+    }
+    bool dense_shared_active(const Layer& L) const {
+        if (!dense_mode || dense_shared_pi < 0 || dense_shared_pi >= (int) dense_peers.size()) return false;
+        const int dev = dense_peers[(size_t) dense_shared_pi].device;
+        return L.sh_gate.split() && L.sh_gate.slices[0].device == dev && L.sh_up.split() &&
+               L.sh_up.slices[0].device == dev && L.sh_down.split() && L.sh_down.slices[0].device == dev;
+    }
+    void dense_shared_launch(const Layer& L, int T) {
+        if (!dense_shared_active(L)) return;
+        DensePeer& dp = dense_peers[(size_t) dense_shared_pi];
+        const auto& g = m->g;
+        const int N = (int) g.n_embd, FS = (int) g.n_ff_shexp;
+        const bool q8 = T <= kGemmT;
+        const size_t inb = q8 ? K::native_q8_1_bytes(N, 1) * (size_t) T : (size_t) N * (size_t) T * 2;
+        if (inb > sh_in_bytes) {
+            std::fprintf(stderr, "strata-q36: shared expert input %zu exceeds staging %zu\n", inb, sh_in_bytes);
+            std::exit(1);
+        }
+        CK(cudaMemcpyAsync(sh_in_host, q8 ? (const void*) xq : (const void*) x16, inb,
+                           cudaMemcpyDeviceToHost, st));
+        CK(cudaEventRecord(sh_ev_in, st));
+        CK(cudaSetDevice(dp.device));
+        CK(cudaStreamWaitEvent(dp.stream, sh_ev_in, 0));
+        if (q8) CK(cudaMemcpyAsync(dp.sh_q8, sh_in_host, inb, cudaMemcpyHostToDevice, dp.stream));
+        else CK(cudaMemcpyAsync(dp.sh_x16, sh_in_host, inb, cudaMemcpyHostToDevice, dp.stream));
+        const MatSlice& sg = L.sh_gate.slices[0];
+        const MatSlice& su = L.sh_up.slices[0];
+        const MatSlice& sd = L.sh_down.slices[0];
+        if (!q8) {
+            dp.gemm->native((const uint16_t*) dp.sh_x16, L.sh_gate.type, sg.d, dp.sh_g, T, FS, N);
+            dp.gemm->native((const uint16_t*) dp.sh_x16, L.sh_up.type, su.d, dp.sh_u, T, FS, N);
+            k_swiglu<<<grid1((int64_t) T * FS), kThreads, 0, dp.stream>>>(dp.sh_g, dp.sh_u, dp.sh_h,
+                                                                          (int64_t) T * FS);
+            k_to_f16<<<grid1((int64_t) T * FS), kThreads, 0, dp.stream>>>(dp.sh_h, (__half*) dp.sh_x16,
+                                                                          (int64_t) T * FS);
+            dp.gemm->native((const uint16_t*) dp.sh_x16, L.sh_down.type, sd.d, dp.sh_sy, T, N, FS);
+        } else {
+            dense_mmq_slice(L.sh_gate, sg, dp.sh_q8, dp.sh_g, T, dp.stream);
+            dense_mmq_slice(L.sh_up, su, dp.sh_q8, dp.sh_u, T, dp.stream);
+            K::native_swiglu_quantize_q8_1(dp.sh_g, dp.sh_u, dp.sh_hq, FS, T, dp.stream);
+            dense_mmq_slice(L.sh_down, sd, dp.sh_hq, dp.sh_sy, T, dp.stream);
+        }
+        CK(cudaStreamWaitEvent(dp.stream, sh_out_free, 0));
+        CK(cudaMemcpyAsync(sh_out_host, dp.sh_sy, (size_t) T * N * 4, cudaMemcpyDeviceToHost, dp.stream));
+        CK(cudaEventRecord(sh_ready, dp.stream));
+        CK(cudaSetDevice(0));
+    }
+    void dense_shared_finish(int T) {
+        if (dense_shared_pi < 0) return;
+        const int N = (int) m->g.n_embd;
+        CK(cudaStreamWaitEvent(st, sh_ready, 0));
+        CK(cudaMemcpyAsync(sy, sh_out_host, (size_t) T * N * 4, cudaMemcpyHostToDevice, st));
+        CK(cudaEventRecord(sh_out_free, st));
+    }
     /// y [T][n_out] = W x [T][n_in] on the native MMVQ, 8 columns per launch.
     void mm(const Mat& w, const float* xin, float* out, int T) {
         prep(xin, w.n_in, T, q8);
@@ -1674,15 +2791,23 @@ struct Engine {
     /// blocks dequantized to FP16, the activations FP16); a decode batch on the native MMVQ (q8_1 activations).
     static constexpr int kGemmT = 8;
     void prep(const float* xin, int n, int T, void* q) {
-        if (T > kGemmT) k_to_f16<<<grid1((int64_t) n * T), kThreads, 0, st>>>(xin, x16, (int64_t) n * T);
-        else quant(xin, n, T, q);
+        if (T > kGemmT) {
+            k_to_f16<<<grid1((int64_t) n * T), kThreads, 0, st>>>(xin, x16, (int64_t) n * T);
+            dense_touch();
+        } else {
+            quant(xin, n, T, q);
+        }
     }
     void apply(const Mat& w, const void* q, float* out, int T) {
+        if (w.split()) { dense_apply(w, q, out, T); return; }
         if (T > kGemmT) gemm.native((const uint16_t*) x16, w.type, w.d, out, T, w.n_out, w.n_in);
         else mmq(w, q, out, T);
     }
     /// x [T][n] -> its q8_1 image (T contiguous columns: one vector of T * n), for every matrix that reads x.
-    void quant(const float* xin, int n, int T, void* q) { K::native_quantize_q8_1(xin, q, n * T, 1, st); }
+    void quant(const float* xin, int n, int T, void* q) {
+        K::native_quantize_q8_1(xin, q, n * T, 1, st);
+        dense_touch();
+    }
     // ---- decode kernels of this engine (q36_kernels.cuh), each the old kernel's bits (STRATA_Q36_VERIFY=1 compares)
     bool fast_k = std::getenv("STRATA_Q36_OLD_KERNELS") == nullptr;
     bool verify_k = std::getenv("STRATA_Q36_VERIFY") != nullptr;
@@ -1708,7 +2833,7 @@ struct Engine {
     /// rows) for T <= 8 columns: one warp per row (q36k::k_q8_rows) in place of the 4-warp block of
     /// native_small_mmvq_kernel; the same bits.
     bool q8_small(const Mat& w, const void* q, float* out, int T) {
-        if (!fast_k || w.type != 8 || T < 1 || T > 8 || w.n_in % 32 != 0) return false;
+        if (w.split() || !fast_k || w.type != 8 || T < 1 || T > 8 || w.n_in % 32 != 0) return false;
         if (K::native_q8_0_packed_eligible(w.n_in, w.n_out) && K::native_q8_0_packed_enabled()) return false;
         const int nb = w.n_in / 32;
         if (nb > 64) return false;
@@ -1797,6 +2922,7 @@ struct Engine {
             }
             q36k::k_add_rms_q<<<T, 256, 0, st>>>(x, y, L.post_norm, h, (q36k::QB*) xq, N, m->eps);
             xq_post = true;
+            dense_touch();
             if (verify_k) {
                 verify_cmp("add_rms x", x, vx_, (size_t) T * N, " T " + std::to_string(T));
                 verify_cmp("add_rms h", h, vh_, (size_t) T * N, " T " + std::to_string(T));
@@ -1805,11 +2931,13 @@ struct Engine {
             return;
         }
         k_add_rms<<<T, kThreads, 0, st>>>(x, y, L.post_norm, h, N, m->eps);
+        dense_touch();
     }
     /// The shared expert's gate + up + SwiGLU + q8_1 image (into q8) for T <= 4 rows in one launch (q36k::k_sh_gu), else false.
     bool shared_gu(const Layer& L, int T) {
         const int FS = (int) m->g.n_ff_shexp;
         const Mat &a = L.sh_gate, &b = L.sh_up;
+        if (a.split() || b.split()) return false;
         if (!fast_k || T < 1 || T > 4 || a.type != 8 || b.type != 8 || a.n_in != b.n_in || a.n_out != FS || b.n_out != FS ||
             a.n_in % 32 != 0 || a.n_in / 32 > 64 || a.n_in / 32 <= 32 || FS % 32 != 0 ||
             (K::native_q8_0_packed_eligible(a.n_in, a.n_out) && K::native_q8_0_packed_enabled()))
@@ -1965,6 +3093,7 @@ struct Engine {
             q36k::k_moe_out_small<<<T, 1024, 0, st>>>(x, eparts, prow, ewts, Kp, shared, sgate, sgs, wn, hout, N, m->eps,
                                                       mkq ? (q36k::QB*) xq : nullptr);
             xq_ready = mkq;
+            if (mkq) dense_touch();
             if (verify_k) {
                 if (mkq) verify_q8("moe_out q8", hout, T, " T " + std::to_string(T));
                 verify_cmp("moe_out x", x, vx_, (size_t) T * N, " T " + std::to_string(T));
@@ -1977,6 +3106,7 @@ struct Engine {
     }
     /// y [T][n_out] = W x from x's q8_1 image, 8 columns per launch.
     void mmq(const Mat& w, const void* q, float* out, int T) {
+        if (w.split()) { dense_apply(w, q, out, T); return; }
         if (q8_small(w, q, out, T)) return;
         const size_t qb = K::native_q8_1_bytes(w.n_in, 1);
         for (int c0 = 0; c0 < T; c0 += 8) {
@@ -2002,8 +3132,11 @@ struct Engine {
             float* al_b = verify ? v_alpha[li] : alpha;
             float* be_b = verify ? v_beta[li] : beta;
             prep_in(T);
-            apply(L.qkv, xq, qkv_b, T);
-            apply(L.zg, xq, z, T);
+            {
+                const Mat* gw[2] = {&L.qkv, &L.zg};
+                float* go[2] = {qkv_b, z};
+                dense_apply_group(gw, go, 2, xq, T);
+            }
             if (T <= kGemmT) {
                 k_gdn_ab<<<dim3(rows8(2 * HV), T), kThreads, 0, st>>>(L.alpha, L.beta, h, L.dt, L.ssm_a, al_b, be_b, N,
                                                                       HV);
@@ -2039,21 +3172,39 @@ struct Engine {
             mm(L.ssm_out, gdn_y, y, T);
         } else {
             prep_in(T);
-            apply(L.wq, xq, qg, T);
-            apply(L.wk, xq, kx, T);
-            apply(L.wv, xq, vx, T);
+            {
+                const Mat* aw[3] = {&L.wq, &L.wk, &L.wv};
+                float* ao[3] = {qg, kx, vx};
+                dense_apply_group(aw, ao, 3, xq, T);
+            }
             RowSel rs;
+            rs.kv_ptrs = d_kv_ptrs;
+            rs.layer_k_off = li < kv_koff.size() ? kv_koff[li] : 0;
+            rs.layer_v_off = li < kv_voff.size() ? kv_voff[li] : 0;
+            rs.layer_ks_off = li < kv_ksoff.size() ? kv_ksoff[li] : 0;
+            rs.layer_vs_off = li < kv_vsoff.size() ? kv_vsoff[li] : 0;
             if (rows_mode) {
                 rs.cell = d_rcell;
                 rs.slot = d_rslot;
                 rs.delta = d_rdelta;
-                rs.kc = d_kc_tab + li * n_sess;
-                rs.vc = d_vc_tab + li * n_sess;
+                rs.page_tabs = d_page_tabs;
+                rs.page_blocks = page_blocks;
+            } else {
+                rs.page_tabs = d_page_tabs + (size_t) cur * page_blocks;
             }
-            k_attn_prep<<<dim3(H + HKV, T), kThreads, 0, st>>>(qg, kx, vx, L.q_norm, L.k_norm, q, gate, rows_mode ? nullptr : kc[li],
-                                                              rows_mode ? nullptr : vc[li], H, HKV, HD, m->n_rot, dpos, ctx,
-                                                              m->rope_base, m->eps, d_delta, mtab_now, rs);
-            if (T > kGemmT) {
+            if (kv_q8)
+                k_attn_prep<KV_I8><<<dim3(H + HKV, T), kThreads, 0, st>>>(qg, kx, vx, L.q_norm, L.k_norm, q, gate, H, HKV, HD,
+                                                                         m->n_rot, dpos, ctx, m->rope_base, m->eps, d_delta,
+                                                                         mtab_now, rs);
+            else if (kv_fp16)
+                k_attn_prep<KV_F16><<<dim3(H + HKV, T), kThreads, 0, st>>>(qg, kx, vx, L.q_norm, L.k_norm, q, gate, H, HKV, HD,
+                                                                          m->n_rot, dpos, ctx, m->rope_base, m->eps, d_delta,
+                                                                          mtab_now, rs);
+            else
+                k_attn_prep<KV_F32><<<dim3(H + HKV, T), kThreads, 0, st>>>(qg, kx, vx, L.q_norm, L.k_norm, q, gate, H, HKV, HD,
+                                                                          m->n_rot, dpos, ctx, m->rope_base, m->eps, d_delta,
+                                                                          mtab_now, rs);
+            if (T > kGemmT && !rows_mode) {
                 // a prompt chunk: scores = Q K^T and out = P V as FP16 GEMMs (FP32 accumulation, FP32 scores) per KV
                 // head (its query heads one strided batch over the shared K / V), the causal softmax in between writing
                 // FP16 probabilities; the queries in slices whose scores fit
@@ -2062,7 +3213,15 @@ struct Engine {
                 const int tq = (int) std::max<int64_t>(1, std::min<int64_t>(T, (int64_t) (kAttScoreFloats / ((size_t) H * ldp))));
                 const int G = H / HKV;
                 const float one = 1.0f, zero = 0.0f;
-                k_kv_f16<<<grid1((int64_t) HKV * P * HD), kThreads, 0, st>>>(kc[li], vc[li], k16, v16, ctx, P, HD, HKV);
+                if (kv_q8)
+                    k_kv_f16<KV_I8><<<grid1((int64_t) HKV * P * HD), kThreads, 0, st>>>(d_page_tabs + (size_t) cur * page_blocks,
+                        d_kv_ptrs, kv_koff[li], kv_voff[li], kv_ksoff[li], kv_vsoff[li], k16, v16, P, HD, HKV);
+                else if (kv_fp16)
+                    k_kv_f16<KV_F16><<<grid1((int64_t) HKV * P * HD), kThreads, 0, st>>>(d_page_tabs + (size_t) cur * page_blocks,
+                        d_kv_ptrs, kv_koff[li], kv_voff[li], 0, 0, k16, v16, P, HD, HKV);
+                else
+                    k_kv_f16<KV_F32><<<grid1((int64_t) HKV * P * HD), kThreads, 0, st>>>(d_page_tabs + (size_t) cur * page_blocks,
+                        d_kv_ptrs, kv_koff[li], kv_voff[li], 0, 0, k16, v16, P, HD, HKV);
                 k_to_f16<<<grid1((int64_t) T * H * HD), kThreads, 0, st>>>(q, q16, (int64_t) T * H * HD);
                 for (int t0 = 0; t0 < T; t0 += tq) {
                     const int nt = std::min(tq, T - t0);
@@ -2102,15 +3261,34 @@ struct Engine {
                     const int nt = std::min(rows_per, T - t0);
                     const int nc = graph_mode ? n_chunk
                                               : (int) std::min<int64_t>(n_chunk, (p0 + t0 + nt + kChunkCells - 1) / kChunkCells);
-                    k_attn_part<<<dim3(nc, nt * H), kChunkCells, 0, st>>>(q, rows_mode ? nullptr : kc[li],
-                                                                         rows_mode ? nullptr : vc[li], dpos, t0, H, HKV, ctx,
-                                                                         1.0f / sqrtf((float) HD), n_chunk, pacc, pm, pl, rs);
+                    if (kv_q8)
+                        k_attn_part<KV_I8><<<dim3(nc, nt * H), kChunkCells, 0, st>>>(q, dpos, t0, H, HKV, ctx,
+                                                                                  1.0f / sqrtf((float) HD), n_chunk, pacc, pm, pl, rs);
+                    else if (kv_fp16)
+                        k_attn_part<KV_F16><<<dim3(nc, nt * H), kChunkCells, 0, st>>>(q, dpos, t0, H, HKV, ctx,
+                                                                                   1.0f / sqrtf((float) HD), n_chunk, pacc, pm, pl, rs);
+                    else
+                        k_attn_part<KV_F32><<<dim3(nc, nt * H), kChunkCells, 0, st>>>(q, dpos, t0, H, HKV, ctx,
+                                                                                   1.0f / sqrtf((float) HD), n_chunk, pacc, pm, pl, rs);
                     k_attn_merge<<<nt * H, HD, 0, st>>>(pacc, pm, pl, gate, dpos, t0, H, n_chunk, att, rs);
                 }
             }
             mm(L.wo, att, y, T);
         }
         add_rms_post(L, T);
+        const bool dense_sh = dense_shared_active(L);
+        if (dense_sh) {
+            if (T <= kGemmT) {
+                if (!xq_post) {
+                    quant(h, N, T, xq);
+                    xq_post = true;
+                }
+            } else {
+                k_to_f16<<<grid1((int64_t) N * T), kThreads, 0, st>>>(h, x16, (int64_t) N * T);
+                dense_touch();
+            }
+            dense_shared_launch(L, T);
+        }
         // routed experts (one token: the router and the shared expert's gate in one product, the gate its last row)
         const bool one = T == 1;
         // a decode batch of up to 8 rows takes the router and the shared expert's gate in one product too (rows of 257) when the fused
@@ -2205,19 +3383,27 @@ struct Engine {
                                      std::min<int64_t>(n_ent, g.n_expert), n_ent, xq, escr, eparts, st);
         }
         // the shared expert, scaled by sigmoid(w . h)
-        if (T > kGemmT) k_to_f16<<<grid1((int64_t) N * T), kThreads, 0, st>>>(h, x16, (int64_t) N * T);
-        if (T <= kGemmT) {
-            if (!shared_gu(L, T)) {
+        if (dense_sh) {
+            dense_shared_finish(T);
+        } else {
+            if (T > kGemmT) {
+                k_to_f16<<<grid1((int64_t) N * T), kThreads, 0, st>>>(h, x16, (int64_t) N * T);
+                dense_touch();
+            }
+            if (T <= kGemmT) {
+                if (!shared_gu(L, T)) {
+                    apply(L.sh_gate, xq, sg, T);
+                    apply(L.sh_up, xq, su, T);
+                    K::native_swiglu_quantize_q8_1(sg, su, q8, FS, T, st);   // SwiGLU and its q8_1 image in one launch
+                    dense_touch();
+                }
+                mmq(L.sh_down, q8, sy, T);
+            } else {
                 apply(L.sh_gate, xq, sg, T);
                 apply(L.sh_up, xq, su, T);
-                K::native_swiglu_quantize_q8_1(sg, su, q8, FS, T, st);   // SwiGLU and its q8_1 image in one launch
+                k_swiglu<<<grid1((int64_t) T * FS), kThreads, 0, st>>>(sg, su, shh, (int64_t) T * FS);
+                mm(L.sh_down, shh, sy, T);
             }
-            mmq(L.sh_down, q8, sy, T);
-        } else {
-            apply(L.sh_gate, xq, sg, T);
-            apply(L.sh_up, xq, su, T);
-            k_swiglu<<<grid1((int64_t) T * FS), kThreads, 0, st>>>(sg, su, shh, (int64_t) T * FS);
-            mm(L.sh_down, shh, sy, T);
         }
         if (!ext) f32mm(L.sh_gate_inp, h, sgate, N, 1, T);
         if (hy_rows) moe_hybrid_cpu(li, T);   // the CPU pool's experts (while the GPU runs the rest), merged
@@ -2247,8 +3433,107 @@ struct Engine {
         }
         if (heads > 0) head_rows(hmain + (size_t) (T - heads) * N, heads, logits, pick);
     }
+    bool head_split() const { return m && m->head_parts.size() >= 2; }
+    bool ensure_head_split() {
+        if (head_inited) return !head_fail;
+        head_inited = true;
+        if (!m || m->head_parts.size() < 2) { head_fail = true; return false; }
+        head_max_rows = std::max(1, kVerify);
+        const size_t qb = K::native_q8_1_bytes(m->g.n_embd, 1);
+        const size_t qbytes = qb * (size_t) head_max_rows;
+        CK(cudaStreamSynchronize(st));
+        CK(cudaHostAlloc(&head_q8_host, qbytes, cudaHostAllocDefault));
+        head_q8_host_bytes = qbytes;
+        CK(cudaHostAlloc((void**) &head_pick_host, (size_t) head_max_rows * 4, cudaHostAllocDefault));
+        head_devs.clear();
+        for (size_t i = 0; i < m->head_parts.size(); ++i) {
+            const Model::HeadPart& hp = m->head_parts[i];
+            HeadDev hd;
+            hd.device = m->head_devs[i];
+            hd.row0 = hp.row0;
+            hd.rows = hp.rows;
+            hd.w = hp.w;
+            CK(cudaSetDevice(hd.device));
+            if (i > 0) {
+                CK(cudaStreamCreateWithFlags(&hd.stream, cudaStreamNonBlocking));
+                CK(cudaMalloc(&hd.q8_dev, qbytes));
+            } else {
+                hd.stream = st;
+            }
+            CK(cudaMalloc((void**) &hd.logits, (size_t) hd.rows * head_max_rows * 4));
+            CK(cudaMalloc((void**) &hd.max_v, (size_t) head_max_rows * 4));
+            CK(cudaMalloc((void**) &hd.max_i, (size_t) head_max_rows * 4));
+            CK(cudaHostAlloc((void**) &hd.max_v_h, (size_t) head_max_rows * 4, cudaHostAllocDefault));
+            CK(cudaHostAlloc((void**) &hd.max_i_h, (size_t) head_max_rows * 4, cudaHostAllocDefault));
+            CK(cudaSetDevice(0));
+            head_devs.push_back(hd);
+        }
+        return true;
+    }
+    void head_part_mmq(const HeadDev& hd, const void* q, int n) {
+        const size_t qb = K::native_q8_1_bytes(hd.w.n_in, 1);
+        for (int c0 = 0; c0 < n; c0 += 8) {
+            const int nc = std::min(8, n - c0);
+            K::native_mmvq(hd.w.type, hd.w.d, (const char*) q + (size_t) c0 * qb,
+                           hd.logits + (size_t) c0 * hd.w.n_out, hd.w.n_in, hd.w.n_out, nc, hd.stream);
+        }
+    }
+    void head_rows_split(const float* hn, int n, float* lg, int32_t* pk) {
+        (void) lg;
+        if (!ensure_head_split()) { head_rows(hn, n, lg, pk); return; }
+        if (n > head_max_rows) {
+            std::fprintf(stderr, "strata-q36: head split rows %d > %d\n", n, head_max_rows);
+            std::exit(1);
+        }
+        const int N = (int) m->g.n_embd;
+        const size_t qb = K::native_q8_1_bytes(N, 1);
+        const size_t qbytes = qb * (size_t) n;
+        CK(cudaSetDevice(head_devs[0].device));
+        quant(hn, N, n, q8);
+        CK(cudaMemcpyAsync(head_q8_host, q8, qbytes, cudaMemcpyDeviceToHost, st));
+        CK(cudaStreamSynchronize(st));
+        // part 0 on GPU0's stream
+        head_part_mmq(head_devs[0], q8, n);
+        k_head_max<<<n, kThreads, 0, st>>>(head_devs[0].logits, head_devs[0].rows, head_devs[0].max_v,
+                                           head_devs[0].max_i);
+        // peer parts in parallel on their own cards/streams
+        for (size_t i = 1; i < head_devs.size(); ++i) {
+            HeadDev& hd = head_devs[i];
+            CK(cudaSetDevice(hd.device));
+            CK(cudaMemcpyAsync(hd.q8_dev, head_q8_host, qbytes, cudaMemcpyHostToDevice, hd.stream));
+            head_part_mmq(hd, hd.q8_dev, n);
+            k_head_max<<<n, kThreads, 0, hd.stream>>>(hd.logits, hd.rows, hd.max_v, hd.max_i);
+            CK(cudaSetDevice(0));
+        }
+        // gather only the per-slice maxima, combine into the global greedy picks
+        CK(cudaStreamSynchronize(st));
+        CK(cudaMemcpy(head_devs[0].max_v_h, head_devs[0].max_v, (size_t) n * 4, cudaMemcpyDeviceToHost));
+        CK(cudaMemcpy(head_devs[0].max_i_h, head_devs[0].max_i, (size_t) n * 4, cudaMemcpyDeviceToHost));
+        for (size_t i = 1; i < head_devs.size(); ++i) {
+            HeadDev& hd = head_devs[i];
+            CK(cudaStreamSynchronize(hd.stream));
+            CK(cudaMemcpy(hd.max_v_h, hd.max_v, (size_t) n * 4, cudaMemcpyDeviceToHost));
+            CK(cudaMemcpy(hd.max_i_h, hd.max_i, (size_t) n * 4, cudaMemcpyDeviceToHost));
+        }
+        for (int r = 0; r < n; ++r) {
+            float bv = -INFINITY;
+            int bi = 0;
+            for (size_t i = 0; i < head_devs.size(); ++i) {
+                const HeadDev& hd = head_devs[i];
+                const float v = hd.max_v_h[r];
+                if (v > bv) {
+                    bv = v;
+                    bi = hd.row0 + hd.max_i_h[r];
+                }
+            }
+            head_pick_host[r] = bi;
+        }
+        CK(cudaMemcpy(pk, head_pick_host, (size_t) n * 4, cudaMemcpyHostToDevice));
+    }
+
     /// logits [n][V] = W_out hn rows, and each row's greedy pick.
     void head_rows(const float* hn, int n, float* lg, int32_t* pk) {
+        if (head_split()) { head_rows_split(hn, n, lg, pk); return; }
         const auto& g = m->g;
         mm(m->head, hn, lg, n);
         k_argmax<<<dim3(kArgBlocks, n), kThreads, 0, st>>>(lg, (int) g.n_vocab, pk, amv, ami, false);
@@ -2260,6 +3545,10 @@ struct Engine {
     /// rejected draft and nothing else - the answer is the plain greedy answer whatever draft_n is.  0 = the whole vocabulary.
     int draft_n = 0;
     void head_draft(const float* hn) {
+        if (head_split() || m->head.split()) {
+            head_rows(hn, 1, logits_m, pick_m);
+            return;
+        }
         const auto& g = m->g;
         const int N = (int) g.n_embd;
         const Mat& hd = m->head;
@@ -2270,7 +3559,7 @@ struct Engine {
         quant(hn, N, 1, q8);
         const uint8_t* pk = nullptr;
         for (const auto& p : m->packed)
-            if (std::get<0>(p) == hd.d) pk = std::get<1>(p);
+            if (p.d == hd.d) pk = p.pd;
         if (pk) {
             const half* dpl = reinterpret_cast<const half*>(pk + (size_t) hd.n_in * hd.n_out);
             q36k::launch_q8_rows<1, 2, true>(pk, dpl, q8, logits_m, 64, draft_n, st);
@@ -2373,17 +3662,189 @@ struct Engine {
 
     /// The GPU half of a hybrid MoE: the routing to the host, the resident experts' entries grouped and run.
     void moe_hybrid_gpu(const Layer& L, size_t li, int T) {
+        const auto _pt0 = prof_on ? Clock::now() : Clock::time_point{};
         const auto& g = m->g;
         const int N = (int) g.n_embd, Kp = (int) m->top_k;
         const int64_t n_ent = (int64_t) T * Kp;
         CK(cudaMemcpyAsync(h_ids, ids, (size_t) n_ent * 4, cudaMemcpyDeviceToHost, st));
-        CK(cudaMemcpyAsync(h_h, h, (size_t) T * N * 4, cudaMemcpyDeviceToHost, st));
         CK(cudaEventRecord(ev_route, st));
+        const bool need_h_host = !peer_all_covered || (cpu_assist_pct > 0 && T >= cpu_assist_min_rows);
+        if (need_h_host) {
+            if (h_cpy && ev_h_ready && ev_h_staged) {
+                CK(cudaEventRecord(ev_h_ready, st));
+                CK(cudaStreamWaitEvent(h_cpy, ev_h_ready, 0));
+                CK(cudaMemcpyAsync(h_h, h, (size_t) T * N * 4, cudaMemcpyDeviceToHost, h_cpy));
+                CK(cudaEventRecord(ev_h_staged, h_cpy));
+            } else {
+                CK(cudaMemcpyAsync(h_h, h, (size_t) T * N * 4, cudaMemcpyDeviceToHost, st));
+            }
+        }
         group_entries(L, hy[li].slot_of_d, T);
         if (!xq_post) quant(h, N, T, xq);   // the experts' and the shared expert's input
+        const bool peer_rows = !peers.empty() && li < m->layers.size() && T <= hybrid_t;
+        if (peer_rows && xq_cpy && xq_stage_shared) {
+            // one shared D2H staging copy for every peer tier; overlaps GPU0's expert kernel
+            const size_t xb = peers[0].xq_bytes * (size_t) T;
+            CK(cudaEventRecord(ev_xq_ready, st));
+            CK(cudaStreamWaitEvent(xq_cpy, ev_xq_ready, 0));
+            CK(cudaMemcpyAsync(xq_stage_shared, xq, xb, cudaMemcpyDeviceToHost, xq_cpy));
+            CK(cudaEventRecord(ev_xq_staged, xq_cpy));
+        }
         K::native_expert_grouped(L.L, grp_ptr, grp_start, n_groups, ent_dst, ent_tok,
                                  std::min<int64_t>(n_ent, g.n_expert), n_ent, xq, escr, eparts, st);
+        if (prof_on) prof_gpu_func_ms += ms_since(_pt0);
     }
+    /// --peer-device: entries whose expert lives on the peer card are computed there with card 0's kernels and
+    /// activation image; their rows land in the pinned cpu_out buffer (merged by k_merge_cpu like CPU rows).
+    /// Build one peer tier's per-layer dispatch table on the host (no CUDA device switch).
+    /// Fills P.tab_h; the caller waits the shared xq staging event once, then calls peer_kernel_launch.
+    int peer_build_table(int pidx, size_t li, int T) {
+        PeerTier& P = peers[(size_t) pidx];
+        if (P.comp == nullptr || li >= m->layers.size() || li >= P.slot_of.size()) return 0;
+        if (T > hybrid_t) return 0;
+        const int Kp = (int) m->top_k;
+        const int n_ent = T * Kp;
+        if ((int64_t) n_ent > P.cap_ent) return 0;
+        std::vector<int> ent;
+        ent.reserve((size_t) n_ent);
+        const int8_t want = (int8_t) (2 + pidx);
+        for (int e = 0; e < n_ent; ++e)
+            if (e < (int) h_kind.size() && h_kind[(size_t) e] == want) ent.push_back(e);
+        const int n_peer = (int) ent.size();
+        if (n_peer == 0) return 0;
+        std::stable_sort(ent.begin(), ent.end(), [&](int a, int b) { return h_ids[a] < h_ids[b]; });
+        uint8_t* const tabH = (uint8_t*) P.tab_h;
+        int32_t* const gsH = (int32_t*) (tabH + P.off_gs);
+        int32_t* const edH = (int32_t*) (tabH + P.off_ed);
+        int32_t* const etH = (int32_t*) (tabH + P.off_et);
+        unsigned long long* const gpH = (unsigned long long*) (tabH + P.off_gp);
+        int ng = 0;
+        for (int i = 0; i < n_peer;) {
+            const int x = h_ids[ent[(size_t) i]];
+            gsH[ng] = i;
+            gpH[ng] = (unsigned long long) (uintptr_t) P.slot_ptr((int) li, x);
+            ++ng;
+            while (i < n_peer && h_ids[ent[(size_t) i]] == x) {
+                edH[i] = ent[(size_t) i];
+                etH[i] = ent[(size_t) i] / Kp;
+                ++i;
+            }
+        }
+        gsH[ng] = n_peer;
+        ((int32_t*) tabH)[0] = ng;
+        return n_peer;
+    }
+
+    /// Launch one already-built peer table. Current CUDA device must be the peer card, and the shared
+    /// staging event must already be complete.
+    int peer_kernel_launch(int pidx, size_t li, int T, int n_peer) {
+        PeerTier& P = peers[(size_t) pidx];
+        if (P.comp == nullptr || n_peer <= 0) return 0;
+        const auto& g = m->g;
+        const int64_t ne = (int64_t) g.n_expert;
+        const Layer& L = m->layers[li];
+        const uint8_t* tabH = (const uint8_t*) P.tab_h;
+        const int ng = *(const int32_t*) tabH;
+        CK(cudaMemcpyAsync(P.tab, P.tab_h, P.off_et + 4 * (size_t) n_peer, cudaMemcpyHostToDevice, P.comp));
+        CK(cudaMemcpyAsync((uint8_t*) P.tab + P.off_gp, tabH + P.off_gp, 8 * (size_t) ng, cudaMemcpyHostToDevice, P.comp));
+        const size_t xb = P.xq_bytes * (size_t) T;
+        const void* stage = xq_stage_shared ? xq_stage_shared : P.xq_stage;
+        CK(cudaMemcpyAsync(P.xq, stage, xb, cudaMemcpyHostToDevice, P.comp));
+        K::native_expert_grouped(L.L, (const unsigned long long*) ((uint8_t*) P.tab + P.off_gp),
+                                 (const int32_t*) ((uint8_t*) P.tab + P.off_gs),
+                                 (const int32_t*) ((uint8_t*) P.tab + P.off_ng),
+                                 (const int32_t*) ((uint8_t*) P.tab + P.off_ed),
+                                 (const int32_t*) ((uint8_t*) P.tab + P.off_et), std::min<int64_t>(n_peer, ne),
+                                 n_peer, P.xq, P.escr, cpu_out, P.comp);
+        CK(cudaEventRecord(P.ev_done, P.comp));
+        P.entries += n_peer;
+        ++P.launches;
+        return n_peer;
+    }
+
+    /// Peer launch from a tier's own host thread (STRATA_Q36_PEER_THREADS experiment): build + launch.
+    int peer_launch(int pidx, size_t li, int T) {
+        const int np = peer_build_table(pidx, li, T);
+        if (np <= 0) return 0;
+        if (ev_xq_staged) CK(cudaEventSynchronize(ev_xq_staged));
+        return peer_kernel_launch(pidx, li, T, np);
+    }
+
+    /// Synchronous fallback (used only before runners exist): build, wait the shared stage, switch, launch.
+    int peer_share(int pidx, size_t li, int T) {
+        const int np = peer_build_table(pidx, li, T);
+        if (np <= 0) return 0;
+        if (ev_xq_staged) CK(cudaEventSynchronize(ev_xq_staged));
+        PeerTier& P = peers[(size_t) pidx];
+        int prev = 0;
+        if (cudaGetDevice(&prev) != cudaSuccess) { (void) cudaGetLastError(); prev = 0; }
+        CK(cudaSetDevice(P.device));
+        const int n = peer_kernel_launch(pidx, li, T, np);
+        CK(cudaSetDevice(prev));
+        return n;
+    }
+
+    void start_peer_runners() {
+        peer_runners.clear();
+        for (int p = 0; p < (int) peers.size(); ++p) {
+            if (peers[(size_t) p].comp == nullptr) continue;
+            auto R = std::make_unique<PeerRunner>();
+            R->E = this;
+            R->pidx = p;
+            PeerRunner* rp = R.get();
+            R->thread = std::thread([rp]() {
+                const int dev = rp->E->peers[(size_t) rp->pidx].device;
+                if (cudaSetDevice(dev) != cudaSuccess) {
+                    std::fprintf(stderr, "strata-q36: peer runner CUDA%d: cudaSetDevice failed\n", dev);
+                    return;
+                }
+                int spins = 0;
+                for (;;) {
+                    const int st = rp->state.load(std::memory_order_acquire);
+                    if (st == 3) break;
+                    if (st != 1) {
+                        if (++spins > 200000) { spins = 0; std::this_thread::yield(); }
+                        continue;
+                    }
+                    spins = 0;
+                    const size_t li = rp->li.load(std::memory_order_relaxed);
+                    const int T = rp->T.load(std::memory_order_relaxed);
+                    int np = 0;
+                    try {
+                        np = rp->E->peer_launch(rp->pidx, li, T);
+                    } catch (...) {
+                        np = 0;
+                    }
+                    rp->last_n.store(np, std::memory_order_relaxed);
+                    rp->state.store(2, std::memory_order_release);
+                }
+            });
+            peer_runners.push_back(std::move(R));
+        }
+    }
+
+    void submit_peer_job(int pidx, size_t li, int T) {
+        for (auto& R : peer_runners) {
+            if (R->pidx != pidx) continue;
+            R->li.store(li, std::memory_order_relaxed);
+            R->T.store(T, std::memory_order_relaxed);
+            R->state.store(1, std::memory_order_release);
+            return;
+        }
+    }
+
+    int wait_peer_launched(int pidx) {
+        for (auto& R : peer_runners) {
+            if (R->pidx != pidx) continue;
+            int spins = 0;
+            while (R->state.load(std::memory_order_acquire) != 2) {
+                if (++spins > 100000) { spins = 0; std::this_thread::yield(); }
+            }
+            return R->last_n.load(std::memory_order_relaxed);
+        }
+        return 0;
+    }
+
     /// The CPU half: the entries without a slot on the pool (ggml-cpu's arithmetic for the layer's formats), their
     /// rows uploaded and merged into the entries' rows.
     void moe_hybrid_cpu(size_t li, int T) {
@@ -2394,13 +3855,82 @@ struct Engine {
         const int n_ent = T * Kp;
         Hy& H = hy[li];
         const Layer& L = layer_at((int) li);
+        const auto tw0 = Clock::now();
         while (cudaEventQuery(ev_route) == cudaErrorNotReady) {
         }
+        if (prof_on) { prof_route_wait_ms += ms_since(tw0); ++prof_layers; }
         const auto t0 = Clock::now();
+        const bool peer_rows = !peers.empty() && li < m->layers.size() && T <= hybrid_t;
+        const auto tp0 = Clock::now();
+        h_kind.assign((size_t) n_ent, 0);
+        std::vector<int> peer_counts(peers.size(), 0);
+        int cpu_entries = 0;
+        if (peer_rows) {
+            const std::vector<int>& slot0 = H.slot_of;
+            const std::vector<int8_t>* own = li < peer_owner.size() ? &peer_owner[li] : nullptr;
+            for (int e = 0; e < n_ent; ++e) {
+                const int x = h_ids[e];
+                int8_t k = slot0[(size_t) x] >= 0 ? 0 : 1;
+                if (k == 1 && own != nullptr && x >= 0 && (size_t) x < own->size() && (*own)[(size_t) x] >= 0)
+                    k = (int8_t) (2 + (*own)[(size_t) x]);
+                // CPU assist (T>=min_rows only, never on T=1 decode): deterministic slice of peer-owned entries goes to
+                // the CPU pool, which reads the pinned host copy in parallel with GPU0 and the peer cards.
+                if (k >= 2 && cpu_assist_pct > 0 && T >= cpu_assist_min_rows) {
+                    const unsigned hsel = ((unsigned) e * 2654435761u + (unsigned) li * 40503u) % 100u;
+                    if ((int) hsel < cpu_assist_pct) k = 1;
+                }
+                h_kind[(size_t) e] = k;
+                if (k == 1) ++cpu_entries;
+                else if (k >= 2) ++peer_counts[(size_t) (k - 2)];
+            }
+        }
+        const bool use_peer_threads = !peer_runners.empty();
+        std::vector<char> peer_launched(peers.size(), 0);
+        std::vector<int> peer_n(peers.size(), 0);
+        int n_peer = 0;
+        if (peer_rows) {
+            // Build every peer's dispatch table on the host first: this overlaps the tiny xq D2H copy
+            // (which was started before GPU0's expert kernel). Then wait the one shared staging event,
+            // and launch the peer kernels back-to-back.
+            for (size_t p = 0; p < peers.size(); ++p) {
+                if (!peer_counts[p] || peers[p].comp == nullptr) continue;
+                if (use_peer_threads) {
+                    submit_peer_job((int) p, li, T);
+                    peer_n[p] = peer_counts[p];
+                } else {
+                    peer_n[p] = peer_build_table((int) p, li, T);
+                }
+            }
+            const bool any_launch = use_peer_threads || [&] {
+                for (int n : peer_n) if (n > 0) return true;
+                return false;
+            }();
+            if (any_launch && !use_peer_threads && ev_xq_staged) CK(cudaEventSynchronize(ev_xq_staged));
+            for (size_t p = 0; p < peers.size(); ++p) {
+                if (!peer_counts[p] || peers[p].comp == nullptr) continue;
+                if (use_peer_threads) {
+                    // job already submitted; count is peer_counts
+                } else if (peer_n[p] > 0) {
+                    PeerTier& P = peers[p];
+                    int prev = 0;
+                    if (cudaGetDevice(&prev) != cudaSuccess) { (void) cudaGetLastError(); prev = 0; }
+                    CK(cudaSetDevice(P.device));
+                    peer_kernel_launch((int) p, li, T, peer_n[p]);
+                    CK(cudaSetDevice(prev));
+                }
+                if (peer_n[p] > 0) {
+                    peer_launched[p] = 1;
+                    n_peer += peer_n[p];
+                }
+            }
+        }
+        if (prof_on) prof_peer_build_ms += ms_since(tp0);
+        // CPU jobs need h_h: its async copy (P1 prefill prefetch) has overlapped peer table building/kernels
+        if (peer_rows && cpu_entries > 0 && ev_h_staged) CK(cudaEventSynchronize(ev_h_staged));
         // the missed entries per expert (up to MAXT tokens per job)
         jobs.clear();
         std::vector<char> quantized((size_t) T, 0);
-        int n_miss = 0;
+        int n_cpu = 0;
         std::map<int, size_t> open;   // expert -> its job with room
         const bool defer = rows_deferred && li < m->layers.size();
         if (defer) {
@@ -2410,9 +3940,12 @@ struct Engine {
         for (int e = 0; e < n_ent; ++e) {
             const int x = h_ids[e];
             if (!defer) H.score[(size_t) x] += 1.0;
-            h_miss[e] = H.slot_of[(size_t) x] < 0;
-            if (!h_miss[e]) continue;
-            ++n_miss;
+            const int8_t k = peer_rows ? h_kind[(size_t) e]
+                                       : (int8_t) (H.slot_of[(size_t) x] < 0 ? 1 : 0);
+            h_miss[e] = k != 0;
+            if (k == 0) continue;
+            if (k >= 2) continue;   // a peer card computes this entry's row
+            ++n_cpu;
             const int t = e / Kp;
             if (!quantized[(size_t) t]) {
                 C::native_quant_act(H.fmt, h_h + (size_t) t * N, acts + (size_t) t * C::kNativeActBytes);
@@ -2430,14 +3963,23 @@ struct Engine {
             j.out[j.nt] = cpu_out + (size_t) e * N;
             ++j.nt;
         }
-        hy_cpu += n_miss;
-        hy_gpu += n_ent - n_miss;
-        if (n_miss == 0) return;
-        pool->run_split_multi_native(H.fmt, jobs.data(), (int) jobs.size());
+        hy_cpu += n_cpu;
+        hy_gpu += n_ent - n_cpu - n_peer;
+        if (!jobs.empty()) pool->run_split_multi_native(H.fmt, jobs.data(), (int) jobs.size());
         hy_cpu_ms += ms_since(t0);
+        const auto twp = Clock::now();
+        for (size_t p = 0; p < peers.size(); ++p) {
+            if (!peer_launched[p]) continue;
+            if (use_peer_threads) wait_peer_launched((int) p);
+            CK(cudaEventSynchronize(peers[p].ev_done));
+        }
+        if (prof_on) prof_peer_wait_ms += ms_since(twp);
+        if (n_cpu == 0 && n_peer == 0) return;
+        const auto tm0 = Clock::now();
         CK(cudaMemcpyAsync(ecpu, cpu_out, (size_t) n_ent * N * 4, cudaMemcpyHostToDevice, st));
         CK(cudaMemcpyAsync(d_miss, h_miss, (size_t) n_ent * 4, cudaMemcpyHostToDevice, st));
         k_merge_cpu<<<n_ent, kThreads, 0, st>>>(eparts, ecpu, d_miss, N);
+        if (prof_on) prof_merge_ms += ms_since(tm0);
 #else
         (void) li;
         (void) T;
@@ -2470,6 +4012,7 @@ struct Engine {
             for (int i = 0; i < S && left > 0; ++i) {
                 const int x = order[(size_t) i];
                 if (H.slot_of[(size_t) x] >= 0) continue;
+                if (peer_has((int) li, x)) continue;
                 while (vi < victims.size()) {
                     const int s = victims[vi];
                     const int y = H.exp_in_slot[(size_t) s];
@@ -2593,6 +4136,7 @@ struct Engine {
         };
         if (n == 1) {
             CK(cudaStreamSynchronize(st));   // the pinned staging is free again
+            ensure_session_pages(cur, pos + 1);
             hpin[0] = toks[0];
             hpin[1] = (int32_t) pos;
             CK(cudaMemcpyAsync(tok, hpin, 4, cudaMemcpyHostToDevice, st));
@@ -2614,6 +4158,7 @@ struct Engine {
         for (int64_t i = 0; i < n; i += tmax) {
             const int T = (int) std::min<int64_t>(tmax, n - i);
             CK(cudaStreamSynchronize(st));
+            ensure_session_pages(cur, pos + T);
             hpin[1] = (int32_t) pos;
             CK(cudaMemcpyAsync(tok, toks + i, (size_t) T * 4, cudaMemcpyHostToDevice, st));
             CK(cudaMemcpyAsync(pos0, hpin + 1, 4, cudaMemcpyHostToDevice, st));
@@ -2667,25 +4212,27 @@ struct Engine {
         int T = 0;
         for (int g = 0; g < G; ++g) {
             const Sess& ss = sess[(size_t) gr[g].slot];
-            hrow[40 + g] = gr[g].slot;
-            hrow[48 + g] = T;
-            hrow[56 + g] = gr[g].n;
+            hrow_gslot()[g] = gr[g].slot;
+            hrow_grow0()[g] = T;
+            hrow_gcnt()[g] = gr[g].n;
             for (int j = 0; j < gr[g].n; ++j) {
-                hrow[T] = gr[g].tok[j];
-                hrow[8 + T] = (int32_t) (ss.pos + j);
-                hrow[16 + T] = gr[g].slot;
-                hrow[24 + T] = ss.rdelta;
+                hrow_tok()[T] = gr[g].tok[j];
+                hrow_cell()[T] = (int32_t) (ss.pos + j);
+                hrow_slot()[T] = gr[g].slot;
+                hrow_delta()[T] = ss.rdelta;
                 ++T;
             }
             pmax = std::max<int64_t>(pmax, ss.pos + gr[g].n - 1);
         }
-        CK(cudaMemcpyAsync(tok, hrow, (size_t) T * 4, cudaMemcpyHostToDevice, st));
-        CK(cudaMemcpyAsync(d_rcell, hrow + 8, (size_t) T * 4, cudaMemcpyHostToDevice, st));
-        CK(cudaMemcpyAsync(d_rslot, hrow + 16, (size_t) T * 4, cudaMemcpyHostToDevice, st));
-        CK(cudaMemcpyAsync(d_rdelta, hrow + 24, (size_t) T * 4, cudaMemcpyHostToDevice, st));
-        CK(cudaMemcpyAsync(d_gslot, hrow + 40, (size_t) G * 4, cudaMemcpyHostToDevice, st));
-        CK(cudaMemcpyAsync(d_grow0, hrow + 48, (size_t) G * 4, cudaMemcpyHostToDevice, st));
-        CK(cudaMemcpyAsync(d_gcnt, hrow + 56, (size_t) G * 4, cudaMemcpyHostToDevice, st));
+        CK(cudaMemcpyAsync(tok, hrow_tok(), (size_t) T * 4, cudaMemcpyHostToDevice, st));
+        CK(cudaMemcpyAsync(d_rcell, hrow_cell(), (size_t) T * 4, cudaMemcpyHostToDevice, st));
+        CK(cudaMemcpyAsync(d_rslot, hrow_slot(), (size_t) T * 4, cudaMemcpyHostToDevice, st));
+        CK(cudaMemcpyAsync(d_rdelta, hrow_delta(), (size_t) T * 4, cudaMemcpyHostToDevice, st));
+        CK(cudaMemcpyAsync(d_gslot, hrow_gslot(), (size_t) G * 4, cudaMemcpyHostToDevice, st));
+        CK(cudaMemcpyAsync(d_grow0, hrow_grow0(), (size_t) G * 4, cudaMemcpyHostToDevice, st));
+        CK(cudaMemcpyAsync(d_gcnt, hrow_gcnt(), (size_t) G * 4, cudaMemcpyHostToDevice, st));
+        for (int g = 0; g < G; ++g)
+            ensure_session_pages(gr[g].slot, sess[(size_t) gr[g].slot].pos + gr[g].n);
         mtab_now = nullptr;
         map_on = false;
         rows_mode = true;
@@ -2694,9 +4241,9 @@ struct Engine {
         run_graph_key((verify ? 1000 : 0) + G * 10 + (T - G), [&] { forward(T, pmax, T, use_graph, verify); });
         rows_deferred = false;
         rows_mode = false;
-        CK(cudaMemcpyAsync(hrow + 32, pick, (size_t) T * 4, cudaMemcpyDeviceToHost, st));
+        CK(cudaMemcpyAsync(hrow_pick(), pick, (size_t) T * 4, cudaMemcpyDeviceToHost, st));
         CK(cudaStreamSynchronize(st));
-        for (int r = 0; r < T; ++r) rows_pick[r] = hrow[32 + r];
+        for (int r = 0; r < T; ++r) rows_pick[r] = hrow_pick()[r];
         if (!verify)
             for (int g = 0; g < G; ++g) sess[(size_t) gr[g].slot].pos += gr[g].n;
         pos = sess[(size_t) cur].pos;
@@ -2718,8 +4265,8 @@ struct Engine {
         const auto& g = m->g;
         const int HK = (int) g.ssm_k_heads, HV = (int) g.ssm_v_heads, C = (int) g.ssm_conv_channels;
         sess[(size_t) cur].pos = pos;
-        for (int i = 0; i < G; ++i) hrow[56 + i] = keep[i];   // (hrow's slot / first-row words are the window's, unchanged)
-        CK(cudaMemcpyAsync(d_gcnt, hrow + 56, (size_t) G * 4, cudaMemcpyHostToDevice, st));
+        for (int i = 0; i < G; ++i) hrow_gcnt()[i] = keep[i];   // (hrow's slot / first-row words are the window's, unchanged)
+        CK(cudaMemcpyAsync(d_gcnt, hrow_gcnt(), (size_t) G * 4, cudaMemcpyHostToDevice, st));
         rows_mode = true;
         rows_G = G;
         run_graph_key(2000 + G, [&] {
@@ -2757,17 +4304,19 @@ struct Engine {
         CK(cudaStreamSynchronize(st));
         int64_t pmax = 0;
         for (int r = 0; r < T; ++r) {
-            hrow[r] = rows[r].tok;
-            hrow[8 + r] = (int32_t) rows[r].cell;
-            hrow[16 + r] = rows[r].slot;
-            hrow[24 + r] = sess[(size_t) rows[r].slot].rdelta;
+            hrow_tok()[r] = rows[r].tok;
+            hrow_cell()[r] = (int32_t) rows[r].cell;
+            hrow_slot()[r] = rows[r].slot;
+            hrow_delta()[r] = sess[(size_t) rows[r].slot].rdelta;
             pmax = std::max<int64_t>(pmax, rows[r].cell);
             CK(cudaMemcpyAsync(mtp_seed() + (size_t) r * N, rows[r].seed, (size_t) N * 4, cudaMemcpyDeviceToDevice, st));
         }
-        CK(cudaMemcpyAsync(tok_m, hrow, (size_t) T * 4, cudaMemcpyHostToDevice, st));
-        CK(cudaMemcpyAsync(d_rcell, hrow + 8, (size_t) T * 4, cudaMemcpyHostToDevice, st));
-        CK(cudaMemcpyAsync(d_rslot, hrow + 16, (size_t) T * 4, cudaMemcpyHostToDevice, st));
-        CK(cudaMemcpyAsync(d_rdelta, hrow + 24, (size_t) T * 4, cudaMemcpyHostToDevice, st));
+        CK(cudaMemcpyAsync(tok_m, hrow_tok(), (size_t) T * 4, cudaMemcpyHostToDevice, st));
+        CK(cudaMemcpyAsync(d_rcell, hrow_cell(), (size_t) T * 4, cudaMemcpyHostToDevice, st));
+        CK(cudaMemcpyAsync(d_rslot, hrow_slot(), (size_t) T * 4, cudaMemcpyHostToDevice, st));
+        CK(cudaMemcpyAsync(d_rdelta, hrow_delta(), (size_t) T * 4, cudaMemcpyHostToDevice, st));
+        for (int r = 0; r < T; ++r)
+            ensure_session_pages(rows[r].slot, rows[r].cell + 1);
         mtab_now = nullptr;
         map_on = false;
         rows_mode = true;
@@ -2780,48 +4329,268 @@ struct Engine {
             mm(m->eh_proj, mtp_cat, x, T);
             k_rms<<<T, kThreads, 0, st>>>(x, m->mtp.attn_norm, h, N, m->eps);
             layer(m->mtp, m->layers.size(), T, pmax, pos0_m, use_graph, false, m->mtp_shnorm, hmtp);
-            mm(m->head, hmtp, logits_mr, T);
-            k_argmax<<<dim3(kArgBlocks, T), kThreads, 0, st>>>(logits_mr, (int) g.n_vocab, pick_mr, amv, ami, false);
-            k_argmax<<<dim3(1, T), kThreads, 0, st>>>(logits_mr, kArgBlocks, pick_mr, amv, ami, true);
+            if (head_split()) {
+                head_rows(hmtp, T, logits_mr, pick_mr);
+            } else {
+                mm(m->head, hmtp, logits_mr, T);
+                k_argmax<<<dim3(kArgBlocks, T), kThreads, 0, st>>>(logits_mr, (int) g.n_vocab, pick_mr, amv, ami, false);
+                k_argmax<<<dim3(1, T), kThreads, 0, st>>>(logits_mr, kArgBlocks, pick_mr, amv, ami, true);
+            }
         });
         rows_deferred = false;
         rows_mode = false;
-        CK(cudaMemcpyAsync(hrow + 32, pick_mr, (size_t) T * 4, cudaMemcpyDeviceToHost, st));
+        CK(cudaMemcpyAsync(hrow_pick(), pick_mr, (size_t) T * 4, cudaMemcpyDeviceToHost, st));
         CK(cudaStreamSynchronize(st));
-        for (int r = 0; r < T; ++r) mtp_pick[r] = hrow[32 + r];
+        for (int r = 0; r < T; ++r) mtp_pick[r] = hrow_pick()[r];
     }
     /// Row r's logits of the last step_rows, on the host.
     void host_logits_row(int r, std::vector<float>& out) {
         out.resize((size_t) m->g.n_vocab);
+        if (head_split()) {
+            if (!head_inited || head_fail) return;
+            for (const HeadDev& hd : head_devs) {
+                const float* src = hd.logits + (size_t) r * hd.rows;
+                CK(cudaMemcpy(out.data() + hd.row0, src, (size_t) hd.rows * 4, cudaMemcpyDeviceToHost));
+            }
+            return;
+        }
         CK(cudaMemcpyAsync(out.data(), logits + (size_t) r * m->g.n_vocab, out.size() * 4, cudaMemcpyDeviceToHost, st));
+        CK(cudaStreamSynchronize(st));
+    }
+
+    /// The normed hidden state of the last processed position, on the host (for speech/TTS modality plugins).
+    void hidden_host(std::vector<float>& out) {
+        const size_t N = (size_t) m->g.n_embd;
+        out.resize(N);
+        CK(cudaMemcpyAsync(out.data(), hlast, N * 4, cudaMemcpyDeviceToHost, st));
         CK(cudaStreamSynchronize(st));
     }
 
     /// Session dst takes session src's state: the recurrent state, the cache's first src.pos cells, the position, the
     /// pictures' offset (for a conversation read in one session that continues in another).
+    // ---- session checkpoints: serialize a session (GDN states, hlast, live tokens / pictures, paged KV) to a file
+    // so it can be restored later or after an engine restart.  The file carries no absolute device addresses.
+    bool save_session(int slot, const std::string& path, std::string& err) {
+        if (slot < 0) slot = cur;   // -1: the most recently used session
+        if (slot < 0 || slot >= n_sess) { err = "bad slot"; return false; }
+        Sess& ss = sess[(size_t) slot];
+        if (ss.active) { err = "session busy"; return false; }
+        ensure_session_state(slot);
+        if (slot == cur) ss.pos = pos;
+        CK(cudaStreamSynchronize(st));
+        const auto& g = m->g;
+        std::ofstream f(path, std::ios::binary | std::ios::trunc);
+        if (!f) { err = "cannot open checkpoint for writing: " + path; return false; }
+        auto wr = [&](const void* p, size_t n) { if (n) f.write((const char*) p, (std::streamsize) n); };
+        const uint32_t magic0 = 0x5143364Bu, version = 2;   // 'Q36K' v2: + kvtype
+        const uint32_t elem = (uint32_t) kv_type();
+        const uint32_t nstates = (uint32_t) ss.conv.size();
+        const uint64_t pbytes = (uint64_t) kv_page_bytes;
+        const int64_t pos64 = ss.pos;
+        const uint32_t ctx32 = (uint32_t) ctx, blocks32 = (uint32_t) page_blocks;
+        const uint32_t nlive = (uint32_t) ss.live.size(), nimgs = (uint32_t) ss.imgs.size();
+        wr(&magic0, 4); wr(&version, 4); wr(&elem, 4); wr(&nstates, 4); wr(&ctx32, 4); wr(&blocks32, 4);
+        wr(&pbytes, 8); wr(&pos64, 8); wr(&ss.rdelta, 4); wr(&nlive, 4); wr(&nimgs, 4);
+        wr(ss.live.data(), (size_t) nlive * 4);
+        for (const ImgKey& k : ss.imgs) { wr(&k.cell, 8); wr(&k.n, 8); wr(&k.hash, 8); }
+        std::vector<uint8_t> buf;
+        for (size_t l = 0; l < ss.conv.size(); ++l) {
+            const uint8_t has = ss.conv[l] ? 1 : 0;
+            wr(&has, 1);
+            if (!has) continue;
+            const size_t cbytes = (size_t) g.ssm_conv_channels * (g.ssm_d_conv - 1) * 4;
+            const size_t sbytes = (size_t) g.ssm_v_heads * g.ssm_state_size * g.ssm_state_size * 4;
+            buf.resize(cbytes);
+            CK(cudaMemcpy(buf.data(), ss.conv[l], cbytes, cudaMemcpyDeviceToHost));
+            wr(buf.data(), cbytes);
+            buf.resize(sbytes);
+            CK(cudaMemcpy(buf.data(), ss.S[l], sbytes, cudaMemcpyDeviceToHost));
+            wr(buf.data(), sbytes);
+        }
+        buf.resize((size_t) g.n_embd * 4);
+        CK(cudaMemcpy(buf.data(), ss.hlast, buf.size(), cudaMemcpyDeviceToHost));
+        wr(buf.data(), buf.size());
+        const int nb = (int) std::min<int64_t>((int64_t) page_blocks, (ss.pos + kPageCells - 1) / kPageCells);
+        const uint32_t nb32 = (uint32_t) nb;
+        wr(&nb32, 4);
+        std::vector<uint8_t> zeros;
+        for (int blk = 0; blk < nb; ++blk) {
+            const int pid = ss.kv_page[(size_t) blk];
+            const uint8_t present = (pid >= 0 && (kv_pages[(size_t) pid].dev || kv_pages[(size_t) pid].host)) ? 1 : 0;
+            wr(&present, 1);
+            if (!present) {
+                zeros.assign(kv_page_bytes, 0);
+                wr(zeros.data(), zeros.size());
+                continue;
+            }
+            KvPage& pg = kv_pages[(size_t) pid];
+            if (pg.dev) {
+                buf.resize(kv_page_bytes);
+                CK(cudaMemcpy(buf.data(), pg.dev, kv_page_bytes, cudaMemcpyDeviceToHost));
+                wr(buf.data(), buf.size());
+            } else {
+                wr(pg.host, kv_page_bytes);
+            }
+        }
+        f.flush();
+        if (!f) { err = "checkpoint write failed"; return false; }
+        return true;
+    }
+    bool load_session(const std::string& path, int slot, std::string& err) {
+        if (slot < 0) slot = cur;   // -1: the current session
+        if (slot < 0 || slot >= n_sess) { err = "bad slot"; return false; }
+        Sess& ss = sess[(size_t) slot];
+        if (ss.active) { err = "session busy"; return false; }
+        ensure_session_state(slot);
+        const auto& g = m->g;
+        std::ifstream f(path, std::ios::binary);
+        if (!f) { err = "cannot open checkpoint: " + path; return false; }
+        auto rd = [&](void* p, size_t n) -> bool { if (!n) return true; f.read((char*) p, (std::streamsize) n); return (bool) f; };
+        uint32_t magic0 = 0, version = 0, elem = 0, nstates = 0, ctx32 = 0, blocks32 = 0;
+        uint64_t pbytes = 0;
+        int64_t pos64 = 0;
+        int32_t rdelta = 0;
+        uint32_t nlive = 0, nimgs = 0;
+        if (!rd(&magic0, 4) || !rd(&version, 4) || magic0 != 0x5143364Bu || (version != 1 && version != 2)) {
+            err = "not a q36 session checkpoint"; return false;
+        }
+        if (!rd(&elem, 4) || !rd(&nstates, 4) || !rd(&ctx32, 4) || !rd(&blocks32, 4) || !rd(&pbytes, 8) ||
+            !rd(&pos64, 8) || !rd(&rdelta, 4) || !rd(&nlive, 4) || !rd(&nimgs, 4)) {
+            err = "truncated checkpoint header"; return false;
+        }
+        const uint32_t want_elem = (uint32_t) (version == 1 ? (kv_fp16 ? 1 : 0) : kv_type());
+        const bool elem_ok = version == 1 ? ((kv_type() <= KV_F16) && (elem == (uint32_t) (kv_fp16 ? 2 : 4)))
+                                          : (elem == (uint32_t) kv_type());
+        if (!elem_ok || ctx32 != (uint32_t) ctx || blocks32 != (uint32_t) page_blocks ||
+            pbytes != (uint64_t) kv_page_bytes || nstates != (uint32_t) ss.conv.size() || pos64 < 0 || pos64 > ctx) {
+            err = "checkpoint does not match this engine (kv/ctx/layers)"; return false;
+        }
+        (void) want_elem;
+        if (nlive > (uint32_t) ctx || nimgs > 4096 || (uint64_t) nlive * 4 + (uint64_t) nimgs * 24 + 4096 > 64 * 1024 * 1024) {
+            err = "checkpoint metadata out of range"; return false;
+        }
+        std::vector<int32_t> live(nlive);
+        if (!rd(live.data(), live.size() * 4)) { err = "truncated live tokens"; return false; }
+        std::vector<ImgKey> imgs(nimgs);
+        for (uint32_t i = 0; i < nimgs; ++i)
+            if (!rd(&imgs[i].cell, 8) || !rd(&imgs[i].n, 8) || !rd(&imgs[i].hash, 8)) {
+                err = "truncated images"; return false;
+            }
+        const size_t cbytes = (size_t) g.ssm_conv_channels * (g.ssm_d_conv - 1) * 4;
+        const size_t sbytes = (size_t) g.ssm_v_heads * g.ssm_state_size * g.ssm_state_size * 4;
+        std::vector<std::vector<uint8_t>> conv_idx(nstates), S_idx(nstates);
+        for (uint32_t l = 0; l < nstates; ++l) {
+            uint8_t has = 0;
+            if (!rd(&has, 1)) { err = "truncated state flags"; return false; }
+            const bool expect = ss.conv[l] != nullptr;
+            if (has && !expect) { err = "checkpoint state layout mismatch"; return false; }
+            if (!has) continue;
+            conv_idx[l].resize(cbytes);
+            S_idx[l].resize(sbytes);
+            if (!rd(conv_idx[l].data(), cbytes) || !rd(S_idx[l].data(), sbytes)) {
+                err = "truncated recurrent state"; return false;
+            }
+        }
+        std::vector<uint8_t> hlast((size_t) g.n_embd * 4);
+        if (!rd(hlast.data(), hlast.size())) { err = "truncated hlast"; return false; }
+        uint32_t nb32 = 0;
+        if (!rd(&nb32, 4) || nb32 > (uint32_t) page_blocks) { err = "bad checkpoint page count"; return false; }
+        const int nb = (int) nb32;
+        // All reads validated enough to replace the session: release its old pages / state and install the checkpoint.
+        CK(cudaStreamSynchronize(st));
+        for (int& pid : ss.kv_page) {
+            if (pid >= 0) kv_release_page(pid);
+            pid = -1;
+        }
+        kv_upload_page_row(slot, true);
+        std::vector<uint8_t> pbuf;
+        for (int blk = 0; blk < nb; ++blk) {
+            uint8_t present = 0;
+            if (!rd(&present, 1)) { err = "truncated page flag"; return false; }
+            pbuf.resize(kv_page_bytes);
+            if (!rd(pbuf.data(), pbuf.size())) { err = "truncated page data"; return false; }
+            const int pid = kv_take_page();
+            if (pid < 0) { err = "paged KV pool exhausted"; return false; }
+            kv_ensure_dev(pid);
+            if (present) {
+                CK(cudaMemcpy(kv_pages[(size_t) pid].dev, pbuf.data(), kv_page_bytes, cudaMemcpyHostToDevice));
+            } else {
+                CK(cudaMemset(kv_pages[(size_t) pid].dev, 0, kv_page_bytes));
+            }
+            ss.kv_page[(size_t) blk] = pid;
+        }
+        for (uint32_t l = 0; l < nstates; ++l) {
+            if (!ss.conv[l]) continue;
+            if (conv_idx[l].empty()) {
+                CK(cudaMemset(ss.conv[l], 0, cbytes));
+                CK(cudaMemset(ss.S[l], 0, sbytes));
+            } else {
+                CK(cudaMemcpy(ss.conv[l], conv_idx[l].data(), cbytes, cudaMemcpyHostToDevice));
+                CK(cudaMemcpy(ss.S[l], S_idx[l].data(), sbytes, cudaMemcpyHostToDevice));
+            }
+        }
+        CK(cudaMemcpy(ss.hlast, hlast.data(), hlast.size(), cudaMemcpyHostToDevice));
+        kv_upload_page_row(slot, true);
+        ss.pos = pos64;
+        ss.rdelta = rdelta;
+        ss.live = std::move(live);
+        ss.imgs = std::move(imgs);
+        ss.used = ++use_clock;
+        if (slot == cur) load_cur();
+        CK(cudaStreamSynchronize(st));
+        return true;
+    }
+
     void copy_session(int src, int dst) {
         if (src == dst) return;
         sess[(size_t) cur].pos = pos;
         const auto& g = m->g;
-        const Sess& a = sess[(size_t) src];
+        Sess& a = sess[(size_t) src];
         Sess& b = sess[(size_t) dst];
         const size_t C = (size_t) g.ssm_conv_channels;
-        const size_t row = (size_t) ctx * g.head_dim * 4;
+        ensure_session_state(src);
+        ensure_session_state(dst);
+        CK(cudaStreamSynchronize(st));
+        // SharedKV: full 256-cell prefix blocks are shared by reference; the partial tail block is copied privately
+        // (copy-on-write) so the destination can append to it without touching the source.
+        for (int& pid : b.kv_page) {
+            if (pid >= 0) kv_release_page(pid);
+            pid = -1;
+        }
+        const int nb = (int) std::min<int64_t>((int64_t) page_blocks, (a.pos + kPageCells - 1) / kPageCells);
+        int n_shared = 0, n_copied = 0;
+        for (int blk = 0; blk < nb; ++blk) {
+            const int pid = a.kv_page[(size_t) blk];
+            if (pid < 0) continue;
+            kv_ensure_dev(pid);
+            if ((int64_t) (blk + 1) * kPageCells <= a.pos) {
+                kv_pages[(size_t) pid].refs++;
+                b.kv_page[(size_t) blk] = pid;
+                ++n_shared;
+            } else {
+                const int np = kv_take_page();
+                if (np < 0) {
+                    std::fprintf(stderr, "strata-q36: paged KV pool exhausted during SharedKV copy\n");
+                    std::exit(1);
+                }
+                CK(cudaMemcpyAsync(kv_pages[(size_t) np].dev, kv_pages[(size_t) pid].dev, kv_page_bytes,
+                                   cudaMemcpyDeviceToDevice, st));
+                b.kv_page[(size_t) blk] = np;
+                ++n_copied;
+            }
+        }
+        std::fprintf(stderr, "strata-q36: session %d <- %d SharedKV: pos=%lld shared=%d copied=%d\n",
+                     dst, src, (long long) a.pos, n_shared, n_copied);
         for (size_t l = 0; l < a.conv.size(); ++l) {
             if (a.conv[l]) {
                 CK(cudaMemcpyAsync(b.conv[l], a.conv[l], C * (g.ssm_d_conv - 1) * 4, cudaMemcpyDeviceToDevice, st));
                 CK(cudaMemcpyAsync(b.S[l], a.S[l], (size_t) g.ssm_v_heads * g.ssm_state_size * g.ssm_state_size * 4,
                                    cudaMemcpyDeviceToDevice, st));
             }
-            if (a.kc[l] && a.pos > 0) {
-                CK(cudaMemcpy2DAsync(b.kc[l], row, a.kc[l], row, (size_t) a.pos * g.head_dim * 4, (size_t) g.n_head_kv,
-                                     cudaMemcpyDeviceToDevice, st));
-                CK(cudaMemcpy2DAsync(b.vc[l], row, a.vc[l], row, (size_t) a.pos * g.head_dim * 4, (size_t) g.n_head_kv,
-                                     cudaMemcpyDeviceToDevice, st));
-            }
         }
         CK(cudaMemcpyAsync(b.hlast, a.hlast, (size_t) g.n_embd * 4, cudaMemcpyDeviceToDevice, st));
         CK(cudaStreamSynchronize(st));
+        kv_upload_page_row(dst, true);
         b.pos = a.pos;
         b.rdelta = a.rdelta;
         b.live = a.live;
@@ -2842,6 +4611,7 @@ struct Engine {
     int spec_step(int x_tok, const std::vector<int32_t>& fix, int D, std::vector<int32_t>& drafts, int32_t* picks,
                   const std::atomic<bool>* cancel = nullptr) {
         const int N = (int) m->g.n_embd;
+        ensure_session_pages(cur, pos + D + 2);
         if (main_hybrid) D = std::min<int>(D, (int) (kRebalanceEvery - pos % kRebalanceEvery) - 1);
         const int T0 = (int) fix.size() + 1;   // the redo rows and the row of x
         CK(cudaStreamSynchronize(st));
@@ -2938,6 +4708,10 @@ struct Engine {
     }
     void host_logits(std::vector<float>& out) {
         out.resize((size_t) m->g.n_vocab);
+        if (head_split()) {
+            host_logits_row(0, out);
+            return;
+        }
         CK(cudaMemcpyAsync(out.data(), logits, out.size() * 4, cudaMemcpyDeviceToHost, st));
         CK(cudaStreamSynchronize(st));
     }
@@ -2947,7 +4721,147 @@ struct Engine {
 /// The routed experts after the engine's buffers: all in VRAM when they fit in `vram_gib` (< 0: the free VRAM less a
 /// reserve), else the hybrid mode - every expert in host memory, the same number of VRAM slots per layer, a decode
 /// batch's other experts on the CPU pool and a prompt chunk's streamed through two staging buffers.
-bool place_experts(Model& m, Engine& E, double vram_gib, int threads, int hybrid_t, int slots, std::string& err) {
+static bool open_peer_tier(Model& m, Engine& E, int pidx, int64_t& first, std::string& err) {
+    const int64_t ne = (int64_t) m.g.n_expert;
+    const int64_t nl = (int64_t) m.layers.size();
+    if (ne <= 0 || nl <= 0) { err = "--peer-device: no routed experts to place"; return false; }
+    if (pidx < 0 || pidx >= (int) E.peer_devices.size()) return true;
+    const int dev = E.peer_devices[(size_t) pidx];
+    if (dev < 0) return true;
+    if (dev == 0) { err = "--peer-device: a peer tier cannot be card 0"; return false; }
+    first = std::max<int64_t>(0, std::min<int64_t>(first, ne));
+    if (first >= ne) return true;   // previous tiers cover every expert
+    int prev = 0;
+    if (cudaGetDevice(&prev) != cudaSuccess) { (void) cudaGetLastError(); prev = 0; }
+    if (cudaSetDevice(dev) != cudaSuccess) {
+        (void) cudaGetLastError();
+        err = "--peer-device " + std::to_string(dev) + ": no such CUDA device";
+        return false;
+    }
+    size_t per_slot = 0, tails = 0;
+    for (const Layer& L : m.layers) { per_slot += L.stride; tails += kMmqTail; }
+    if (per_slot == 0) { err = "--peer-device: layers' expert strides are zero"; CK(cudaSetDevice(prev)); return false; }
+    size_t fr = 0, tot = 0;
+    const bool info_ok = cudaMemGetInfo(&fr, &tot) == cudaSuccess;
+    if (!info_ok) (void) cudaGetLastError();
+    const size_t reserve = (size_t) std::max(0, E.peer_reserve_mib) << 20;
+    const size_t budget = fr > reserve ? fr - reserve : 0;
+    int64_t S = budget > tails ? (int64_t) ((budget - tails) / per_slot) : 0;
+    if (pidx < (int) E.peer_slots_arg.size() && E.peer_slots_arg[(size_t) pidx] > 0)
+        S = std::min<int64_t>(S, E.peer_slots_arg[(size_t) pidx]);
+    S = std::min<int64_t>(S, ne - first);
+    if (!info_ok) {
+        (void) cudaGetLastError();
+        CK(cudaSetDevice(prev));
+        err = "--peer-device " + std::to_string(dev) + ": cudaMemGetInfo failed";
+        return false;
+    }
+    if (S <= 0) {
+        CK(cudaSetDevice(prev));
+        err = "--peer-device " + std::to_string(dev) + ": no room for an expert slot (" +
+              std::to_string(fr >> 20) + " MiB free, " + std::to_string(E.peer_reserve_mib) + " MiB kept)";
+        return false;
+    }
+    size_t total = tails;
+    for (const Layer& L : m.layers) total += L.stride * (size_t) S;
+    uint8_t* arena = nullptr;
+    if (cudaMalloc(&arena, total) != cudaSuccess) {
+        const cudaError_t e2 = cudaGetLastError();
+        CK(cudaSetDevice(prev));
+        err = "--peer-device " + std::to_string(dev) + ": cudaMalloc of " + std::to_string(total >> 20) +
+              " MiB failed: " + cudaGetErrorString(e2);
+        return false;
+    }
+    CK(cudaMemset(arena, 0, total));
+    Engine::PeerTier P;
+    P.device = dev;
+    P.slots = (int) S;
+    P.arena = arena;
+    P.bytes = total;
+    P.off.assign((size_t) nl, 0);
+    P.stride.assign((size_t) nl, 0);
+    P.slot_of.assign((size_t) nl, {});
+    P.exp_in_slot.assign((size_t) nl, {});
+    std::vector<uint8_t> blob;
+    size_t off = 0;
+    int64_t resident = 0;
+    for (int64_t li = 0; li < nl; ++li) {
+        const Layer& L = m.layers[(size_t) li];
+        P.off[(size_t) li] = off;
+        P.stride[(size_t) li] = L.stride;
+        uint8_t* dst = arena + off;
+        off += L.stride * (size_t) S + kMmqTail;
+        std::vector<int>& so = P.slot_of[(size_t) li];
+        std::vector<int>& es = P.exp_in_slot[(size_t) li];
+        so.assign((size_t) ne, -1);
+        es.assign((size_t) S, 0);
+        blob.assign(L.L.bytes, 0);
+        for (int64_t s = 0; s < S && first + s < ne; ++s) {
+            const int64_t e = first + s;
+            expert_blob(L, e, blob.data());
+            CK(cudaMemcpy(dst + (size_t) s * L.stride, blob.data(), L.L.bytes, cudaMemcpyHostToDevice));
+            so[(size_t) e] = (int) s;
+            es[(size_t) s] = (int) e;
+            ++resident;
+        }
+    }
+    {
+        const int64_t Kp = (int64_t) m.top_k, Nh = (int64_t) m.g.n_embd, FFh = (int64_t) m.g.n_ff;
+        P.cap_ent = std::max<int64_t>(1, (int64_t) E.hybrid_t * Kp);
+        P.cap_groups = std::min<int64_t>(P.cap_ent, ne);
+        P.xq_bytes = K::native_q8_1_bytes((int) Nh, 1);
+        const size_t ent = (size_t) P.cap_ent, grp = (size_t) P.cap_groups;
+        P.off_ng = 0;
+        P.off_gs = 16;
+        P.off_ed = P.off_gs + 4 * (grp + 1);
+        P.off_et = P.off_ed + 4 * ent;
+        P.off_gp = ((P.off_et + 4 * ent + 15) / 8) * 8;
+        P.tab_bytes = P.off_gp + 8 * grp;
+        P.escr_bytes = K::native_expert_scratch_bytes(P.cap_ent, FFh);
+        bool ok = cudaMalloc(&P.xq, P.xq_bytes * (size_t) std::max(1, E.tmax)) == cudaSuccess;
+        ok = ok && cudaMalloc(&P.escr, P.escr_bytes) == cudaSuccess;
+        ok = ok && cudaMalloc(&P.tab, P.tab_bytes) == cudaSuccess;
+        ok = ok && cudaHostAlloc(&P.tab_h, P.tab_bytes, cudaHostAllocDefault) == cudaSuccess;
+        ok = ok && cudaHostAlloc(&P.xq_stage, P.xq_bytes * (size_t) std::max(1, E.tmax),
+                                 cudaHostAllocPortable) == cudaSuccess;
+        ok = ok && cudaStreamCreateWithFlags(&P.comp, cudaStreamNonBlocking) == cudaSuccess;
+        ok = ok && cudaEventCreateWithFlags(&P.ev_done, cudaEventDisableTiming) == cudaSuccess;
+        if (ok) ok = cudaMemset(P.tab, 0, P.tab_bytes) == cudaSuccess;
+        if (!ok) {
+            (void) cudaGetLastError();
+            P.comp = nullptr;
+            CK(cudaSetDevice(prev));
+            err = "--peer-device " + std::to_string(dev) + ": no room for the peer's expert buffers (" +
+                  std::to_string((P.tab_bytes + P.escr_bytes) >> 20) + " MiB)";
+            return false;
+        }
+    }
+    CK(cudaDeviceSynchronize());
+    CK(cudaSetDevice(prev));
+    // ev_xq / cpy are card 0's: create them after switching back to prev
+    CK(cudaEventCreateWithFlags(&P.ev_xq, cudaEventDisableTiming));
+    CK(cudaStreamCreateWithFlags(&P.cpy, cudaStreamNonBlocking));
+    CK(cudaEventCreateWithFlags(&P.ev_xq_staged, cudaEventDisableTiming));
+    // Always stage the tiny activation image through pinned host memory: GeForce cards have no P2P, and the
+    // peer dispatch runner threads do not switch CUDA devices per layer (they own their peer device).
+    P.xq_peer_copy = false;
+    P.resident = resident;
+    const int64_t slot_first = first;
+    first += S;
+    std::fprintf(stderr, "strata-q36: peer[%d] CUDA%d: %lld experts, %.2f GiB on the peer card (%lld of %lld per layer, "
+                 "%d MiB kept free, experts %lld..%lld)\n",
+                 pidx, dev, (long long) resident, (double) total / (double) (1ull << 30), (long long) S,
+                 (long long) ne, E.peer_reserve_mib, (long long) slot_first, (long long) (slot_first + S - 1));
+    E.peers.push_back(std::move(P));
+    return true;
+}
+
+static bool place_experts(Model& m, Engine& E, double vram_gib, int threads, int hybrid_t, int slots,
+                          const std::vector<int>& peer_devices, const std::vector<int>& peer_slots,
+                          int peer_reserve_mib, std::string& err) {
+    E.peer_devices = peer_devices;
+    E.peer_slots_arg = peer_slots;
+    E.peer_reserve_mib = peer_reserve_mib;
     const auto t0 = Clock::now();
     const auto& g = m.g;
     const int64_t ne = g.n_expert;
@@ -2970,7 +4884,7 @@ bool place_experts(Model& m, Engine& E, double vram_gib, int threads, int hybrid
     // slower - rather than run the hybrid mode with its CPU share and streamed prompt layers.  STRATA_Q36_KEEP_PACKED=1
     // keeps them (and the hybrid mode).
     size_t packed_bytes = 0;
-    for (const auto& pk : m.packed) packed_bytes += std::get<2>(pk);
+    for (const auto& pk : m.packed) packed_bytes += pk.bytes;
     size_t main_need = 0;   // the main layers' experts (the MTP block's can go to the CPU, see below)
     for (Layer& L : m.layers) main_need += L.stride * (size_t) ne + kMmqTail;
     const size_t slack = ((size_t) 512 << 20) + (E.kAttScoreFloats - ((size_t) 16 << 20)) * 6;   // reserve + scores
@@ -2980,8 +4894,10 @@ bool place_experts(Model& m, Engine& E, double vram_gib, int threads, int hybrid
         std::getenv("STRATA_Q36_KEEP_PACKED") == nullptr) {
         CK(cudaDeviceSynchronize());
         for (const auto& pk : m.packed) {
-            K::native_q8_0_packed_unregister(std::get<0>(pk));
-            CK(cudaFree(std::get<1>(pk)));
+            K::native_q8_0_packed_unregister(pk.d);
+            if (pk.device != 0) CK(cudaSetDevice(pk.device));
+            CK(cudaFree(pk.pd));
+            if (pk.device != 0) CK(cudaSetDevice(0));
         }
         m.packed.clear();
         E.reset_graphs();
@@ -3126,9 +5042,43 @@ bool place_experts(Model& m, Engine& E, double vram_gib, int threads, int hybrid
             return false;
         }
     }
+    {
+        int64_t next_first = S;
+        for (size_t pidx = 0; pidx < E.peer_devices.size(); ++pidx) {
+            const int64_t before = next_first;
+            if (!open_peer_tier(m, E, (int) pidx, next_first, err)) return false;
+            if (next_first == before) break;   // previous tiers cover every expert
+        }
+        E.peer_owner.assign(E.hy.size(), {});
+        E.peer_all_covered = !E.peers.empty();
+        for (size_t li = 0; li < E.hy.size(); ++li) {
+            std::vector<int8_t>& own = E.peer_owner[li];
+            own.assign((size_t) ne, -1);
+            if (li >= m.layers.size()) { E.peer_all_covered = false; continue; }
+            for (size_t p = 0; p < E.peers.size(); ++p)
+                for (int x = 0; x < (int) ne; ++x)
+                    if (E.peers[p].has((int) li, x)) own[(size_t) x] = (int8_t) p;
+            if (E.hy[li].slot_of.size() != (size_t) ne) { E.peer_all_covered = false; continue; }
+            for (int x = 0; x < (int) ne; ++x)
+                if (E.hy[li].slot_of[(size_t) x] < 0 && own[(size_t) x] < 0) E.peer_all_covered = false;
+        }
+    }
+    if (!E.peers.empty()) {
+        const size_t xb = E.peers[0].xq_bytes * (size_t) std::max(1, E.tmax);
+        CK(cudaHostAlloc(&E.xq_stage_shared, xb, cudaHostAllocPortable));
+        CK(cudaStreamCreateWithFlags(&E.xq_cpy, cudaStreamNonBlocking));
+        CK(cudaEventCreateWithFlags(&E.ev_xq_ready, cudaEventDisableTiming));
+        CK(cudaEventCreateWithFlags(&E.ev_xq_staged, cudaEventDisableTiming));
+    }
+    if (E.main_hybrid) {
+        CK(cudaStreamCreateWithFlags(&E.h_cpy, cudaStreamNonBlocking));
+        CK(cudaEventCreateWithFlags(&E.ev_h_ready, cudaEventDisableTiming));
+        CK(cudaEventCreateWithFlags(&E.ev_h_staged, cudaEventDisableTiming));
+    }
     const size_t T = (size_t) E.tmax, N = (size_t) g.n_embd, Kp = (size_t) m.top_k;
     CK(cudaHostAlloc((void**) &E.h_h, T * N * 4, cudaHostAllocDefault));
-    CK(cudaHostAlloc((void**) &E.cpu_out, T * Kp * N * 4, cudaHostAllocDefault));
+    CK(cudaHostAlloc((void**) &E.cpu_out, T * Kp * N * 4,
+                     !E.peer_devices.empty() ? cudaHostAllocPortable : cudaHostAllocDefault));
     CK(cudaHostAlloc((void**) &E.h_ids, T * Kp * 4, cudaHostAllocDefault));
     CK(cudaHostAlloc((void**) &E.h_miss, T * Kp * 4, cudaHostAllocDefault));
     CK(cudaHostAlloc((void**) &E.h_cnt, all.size() * (size_t) ne * 4, cudaHostAllocDefault));
@@ -3167,6 +5117,7 @@ using strata::qwen35::Sampling;
 
 int sample(std::vector<float>& lg, const Sampling& s, const std::vector<int32_t>& hist, std::mt19937_64& rng) {
     strata::qwen35::apply_penalties(lg, s, hist);
+    strata::qwen35::apply_constraints(lg, s);
     if (s.temperature <= 0.f) return (int) (std::max_element(lg.begin(), lg.end()) - lg.begin());
     const int kk = std::max(1, std::min(s.top_k > 0 ? s.top_k : 64, (int) lg.size()));
     std::vector<int> idx(lg.size());
@@ -3212,87 +5163,35 @@ std::vector<int32_t> parse_ids(const char* s) {
 bool is_eos(int t) { return t == 248044 || t == 248046; }
 
 // ------------------------------------------------------------------------------------------------ pictures
-constexpr int32_t kImagePad = 248056;   // <|image_pad|>
-
-uint64_t fnv1a(const void* p, size_t n, uint64_t h = 1469598103934665603ull) {
-    const uint8_t* b = (const uint8_t*) p;
-    for (size_t i = 0; i < n; ++i) h = (h ^ b[i]) * 1099511628211ull;
-    return h;
-}
-
-/// A request's pictures: the encoder's rows in prompt order, each picture's cell run, and the positions.
+// Generic multimodal prompt planning lives in strata/core/multimodal_prompt.hpp (SVE1/MME1 readers, PromptPlan);
+// model-specific marker / canvas-M-RoPE rules live in registered modality plugins (MiniCPM-o 5.5:
+// strata/models/minicpmo/plugin.hpp). The engine consumes only the resulting PromptPlan: embedding rows per cell,
+// 3 RoPE streams (pair p reads stream p % 3), the post-prompt delta and the media cache spans.
 struct ImgReq {
     std::vector<float> rows;
     std::vector<ImgKey> imgs;
-    std::vector<int32_t> cell_row;   // per prompt cell: its row in `rows`, or -1 (text)
-    std::vector<int32_t> mrope;      // [cell][3] t, h, w of every prompt cell (llama.cpp's mtmd positions)
+    std::vector<int32_t> cell_row;   // per prompt cell: its row in `rows`, or -1 (text / marker)
+    std::vector<int32_t> mrope;      // [cell][3] stream positions (engine interleaved M-RoPE order)
     int32_t delta = 0;               // the text after the prompt: rotary position = cell + delta
 };
 
-/// Reads a strata-vision file (one or more records: int32 'SVE1', n, nx, ny, n_embd, then n x n_embd floats, in prompt
-/// order) and lays the pictures over the prompt's <|image_pad|> runs.  Positions as mtmd's: text counts up by one; a
-/// picture's cells take (t, h, w) = (p, p + row, p + column) and the text after it continues at p + max(nx, ny).  "" or
-/// the error.  `keys`: the server's key for each picture (img_keys=), else the embeddings' hash.
-std::string build_images(const std::string& path, const std::vector<int32_t>& ids, int64_t n_embd,
-                         const std::vector<uint64_t>& keys, ImgReq& r) {
-    struct Img { int64_t n, nx, ny; size_t off; };
-    std::vector<Img> imgs;
-    std::FILE* f = std::fopen(path.c_str(), "rb");
-    if (!f) return "cannot open " + path;
-    std::string ve;
-    while (ve.empty()) {
-        int32_t hdr[5];
-        const size_t got = std::fread(hdr, sizeof(int32_t), 5, f);
-        if (got == 0) break;
-        if (got != 5 || hdr[0] != 0x31455653 || hdr[1] < 1 || hdr[2] < 1 || hdr[3] < 1 || (int64_t) hdr[2] * hdr[3] != hdr[1] ||
-            hdr[4] != (int32_t) n_embd) {
-            ve = "bad embeddings file (expected strata-vision records of width " + std::to_string((long long) n_embd) + ")";
-            break;
-        }
-        const size_t off = r.rows.size(), cnt = (size_t) hdr[1] * (size_t) hdr[4];
-        r.rows.resize(off + cnt);
-        if (std::fread(r.rows.data() + off, sizeof(float), cnt, f) != cnt) { ve = "short embeddings file"; break; }
-        imgs.push_back({hdr[1], hdr[2], hdr[3], off});
-    }
-    std::fclose(f);
-    if (!ve.empty()) return ve;
-    const int64_t n = (int64_t) ids.size();
-    r.cell_row.assign((size_t) n, -1);
-    r.mrope.assign((size_t) n * 3, 0);
-    auto put = [&](int64_t c, int64_t t, int64_t h, int64_t w) {
-        r.mrope[(size_t) c * 3] = (int32_t) t;
-        r.mrope[(size_t) c * 3 + 1] = (int32_t) h;
-        r.mrope[(size_t) c * 3 + 2] = (int32_t) w;
-    };
-    int64_t p = 0, i = 0;
-    size_t k = 0;
-    while (i < n) {
-        if (ids[(size_t) i] != kImagePad) { put(i, p, p, p); ++p; ++i; continue; }
-        if (k >= imgs.size()) return "the prompt has more images than the embeddings file";
-        const Img& im = imgs[k++];
-        uint64_t h;
-        {   // what the conversation cache compares: a picture is its grid and its key (or its embeddings)
-            const int64_t grid[3] = {im.n, im.nx, im.ny};
-            h = fnv1a(grid, sizeof grid);
-            if (keys.size() == imgs.size()) h = fnv1a(&keys[k - 1], sizeof(uint64_t), h);
-            else h = fnv1a(r.rows.data() + im.off, (size_t) im.n * (size_t) n_embd * sizeof(float), h);
-        }
-        r.imgs.push_back({i, im.n, h});
-        for (int64_t j = 0; j < im.n; ++j)
-            if (i + j >= n || ids[(size_t) (i + j)] != kImagePad)
-                return "image " + std::to_string(k) + " has " + std::to_string((long long) im.n) +
-                       " rows but fewer <|image_pad|> tokens";
-        for (int64_t j = 0; j < im.n; ++j) {
-            const int64_t y = j / im.nx, x = j % im.nx;
-            put(i + j, p, p + y, p + x);
-            r.cell_row[(size_t) (i + j)] = (int32_t) ((im.off / (size_t) n_embd) + (size_t) j);
-        }
-        i += im.n;
-        p += std::max(im.nx, im.ny);
-    }
-    if (k != imgs.size()) return "the embeddings file has more images than the prompt";
-    if (n > 0 && ids[(size_t) (n - 1)] == kImagePad) return "the prompt cannot end in an image";
-    r.delta = (int32_t) (p - n);
+std::string build_images(const strata::GgufFile& meta, const std::string& path, const std::vector<int32_t>& ids,
+                         int64_t n_embd, const std::vector<uint64_t>& keys, ImgReq& r) {
+    strata::minicpmo::ensure_registered();
+    strata::core::PromptPlan plan;
+    const std::string err = strata::core::plan_prompt_from_file(meta, path, ids, keys, n_embd, plan);
+    if (!err.empty()) return err;
+    if (plan.n_streams != 3)
+        return "the modality planner produced " + std::to_string(plan.n_streams) +
+               " RoPE streams; this engine consumes 3";
+    if ((int64_t) plan.cell_row.size() != (int64_t) ids.size() || plan.pos.size() != ids.size() * 3)
+        return "the modality planner returned a mismatched cell/position table";
+    r = ImgReq{};
+    r.rows = std::move(plan.rows);
+    r.cell_row = std::move(plan.cell_row);
+    r.mrope = std::move(plan.pos);
+    r.delta = plan.delta;
+    for (const auto& c : plan.chunks) r.imgs.push_back({c.cell, c.n, c.hash});
     return "";
 }
 
@@ -3300,6 +5199,7 @@ std::string build_images(const std::string& path, const std::vector<int32_t>& id
 /// A batch slot: a session decoding (its next token is `x`, not yet in the state).
 struct Slot {
     bool active = false, stop = false;
+    std::unique_ptr<strata::core::HiddenStreamWriter> hw;   // HID1 export for this slot (hidden_out)
     int32_t x = 0;
     int64_t produced = 0, max_new = 0;
     Sampling smp;
@@ -3309,6 +5209,9 @@ struct Slot {
     int32_t draft = 0;            // --batch-mtp: the MTP block's proposal for the token after `x`
     bool draft_ready = false;
     long long offered = 0, accepted = 0;
+    size_t prompt_tokens = 0, reuse = 0;
+    long long fresh = 0;
+    double prompt_ms = 0;
 };
 
 /// The engine protocol (serve/server.py).  One request at a time on the control lines: GEN / GENI (alone: speculative
@@ -3405,6 +5308,7 @@ struct Serve {
         std::vector<int> keep((size_t) S, 1);
         std::vector<int32_t> last((size_t) S, 0);
         std::vector<char> alive((size_t) S, 0);
+        std::vector<int> just_done;
         for (int i = 0; i < S; ++i) {
             const int b = act[(size_t) i];
             Slot& sl = slots[(size_t) b];
@@ -3432,13 +5336,21 @@ struct Serve {
                 const char* fin = is_eos(y) ? "stop" : sl.stop ? "cancel" : sl.produced >= sl.max_new ? "length"
                                   : ss.pos + j + 2 > E.ctx ? "length" : nullptr;
                 if (fin) {
-                    std::printf("BDONE %d %lld %s %.1f\n", b, (long long) sl.produced, fin, ms_since(sl.t0));
+                    const double dm = ms_since(sl.t0);
+                    std::printf("BDONE %d %lld %s %.1f\n", b, (long long) sl.produced, fin, dm);
+                    if (sl.prompt_tokens)
+                        std::fprintf(stderr, "strata serve: session %d: prompt %zu tokens = %zu reused + %lld read in %.0f ms (%.1f tok/s), %lld generated in %.0f ms (%.1f tok/s), drafts accepted %lld of %lld (%s)\n",
+                                     b, sl.prompt_tokens, sl.reuse, sl.fresh, sl.prompt_ms,
+                                     sl.prompt_ms > 0 ? 1000.0 * (double) sl.fresh / sl.prompt_ms : 0.0,
+                                     (long long) sl.produced, dm, dm > 0 ? 1000.0 * (double) sl.produced / dm : 0.0,
+                                     sl.accepted, sl.offered, fin);
                     if (sl.offered > 0)
                         std::fprintf(stderr, "strata batch: slot %d: %lld of %lld MTP proposals accepted\n", b, sl.accepted,
                                      sl.offered);
                     sl.active = false;
                     ss.active = false;
                     --n_active;
+                    just_done.push_back(b);
                     done = true;
                     break;
                 }
@@ -3448,6 +5360,7 @@ struct Serve {
             if (!done) sl.x = y;
         }
         E.commit_rows(gr.data(), keep.data(), S);
+        if (E.offload_idle) for (int b : just_done) E.offload_session_pages(b);
         // the hidden state after each slot's last kept row (the seed of a later first proposal), and the next proposals
         std::vector<Engine::MtpRow> nx;
         std::vector<int> nx_of, nx_last;
@@ -3508,6 +5421,26 @@ struct Serve {
         if (rows.empty()) return;
         E.step_rows(rows.data(), (int) rows.size());
         const size_t Nb = (size_t) E.m->g.n_embd * 4;
+        {
+            std::vector<int> hr;
+            for (size_t r = 0; r < rows.size(); ++r)
+                if (slots[(size_t) rows[r].slot].active && slots[(size_t) rows[r].slot].hw) hr.push_back((int) r);
+            if (!hr.empty()) {
+                const int Nw = (int) E.m->g.n_embd;
+                std::vector<float> hh(hr.size() * (size_t) Nw);
+                for (size_t k = 0; k < hr.size(); ++k)
+                    CK(cudaMemcpyAsync(hh.data() + k * (size_t) Nw, E.hmain + (size_t) hr[k] * (size_t) Nw,
+                                       (size_t) Nw * 4, cudaMemcpyDeviceToHost, E.st));
+                CK(cudaStreamSynchronize(E.st));
+                for (size_t k = 0; k < hr.size(); ++k) {
+                    const int b = rows[(size_t) hr[k]].slot;
+                    if (!slots[(size_t) b].hw) continue;
+                    if (!slots[(size_t) b].hw->append(slots[(size_t) b].x, hh.data() + k * (size_t) Nw, (size_t) Nw))
+                        std::fprintf(stderr, "strata-q36: hidden stream: %s\n", slots[(size_t) b].hw->error().c_str());
+                }
+            }
+        }
+        std::vector<int> just_done;
         for (size_t r = 0; r < rows.size(); ++r) {
             const int b = rows[r].slot;
             Slot& sl = slots[(size_t) b];
@@ -3529,14 +5462,24 @@ struct Serve {
             const char* fin = is_eos(y) ? "stop" : sl.stop ? "cancel" : sl.produced >= sl.max_new ? "length"
                               : ss.pos + 1 > E.ctx ? "length" : nullptr;
             if (fin) {
-                std::printf("BDONE %d %lld %s %.1f\n", b, (long long) sl.produced, fin, ms_since(sl.t0));
+                const double dm = ms_since(sl.t0);
+                std::printf("BDONE %d %lld %s %.1f\n", b, (long long) sl.produced, fin, dm);
+                if (sl.prompt_tokens)
+                    std::fprintf(stderr, "strata serve: session %d: prompt %zu tokens = %zu reused + %lld read in %.0f ms (%.1f tok/s), %lld generated in %.0f ms (%.1f tok/s), drafts accepted %lld of %lld (%s)\n",
+                                 b, sl.prompt_tokens, sl.reuse, sl.fresh, sl.prompt_ms,
+                                 sl.prompt_ms > 0 ? 1000.0 * (double) sl.fresh / sl.prompt_ms : 0.0,
+                                 (long long) sl.produced, dm, dm > 0 ? 1000.0 * (double) sl.produced / dm : 0.0,
+                                 sl.accepted, sl.offered, fin);
+                if (sl.hw) sl.hw.reset();
                 sl.active = false;
                 ss.active = false;
                 --n_active;
+                just_done.push_back(b);
             } else {
                 sl.x = y;
             }
         }
+        if (E.offload_idle) for (int b : just_done) E.offload_session_pages(b);
         std::fflush(stdout);
     }
 
@@ -3592,6 +5535,7 @@ struct Serve {
         const long long max_new = std::strtoll(p, &p, 10);
         Sampling smp;
         std::vector<uint64_t> img_keys;
+        std::string hidden_out;
         for (;;) {
             while (*p == ' ') ++p;
             const char* st0 = p;
@@ -3610,6 +5554,9 @@ struct Serve {
             else if (key == "penalty_freq") smp.freq = std::strtof(v, nullptr);
             else if (key == "penalty_present") smp.present = std::strtof(v, nullptr);
             else if (key == "seed") smp.seed = std::strtoull(v, nullptr, 10);
+            else if (key == "ban_ids") smp.ban_ids = parse_ids(v);
+            else if (key == "allow_ids") smp.allow_ids = parse_ids(v);
+            else if (key == "hidden_out") hidden_out.assign(v);
             else if (key == "img_keys") {
                 const char* q = v;
                 img_keys.clear();
@@ -3650,9 +5597,19 @@ struct Serve {
         bool bad = false;
         for (int32_t t : ids) bad |= t < 0 || t >= (int32_t) E.m->g.n_vocab;
         if (bad) { std::printf("ERR a token id is outside the vocabulary\n"); std::fflush(stdout); return; }
+        if (!hidden_out.empty() && !adm && n_active > 0) {
+            std::printf("ERR hidden_out on a solo GEN alongside active batch slots is not supported\n");
+            std::fflush(stdout);
+            return;
+        }
+        if (!hidden_out.empty() && E.bmtp) {
+            std::printf("ERR hidden_out with --batch-mtp is not supported\n");
+            std::fflush(stdout);
+            return;
+        }
         ImgReq ir;
         if (geni) {
-            const std::string ve = build_images(emb, ids, E.m->g.n_embd, img_keys, ir);
+            const std::string ve = build_images(E.m->file->meta(), emb, ids, E.m->g.n_embd, img_keys, ir);
             if (!ve.empty()) { std::printf("ERR %s\n", ve.c_str()); std::fflush(stdout); return; }
         }
         stop.store(false);
@@ -3681,6 +5638,37 @@ struct Serve {
         }
         if (geni) E.set_images(ir.rows, ir.cell_row, ir.mrope, (int64_t) ids.size(), ir.delta);
         else E.clear_images();
+        const bool want_hidden = !hidden_out.empty();
+        strata::core::HiddenStreamWriter hw;
+        strata::core::HiddenStreamWriter* hw_ptr = nullptr;
+        if (want_hidden) {
+            strata::core::HiddenStreamWriter* w = nullptr;
+            if (adm) {
+                auto slot_w = std::make_unique<strata::core::HiddenStreamWriter>();
+                if (!slot_w->open(hidden_out, (int32_t) E.m->g.n_embd)) {
+                    std::printf("ERR cannot open hidden_out: %s\n", slot_w->error().c_str());
+                    std::fflush(stdout);
+                    return;
+                }
+                slots[(size_t) slot].hw = std::move(slot_w);
+                w = slots[(size_t) slot].hw.get();
+            } else {
+                if (!hw.open(hidden_out, (int32_t) E.m->g.n_embd)) {
+                    std::printf("ERR cannot open hidden_out: %s\n", hw.error().c_str());
+                    std::fflush(stdout);
+                    return;
+                }
+                w = &hw;
+            }
+            hw_ptr = w;
+        }
+        auto record_hidden = [&](int32_t tok) {
+            if (!hw_ptr) return;
+            std::vector<float> hv;
+            E.hidden_host(hv);
+            if (!hw_ptr->append(tok, hv))
+                std::fprintf(stderr, "strata-q36: hidden stream: %s\n", hw_ptr->error().c_str());
+        };
         const auto t0 = Clock::now();
         const int64_t fresh = (int64_t) (ids.size() - reuse);
         bool cancelled = false;
@@ -3698,6 +5686,7 @@ struct Serve {
             if (stop.load() && done < fresh) { cancelled = true; return false; }
             return true;
         });
+        if (want_hidden && got > 0) record_hidden(ids[(size_t) (reuse + got - 1)]);
         ss.live.insert(ss.live.end(), ids.begin() + (long) reuse, ids.begin() + (long) reuse + (long) got);
         ss.imgs.clear();
         bool cut = false;
@@ -3712,6 +5701,7 @@ struct Serve {
         E.sess[(size_t) E.cur].pos = E.pos;
         const double prompt_ms = ms_since(t0);
         if (cancelled) {
+            if (adm) slots[(size_t) slot].hw.reset();
             std::printf("DONE 0 %zu %.1f 0.0 cancel 0 0 %zu 0 0 0 0 0.0 %lld 0\n", ids.size(), prompt_ms, reuse, (long long) got);
             if (adm) std::printf("BADM %d 0\n", slot);
             std::fflush(stdout);
@@ -3727,7 +5717,7 @@ struct Serve {
         const char* finish = "length";
         // greedy requests alone with the MTP block: speculative steps of mtp_d drafts (verified, so the text is the greedy
         // text); sampled ones, and requests beside others, one token at a time
-        const bool spec = E.mtp_d > 0 && !smp.needs_logits() && !adm;
+        const bool spec = !want_hidden && E.mtp_d > 0 && !smp.needs_logits() && !adm;
         std::vector<int32_t> fix, drafts;
         int32_t picks[16];
         int nx = smp.needs_logits() ? -1 : E.greedy();
@@ -3742,21 +5732,35 @@ struct Serve {
             const char* fin = is_eos(nx) ? "stop" : stop.load() ? "cancel" : max_new <= 1 ? "length"
                               : E.pos + 1 > E.ctx ? "length" : nullptr;
             const bool cont = fin == nullptr;
+            const double adm_decode_ms = ms_since(d0);
             std::printf("DONE %lld %zu %.1f %.1f %s 0 0 %zu 0 0 0 0 0.0 %lld 0\n", produced, ids.size(), prompt_ms,
-                        ms_since(d0), cont ? "length" : fin, reuse, (long long) fresh);
+                        adm_decode_ms, cont ? "length" : fin, reuse, (long long) fresh);
             if (cont) {
                 Slot& sl = slots[(size_t) slot];
+                auto keep_hw = std::move(slots[(size_t) slot].hw);
                 sl = Slot{};
+                sl.hw = std::move(keep_hw);
                 sl.active = true;
                 sl.x = nx;
                 sl.produced = 1;
                 sl.max_new = max_new;
+                sl.prompt_tokens = ids.size();
+                sl.reuse = reuse;
+                sl.fresh = fresh;
+                sl.prompt_ms = prompt_ms;
                 sl.smp = smp;
                 sl.rng = rng;
                 sl.hist = hist;
                 sl.t0 = Clock::now();
                 ss.active = true;
                 ++n_active;
+            } else {
+                slots[(size_t) slot].hw.reset();
+                std::fprintf(stderr, "strata serve: session %d: prompt %zu tokens = %zu reused + %lld read in %.0f ms (%.1f tok/s), %lld generated in %.0f ms (%.1f tok/s), drafts accepted 0 of 0 (%s)\n",
+                             slot, ids.size(), reuse, (long long) fresh, prompt_ms,
+                             prompt_ms > 0 ? 1000.0 * (double) fresh / prompt_ms : 0.0,
+                             produced, adm_decode_ms,
+                             adm_decode_ms > 0 ? 1000.0 * (double) produced / adm_decode_ms : 0.0, fin);
             }
             std::printf("BADM %d %d\n", slot, cont ? 1 : 0);
             std::fflush(stdout);
@@ -3803,15 +5807,18 @@ struct Serve {
             if (E.pos + 1 > E.ctx) break;
             const int32_t one = nx;
             E.process(&one, 1, [](int64_t) {});
+            if (want_hidden) record_hidden(one);
             ss.live.push_back(nx);
             fix.clear();
             if (!smp.needs_logits()) nx = E.greedy();
         }
         E.sess[(size_t) E.cur].pos = E.pos;
+        if (want_hidden) hw.close();
         const double decode_ms = ms_since(d0);
         std::printf("DONE %lld %zu %.1f %.1f %s %lld %lld %zu 0 0 0 0 0.0 %lld 0\n", produced, ids.size(), prompt_ms,
                     decode_ms, finish, accepted, offered, reuse, (long long) fresh);
         std::fflush(stdout);
+        if (E.offload_idle && !adm) E.offload_session_pages(E.cur);
         std::fprintf(stderr, "strata serve: session %d: prompt %zu tokens = %zu reused + %lld read in %.0f ms (%.1f tok/s), "
                      "%lld generated in %.0f ms (%.1f tok/s), drafts accepted %lld of %lld (%s)\n", s, ids.size(), reuse,
                      (long long) fresh, prompt_ms, prompt_ms > 0 ? 1000.0 * (double) fresh / prompt_ms : 0.0, produced,
@@ -3819,7 +5826,7 @@ struct Serve {
     }
 
     int run() {
-        if (E.n_sess > 1) std::printf("INFO batch_slots=%d slot_cache=1\n", E.n_sess);
+        if (E.n_sess > 1 && E.advertise_batch) std::printf("INFO batch_slots=%d slot_cache=1\n", E.n_sess);
         std::printf("READY %d stop\n", E.ctx);
         std::fflush(stdout);
         std::thread reader([&] {
@@ -3852,7 +5859,37 @@ struct Serve {
             }
             if (!have) { window(); continue; }
             if (line.empty()) continue;
-            if (line.rfind("BSTOP ", 0) == 0) {
+            if (line.rfind("SNAP ", 0) == 0 || line.rfind("REST ", 0) == 0) {
+                const bool snap = line.rfind("SNAP ", 0) == 0;
+                const char* p = line.c_str() + 5;
+                while (*p == ' ') ++p;
+                char* e = nullptr;
+                const long slot = std::strtol(p, &e, 10);
+                if (e == p || *e != ' ') {
+                    std::printf("ERR %s needs <slot> <path>\n", snap ? "SNAP" : "REST");
+                    std::fflush(stdout);
+                    continue;
+                }
+                while (*e == ' ') ++e;
+                const std::string path(e);
+                if (path.empty()) {
+                    std::printf("ERR %s needs <slot> <path>\n", snap ? "SNAP" : "REST");
+                    std::fflush(stdout);
+                    continue;
+                }
+                std::string err;
+                if (snap) {
+                    const bool ok = E.save_session((int) slot, path, err);
+                    if (ok) std::printf("SAVED %ld %s\n", slot, path.c_str());
+                    else std::printf("ERR %s\n", err.c_str());
+                } else {
+                    const bool ok = E.load_session(path, (int) slot, err);
+                    if (ok) std::printf("LOADED %ld %s\n", slot, path.c_str());
+                    else std::printf("ERR %s\n", err.c_str());
+                }
+                std::fflush(stdout);
+                continue;
+            } else if (line.rfind("BSTOP ", 0) == 0) {
                 const int b = std::atoi(line.c_str() + 6);
                 if (b >= 0 && b < (int) slots.size()) slots[(size_t) b].stop = true;
             } else if (line.rfind("BYIELD", 0) == 0) {
@@ -3878,10 +5915,42 @@ int serve(Engine& E) {
 int strata::qwen35::run(int argc, char** argv) {
     std::string model, tokens, force, dump_full, emb_file;
     int ctx = 32768, chunk = 0, n_gen = 64, bench_pp = 0, bench_tg = 0, mtp_d = 0, cpu_threads = 0, hybrid_rows = 128;
+    int peer_reserve = 600, sessions = 1;
+    bool kv_fp16 = false, kv_q8 = false, offload_idle = false;
+    int kv_pages_arg = 0;
+    bool head_split = false, dense_split = false;
+    std::vector<double> dense_weights_arg;
+    std::vector<int> peer_devices, peer_slots_vec;
     double expert_vram = -1.0;
     bool warm = true;
-    int expert_slots = 0, batch = 0, draft_vocab = -1;
+    int expert_slots = 0, batch = 0, draft_vocab = -1, cpu_assist_pct = 0, cpu_assist_min_rows = 4;
     bool serve_mode = false, graph = true, vision = false, batch_mtp = false;
+    auto csv_doubles = [](const std::string& v) {
+        std::vector<double> out;
+        const char* q = v.c_str();
+        while (*q) {
+            char* e = nullptr;
+            const double x = std::strtod(q, &e);
+            if (e == q) break;
+            out.push_back(x);
+            q = *e == ',' ? e + 1 : e;
+            if (*e != ',' && *e != '\0') break;
+        }
+        return out;
+    };
+    auto csv_ints = [](const std::string& v) {
+        std::vector<int> out;
+        const char* q = v.c_str();
+        while (*q) {
+            char* e = nullptr;
+            const long x = std::strtol(q, &e, 10);
+            if (e == q) break;
+            out.push_back((int) x);
+            q = *e == ',' ? e + 1 : e;
+            if (*e != ',' && *e != '\0') break;
+        }
+        return out;
+    };
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
         auto next = [&]() -> std::string {
@@ -3917,11 +5986,30 @@ int strata::qwen35::run(int argc, char** argv) {
         else if (a == "--draft-vocab") draft_vocab = std::atoi(next().c_str());   // the MTP drafts pick among the first N token ids
         else if (a == "--vision") vision = true;                                  // pictures (GENI): the encoder is strata-vision's
         else if (a == "--batch" || a == "--slots") batch = std::atoi(next().c_str());   // sessions decoding together
+        else if (a == "--sessions") sessions = std::atoi(next().c_str());   // single-request multi-session KV caches
         else if (a == "--batch-mtp") batch_mtp = true;                                  // ... each verifying an MTP proposal
         else if (a == "--expert-vram") expert_vram = std::atof(next().c_str());   // GiB for the routed experts
         else if (a == "--cpu-threads") cpu_threads = std::atoi(next().c_str());
         else if (a == "--expert-slots") expert_slots = std::atoi(next().c_str());
         else if (a == "--hybrid-rows") hybrid_rows = std::atoi(next().c_str());
+        else if (a == "--cpu-assist-pct") cpu_assist_pct = std::max(0, std::min(100, std::atoi(next().c_str())));
+        else if (a == "--cpu-assist-min-rows") cpu_assist_min_rows = std::max(1, std::atoi(next().c_str()));
+        else if (a == "--kv-fp16") kv_fp16 = true;
+        else if (a == "--kv-q8" || a == "--kv-int8") kv_q8 = true;
+        else if (a == "--offload-idle") offload_idle = true;
+        else if (a == "--head-split") head_split = true;
+        else if (a == "--dense-split") dense_split = true;
+        else if (a == "--dense-split-weights") dense_weights_arg = csv_doubles(next());
+        else if (a == "--kv-pages") kv_pages_arg = std::atoi(next().c_str());
+        else if (a == "--peer-device" || a == "--peer-devices") {
+            const auto v = csv_ints(next());
+            peer_devices.insert(peer_devices.end(), v.begin(), v.end());
+        }
+        else if (a == "--peer-slots") {
+            const auto v = csv_ints(next());
+            peer_slots_vec.insert(peer_slots_vec.end(), v.begin(), v.end());
+        }
+        else if (a == "--peer-reserve-mib" || a == "--peer-reserve") peer_reserve = std::atoi(next().c_str());
         else if (serve_mode && a.rfind("--", 0) == 0) {
             // serve passes the config's args plus a few of its own: one this engine does not have is said and skipped
             // (with its value), not fatal
@@ -3973,16 +6061,68 @@ int strata::qwen35::run(int argc, char** argv) {
     }
     if (mtp_d < 0 || mtp_d > 7) { std::fprintf(stderr, "strata-q36: --mtp takes 0 .. 7 drafts\n"); return 2; }
     if (chunk < 0 || chunk > 4096 || ctx < 256) { std::fprintf(stderr, "strata-q36: bad --chunk / --max-context\n"); return 2; }
+    if (kv_fp16 && kv_q8) { std::fprintf(stderr, "strata-q36: --kv-fp16 and --kv-q8 are mutually exclusive\n"); return 2; }
     Model m;
     std::string err;
+    std::vector<int> head_devs, dense_devs;
+    std::vector<double> dense_weights;
+    if (dense_split) {
+        int nd = 0;
+        if (cudaGetDeviceCount(&nd) == cudaSuccess && nd >= 2) {
+            dense_devs.push_back(0);
+            for (int d : peer_devices)
+                if (d > 0 && d < nd && std::find(dense_devs.begin(), dense_devs.end(), d) == dense_devs.end())
+                    dense_devs.push_back(d);
+            for (int d = 1; d < nd && (int) dense_devs.size() < 3; ++d)
+                if (std::find(dense_devs.begin(), dense_devs.end(), d) == dense_devs.end()) dense_devs.push_back(d);
+            if (dense_devs.size() < 2) dense_devs.clear();
+        }
+        if (dense_devs.empty())
+            std::fprintf(stderr, "strata-q36: --dense-split needs at least two GPUs; keeping the dense weights on GPU0\n");
+        if (dense_weights_arg.size() == dense_devs.size()) dense_weights = dense_weights_arg;
+        else if (!dense_weights_arg.empty())
+            std::fprintf(stderr, "strata-q36: --dense-split-weights needs %zu values, got %zu; using equal shares\n",
+                         dense_devs.size(), dense_weights_arg.size());
+    }
+    if (head_split) {
+        int nd = 0;
+        if (cudaGetDeviceCount(&nd) == cudaSuccess && nd >= 2) {
+            head_devs.push_back(0);
+            for (int d : peer_devices)
+                if (d > 0 && d < nd && std::find(head_devs.begin(), head_devs.end(), d) == head_devs.end())
+                    head_devs.push_back(d);
+            for (int d = 1; d < nd && head_devs.size() < 3; ++d)
+                if (std::find(head_devs.begin(), head_devs.end(), d) == head_devs.end()) head_devs.push_back(d);
+            if (head_devs.size() < 2) head_devs.clear();
+        }
+        if (head_devs.empty())
+            std::fprintf(stderr, "strata-q36: --head-split needs at least two GPUs; keeping the full head on GPU0\n");
+    }
     try {
-        if (!load(model, m, err, mtp_d > 0)) { std::fprintf(stderr, "strata-q36: %s\n", err.c_str()); return 1; }
+        if (!load(model, m, err, mtp_d > 0, head_devs, dense_devs, dense_weights)) {
+            std::fprintf(stderr, "strata-q36: %s\n", err.c_str());
+            return 1;
+        }
     } catch (const std::exception& e) {
         std::fprintf(stderr, "strata-q36: %s\n", e.what());
         return 1;
     }
+    if (kv_q8 && m.g.head_dim != kThreads) {
+        std::fprintf(stderr, "strata-q36: --kv-q8 needs head_dim %d (one token head per 256-thread block)\n", kThreads);
+        return 2;
+    }
     Engine E;
-    E.use_graph = graph;
+    E.use_graph = graph && m.head_parts.size() < 2 && !m.dense_split;
+    if (m.head_parts.size() >= 2)
+        std::fprintf(stderr, "strata-q36: LM head split across %zu GPUs: %s\n", m.head_parts.size(),
+                     [&] {
+                         std::string t;
+                         for (size_t i = 0; i < m.head_parts.size(); ++i) {
+                             if (i) t += ",";
+                             t += std::to_string(m.head_devs[i]) + "(" + std::to_string(m.head_parts[i].rows) + " rows)";
+                         }
+                         return t;
+                     }().c_str());
     if (chunk == 0) {
         // auto: the largest chunk (4096 .. 1024) that fits beside every expert in VRAM; 2048 when they will not all fit (a prompt chunk streams every layer's
         // experts over PCIe once, so a bigger chunk pays that once for more tokens)
@@ -3992,7 +6132,7 @@ int strata::qwen35::run(int argc, char** argv) {
         const size_t fr_raw = fr;   // before the packed Q8_0 copies count as given back
         // (the MTP block's experts can go to the CPU, the packed Q8_0 copies can be given back: see place_experts)
         size_t packed = 0;
-        for (const auto& pk : m.packed) packed += std::get<2>(pk);
+        for (const auto& pk : m.packed) packed += pk.bytes;
         fr += packed;
         // the engine's buffers at 512 (~1.1 GiB on gfx1201 at 8K, less the scores buffer's shrink) + the small reserve
         const double want = (double) experts + 1.1 * (1ull << 30);
@@ -4027,11 +6167,22 @@ int strata::qwen35::run(int argc, char** argv) {
             std::fprintf(stderr, "strata-q36: chunk rule: free %.2f GiB (raw %.2f, with %.2f packed), main experts %.2f GiB, chunk %d\n",
                          fr / 1073741824.0, fr_raw / 1073741824.0, packed / 1073741824.0, experts / 1073741824.0, chunk);
     }
-    E.init(m, ctx, chunk, batch, vision);
-    if (!place_experts(m, E, expert_vram, cpu_threads, hybrid_rows, expert_slots, err)) {
+    E.advertise_batch = batch > 0;
+    E.cpu_assist_pct = cpu_assist_pct;
+    E.cpu_assist_min_rows = cpu_assist_min_rows;
+    E.kv_fp16 = kv_fp16;
+    E.kv_q8 = kv_q8;
+    E.offload_idle = offload_idle;
+    E.kv_pages_arg = kv_pages_arg;
+    E.init(m, ctx, chunk, batch > 0 ? batch : sessions, vision);
+    if (std::getenv("STRATA_Q36_NO_GRAPH")) E.use_graph = false;
+    if (std::getenv("STRATA_Q36_PROFILE")) E.prof_on = true;
+    if (!place_experts(m, E, expert_vram, cpu_threads, hybrid_rows, expert_slots,
+                       peer_devices, peer_slots_vec, peer_reserve, err)) {
         std::fprintf(stderr, "strata-q36: %s\n", err.c_str());
         return 1;
     }
+    if (std::getenv("STRATA_Q36_PEER_THREADS")) E.start_peer_runners();
     struct Report {
         Engine& E;
         ~Report() {
@@ -4039,11 +6190,18 @@ int strata::qwen35::run(int argc, char** argv) {
             if (E.verify_k)
                 for (const auto& kv : E.v_by)
                     std::fprintf(stderr, "strata-q36 VERIFY   %s: %lld mismatches\n", kv.first.c_str(), kv.second);
+            if (E.prof_on)
+                std::fprintf(stderr, "strata-q36 PROFILE: layers=%lld gpu_func_ms=%.1f route_wait_ms=%.1f peer_build_ms=%.1f peer_wait_ms=%.1f merge_ms=%.1f hy_cpu_ms=%.1f\n",
+                             E.prof_layers, E.prof_gpu_func_ms, E.prof_route_wait_ms, E.prof_peer_build_ms,
+                             E.prof_peer_wait_ms, E.prof_merge_ms, E.hy_cpu_ms);
             if (!E.m->hybrid) return;
             const long long n = E.hy_cpu + E.hy_gpu;
             std::fprintf(stderr, "strata-q36: hybrid experts: %lld of %lld batch entries on the GPU (%.1f%%), %lld on the "
                          "CPU pool in %.0f ms, %lld slot replacements\n", E.hy_gpu, n, n ? 100.0 * E.hy_gpu / n : 0.0,
                          E.hy_cpu, E.hy_cpu_ms, E.hy_swaps);
+            for (const Engine::PeerTier& P : E.peers)
+                std::fprintf(stderr, "strata-q36: CUDA%d peer experts: %lld entries in %lld layer launches, %lld experts resident\n",
+                             P.device, (long long) P.entries, (long long) P.launches, (long long) P.resident);
         }
     } report{E};
     E.reset();
@@ -4089,10 +6247,10 @@ int strata::qwen35::run(int argc, char** argv) {
     if (!emb_file.empty()) {
         if (!vision) { std::fprintf(stderr, "strata-q36: --emb needs --vision\n"); return 2; }
         ImgReq ir;
-        const std::string ve = build_images(emb_file, prompt, m.g.n_embd, {}, ir);
+        const std::string ve = build_images(m.file->meta(), emb_file, prompt, m.g.n_embd, {}, ir);
         if (!ve.empty()) { std::fprintf(stderr, "strata-q36: %s\n", ve.c_str()); return 2; }
         E.set_images(ir.rows, ir.cell_row, ir.mrope, (int64_t) prompt.size(), ir.delta);
-        std::fprintf(stderr, "strata-q36: %zu picture(s), %zu rows, text after them at cell + %d\n", ir.imgs.size(),
+        std::fprintf(stderr, "strata-q36: %zu media chunk(s), %zu rows, text after them at cell + %d\n", ir.imgs.size(),
                      ir.rows.size() / (size_t) m.g.n_embd, (int) ir.delta);
     }
     const auto t0 = Clock::now();

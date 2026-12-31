@@ -121,6 +121,9 @@ endif()
 
 add_subdirectory(${LLAMA_DIR} llama EXCLUDE_FROM_ALL)
 
+# MiniCPM-o 5.5 modality plugin workers (vision/audio encoders -> MME1), built against the vendored ggml
+add_subdirectory(${CMAKE_CURRENT_SOURCE_DIR}/../models/minicpmo/plugin ${CMAKE_BINARY_DIR}/minicpmo_plugin)
+
 add_executable(strata-vision strata_vision.cpp)
 if(MSVC)   # #3202: the ANSI code page of the process is UTF-8, so a Cyrillic model folder reaches the reader intact (see ../../CMakeLists.txt)
   target_sources(strata-vision PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/strata-utf8.manifest)

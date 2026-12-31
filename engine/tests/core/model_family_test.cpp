@@ -56,7 +56,7 @@ const Dims kFlashNext = {48, 2560, 24, 2, 256, 512, 10, 640, 640, 4, 128, 16, 48
 const Dims kTiny36 = {5, 64, 2, 1, 16, 4, 2, 32, 32, 4, 8, 2, 4, 32, 4, 1, 0, 0, 0, 0};
 const Dims kTinyFlash = {8, 64, 2, 1, 16, 4, 2, 32, 32, 4, 8, 2, 4, 32, 4, 0, 2, 8, 2, 8};
 
-std::vector<Kv> metadata(const char* arch, const Dims& d, uint64_t vocab) {
+std::vector<Kv> metadata(const char* arch, const Dims& d, uint64_t vocab, bool with_nextn = true) {
     const std::string p = std::string(arch) + ".";
     std::vector<Kv> kv = {fixture::str("general.architecture", arch),
                           fixture::u32(p + "block_count", d.block_count),
@@ -76,7 +76,7 @@ std::vector<Kv> metadata(const char* arch, const Dims& d, uint64_t vocab) {
                           fixture::u32(p + "ssm.inner_size", d.inner),
                           fixture::u32(p + "full_attention_interval", d.interval)};
     if (std::string(arch) == "qwen35moe") {
-        kv.push_back(fixture::u32(p + "nextn_predict_layers", d.nextn));
+        if (with_nextn) kv.push_back(fixture::u32(p + "nextn_predict_layers", d.nextn));
     } else {
         kv.push_back(fixture::u32(p + "hyper_connection.count", d.hc));
         kv.push_back(fixture::u32(p + "hyper_connection.low_rank", d.hc_lr));
@@ -109,9 +109,9 @@ bool geometry_of(const fs::path& p, strata::core::ModelGeometry& g, int64_t& k, 
 }
 
 std::string layout_error(const fs::path& dir, const char* arch, const Dims& d, uint64_t vocab,
-                         void (*mutate)(std::vector<Tensor>&)) {
+                         void (*mutate)(std::vector<Tensor>&), bool with_nextn = true) {
     const fs::path meta = dir / "meta.gguf";
-    fixture::write(meta, metadata(arch, d, vocab), {});
+    fixture::write(meta, metadata(arch, d, vocab, with_nextn), {});
     strata::core::ModelGeometry g;
     int64_t k = 0;
     std::string err;
@@ -142,7 +142,7 @@ std::string layout_error(const fs::path& dir, const char* arch, const Dims& d, u
     std::vector<Tensor> ts = tensors_of(g);
     if (mutate) mutate(ts);
     const fs::path model = dir / (std::string(arch) + "-tiny.gguf");
-    fixture::write(model, metadata(arch, d, vocab), ts);
+    fixture::write(model, metadata(arch, d, vocab, with_nextn), ts);
     const strata::GgufModel m({model.string()});
     size_t n = 0;
     if (!strata::core::check_gguf_layout(m, g, err, &n)) return err;
@@ -216,6 +216,10 @@ int main(int argc, char** argv) {
         fixture::write(miss, kv, {});
         check(strata::check_architecture(strata::GgufFile(miss.string())).find("ssm.time_step_rank") != std::string::npos,
               "a qwen35moe file without ssm.time_step_rank is refused, naming the key");
+        const fs::path nomtp = d.path / "nomtp.gguf";
+        fixture::write(nomtp, metadata("qwen35moe", kQwen36, 8, false), {});
+        check(strata::check_architecture(strata::GgufFile(nomtp.string())).empty(),
+              "a qwen35moe file without nextn_predict_layers (MiniCPM-o 5.5 GGUF) is accepted");
     }
     {
         // the geometry of the real models, from their metadata values
@@ -251,6 +255,18 @@ int main(int argc, char** argv) {
         fixture::write(cp, metadata("qwen4exp", coder, 8), {});
         check(geometry_of(cp, f, k, err) && f.n_expert == 256 && strata::core::compiled_geometry_mismatch(f).empty(),
               "the Coder's 256 experts are a run-time size, not a kernel mismatch");
+        Dims no_mtp = kQwen36;
+        no_mtp.block_count = 40;   // MiniCPM-o 5.5: 40 layers including the attention layers, no MTP block
+        no_mtp.nextn = 0;
+        const fs::path nmp = d.path / "nomtp-geo.gguf";
+        fixture::write(nmp, metadata("qwen35moe", no_mtp, 248168, false), {});
+        strata::core::ModelGeometry ng;
+        int64_t nk = 0;
+        const bool okn = geometry_of(nmp, ng, nk, err);
+        check(okn && ng.n_layers == 40 && ng.n_mtp_layers == 0 && ng.n_embd == 2048 && ng.n_vocab == 248168 &&
+                  ng.ssm_k_heads == 16 && ng.ssm_v_heads == 32 && ng.n_ff == 512 && !ng.has_hyper_connections(),
+              "MiniCPM-o 5.5 metadata (no nextn key) reads as 40 trunk layers, 0 MTP" +
+                  (okn ? std::string() : ": " + err));
         Dims wrong = kQwen36;
         wrong.inner = 4000;
         const fs::path wp = d.path / "wrong.gguf";
@@ -262,6 +278,9 @@ int main(int argc, char** argv) {
         // the layout tables
         check(layout_error(d.path, "qwen35moe", kTiny36, 16, nullptr).empty(),
               "a complete qwen35moe file passes its layout (incl. the nextn MTP block)");
+        const Dims kTiny36NoMtp = {4, 64, 2, 1, 16, 4, 2, 32, 32, 4, 8, 2, 4, 32, 4, 0, 0, 0, 0, 0};
+        check(layout_error(d.path, "qwen35moe", kTiny36NoMtp, 16, nullptr, false).empty(),
+              "a qwen35moe file without the nextn key/MTP block passes its layout");
         const std::string ef = layout_error(d.path, "qwen4exp", kTinyFlash, 16, nullptr);
         check(ef.empty(), "a complete qwen4exp file passes its layout (hyper-connections, indexer)" +
                               (ef.empty() ? std::string() : ": " + ef));
