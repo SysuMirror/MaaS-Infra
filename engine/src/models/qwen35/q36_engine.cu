@@ -5232,6 +5232,7 @@ struct Serve {
     // decode windows of the other slots between two chunks of a prompt read: STRATA_Q36_READ_WINDOWS (default 1; a chunk
     // takes ~0.15 s at 512 tokens, a window ~0.012 s: more windows give the decoding slots more of the time a read takes)
     int read_windows = 1;
+    int yield_slot = -1;   // a BYIELD <slot> seen while a prompt read is running (taken at the next chunk boundary)
 
     explicit Serve(Engine& e) : E(e), slots((size_t) e.n_sess) {
         if (const char* v = std::getenv("STRATA_Q36_READ_WINDOWS")) read_windows = std::max(0, std::min(64, std::atoi(v)));
@@ -5245,7 +5246,11 @@ struct Serve {
                 const int b = std::atoi(it->c_str() + 6);
                 if (b >= 0 && b < (int) slots.size()) slots[(size_t) b].stop = true;
                 it = lines.erase(it);
-            } else if (it->rfind("BYIELD", 0) == 0) {   // (a read here does not give way: the server then goes on)
+            } else if (it->rfind("BYIELD", 0) == 0) {
+                char* e = nullptr;
+                const long b = std::strtol(it->c_str() + 6, &e, 10);
+                if (e != it->c_str() + 6 && b >= 0 && b < (long) slots.size() && yield_slot < 0)
+                    yield_slot = (int) b;
                 it = lines.erase(it);
             } else {
                 ++it;
@@ -5672,16 +5677,32 @@ struct Serve {
         const auto t0 = Clock::now();
         const int64_t fresh = (int64_t) (ids.size() - reuse);
         bool cancelled = false;
+        int64_t yielded_at = -1;
+        int yielded_slot = -1;
+        yield_slot = -1;
+        auto take_yield = [&](int64_t done) -> bool {
+            if (yield_slot < 0) return false;
+            const int ys = yield_slot;
+            yield_slot = -1;
+            if (done <= 0 || done >= fresh || want_hidden || !ir.imgs.empty()) return false;
+            if (ys < 0 || ys >= (int) slots.size() || slots[(size_t) ys].active) return false;
+            if (adm && ys != slot) return false;
+            if (fresh - done < 2LL * (int64_t) E.tmax) return false;   // leave at least two chunks for the next read
+            yielded_slot = ys;
+            yielded_at = done;
+            return true;
+        };
         const int64_t got = E.process(ids.data() + reuse, fresh, [&](int64_t done) -> bool {
             std::printf("PP %lld %lld %.0f %.1f\n", (long long) done, (long long) fresh, ms_since(t0),
                         (double) done / std::max(1e-9, ms_since(t0) / 1000.0));
             std::fflush(stdout);
+            poll_control();
             if (n_active > 0 && done < fresh) {
-                poll_control();
+                if (take_yield(done)) return false;
                 // the slots decoding go on between a read's chunks (the last chunk's
                 for (int w = 0; w < read_windows && n_active > 0; ++w) window();   // logits must stay for the first token)
-            } else {
-                poll_control();
+            } else if (take_yield(done)) {
+                return false;
             }
             if (stop.load() && done < fresh) { cancelled = true; return false; }
             return true;
@@ -5700,6 +5721,18 @@ struct Serve {
         }
         E.sess[(size_t) E.cur].pos = E.pos;
         const double prompt_ms = ms_since(t0);
+        if (yielded_at >= 0) {
+            if (!adm) E.copy_session(s, yielded_slot);   // solo GEN: park the partial read in the reserved slot
+            if (adm) slots[(size_t) slot].hw.reset();
+            std::printf("YIELDED %d %lld\n", yielded_slot, (long long) yielded_at);
+            std::printf("DONE 0 %zu %.1f 0.0 cancel 0 0 %zu 0 0 0 0 0.0 %lld 0\n", ids.size(), prompt_ms, reuse,
+                        (long long) got);
+            if (adm) std::printf("BADM %d 0\n", slot);
+            std::fflush(stdout);
+            std::fprintf(stderr, "strata batch: prompt read gives way at %lld of %lld tokens; slot %d keeps its state\n",
+                         (long long) yielded_at, (long long) fresh, yielded_slot);
+            return;
+        }
         if (cancelled) {
             if (adm) slots[(size_t) slot].hw.reset();
             std::printf("DONE 0 %zu %.1f 0.0 cancel 0 0 %zu 0 0 0 0 0.0 %lld 0\n", ids.size(), prompt_ms, reuse, (long long) got);
