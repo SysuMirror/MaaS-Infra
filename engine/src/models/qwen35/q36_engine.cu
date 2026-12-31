@@ -999,6 +999,7 @@ struct Layer {
     size_t src_gsz = 0, src_dsz = 0;
     uint8_t* hblobs = nullptr;  // hybrid mode: every expert's blob in host memory, `stride` apart
     int n_slots = 0;            // hybrid mode: the experts resident in VRAM
+    int device = 0;             // --layer-pipeline: CUDA device holding this layer's weights and state
 };
 
 struct Model {
@@ -1031,6 +1032,18 @@ struct Model {
     const uint8_t* embd = nullptr;
     int embd_type = -1;
     size_t embd_row = 0;
+    // --layer-pipeline: contiguous layer stages on several GPUs (each stage holds its layers' dense and full experts)
+    bool pipeline = false;
+    int n_stages = 1;
+    std::vector<int> stage_devices;        // [n_stages]
+    std::vector<int> stage_l0, stage_l1;   // layer range [l0, l1) of each stage
+    int stage_of_layer(int l) const {
+        for (int i = 0; i < (int) stage_l0.size(); ++i)
+            if (l >= stage_l0[(size_t) i] && l < stage_l1[(size_t) i]) return i;
+        return 0;
+    }
+    int last_stage() const { return n_stages - 1; }
+    int last_device() const { return stage_devices.empty() ? 0 : stage_devices.back(); }
 };
 
 constexpr size_t kMmqTail = 4096;
@@ -1140,8 +1153,10 @@ float* upload_f32(const strata::TensorInfo& t, const uint8_t* src) {
 }
 
 bool load(const std::string& path, Model& m, std::string& err, bool want_mtp, const std::vector<int>& head_devs = {},
-          const std::vector<int>& dense_devs = {}, const std::vector<double>& dense_weights = {}) {
+          const std::vector<int>& dense_devs = {}, const std::vector<double>& dense_weights = {},
+          const std::vector<int>& pipeline_devices = {}, const std::vector<int>& pipeline_layer_counts = {}) {
     const auto t0 = Clock::now();
+    m.pipeline = !pipeline_devices.empty();
     m.dense_split = !dense_devs.empty();
     m.dense_devs = dense_devs;
     m.dense_weights = dense_weights;
@@ -1297,7 +1312,9 @@ bool load(const std::string& path, Model& m, std::string& err, bool want_mtp, co
             CK(cudaMalloc(&pd, nb));
             CK(cudaMemcpy(pd, packed.data(), nb, cudaMemcpyHostToDevice));
             K::native_q8_0_packed_register(d, pd, w.n_in, w.n_out);
-            m.packed.push_back(PackedCopy{d, pd, (size_t) nb, 0});
+            int curd = 0;
+            if (cudaGetDevice(&curd) != cudaSuccess) { (void) cudaGetLastError(); curd = 0; }
+            m.packed.push_back(PackedCopy{d, pd, (size_t) nb, curd});
             bytes += nb;
         }
         return w;
@@ -1307,10 +1324,59 @@ bool load(const std::string& path, Model& m, std::string& err, bool want_mtp, co
     // the MTP block whenever the file has one, with or without drafts (--mtp): the VRAM it takes is then the same
     // either way, so the hybrid mode's slot tables - and with them the greedy text - do not depend on --mtp
     (void) want_mtp;
-    m.has_mtp = g.n_mtp_layers > 0;
+    m.has_mtp = g.n_mtp_layers > 0 && !m.pipeline;
+    if (m.pipeline) {
+        const int nst = (int) pipeline_devices.size();
+        if (nst < 2) { err = "--layer-pipeline needs at least two devices"; return false; }
+        std::vector<int> counts = pipeline_layer_counts;
+        if (counts.empty()) {
+            counts.assign((size_t) nst, 0);
+            if (nst == 3 && g.n_layers >= 9) {
+                const int c0 = (int) ((g.n_layers + 2) / 3);
+                const int c1 = c0;
+                const int c2 = (int) g.n_layers - c0 - c1;
+                if (c2 > 0) {
+                    counts = {c0, c1, c2};
+                } else {
+                    counts[0] = counts[1] = counts[2] = (int) g.n_layers / 3;
+                    for (int i = 0; i < (int) (g.n_layers % 3); ++i) counts[(size_t) i]++;
+                }
+            } else {
+                int left = (int) g.n_layers;
+                for (int i = 0; i < nst; ++i) {
+                    int c = (int) (((int64_t) g.n_layers * (i + 1)) / nst) - (int) (((int64_t) g.n_layers * i) / nst);
+                    if (i + 1 == nst) c = left;
+                    c = std::max(0, std::min(c, left));
+                    counts[(size_t) i] = c;
+                    left -= c;
+                }
+            }
+        }
+        if ((int) counts.size() != nst) { err = "--layer-pipeline-layers: one count per device"; return false; }
+        int sum = 0;
+        for (int c : counts) { if (c <= 0) { err = "--layer-pipeline: empty stage"; return false; } sum += c; }
+        if (sum != (int) g.n_layers) {
+            err = "--layer-pipeline-layers sum " + std::to_string(sum) + " != layers " + std::to_string(g.n_layers);
+            return false;
+        }
+        m.n_stages = nst;
+        m.stage_devices = pipeline_devices;
+        m.stage_l0.assign((size_t) nst, 0);
+        m.stage_l1.assign((size_t) nst, 0);
+        int l0 = 0;
+        for (int i = 0; i < nst; ++i) {
+            m.stage_l0[(size_t) i] = l0;
+            m.stage_l1[(size_t) i] = l0 + counts[(size_t) i];
+            for (int l = l0; l < l0 + counts[(size_t) i]; ++l) m.layers[(size_t) l].device = pipeline_devices[(size_t) i];
+            l0 += counts[(size_t) i];
+        }
+        std::fprintf(stderr, "strata-q36: layer pipeline load: %lld layers across devices (MTP block disabled in this mode)\n",
+                     (long long) g.n_layers);
+    }
     for (int64_t l = 0; l < g.n_layers + (m.has_mtp ? 1 : 0); ++l) {
         const bool is_mtp = l == g.n_layers;
         Layer& y = is_mtp ? m.mtp : m.layers[(size_t) l];
+        if (m.pipeline) CK(cudaSetDevice(y.device));
         y.attn = is_mtp || strata::core::is_qsa_layer(g, l);
         y.attn_norm = f32(L(l, "attn_norm.weight"));
         y.post_norm = f32(L(l, "post_attention_norm.weight"));
@@ -1366,6 +1432,10 @@ bool load(const std::string& path, Model& m, std::string& err, bool want_mtp, co
         y.src_d = gm.shard(sd).tensor_data(*td);
         y.src_gsz = gsz;
         y.src_dsz = dsz;
+    }
+    if (m.pipeline) {
+        const int last_dev = m.last_device();
+        CK(cudaSetDevice(last_dev));
     }
     if (m.has_mtp) {
         const int64_t l = g.n_layers;
@@ -1426,6 +1496,7 @@ bool load(const std::string& path, Model& m, std::string& err, bool want_mtp, co
     } else {
         m.head = mat("output.weight");
     }
+    if (m.pipeline) CK(cudaSetDevice(m.stage_devices.front()));
     {
         size_t s = 0;
         const strata::TensorInfo* t = find("token_embd.weight", s);
@@ -1438,6 +1509,7 @@ bool load(const std::string& path, Model& m, std::string& err, bool want_mtp, co
         m.embd = d;
         bytes += nb;
     }
+    if (m.pipeline) CK(cudaSetDevice(0));
     std::fprintf(stderr, "strata-q36: %s: %zu tensors (layout checked), %.2f GiB on the GPU in %.1f s (the routed "
                  "experts are placed after the engine's buffers)\n", path.c_str(), checked, (double) bytes / (1 << 30),
                  ms_since(t0) / 1000.0);
@@ -1474,6 +1546,79 @@ struct ImgKey {
 
 struct Engine {
     const Model* m = nullptr;
+    // ---- --layer-pipeline: per-stage device view.  The Engine's scratch members below are the ACTIVE stage's; switching
+    // stages (use_stage) saves them into stage_views[active] and loads the target's, after cudaSetDevice.  Session / KV
+    // metadata (sess, kv_pages, page ids) stay shared in this one Engine; per-layer state pointers live on their stage's
+    // device and per-stage page-table / stream fields live in the view.
+    struct StageView {
+        int device = 0;
+        cudaStream_t st = nullptr;
+        strata::prefill::Gemm* gemm = nullptr;
+        cublasHandle_t blas = nullptr;
+        MMQ::Context* mctx = nullptr;
+        float *x=nullptr,*h=nullptr,*y=nullptr,*qkv=nullptr,*hc=nullptr,*z=nullptr,*alpha=nullptr,*beta=nullptr,
+            *gdn_y=nullptr,*qg=nullptr,*kx=nullptr,*vx=nullptr,*q=nullptr,*gate=nullptr,*att=nullptr,*logits_r=nullptr,
+            *eparts=nullptr,*moe_out=nullptr,*sg=nullptr,*su=nullptr,*shh=nullptr,*sy=nullptr,*sgate=nullptr,*ewts=nullptr,
+            *logits=nullptr;
+        float* hmain = nullptr;
+        void *q8=nullptr, *xq=nullptr, *escr=nullptr;
+        int32_t *ids=nullptr, *grp_start=nullptr, *n_groups=nullptr, *ent_dst=nullptr, *ent_tok=nullptr, *tok=nullptr,
+            *pos0=nullptr, *pick=nullptr;
+        unsigned long long* grp_ptr = nullptr;
+        float *pacc=nullptr, *pm=nullptr, *pl=nullptr, *amv=nullptr;
+        int32_t* ami = nullptr;
+        float *att_s=nullptr, *sk_part=nullptr;
+        __half *att_p16=nullptr, *k16=nullptr, *v16=nullptr, *q16=nullptr;
+        __half* x16 = nullptr;
+        void *i8x=nullptr;
+        void *f_scr=nullptr, *f_xq=nullptr, *f_ha=nullptr;
+        int32_t *f_slot=nullptr, *f_src=nullptr;
+        int32_t *rcnt=nullptr, *rcur=nullptr, *rbounds=nullptr, *rmax=nullptr, *ident=nullptr, *rinv=nullptr;
+        void *mq_x=nullptr, *mq_hq=nullptr;
+        float *mq_gu=nullptr, *mq_h=nullptr;
+        void** d_kv_ptrs = nullptr;
+        int32_t* d_page_tabs = nullptr;
+        std::vector<size_t> kv_koff, kv_voff, kv_ksoff, kv_vsoff;
+        size_t kv_page_bytes = 0;
+        float **d_conv_tab = nullptr, **d_S_tab = nullptr;
+        int32_t *d_rcell=nullptr, *d_rslot=nullptr, *d_rdelta=nullptr, *d_gslot=nullptr, *d_grow0=nullptr, *d_gcnt=nullptr;
+        int32_t* d_mtab = nullptr;
+        const int32_t* mtab_now = nullptr;
+        int32_t* d_delta = nullptr;
+        float* d_img = nullptr;
+        size_t img_cap = 0;
+        int32_t* d_map = nullptr;
+        bool map_on = false;
+        bool xq_ready = false, xq_post = false, grouped_by_route = false;
+        bool rows_mode = false;
+        int rows_G = 0;
+        float* vbuf = nullptr;
+        void* vq = nullptr;
+        float *vx_ = nullptr, *vh_ = nullptr;
+    };
+    std::vector<StageView> stage_views;
+    int active_stage = 0;
+    bool pipeline = false;
+    int n_stages = 1;
+    std::vector<std::unique_ptr<strata::prefill::Gemm>> gemm_owners;
+    std::vector<std::unique_ptr<MMQ::Context>> mctx_owners;
+    // pipeline chunk scheduler: pinned rings (depth kPipeDepth) and boundary events
+    static constexpr int kPipeDepth = 3;
+    static constexpr int kPipeStages = 4;   // max supported stages for the event table
+    std::vector<float*> pipe_hidden_pin;   // [n_stages * kPipeDepth]
+    std::vector<int32_t*> pipe_tok_pin;    // [kPipeDepth]
+    std::vector<int32_t*> pipe_pos_pin;    // [n_stages * kPipeDepth]
+    std::vector<int32_t*> pipe_pgt_pin;    // unused
+    std::vector<int32_t*> pipe_map_pin;    // [kPipeDepth] (tmax ints)
+    cudaEvent_t pipe_ev_out[kPipeStages][kPipeDepth] = {};
+    cudaEvent_t pipe_ev_done[kPipeDepth] = {};
+    int pipe_depth = kPipeDepth;
+    std::vector<float*> pipe_hidden_dev_scratch;   // unused
+    struct PipeEGraph {
+        cudaGraphExec_t g1 = nullptr;                 // per-session decode graph for this stage
+        std::map<int, cudaGraphExec_t> row;           // row-window graphs of this stage (by key)
+    };
+    std::vector<std::vector<PipeEGraph>> pgraph;      // [n_stages][n_sess]
     cudaStream_t st = nullptr;
     int ctx = 32768, tmax = 512;
     int64_t pos = 0;   // cells holding a processed token
@@ -1505,7 +1650,7 @@ struct Engine {
     };
     std::vector<GSet> gsets;
     GSet& gs() { return gsets[(size_t) cur]; }
-    strata::prefill::Gemm gemm;
+    strata::prefill::Gemm* gemm = nullptr;
     cublasHandle_t blas = nullptr;
     float* att_s = nullptr;            // the prompt attention's scores / probabilities, kAttScoreFloats floats
     static constexpr int kSplitK = 16;
@@ -1529,7 +1674,7 @@ struct Engine {
     int32_t *f_slot = nullptr, *f_src = nullptr;
     // the prompt's MMQ experts
     bool use_mmq = false;
-    std::unique_ptr<MMQ::Context> mctx;
+    MMQ::Context* mctx = nullptr;
     int32_t *rcnt = nullptr, *rcur = nullptr, *rbounds = nullptr, *rmax = nullptr, *ident = nullptr, *rinv = nullptr;
     void *mq_x = nullptr, *mq_hq = nullptr;
     float *mq_gu = nullptr, *mq_h = nullptr;
@@ -1558,8 +1703,8 @@ struct Engine {
     // through per-session page tables (device d_page_tabs); full prefix blocks are shared on copy_session (SharedKV)
     // and reference-counted; idle private pages can be parked in pinned host memory (--offload-idle).
     struct KvPage {
-        uint8_t* dev = nullptr;
-        uint8_t* host = nullptr;            // pinned host copy while offloaded
+        std::vector<uint8_t*> dev;          // per stage (pipeline: n_stages; else 1)
+        std::vector<uint8_t*> host;         // pinned host copy while offloaded
         int refs = 0;
     };
     std::vector<KvPage> kv_pages;
@@ -1736,6 +1881,97 @@ struct Engine {
         std::thread thread;
     };
     std::vector<std::unique_ptr<PeerRunner>> peer_runners;
+#define ENGINE_VIEW_FIELDS(X) \
+        X(x) X(h) X(y) X(qkv) X(hc) X(z) X(alpha) X(beta) X(gdn_y) X(qg) X(kx) X(vx) X(q) X(gate) X(att) \
+        X(logits_r) X(eparts) X(moe_out) X(sg) X(su) X(shh) X(sy) X(sgate) X(ewts) X(logits) X(hmain) \
+        X(q8) X(xq) X(escr) X(ids) X(grp_start) X(n_groups) X(ent_dst) X(ent_tok) X(tok) X(pos0) X(pick) X(grp_ptr) \
+        X(pacc) X(pm) X(pl) X(amv) X(ami) X(att_s) X(sk_part) X(att_p16) X(k16) X(v16) X(q16) X(x16) \
+        X(i8x) X(f_scr) X(f_xq) X(f_ha) X(f_slot) X(f_src) X(rcnt) X(rcur) X(rbounds) X(rmax) X(ident) X(rinv) \
+        X(mq_x) X(mq_hq) X(mq_gu) X(mq_h) X(d_kv_ptrs) X(d_page_tabs) X(d_conv_tab) X(d_S_tab) \
+        X(d_rcell) X(d_rslot) X(d_rdelta) X(d_gslot) X(d_grow0) X(d_gcnt) X(d_mtab) X(mtab_now) X(d_delta) \
+        X(d_img) X(img_cap) X(d_map) X(map_on) X(xq_ready) X(xq_post) X(grouped_by_route) X(rows_mode) X(rows_G) \
+        X(vbuf) X(vq) X(vx_) X(vh_)
+    void capture_view(StageView& v) {
+#define X(name) v.name = name;
+        ENGINE_VIEW_FIELDS(X)
+#undef X
+        v.device = active_stage < (int) stage_views.size() ? stage_views[(size_t) active_stage].device : 0;
+        v.st = st;
+        v.gemm = gemm;
+        v.blas = blas;
+        v.mctx = mctx;
+        v.kv_koff = kv_koff; v.kv_voff = kv_voff; v.kv_ksoff = kv_ksoff; v.kv_vsoff = kv_vsoff;
+        v.kv_page_bytes = kv_page_bytes;
+    }
+    void apply_view(const StageView& v) {
+#define X(name) name = v.name;
+        ENGINE_VIEW_FIELDS(X)
+#undef X
+        st = v.st;
+        gemm = v.gemm;
+        blas = v.blas;
+        mctx = v.mctx;
+        kv_koff = v.kv_koff; kv_voff = v.kv_voff; kv_ksoff = v.kv_ksoff; kv_vsoff = v.kv_vsoff;
+        kv_page_bytes = v.kv_page_bytes;
+    }
+#undef ENGINE_VIEW_FIELDS
+    void use_stage(int s) {
+        if (!pipeline || stage_views.empty()) {
+            CK(cudaSetDevice(0));
+            return;
+        }
+        if (s != active_stage) {
+            capture_view(stage_views[(size_t) active_stage]);
+            apply_view(stage_views[(size_t) s]);
+            active_stage = s;
+        }
+        CK(cudaSetDevice(stage_views[(size_t) s].device));
+    }
+    int layer_device(int l) const {
+        return (m && m->pipeline && l >= 0 && l < (int) m->layers.size()) ? m->layers[(size_t) l].device : 0;
+    }
+    int stage_device(int s) const {
+        if (m && m->pipeline && s >= 0 && s < m->n_stages) return m->stage_devices[(size_t) s];
+        return 0;
+    }
+    /// Lazy CUDA-graph capture/launch of one stage's layer body on its own stream.
+    template <class F>
+    void pipe_graph_exec(cudaGraphExec_t& gx, cudaStream_t stream, F body) {
+        if (!use_graph) { body(); return; }
+        if (!gx) {
+            CK(cudaStreamSynchronize(stream));
+            cudaGraph_t graph = nullptr;
+            CK(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal));
+            body();
+            CK(cudaStreamEndCapture(stream, &graph));
+            CK(cudaGraphInstantiate(&gx, graph, 0));
+            CK(cudaGraphDestroy(graph));
+        }
+        CK(cudaGraphLaunch(gx, stream));
+    }
+    void invalidate_pipe_g1(int slot) {
+        if (!pipeline || pgraph.empty()) return;
+        for (int stg = 0; stg < n_stages && stg < (int) pgraph.size(); ++stg) {
+            auto& v = pgraph[(size_t) stg];
+            if (slot < 0 || slot >= (int) v.size()) continue;
+            if (v[(size_t) slot].g1) {
+                CK(cudaSetDevice(stage_device(stg)));
+                CK(cudaGraphExecDestroy(v[(size_t) slot].g1));
+                v[(size_t) slot].g1 = nullptr;
+            }
+        }
+        CK(cudaSetDevice(stage_device(active_stage)));
+    }
+    /// Synchronize every stage's stream (pipeline) or the single stream.
+    void sync_stages() {
+        if (!pipeline || stage_views.empty()) { CK(cudaStreamSynchronize(st)); return; }
+        for (int s = 0; s < n_stages; ++s) {
+            CK(cudaSetDevice(stage_device(s)));
+            CK(cudaStreamSynchronize(stage_views[(size_t) s].st));
+        }
+        CK(cudaSetDevice(stage_device(active_stage)));
+    }
+
     ~Engine() {
         for (auto& R : peer_runners) {
             if (!R) continue;
@@ -1826,11 +2062,15 @@ struct Engine {
     void alloc_session(Sess& ss) const {
         const auto& g = m->g;
         const size_t C = (size_t) g.ssm_conv_channels;
-        for (const Layer& L : m->layers) {
+        int prev = 0;
+        if (cudaGetDevice(&prev) != cudaSuccess) { (void) cudaGetLastError(); prev = 0; }
+        for (size_t l = 0; l < m->layers.size(); ++l) {
+            const Layer& L = m->layers[l];
             if (L.attn) {
                 ss.conv.push_back(nullptr);
                 ss.S.push_back(nullptr);
             } else {
+                if (m->pipeline) CK(cudaSetDevice(L.device));
                 ss.conv.push_back(dalloc(C * (g.ssm_d_conv - 1)));
                 ss.S.push_back(dalloc((size_t) g.ssm_v_heads * g.ssm_state_size * g.ssm_state_size));
             }
@@ -1840,7 +2080,9 @@ struct Engine {
             ss.S.push_back(nullptr);
         }
         ss.kv_page.assign((size_t) ((ctx + kPageCells - 1) / kPageCells), -1);
+        if (m->pipeline) CK(cudaSetDevice(m->last_device()));
         ss.hlast = dalloc((size_t) g.n_embd);
+        if (m->pipeline) CK(cudaSetDevice(prev));
     }
 
     /// The current session: `i`'s state, cache and position become the engine's (conv / S / kc / vc / pos / hlast).
@@ -1861,33 +2103,87 @@ struct Engine {
     /// The rotary offset the decode graphs read (a device scalar), for the current session.
     void set_delta(int32_t d) {
         sess[(size_t) cur].rdelta = d;
+        if (pipeline) {
+            for (int stg = 0; stg < n_stages; ++stg) {
+                int32_t* dp = stage_views[(size_t) stg].d_delta;
+                if (!dp) continue;
+                CK(cudaSetDevice(stage_views[(size_t) stg].device));
+                CK(cudaMemcpyAsync(dp, &d, 4, cudaMemcpyHostToDevice, stage_views[(size_t) stg].st));
+                CK(cudaStreamSynchronize(stage_views[(size_t) stg].st));
+            }
+            CK(cudaSetDevice(stage_device(active_stage)));
+            return;
+        }
         if (!d_delta) return;
         hpin[60] = d;
         CK(cudaMemcpyAsync(d_delta, hpin + 60, 4, cudaMemcpyHostToDevice, st));
         CK(cudaStreamSynchronize(st));   // (the pinned word is reused)
     }
 
-    // ---- paged KV helpers
+    // ---- paged KV helpers.  In --layer-pipeline a page is a set of per-stage segments (each stage holds the K/V of
+    // its own attention layers, compact offsets); the page id, refcount and session page table stay shared.
     void kv_upload_page_row(int s, bool sync = false) {
-        if (!d_page_tabs || s < 0 || s >= n_sess) return;
+        if (s < 0 || s >= n_sess) return;
         Sess& ss = sess[(size_t) s];
+        if (pipeline) {
+            for (int stg = 0; stg < n_stages; ++stg) {
+                int32_t* tabs = stage_views[(size_t) stg].d_page_tabs;
+                if (!tabs) continue;
+                CK(cudaSetDevice(stage_views[(size_t) stg].device));
+                void* dst = (uint8_t*) tabs + (size_t) s * page_blocks * 4;
+                CK(cudaMemcpy(dst, ss.kv_page.data(), (size_t) page_blocks * 4, cudaMemcpyHostToDevice));
+            }
+            CK(cudaSetDevice(stage_device(active_stage)));
+            (void) sync;
+            return;
+        }
+        if (!d_page_tabs) return;
         void* dst = (uint8_t*) d_page_tabs + (size_t) s * page_blocks * 4;
         if (sync) CK(cudaMemcpy(dst, ss.kv_page.data(), (size_t) page_blocks * 4, cudaMemcpyHostToDevice));
         else CK(cudaMemcpyAsync(dst, ss.kv_page.data(), (size_t) page_blocks * 4, cudaMemcpyHostToDevice, st));
     }
     void kv_ptr_set(int pid) {
-        void* p = kv_pages[(size_t) pid].dev;
+        if (pipeline) {
+            for (int stg = 0; stg < n_stages; ++stg) {
+                KvPage& pg = kv_pages[(size_t) pid];
+                void* p = pg.dev.empty() ? nullptr : pg.dev[(size_t) stg];
+                void** tbl = stage_views[(size_t) stg].d_kv_ptrs;
+                if (!tbl) continue;
+                CK(cudaSetDevice(stage_views[(size_t) stg].device));
+                CK(cudaMemcpy(tbl + pid, &p, sizeof(void*), cudaMemcpyHostToDevice));
+            }
+            CK(cudaSetDevice(stage_device(active_stage)));
+            return;
+        }
+        void* p = kv_pages[(size_t) pid].dev.empty() ? nullptr : kv_pages[(size_t) pid].dev[0];
         CK(cudaMemcpy(d_kv_ptrs + pid, &p, sizeof(void*), cudaMemcpyHostToDevice));
     }
     void kv_ensure_dev(int pid) {
         if (pid < 0 || pid >= (int) kv_pages.size()) return;
         KvPage& pg = kv_pages[(size_t) pid];
-        if (pg.dev) return;
-        CK(cudaMalloc((void**) &pg.dev, kv_page_bytes));
-        if (pg.host) {
-            CK(cudaMemcpy(pg.dev, pg.host, kv_page_bytes, cudaMemcpyHostToDevice));
-            CK(cudaFreeHost(pg.host));
-            pg.host = nullptr;
+        if (pipeline) {
+            for (int stg = 0; stg < n_stages; ++stg) {
+                if (pg.dev[(size_t) stg]) continue;
+                const int dev = stage_views[(size_t) stg].device;
+                const size_t bytes = stage_views[(size_t) stg].kv_page_bytes;
+                CK(cudaSetDevice(dev));
+                CK(cudaMalloc((void**) &pg.dev[(size_t) stg], bytes));
+                if (pg.host[(size_t) stg]) {
+                    CK(cudaMemcpy(pg.dev[(size_t) stg], pg.host[(size_t) stg], bytes, cudaMemcpyHostToDevice));
+                    CK(cudaFreeHost(pg.host[(size_t) stg]));
+                    pg.host[(size_t) stg] = nullptr;
+                }
+            }
+            CK(cudaSetDevice(stage_device(active_stage)));
+            kv_ptr_set(pid);
+            return;
+        }
+        if (pg.dev[0]) return;
+        CK(cudaMalloc((void**) &pg.dev[0], kv_page_bytes));
+        if (pg.host[0]) {
+            CK(cudaMemcpy(pg.dev[0], pg.host[0], kv_page_bytes, cudaMemcpyHostToDevice));
+            CK(cudaFreeHost(pg.host[0]));
+            pg.host[0] = nullptr;
         }
         kv_ptr_set(pid);
     }
@@ -1905,10 +2201,11 @@ struct Engine {
         KvPage& pg = kv_pages[(size_t) pid];
         if (pg.refs > 0) --pg.refs;
         if (pg.refs == 0) {
-            if (pg.host) {
-                CK(cudaFreeHost(pg.host));
-                pg.host = nullptr;
-            }
+            for (size_t i = 0; i < pg.host.size(); ++i)
+                if (pg.host[i]) {
+                    CK(cudaFreeHost(pg.host[i]));
+                    pg.host[i] = nullptr;
+                }
             kv_free.push_back(pid);
         }
     }
@@ -1924,6 +2221,7 @@ struct Engine {
     /// Make sure the session has pages for cells [0, cells_needed) resident on the GPU.
     void ensure_session_pages(int s, int64_t cells_needed) {
         if (s < 0 || s >= n_sess) return;
+        if (pipeline) sync_stages();
         ensure_session_state(s);
         Sess& ss = sess[(size_t) s];
         const int nb = (int) std::min<int64_t>((int64_t) page_blocks, (cells_needed + kPageCells - 1) / kPageCells);
@@ -1945,15 +2243,42 @@ struct Engine {
                 changed = true;
             } else {
                 const int pid = ss.kv_page[(size_t) b];
-                if (!kv_pages[(size_t) pid].dev) { kv_ensure_dev(pid); }
+                bool missing = false;
+                if (pipeline) {
+                    for (int stg = 0; stg < n_stages; ++stg)
+                        if (!kv_pages[(size_t) pid].dev[(size_t) stg]) missing = true;
+                } else {
+                    missing = !kv_pages[(size_t) pid].dev[0];
+                }
+                if (missing) kv_ensure_dev(pid);
             }
         }
-        if (changed) kv_upload_page_row(s, false);
+        if (changed) kv_upload_page_row(s, pipeline);
     }
     /// Update this session's conv / S pointers in the batch-row device tables (--batch).
     void sync_gdn_tables(int s) {
-        if (n_sess <= 1 || !d_conv_tab || !d_S_tab) return;
+        if (n_sess <= 1) return;
         const size_t ns = sess[(size_t) s].conv.size();
+        if (pipeline) {
+            for (int stg = 0; stg < n_stages; ++stg) {
+                float** ct = stage_views[(size_t) stg].d_conv_tab;
+                float** stt = stage_views[(size_t) stg].d_S_tab;
+                if (!ct || !stt) continue;
+                CK(cudaSetDevice(stage_views[(size_t) stg].device));
+                const int l0 = m->stage_l0[(size_t) stg], l1 = m->stage_l1[(size_t) stg];
+                for (int li = l0; li < l1; ++li) {
+                    float* c = sess[(size_t) s].conv[(size_t) li];
+                    float* st = sess[(size_t) s].S[(size_t) li];
+                    CK(cudaMemcpy(ct + (size_t) li * (size_t) n_sess + (size_t) s, &c, sizeof(float*),
+                                  cudaMemcpyHostToDevice));
+                    CK(cudaMemcpy(stt + (size_t) li * (size_t) n_sess + (size_t) s, &st, sizeof(float*),
+                                  cudaMemcpyHostToDevice));
+                }
+            }
+            CK(cudaSetDevice(stage_device(active_stage)));
+            return;
+        }
+        if (!d_conv_tab || !d_S_tab) return;
         for (size_t li = 0; li < ns; ++li) {
             float* c = sess[(size_t) s].conv[li];
             float* st = sess[(size_t) s].S[li];
@@ -1971,22 +2296,38 @@ struct Engine {
         const auto& g = m->g;
         const size_t cbytes = (size_t) g.ssm_conv_channels * (g.ssm_d_conv - 1) * 4;
         const size_t sbytes = (size_t) g.ssm_v_heads * g.ssm_state_size * g.ssm_state_size * 4;
-        CK(cudaStreamSynchronize(st));
+        if (pipeline) sync_stages();
+        else CK(cudaStreamSynchronize(st));
         if (ss.conv_h.size() < ss.conv.size()) {
             ss.conv_h.resize(ss.conv.size(), nullptr);
             ss.S_h.resize(ss.S.size(), nullptr);
         }
-        for (size_t l = 0; l < ss.conv.size(); ++l) {
-            if (!ss.conv_h[l] && !ss.S_h[l]) continue;   // attention layer (no GDN state)
-            if (!ss.conv[l]) CK(cudaMalloc((void**) &ss.conv[l], cbytes));
-            if (!ss.S[l]) CK(cudaMalloc((void**) &ss.S[l], sbytes));
-            if (ss.conv_h[l]) CK(cudaMemcpy(ss.conv[l], ss.conv_h[l], cbytes, cudaMemcpyHostToDevice));
-            if (ss.S_h[l]) CK(cudaMemcpy(ss.S[l], ss.S_h[l], sbytes, cudaMemcpyHostToDevice));
+        if (!pipeline) {
+            for (size_t l = 0; l < ss.conv.size(); ++l) {
+                if (!ss.conv_h[l] && !ss.S_h[l]) continue;   // attention layer (no GDN state)
+                if (!ss.conv[l]) CK(cudaMalloc((void**) &ss.conv[l], cbytes));
+                if (!ss.S[l]) CK(cudaMalloc((void**) &ss.S[l], sbytes));
+                if (ss.conv_h[l]) CK(cudaMemcpy(ss.conv[l], ss.conv_h[l], cbytes, cudaMemcpyHostToDevice));
+                if (ss.S_h[l]) CK(cudaMemcpy(ss.S[l], ss.S_h[l], sbytes, cudaMemcpyHostToDevice));
+            }
+        } else {
+            const int prev = stage_device(active_stage);
+            for (size_t l = 0; l < ss.conv.size(); ++l) {
+                if (!ss.conv_h[l] && !ss.S_h[l]) continue;
+                CK(cudaSetDevice(layer_device((int) l)));
+                if (!ss.conv[l]) CK(cudaMalloc((void**) &ss.conv[l], cbytes));
+                if (!ss.S[l]) CK(cudaMalloc((void**) &ss.S[l], sbytes));
+                if (ss.conv_h[l]) CK(cudaMemcpy(ss.conv[l], ss.conv_h[l], cbytes, cudaMemcpyHostToDevice));
+                if (ss.S_h[l]) CK(cudaMemcpy(ss.S[l], ss.S_h[l], sbytes, cudaMemcpyHostToDevice));
+            }
+            CK(cudaSetDevice(prev));
         }
         ss.state_host = false;
         sync_gdn_tables(s);
+        invalidate_pipe_g1(s);
         if (s == cur) load_cur();
-        CK(cudaStreamSynchronize(st));
+        if (pipeline) sync_stages();
+        else CK(cudaStreamSynchronize(st));
     }
     /// Park a session's GDN conv / S states in pinned host memory and free the device copies (--offload-idle).
     void offload_session_state(int s) {
@@ -1997,14 +2338,17 @@ struct Engine {
         const size_t cbytes = (size_t) g.ssm_conv_channels * (g.ssm_d_conv - 1) * 4;
         const size_t sbytes = (size_t) g.ssm_v_heads * g.ssm_state_size * g.ssm_state_size * 4;
         if (s == cur) ss.pos = pos;
-        CK(cudaStreamSynchronize(st));
+        if (pipeline) sync_stages();
+        else CK(cudaStreamSynchronize(st));
         if (ss.conv_h.size() < ss.conv.size()) {
             ss.conv_h.resize(ss.conv.size(), nullptr);
             ss.S_h.resize(ss.S.size(), nullptr);
         }
         bool any = false;
+        const int prev = stage_device(active_stage);
         for (size_t l = 0; l < ss.conv.size(); ++l) {
             if (!ss.conv[l] && !ss.S[l]) continue;
+            if (pipeline) CK(cudaSetDevice(layer_device((int) l)));
             if (!ss.conv_h[l]) CK(cudaHostAlloc(&ss.conv_h[l], cbytes, cudaHostAllocDefault));
             if (!ss.S_h[l]) CK(cudaHostAlloc(&ss.S_h[l], sbytes, cudaHostAllocDefault));
             if (ss.conv[l]) {
@@ -2019,11 +2363,14 @@ struct Engine {
             }
             any = true;
         }
+        if (pipeline) CK(cudaSetDevice(prev));
         if (!any) return;
         ss.state_host = true;
         sync_gdn_tables(s);
+        invalidate_pipe_g1(s);
         if (s == cur) load_cur();
-        CK(cudaStreamSynchronize(st));
+        if (pipeline) sync_stages();
+        else CK(cudaStreamSynchronize(st));
     }
 
     /// Move private pages of an inactive session to pinned host memory (frees VRAM).
@@ -2031,18 +2378,32 @@ struct Engine {
         if (s < 0 || s >= n_sess) return;
         Sess& ss = sess[(size_t) s];
         if (ss.active) return;
-        CK(cudaStreamSynchronize(st));
+        if (pipeline) sync_stages();
+        else CK(cudaStreamSynchronize(st));
         bool any = false;
+        const int prev = stage_device(active_stage);
+        const int stages = pipeline ? n_stages : 1;
         for (int& pid : ss.kv_page) {
             if (pid < 0) continue;
             KvPage& pg = kv_pages[(size_t) pid];
-            if (pg.refs != 1 || !pg.dev) continue;
-            if (!pg.host) CK(cudaHostAlloc((void**) &pg.host, kv_page_bytes, cudaHostAllocDefault));
-            CK(cudaMemcpy(pg.host, pg.dev, kv_page_bytes, cudaMemcpyDeviceToHost));
-            CK(cudaFree(pg.dev));
-            pg.dev = nullptr;
-            kv_ptr_set(pid);
-            any = true;
+            if (pg.refs != 1) continue;
+            bool off = false;
+            for (int stg = 0; stg < stages; ++stg) {
+                if (!pg.dev[(size_t) stg]) continue;
+                const size_t bytes = pipeline ? stage_views[(size_t) stg].kv_page_bytes : kv_page_bytes;
+                const int dev = pipeline ? stage_views[(size_t) stg].device : 0;
+                if (pipeline) CK(cudaSetDevice(dev));
+                if (!pg.host[(size_t) stg]) CK(cudaHostAlloc((void**) &pg.host[(size_t) stg], bytes, cudaHostAllocDefault));
+                CK(cudaMemcpy(pg.host[(size_t) stg], pg.dev[(size_t) stg], bytes, cudaMemcpyDeviceToHost));
+                CK(cudaFree(pg.dev[(size_t) stg]));
+                pg.dev[(size_t) stg] = nullptr;
+                off = true;
+            }
+            if (off) {
+                if (pipeline) CK(cudaSetDevice(prev));
+                kv_ptr_set(pid);
+                any = true;
+            }
         }
         (void) any;
         offload_session_state(s);
@@ -2212,8 +2573,111 @@ struct Engine {
                      nd, dense0_rows, desc.c_str(), m->dense_shared_dev);
     }
 
+    /// Allocate one pipeline stage's scratch buffers (same shapes as the stage-0 block in init), on its own device.
+    void alloc_pipeline_stage(StageView& v) {
+        const auto& g = m->g;
+        const size_t T = (size_t) tmax, N = (size_t) g.n_embd, Kp = (size_t) m->top_k, FF = (size_t) g.n_ff;
+        const size_t C = (size_t) g.ssm_conv_channels;
+        const int prev = 0;
+        CK(cudaSetDevice(v.device));
+        CK(cudaStreamCreateWithFlags(&v.st, cudaStreamNonBlocking));
+        v.x = dalloc(T * N); v.h = dalloc(T * N); v.y = dalloc(T * N); v.hmain = dalloc(T * N);
+        v.qkv = dalloc(T * C); v.hc = dalloc(T * C); v.z = dalloc(T * g.ssm_value_dim);
+        v.alpha = dalloc(T * g.ssm_v_heads); v.beta = dalloc(T * g.ssm_v_heads); v.gdn_y = dalloc(T * g.ssm_value_dim);
+        v.qg = dalloc(T * 2 * g.n_head * g.head_dim); v.kx = dalloc(T * g.n_head_kv * g.head_dim);
+        v.vx = dalloc(T * g.n_head_kv * g.head_dim); v.q = dalloc(T * g.n_head * g.head_dim);
+        v.gate = dalloc(T * g.n_head * g.head_dim); v.att = dalloc(T * g.n_head * g.head_dim);
+        v.logits_r = dalloc(T * (g.n_expert + 1));
+        v.eparts = dalloc(T * Kp * N); v.moe_out = dalloc(T * N);
+        v.sg = dalloc(T * g.n_ff_shexp); v.su = dalloc(T * g.n_ff_shexp); v.shh = dalloc(T * g.n_ff_shexp);
+        v.sy = dalloc(T * N);
+        v.sgate = dalloc(T); v.ewts = dalloc(T * Kp); v.logits = dalloc((size_t) kVerify * g.n_vocab);
+        const int max_in = (int) std::max<int64_t>({2 * g.n_embd, g.ssm_value_dim, g.n_head * g.head_dim, g.n_ff_shexp});
+        CK(cudaMalloc(&v.q8, K::native_q8_1_bytes(max_in, 1) * T));
+        CK(cudaMalloc(&v.xq, K::native_q8_1_bytes((int) N, 1) * T));
+        v.x16 = dalloc_t<__half>(T * (size_t) max_in);
+        if (cublasCreate(&v.blas) != CUBLAS_STATUS_SUCCESS || cublasSetStream(v.blas, v.st) != CUBLAS_STATUS_SUCCESS) {
+            std::fprintf(stderr, "strata-q36: cuBLAS handle failed on CUDA%d\n", v.device);
+            std::exit(1);
+        }
+        v.att_s = dalloc(kAttScoreFloats);
+        v.sk_part = dalloc((size_t) kSplitK * T * (g.n_expert + 1));
+        v.att_p16 = dalloc_t<__half>(kAttScoreFloats);
+        v.k16 = dalloc_t<__half>((size_t) g.n_head_kv * ctx * g.head_dim);
+        v.v16 = dalloc_t<__half>((size_t) g.n_head_kv * ctx * g.head_dim);
+        v.q16 = dalloc_t<__half>(T * g.n_head * g.head_dim);
+        if (n_i8 > 0) CK(cudaMalloc(&v.i8x, K::native_q8_1_bytes((int) N, 1) * T));
+        if (use_pf) {
+            const int64_t ne = (int64_t) T * Kp;
+            v.rcnt = dalloc_t<int32_t>((size_t) g.n_expert);
+            v.rcur = dalloc_t<int32_t>((size_t) g.n_expert);
+            v.rbounds = dalloc_t<int32_t>((size_t) g.n_expert + 1);
+            v.rmax = dalloc_t<int32_t>(1);
+            v.rinv = dalloc_t<int32_t>((size_t) ne);
+            // (n_fused computed in init; recompute count of fused layers for this model)
+            size_t nfu = 0;
+            for (size_t i = 0; i < fused_on.size(); ++i) nfu += fused_on[i] ? 1 : 0;
+            if (nfu > 0) {
+                CK(cudaMalloc(&v.f_scr, PF::group_bytes(ne, (int) g.n_expert)));
+                CK(cudaMalloc(&v.f_xq, PF::act_bytes((int64_t) T, g.n_embd)));
+                CK(cudaMalloc(&v.f_ha, PF::act_bytes(ne, g.n_ff)));
+                v.f_slot = dalloc_t<int32_t>((size_t) ne);
+                v.f_src = dalloc_t<int32_t>((size_t) ne);
+            }
+        }
+        if (use_mmq) {
+            const int64_t ne = (int64_t) T * Kp;
+            mctx_owners.emplace_back(std::make_unique<MMQ::Context>());
+            v.mctx = mctx_owners.back().get();
+            const int64_t ids_rows = (int64_t) MMQ::mmq_ids_table_rows((uint64_t) ne, (uint64_t) T);
+            v.ident = dalloc_t<int32_t>((size_t) ids_rows);
+            CK(cudaDeviceSynchronize());
+            MMQ::iota(v.ident, ids_rows, v.st);
+            CK(cudaMalloc(&v.mq_x, MMQ::q8_bytes(ne, g.n_embd)));
+            CK(cudaMalloc(&v.mq_hq, MMQ::q8_bytes(ne, g.n_ff)));
+            v.mq_gu = dalloc((size_t) ne * 2 * FF);
+            v.mq_h = dalloc((size_t) ne * FF);
+        }
+        {
+            std::string gerr;
+            int64_t big = 0;
+            for (const Layer& L : m->layers)
+                for (const Mat* w : {&L.qkv, &L.zg, &L.ssm_out, &L.wq, &L.wk, &L.wv, &L.wo, &L.sh_gate, &L.sh_up, &L.sh_down})
+                    big = std::max<int64_t>(big, (int64_t) w->n_in * w->n_out);
+            gemm_owners.emplace_back(std::make_unique<strata::prefill::Gemm>());
+            v.gemm = gemm_owners.back().get();
+            if (!v.gemm->init(v.st, big, gerr)) {
+                std::fprintf(stderr, "strata-q36: prompt GEMM on CUDA%d: %s\n", v.device, gerr.c_str());
+                std::exit(1);
+            }
+        }
+        CK(cudaMalloc(&v.escr, K::native_expert_scratch_bytes((int64_t) (T * Kp), (int64_t) FF)));
+        v.ids = dalloc_t<int32_t>(T * Kp);
+        v.grp_ptr = dalloc_t<unsigned long long>(std::min<size_t>(T * Kp, (size_t) g.n_expert) + 1);
+        v.grp_start = dalloc_t<int32_t>(std::min<size_t>(T * Kp, (size_t) g.n_expert) + 1);
+        v.n_groups = dalloc_t<int32_t>(1);
+        v.ent_dst = dalloc_t<int32_t>(T * Kp);
+        v.ent_tok = dalloc_t<int32_t>(T * Kp);
+        v.tok = dalloc_t<int32_t>(T);
+        v.pos0 = dalloc_t<int32_t>(1);
+        v.pick = dalloc_t<int32_t>(kVerify);
+        v.amv = dalloc((size_t) kArgBlocks * kVerify);
+        v.ami = dalloc_t<int32_t>((size_t) kArgBlocks * kVerify);
+        v.pacc = dalloc((size_t) att_rows * n_chunk * g.head_dim);
+        v.pm = dalloc((size_t) att_rows * n_chunk);
+        v.pl = dalloc((size_t) att_rows * n_chunk);
+        CK(cudaDeviceSynchronize());
+        CK(cudaSetDevice(prev));
+    }
+
     void init(const Model& model, int ctx_, int tmax_, int n_sessions = 1, bool vision_ = false) {
         m = &model;
+        pipeline = m->pipeline;
+        n_stages = pipeline ? m->n_stages : 1;
+        stage_views.assign((size_t) n_stages, StageView{});
+        for (int s = 0; s < n_stages; ++s) stage_views[(size_t) s].device = pipeline ? m->stage_devices[(size_t) s] : 0;
+        active_stage = 0;
+        CK(cudaSetDevice(0));
         ctx = ctx_;
         n_sess = std::max(1, std::min(n_sessions, kVerify));
         vision = vision_;
@@ -2310,7 +2774,8 @@ struct Engine {
         }
         if (use_mmq) {
             const int64_t ne = (int64_t) T * Kp;
-            mctx = std::make_unique<MMQ::Context>();
+            mctx_owners.emplace_back(std::make_unique<MMQ::Context>());
+            mctx = mctx_owners.back().get();
             // The row table (ids) is read past its end by llama.cpp's MMQ: mul_mat_q copies ids_dst[col_low + jt*J + j] for a whole J-column tile before it
             // compares the tile with the expert's rows, and its stream-k fixup does the same for every tile up to roundup(max_rows, J) from an expert's first row,
             // which can be the table's last (mmq.cuh; J goes to 128).  mmq_ids_table_rows adds roundup(max_rows, 128) + 128 entries, max_rows <= T (an expert takes at
@@ -2349,7 +2814,9 @@ struct Engine {
                 take(m->mtp);
                 big = std::max<int64_t>(big, (int64_t) m->eh_proj.n_in * m->eh_proj.n_out);
             }
-            if (!gemm.init(st, big, gerr)) {
+            gemm_owners.emplace_back(std::make_unique<strata::prefill::Gemm>());
+            gemm = gemm_owners.back().get();
+            if (!gemm->init(st, big, gerr)) {
                 std::fprintf(stderr, "strata-q36: prompt GEMM: %s\n", gerr.c_str());
                 std::exit(1);
             }
@@ -2373,6 +2840,7 @@ struct Engine {
         pm = dalloc((size_t) att_rows * n_chunk);
         pl = dalloc((size_t) att_rows * n_chunk);
         for (const Layer& L : m->layers) {   // the verify windows' GDN inputs (one set, whichever session runs)
+            if (pipeline) CK(cudaSetDevice(L.device));
             if (L.attn) {
                 for (auto* v : {&v_qkv, &v_hc, &v_alpha, &v_beta}) v->push_back(nullptr);
             } else {
@@ -2382,6 +2850,7 @@ struct Engine {
                 v_beta.push_back(dalloc((size_t) kVerify * g.ssm_v_heads));
             }
         }
+        if (pipeline) CK(cudaSetDevice(0));
         if (m->has_mtp) {
             mtp_cat = dalloc(T * 2 * N);
             hmtp = dalloc(T * N);
@@ -2399,31 +2868,66 @@ struct Engine {
         {
             const size_t elem = kv_elem_bytes();
             const size_t nb_states = m->layers.size() + (m->has_mtp ? 1 : 0);
-            kv_koff.assign(nb_states, 0);
-            kv_voff.assign(nb_states, 0);
-            kv_ksoff.assign(nb_states, 0);
-            kv_vsoff.assign(nb_states, 0);
-            size_t off = 0;
-            auto add_layer = [&](size_t li, bool attn) {
-                if (!attn) return;
-                if (kv_q8) {
-                    const size_t vals = (size_t) g.n_head_kv * kPageCells * g.head_dim;   // int8 bytes
-                    const size_t sc = (size_t) g.n_head_kv * kPageCells * 4;
-                    kv_koff[li] = off; off += vals;
-                    kv_ksoff[li] = off; off += sc;
-                    kv_voff[li] = off; off += vals;
-                    kv_vsoff[li] = off; off += sc;
-                } else {
-                    const size_t sz = (size_t) g.n_head_kv * kPageCells * g.head_dim * elem;
-                    kv_koff[li] = off; off += sz;
-                    kv_voff[li] = off; off += sz;
+            if (pipeline) {
+                for (int stg = 0; stg < n_stages; ++stg) {
+                    StageView& v = stage_views[(size_t) stg];
+                    v.kv_koff.assign(nb_states, 0);
+                    v.kv_voff.assign(nb_states, 0);
+                    v.kv_ksoff.assign(nb_states, 0);
+                    v.kv_vsoff.assign(nb_states, 0);
+                    size_t off = 0;
+                    auto add_layer = [&](size_t li, bool attn) {
+                        if (!attn) return;
+                        if (kv_q8) {
+                            const size_t vals = (size_t) g.n_head_kv * kPageCells * g.head_dim;
+                            const size_t sc = (size_t) g.n_head_kv * kPageCells * 4;
+                            v.kv_koff[li] = off; off += vals;
+                            v.kv_ksoff[li] = off; off += sc;
+                            v.kv_voff[li] = off; off += vals;
+                            v.kv_vsoff[li] = off; off += sc;
+                        } else {
+                            const size_t sz = (size_t) g.n_head_kv * kPageCells * g.head_dim * elem;
+                            v.kv_koff[li] = off; off += sz;
+                            v.kv_voff[li] = off; off += sz;
+                        }
+                    };
+                    for (int li = m->stage_l0[(size_t) stg]; li < m->stage_l1[(size_t) stg]; ++li)
+                        add_layer((size_t) li, m->layers[(size_t) li].attn);
+                    v.kv_page_bytes = off;
                 }
-            };
-            for (size_t li = 0; li < m->layers.size(); ++li) add_layer(li, m->layers[li].attn);
-            if (m->has_mtp) add_layer(m->layers.size(), m->mtp.attn);
-            kv_page_bytes = off;
+                kv_koff = stage_views[0].kv_koff; kv_voff = stage_views[0].kv_voff;
+                kv_ksoff = stage_views[0].kv_ksoff; kv_vsoff = stage_views[0].kv_vsoff;
+                kv_page_bytes = stage_views[0].kv_page_bytes;
+            } else {
+                kv_koff.assign(nb_states, 0);
+                kv_voff.assign(nb_states, 0);
+                kv_ksoff.assign(nb_states, 0);
+                kv_vsoff.assign(nb_states, 0);
+                size_t off = 0;
+                auto add_layer = [&](size_t li, bool attn) {
+                    if (!attn) return;
+                    if (kv_q8) {
+                        const size_t vals = (size_t) g.n_head_kv * kPageCells * g.head_dim;   // int8 bytes
+                        const size_t sc = (size_t) g.n_head_kv * kPageCells * 4;
+                        kv_koff[li] = off; off += vals;
+                        kv_ksoff[li] = off; off += sc;
+                        kv_voff[li] = off; off += vals;
+                        kv_vsoff[li] = off; off += sc;
+                    } else {
+                        const size_t sz = (size_t) g.n_head_kv * kPageCells * g.head_dim * elem;
+                        kv_koff[li] = off; off += sz;
+                        kv_voff[li] = off; off += sz;
+                    }
+                };
+                for (size_t li = 0; li < m->layers.size(); ++li) add_layer(li, m->layers[li].attn);
+                if (m->has_mtp) add_layer(m->layers.size(), m->mtp.attn);
+                kv_page_bytes = off;
+                stage_views[0].kv_koff = kv_koff; stage_views[0].kv_voff = kv_voff;
+                stage_views[0].kv_ksoff = kv_ksoff; stage_views[0].kv_vsoff = kv_vsoff;
+                stage_views[0].kv_page_bytes = kv_page_bytes;
+            }
         }
-        {   // the sessions' caches: said before they fail (a slot's paged K / V at the context, for the attention
+        if (!pipeline) {   // the sessions' caches: said before they fail (a slot's paged K / V at the context, for the attention
             // layers and the MTP block, and its recurrent state)
             size_t n_attn = m->has_mtp ? 1 : 0, n_gdn = 0;
             for (const Layer& L : m->layers) (L.attn ? n_attn : n_gdn) += 1;
@@ -2464,74 +2968,262 @@ struct Engine {
                 }
             }
         }
+        if (pipeline) {
+            size_t kv_total_page = 0;
+            for (int stg = 0; stg < n_stages; ++stg) kv_total_page += stage_views[(size_t) stg].kv_page_bytes;
+            size_t n_gdn = 0;
+            for (const Layer& L : m->layers) if (!L.attn) ++n_gdn;
+            const double per_sess_kv = (double) kv_total_page * (double) page_blocks;
+            const double per_sess_gdn = (double) g.ssm_v_heads * g.ssm_state_size * g.ssm_state_size * 4.0 * n_gdn;
+            std::fprintf(stderr, "strata-q36: layer pipeline: %d stages, %d/%d/%d layers on CUDA %d/%d/%d, KV page %zu total bytes, "
+                         "%d sessions (%.2f GiB KV + %.2f GiB GDN state)\n", n_stages,
+                         m->stage_l1[0] - m->stage_l0[0], n_stages > 1 ? m->stage_l1[1] - m->stage_l0[1] : 0,
+                         n_stages > 2 ? m->stage_l1[2] - m->stage_l0[2] : 0,
+                         m->stage_devices[0], n_stages > 1 ? m->stage_devices[1] : 0, n_stages > 2 ? m->stage_devices[2] : 0,
+                         kv_total_page, n_sess, per_sess_kv * n_sess / (1 << 30), per_sess_gdn * n_sess / (1 << 30));
+            (void) per_sess_gdn;
+        }
         for (Sess& ss : sess) alloc_session(ss);
         {   // the paged KV pool: every page allocated up front (the same VRAM the per-session caches took), then
             // assigned to sessions on demand; pages move to pinned host memory when offloaded.
             kv_pages.assign((size_t) max_pages, KvPage{});
             kv_free.clear();
             kv_free.reserve((size_t) max_pages);
-            std::vector<void*> ptrs((size_t) max_pages, nullptr);
-            for (int pid = 0; pid < max_pages; ++pid) {
-                CK(cudaMalloc((void**) &kv_pages[(size_t) pid].dev, kv_page_bytes));
-                ptrs[(size_t) pid] = kv_pages[(size_t) pid].dev;
-                kv_free.push_back(pid);
+            if (pipeline) {
+                std::vector<std::vector<void*>> ptrs((size_t) n_stages, std::vector<void*>(max_pages, nullptr));
+                for (int pid = 0; pid < max_pages; ++pid) {
+                    kv_pages[(size_t) pid].dev.assign((size_t) n_stages, nullptr);
+                    kv_pages[(size_t) pid].host.assign((size_t) n_stages, nullptr);
+                    for (int stg = 0; stg < n_stages; ++stg) {
+                        CK(cudaSetDevice(stage_views[(size_t) stg].device));
+                        CK(cudaMalloc((void**) &kv_pages[(size_t) pid].dev[(size_t) stg],
+                                      stage_views[(size_t) stg].kv_page_bytes));
+                        ptrs[(size_t) stg][(size_t) pid] = kv_pages[(size_t) pid].dev[(size_t) stg];
+                    }
+                    kv_free.push_back(pid);
+                }
+                std::vector<int32_t> tabs((size_t) n_sess * page_blocks, -1);
+                for (int stg = 0; stg < n_stages; ++stg) {
+                    StageView& v = stage_views[(size_t) stg];
+                    CK(cudaSetDevice(v.device));
+                    CK(cudaMalloc((void**) &v.d_kv_ptrs, (size_t) max_pages * sizeof(void*)));
+                    CK(cudaMemcpy(v.d_kv_ptrs, ptrs[(size_t) stg].data(), ptrs[(size_t) stg].size() * sizeof(void*),
+                                  cudaMemcpyHostToDevice));
+                    CK(cudaMalloc((void**) &v.d_page_tabs, tabs.size() * 4));
+                    CK(cudaMemcpy(v.d_page_tabs, tabs.data(), tabs.size() * 4, cudaMemcpyHostToDevice));
+                    if (stg == 0) { d_kv_ptrs = v.d_kv_ptrs; d_page_tabs = v.d_page_tabs; }
+                }
+                CK(cudaSetDevice(0));
+            } else {
+                std::vector<void*> ptrs((size_t) max_pages, nullptr);
+                for (int pid = 0; pid < max_pages; ++pid) {
+                    kv_pages[(size_t) pid].dev.assign(1, nullptr);
+                    kv_pages[(size_t) pid].host.assign(1, nullptr);
+                    CK(cudaMalloc((void**) &kv_pages[(size_t) pid].dev[0], kv_page_bytes));
+                    ptrs[(size_t) pid] = kv_pages[(size_t) pid].dev[0];
+                    kv_free.push_back(pid);
+                }
+                CK(cudaMalloc((void**) &d_kv_ptrs, (size_t) max_pages * sizeof(void*)));
+                CK(cudaMemcpy(d_kv_ptrs, ptrs.data(), ptrs.size() * sizeof(void*), cudaMemcpyHostToDevice));
+                std::vector<int32_t> tabs((size_t) n_sess * page_blocks, -1);
+                CK(cudaMalloc((void**) &d_page_tabs, tabs.size() * 4));
+                CK(cudaMemcpy(d_page_tabs, tabs.data(), tabs.size() * 4, cudaMemcpyHostToDevice));
+                stage_views[0].d_kv_ptrs = d_kv_ptrs;
+                stage_views[0].d_page_tabs = d_page_tabs;
             }
-            CK(cudaMalloc((void**) &d_kv_ptrs, (size_t) max_pages * sizeof(void*)));
-            CK(cudaMemcpy(d_kv_ptrs, ptrs.data(), ptrs.size() * sizeof(void*), cudaMemcpyHostToDevice));
-            std::vector<int32_t> tabs((size_t) n_sess * page_blocks, -1);
-            CK(cudaMalloc((void**) &d_page_tabs, tabs.size() * 4));
-            CK(cudaMemcpy(d_page_tabs, tabs.data(), tabs.size() * 4, cudaMemcpyHostToDevice));
         }
         if (n_sess > 1) {   // the batch rows' tables: per state index the session pointers, on the device
             const size_t ns = sess[0].conv.size();
-            std::vector<float*> hc(ns * (size_t) n_sess), hs(hc);
-            for (size_t li = 0; li < ns; ++li)
-                for (int s_ = 0; s_ < n_sess; ++s_) {
-                    hc[li * n_sess + s_] = sess[(size_t) s_].conv[li];
-                    hs[li * n_sess + s_] = sess[(size_t) s_].S[li];
+            const int nst = pipeline ? n_stages : 1;
+            for (int stg = 0; stg < nst; ++stg) {
+                if (pipeline) CK(cudaSetDevice(stage_views[(size_t) stg].device));
+                std::vector<float*> hc(ns * (size_t) n_sess, nullptr), hs(hc);
+                const int l0 = pipeline ? m->stage_l0[(size_t) stg] : 0;
+                const int l1 = pipeline ? m->stage_l1[(size_t) stg] : (int) ns;
+                for (int li = l0; li < l1; ++li)
+                    for (int s_ = 0; s_ < n_sess; ++s_) {
+                        hc[(size_t) li * n_sess + s_] = sess[(size_t) s_].conv[(size_t) li];
+                        hs[(size_t) li * n_sess + s_] = sess[(size_t) s_].S[(size_t) li];
+                    }
+                float** ct = nullptr; float** stt = nullptr;
+                CK(cudaMalloc((void**) &ct, hc.size() * sizeof(float*)));
+                CK(cudaMemcpy(ct, hc.data(), hc.size() * sizeof(float*), cudaMemcpyHostToDevice));
+                CK(cudaMalloc((void**) &stt, hs.size() * sizeof(float*)));
+                CK(cudaMemcpy(stt, hs.data(), hs.size() * sizeof(float*), cudaMemcpyHostToDevice));
+                if (pipeline) {
+                    stage_views[(size_t) stg].d_conv_tab = ct;
+                    stage_views[(size_t) stg].d_S_tab = stt;
+                    if (stg == 0) { d_conv_tab = ct; d_S_tab = stt; }
+                } else {
+                    d_conv_tab = ct; d_S_tab = stt;
+                    stage_views[0].d_conv_tab = ct; stage_views[0].d_S_tab = stt;
                 }
-            const std::pair<float***, std::vector<float*>*> tabs[2] = {{&d_conv_tab, &hc}, {&d_S_tab, &hs}};
-            for (const auto& tb : tabs) {
-                CK(cudaMalloc((void**) tb.first, tb.second->size() * sizeof(float*)));
-                CK(cudaMemcpy((void*) *tb.first, tb.second->data(), tb.second->size() * sizeof(float*),
-                              cudaMemcpyHostToDevice));
+                int32_t* rc = dalloc_t<int32_t>(kVerify);
+                int32_t* rs = dalloc_t<int32_t>(kVerify);
+                int32_t* rd = dalloc_t<int32_t>(kVerify);
+                int32_t* gs_ = dalloc_t<int32_t>(kVerify);
+                int32_t* gr = dalloc_t<int32_t>(kVerify);
+                int32_t* gc = dalloc_t<int32_t>(kVerify);
+                if (pipeline) {
+                    StageView& v = stage_views[(size_t) stg];
+                    v.d_rcell = rc; v.d_rslot = rs; v.d_rdelta = rd; v.d_gslot = gs_; v.d_grow0 = gr; v.d_gcnt = gc;
+                    if (stg == 0) {
+                        d_rcell = rc; d_rslot = rs; d_rdelta = rd; d_gslot = gs_; d_grow0 = gr; d_gcnt = gc;
+                    }
+                } else {
+                    d_rcell = rc; d_rslot = rs; d_rdelta = rd; d_gslot = gs_; d_grow0 = gr; d_gcnt = gc;
+                    stage_views[0].d_rcell = rc; stage_views[0].d_rslot = rs; stage_views[0].d_rdelta = rd;
+                    stage_views[0].d_gslot = gs_; stage_views[0].d_grow0 = gr; stage_views[0].d_gcnt = gc;
+                }
             }
-            d_rcell = dalloc_t<int32_t>(kVerify);
-            d_rslot = dalloc_t<int32_t>(kVerify);
-            d_rdelta = dalloc_t<int32_t>(kVerify);
-            d_gslot = dalloc_t<int32_t>(kVerify);
-            d_grow0 = dalloc_t<int32_t>(kVerify);
-            d_gcnt = dalloc_t<int32_t>(kVerify);
+            if (pipeline) CK(cudaSetDevice(0));
             CK(cudaHostAlloc((void**) &hrow, (size_t) 8 * kVerify * 2 * sizeof(int32_t), cudaHostAllocDefault));
         }
         if (vision) {
-            d_mtab = dalloc_t<int32_t>((size_t) ctx * 3);
-            d_map = dalloc_t<int32_t>(T);
-            CK(cudaHostAlloc((void**) &h_map, T * sizeof(int32_t), cudaHostAllocDefault));
+            if (pipeline) {
+                for (int stg = 0; stg < n_stages; ++stg) {
+                    StageView& v = stage_views[(size_t) stg];
+                    CK(cudaSetDevice(v.device));
+                    v.d_mtab = dalloc_t<int32_t>((size_t) ctx * 3);
+                    if (stg == 0) v.d_map = dalloc_t<int32_t>(T);
+                    if (stg == 0) {
+                        d_mtab = v.d_mtab; d_map = v.d_map;
+                    }
+                }
+                CK(cudaSetDevice(0));
+                CK(cudaHostAlloc((void**) &h_map, T * sizeof(int32_t), cudaHostAllocDefault));
+            } else {
+                d_mtab = dalloc_t<int32_t>((size_t) ctx * 3);
+                d_map = dalloc_t<int32_t>(T);
+                CK(cudaHostAlloc((void**) &h_map, T * sizeof(int32_t), cudaHostAllocDefault));
+                stage_views[0].d_mtab = d_mtab; stage_views[0].d_map = d_map;
+            }
         }
-        d_delta = dalloc_t<int32_t>(1);
+        if (pipeline) {
+            for (int stg = 0; stg < n_stages; ++stg) {
+                StageView& v = stage_views[(size_t) stg];
+                CK(cudaSetDevice(v.device));
+                v.d_delta = dalloc_t<int32_t>(1);
+                if (stg == 0) d_delta = v.d_delta;
+            }
+            CK(cudaSetDevice(0));
+        } else {
+            d_delta = dalloc_t<int32_t>(1);
+            stage_views[0].d_delta = d_delta;
+        }
         dense_init();
-        cur = 0;
-        load_cur();
+        if (!pipeline) {
+            cur = 0;
+            load_cur();
+        }
+        if (pipeline) {
+            // stage 0 scratch is already allocated (the code above ran on CUDA0): capture it into view 0,
+            // then allocate the remaining stages' scratch and the chunk pipeline rings.
+            stage_views[0].device = 0;
+            stage_views[0].st = st;
+            stage_views[0].gemm = gemm;
+            stage_views[0].blas = blas;
+            stage_views[0].mctx = mctx;
+            int prev_stage = active_stage;
+            active_stage = 0;
+            capture_view(stage_views[0]);
+            stage_views[0].device = 0;
+            active_stage = prev_stage;
+            for (int stg = 1; stg < n_stages; ++stg) alloc_pipeline_stage(stage_views[(size_t) stg]);
+            // pipeline rings / events: one hidden ring per stage boundary, events created on the device that
+            // records them (stage s) and waited by the next stage's stream
+            if (n_stages > kPipeStages) {
+                std::fprintf(stderr, "strata-q36: --layer-pipeline supports at most %d stages\n", kPipeStages);
+                std::exit(1);
+            }
+            const size_t hb = T * N * sizeof(float);
+            pipe_hidden_pin.assign((size_t) n_stages * pipe_depth, nullptr);
+            pipe_tok_pin.resize((size_t) pipe_depth);
+            pipe_map_pin.resize((size_t) pipe_depth);
+            pipe_pos_pin.resize((size_t) n_stages * pipe_depth);
+            for (int b = 0; b < n_stages; ++b) {
+                CK(cudaSetDevice(stage_views[(size_t) b].device));
+                for (int k = 0; k < pipe_depth; ++k) {
+                    CK(cudaHostAlloc((void**) &pipe_hidden_pin[(size_t) (b * pipe_depth + k)], hb,
+                                     cudaHostAllocPortable));
+                    CK(cudaEventCreateWithFlags(&pipe_ev_out[b][k], cudaEventDisableTiming));
+                }
+            }
+            for (int k = 0; k < pipe_depth; ++k) {
+                CK(cudaHostAlloc((void**) &pipe_tok_pin[(size_t) k], T * sizeof(int32_t), cudaHostAllocPortable));
+                CK(cudaHostAlloc((void**) &pipe_map_pin[(size_t) k], T * sizeof(int32_t), cudaHostAllocPortable));
+            }
+            for (int stg = 0; stg < n_stages; ++stg)
+                for (int k = 0; k < pipe_depth; ++k)
+                    CK(cudaHostAlloc((void**) &pipe_pos_pin[(size_t) (stg * pipe_depth + k)], T * sizeof(int32_t),
+                                     cudaHostAllocPortable));
+            CK(cudaSetDevice(stage_views[(size_t) (n_stages - 1)].device));
+            for (int k = 0; k < pipe_depth; ++k)
+                CK(cudaEventCreateWithFlags(&pipe_ev_done[k], cudaEventDisableTiming));
+            pgraph.assign((size_t) n_stages, std::vector<PipeEGraph>((size_t) n_sess));
+            for (int stg = 0; stg < n_stages; ++stg) {
+                CK(cudaSetDevice(stage_views[(size_t) stg].device));
+                CK(cudaDeviceSynchronize());
+            }
+            CK(cudaSetDevice(0));
+            apply_view(stage_views[0]);
+            active_stage = 0;
+            cur = 0;
+            load_cur();
+        } else {
+            stage_views[0].device = 0;
+            stage_views[0].st = st;
+            stage_views[0].gemm = gemm;
+            stage_views[0].blas = blas;
+            stage_views[0].mctx = mctx;
+            CK(cudaSetDevice(0));
+        }
         CK(cudaDeviceSynchronize());   // every legacy-stream cudaMemset of the buffers above is done
         size_t fr = 0, tot = 0;
         CK(cudaMemGetInfo(&fr, &tot));
         std::fprintf(stderr, "strata-q36: context %d cells, prompt chunk %d%s, KV %s paged%s, %.2f GiB of VRAM free\n", ctx, tmax,
                      m->has_mtp ? ", MTP block loaded" : "", kv_q8 ? "INT8" : (kv_fp16 ? "FP16" : "FP32"),
                      offload_idle ? " (offload-idle)" : "", (double) fr / (1 << 30));
+        if (pipeline) {
+            for (int stg = 0; stg < n_stages; ++stg) {
+                CK(cudaSetDevice(stage_views[(size_t) stg].device));
+                size_t f2 = 0, t2 = 0;
+                CK(cudaMemGetInfo(&f2, &t2));
+                std::fprintf(stderr, "strata-q36: layer pipeline stage %d (CUDA%d): %.2f GiB free after scratch + KV pool\n",
+                             stg, stage_views[(size_t) stg].device, (double) f2 / (1 << 30));
+            }
+            CK(cudaSetDevice(0));
+        }
     }
 
     /// The recurrent state and the cache to a fresh sequence.
     void reset() {
         const auto& g = m->g;
+        if (pipeline) sync_stages();
         if (cur >= 0 && cur < n_sess) ensure_session_state(cur);
         if (cur >= 0 && cur < n_sess && !sess[(size_t) cur].kv_page.empty()) release_session_pages(cur);
-        for (size_t l = 0; l < conv.size(); ++l) {
-            if (conv[l]) CK(cudaMemsetAsync(conv[l], 0, (size_t) g.ssm_conv_channels * (g.ssm_d_conv - 1) * 4, st));
-            if (S[l]) CK(cudaMemsetAsync(S[l], 0, (size_t) g.ssm_v_heads * g.ssm_state_size * g.ssm_state_size * 4, st));
+        if (pipeline) {
+            sync_stages();
+            const int prev = stage_device(active_stage);
+            for (size_t l = 0; l < conv.size(); ++l) {
+                if (!conv[l] && !S[l]) continue;
+                CK(cudaSetDevice(layer_device((int) l)));
+                cudaStream_t lstream = stage_views[(size_t) m->stage_of_layer((int) l)].st;
+                if (conv[l]) CK(cudaMemsetAsync(conv[l], 0, (size_t) g.ssm_conv_channels * (g.ssm_d_conv - 1) * 4, lstream));
+                if (S[l]) CK(cudaMemsetAsync(S[l], 0, (size_t) g.ssm_v_heads * g.ssm_state_size * g.ssm_state_size * 4, lstream));
+            }
+            CK(cudaSetDevice(m->last_device()));
+            CK(cudaMemsetAsync(hlast, 0, (size_t) g.n_embd * 4, stage_views[(size_t) (n_stages - 1)].st));
+            CK(cudaSetDevice(prev));
+            sync_stages();
+        } else {
+            for (size_t l = 0; l < conv.size(); ++l) {
+                if (conv[l]) CK(cudaMemsetAsync(conv[l], 0, (size_t) g.ssm_conv_channels * (g.ssm_d_conv - 1) * 4, st));
+                if (S[l]) CK(cudaMemsetAsync(S[l], 0, (size_t) g.ssm_v_heads * g.ssm_state_size * g.ssm_state_size * 4, st));
+            }
+            CK(cudaMemsetAsync(hlast, 0, (size_t) g.n_embd * 4, st));
+            CK(cudaStreamSynchronize(st));
         }
-        CK(cudaMemsetAsync(hlast, 0, (size_t) g.n_embd * 4, st));
-        CK(cudaStreamSynchronize(st));
         pos = 0;
         sess[(size_t) cur].pos = 0;
         set_delta(0);
@@ -2582,11 +3274,11 @@ struct Engine {
         const void* in0 = q8 ? q : (const void*) x16;
         const MatSlice& s0 = w.slices[0];
         if (dense_peers.empty()) {
-            dense_launch_slice(w, s0, in0, out, T, st, &gemm);
+            dense_launch_slice(w, s0, in0, out, T, st, gemm);
             return;
         }
         dense_prepare(in0, w.n_in, T);
-        dense_launch_slice(w, s0, in0, dense_part0, T, st, &gemm);
+        dense_launch_slice(w, s0, in0, dense_part0, T, st, gemm);
         CK(cudaMemcpy2DAsync(out + s0.row0, (size_t) w.n_out * 4, dense_part0, (size_t) s0.rows * 4,
                              (size_t) s0.rows * 4, (size_t) T, cudaMemcpyDeviceToDevice, st));
         for (DensePeer& dp : dense_peers) {
@@ -2645,7 +3337,7 @@ struct Engine {
         dense_prepare(in0, ws[0]->n_in, T);
         for (int i = 0; i < cnt; ++i) {
             const MatSlice& s0 = ws[i]->slices[0];
-            dense_launch_slice(*ws[i], s0, in0, dense_part0, T, st, &gemm);
+            dense_launch_slice(*ws[i], s0, in0, dense_part0, T, st, gemm);
             CK(cudaMemcpy2DAsync(outs[i] + s0.row0, (size_t) ws[i]->n_out * 4, dense_part0,
                                  (size_t) s0.rows * 4, (size_t) s0.rows * 4, (size_t) T,
                                  cudaMemcpyDeviceToDevice, st));
@@ -2800,7 +3492,7 @@ struct Engine {
     }
     void apply(const Mat& w, const void* q, float* out, int T) {
         if (w.split()) { dense_apply(w, q, out, T); return; }
-        if (T > kGemmT) gemm.native((const uint16_t*) x16, w.type, w.d, out, T, w.n_out, w.n_in);
+        if (T > kGemmT) gemm->native((const uint16_t*) x16, w.type, w.d, out, T, w.n_out, w.n_in);
         else mmq(w, q, out, T);
     }
     /// x [T][n] -> its q8_1 image (T contiguous columns: one vector of T * n), for every matrix that reads x.
@@ -3433,6 +4125,71 @@ struct Engine {
         }
         if (heads > 0) head_rows(hmain + (size_t) (T - heads) * N, heads, logits, pick);
     }
+    // ---- --layer-pipeline execution: one stage's layers (active view), and the serial multi-stage chain (decode / rows / verify)
+    void pipeline_stage_layers(int s, int T, int64_t p0, int heads, bool verify, bool graph_mode) {
+        const auto& g = m->g;
+        const int N = (int) g.n_embd;
+        const int l0 = m->stage_l0[(size_t) s], l1 = m->stage_l1[(size_t) s];
+        if (s == 0) {
+            K::iq_embed_rows(m->embd_type, m->embd, m->embd_row, tok, T, N, x, st);
+            if (map_on) k_put_rows<<<T, kThreads, 0, st>>>(x, d_img, d_map, N);
+            k_rms<<<T, kThreads, 0, st>>>(x, m->layers[0].attn_norm, h, N, m->eps);
+        } else {
+            k_rms<<<T, kThreads, 0, st>>>(x, m->layers[(size_t) l0].attn_norm, h, N, m->eps);
+        }
+        for (int l = l0; l < l1; ++l) {
+            const bool last_layer = (l + 1 == l1);
+            const bool final_model = (s == n_stages - 1) && last_layer;
+            const float* wn = final_model ? m->out_norm
+                                         : (last_layer ? nullptr : m->layers[(size_t) (l + 1)].attn_norm);
+            float* hout = final_model ? hmain : h;
+            layer(m->layers[(size_t) l], (size_t) l, T, p0, pos0, graph_mode, verify, wn, hout);
+        }
+        if (s == n_stages - 1 && heads > 0)
+            head_rows(hmain + (size_t) (T - heads) * N, heads, logits, pick);
+    }
+    /// A single job (decode token / decode rows window / verify window) chained through the stages with pinned-hidden
+    /// handoffs; the caller has staged tokens on stage 0 and the rows metadata on every stage.
+    void pipeline_run_serial(int T, int64_t p0, int heads, bool verify, bool map_on0) {
+        const int N = (int) m->g.n_embd;
+        const size_t hb = (size_t) T * (size_t) N * 4;
+        const bool rm = rows_mode;
+        const int rg = rows_G;
+        for (int s = 0; s < n_stages; ++s) {
+            use_stage(s);
+            StageView& v = stage_views[(size_t) s];
+            if (s > 0) {
+                CK(cudaStreamWaitEvent(v.st, pipe_ev_out[s - 1][0], 0));
+                CK(cudaMemcpyAsync(v.x, pipe_hidden_pin[(size_t) ((s - 1) * pipe_depth)], hb, cudaMemcpyHostToDevice, v.st));
+            }
+            int32_t* pin = pipe_pos_pin[(size_t) (s * pipe_depth)];
+            pin[0] = (int32_t) p0;
+            CK(cudaMemcpyAsync(v.pos0, pin, 4, cudaMemcpyHostToDevice, v.st));
+            mtab_now = (!rm && img_active && p0 < img_prompt_cells) ? v.d_mtab : nullptr;
+            map_on = (s == 0 && map_on0);
+            xq_ready = false; xq_post = false; grouped_by_route = false;
+            rows_mode = rm; rows_G = rg;
+            const bool graph_ok = use_graph && !verify && !img_active && !(s == 0 && map_on0);
+            const bool use_g = graph_ok && (rm || (T == 1 && heads > 0));
+            auto stage_body = [&] {
+                pipeline_stage_layers(s, T, p0, s == n_stages - 1 ? heads : 0, verify, use_g);
+            };
+            if (use_g) {
+                const int row_key = (verify ? 2000 : 1000) + rg * 10 + (T - rg);
+                cudaGraphExec_t& gx = rm ? pgraph[(size_t) s][0].row[row_key] : pgraph[(size_t) s][(size_t) cur].g1;
+                pipe_graph_exec(gx, v.st, stage_body);
+            } else {
+                stage_body();
+            }
+            if (s + 1 < n_stages) {
+                CK(cudaMemcpyAsync(pipe_hidden_pin[(size_t) (s * pipe_depth)], v.x, hb, cudaMemcpyDeviceToHost, v.st));
+                CK(cudaEventRecord(pipe_ev_out[s][0], v.st));
+            } else {
+                CK(cudaMemcpyAsync(hlast, v.hmain + (size_t) (T - 1) * N, (size_t) N * 4, cudaMemcpyDeviceToDevice, v.st));
+            }
+        }
+    }
+
     bool head_split() const { return m && m->head_parts.size() >= 2; }
     bool ensure_head_split() {
         if (head_inited) return !head_fail;
@@ -3592,6 +4349,22 @@ struct Engine {
     void commit(int n_keep) {
         const auto& g = m->g;
         const int HK = (int) g.ssm_k_heads, HV = (int) g.ssm_v_heads, C = (int) g.ssm_conv_channels;
+        if (pipeline) {
+            for (int s = 0; s < n_stages; ++s) {
+                use_stage(s);
+                const int l0 = m->stage_l0[(size_t) s], l1 = m->stage_l1[(size_t) s];
+                for (int l = l0; l < l1; ++l) {
+                    const Layer& L = m->layers[(size_t) l];
+                    if (L.attn) continue;
+                    k_conv_seq<<<C / 128, 128, 0, st>>>(conv[(size_t) l], v_qkv[(size_t) l], L.conv, hc, C, 2 * HK, m->eps,
+                                                         n_keep, true);
+                    k_gdn_seq<<<HV, dim3(128, 4), 0, st>>>(S[(size_t) l], v_hc[(size_t) l], C, v_alpha[(size_t) l],
+                                                           v_beta[(size_t) l], z, L.ssm_norm, m->eps, nullptr, HK, HV,
+                                                           n_keep, true);
+                }
+            }
+            return;
+        }
         for (size_t l = 0; l < m->layers.size(); ++l) {
             const Layer& L = m->layers[l];
             if (L.attn) continue;
@@ -4048,6 +4821,13 @@ struct Engine {
         CK(cudaDeviceSynchronize());
     }
     void reset_graphs() {
+        for (auto& v : pgraph)
+            for (PipeEGraph& pg : v) {
+                if (pg.g1) { CK(cudaGraphExecDestroy(pg.g1)); pg.g1 = nullptr; }
+                for (auto& kv : pg.row)
+                    if (kv.second) { CK(cudaGraphExecDestroy(kv.second)); kv.second = nullptr; }
+                pg.row.clear();
+            }
         for (GSet& gset : gsets) {
             for (cudaGraphExec_t* g : {&gset.g1, &gset.gm1})
                 if (*g) { CK(cudaGraphExecDestroy(*g)); *g = nullptr; }
@@ -4080,6 +4860,32 @@ struct Engine {
     void set_images(const std::vector<float>& rows, const std::vector<int32_t>& cell_row, const std::vector<int32_t>& mrope,
                     int64_t n_prompt, int32_t delta) {
         const size_t need = rows.size();
+        if (pipeline) {
+            sync_stages();
+            const int prev = stage_device(active_stage);
+            StageView& v0 = stage_views[0];
+            CK(cudaSetDevice(v0.device));
+            if (need > v0.img_cap) {
+                CK(cudaDeviceSynchronize());
+                if (v0.d_img) CK(cudaFree(v0.d_img));
+                CK(cudaMalloc((void**) &v0.d_img, need * 4));
+                v0.img_cap = need;
+            }
+            if (active_stage == 0) { d_img = v0.d_img; img_cap = v0.img_cap; }
+            if (need) CK(cudaMemcpy(v0.d_img, rows.data(), need * 4, cudaMemcpyHostToDevice));
+            for (int stg = 0; stg < n_stages; ++stg) {
+                StageView& v = stage_views[(size_t) stg];
+                if (!v.d_mtab) continue;
+                CK(cudaSetDevice(v.device));
+                CK(cudaMemcpy(v.d_mtab, mrope.data(), mrope.size() * 4, cudaMemcpyHostToDevice));
+            }
+            CK(cudaSetDevice(prev));
+            img_map = cell_row;
+            img_prompt_cells = n_prompt;
+            img_active = true;
+            set_delta(delta);
+            return;
+        }
         if (need > img_cap) {
             CK(cudaDeviceSynchronize());
             if (d_img) CK(cudaFree(d_img));
@@ -4097,6 +4903,9 @@ struct Engine {
         img_map.clear();
         img_active = false;
         img_prompt_cells = 0;
+        if (pipeline) {
+            for (StageView& v : stage_views) { v.mtab_now = nullptr; v.map_on = false; }
+        }
         mtab_now = nullptr;
         map_on = false;
         set_delta(0);
@@ -4120,6 +4929,131 @@ struct Engine {
         }
     }
 
+    /// --layer-pipeline process(): a decode token through the stages, or a prompt split into chunks run as a
+    /// three-stage software pipeline (stage 0 on chunk n+1 while stage 1 runs chunk n and stage 2 chunk n-1), with
+    /// pinned hidden rings and per-stage events; only stage boundaries move activations.
+    template <class OnChunk>
+    int64_t process_pipeline(const int32_t* toks, int64_t n, OnChunk on_chunk) {
+        const auto& g = m->g;
+        const int N = (int) g.n_embd;
+        if (n == 1) {
+            sync_stages();
+            ensure_session_pages(cur, pos + 1);
+            kv_upload_page_row(cur, true);
+            StageView& v0 = stage_views[0];
+            pipe_tok_pin[0][0] = toks[0];
+            CK(cudaSetDevice(v0.device));
+            CK(cudaMemcpyAsync(v0.tok, pipe_tok_pin[0], 4, cudaMemcpyHostToDevice, v0.st));
+            bool map_on0 = false;
+            if (img_active) {
+                const int32_t mv = pos < (int64_t) img_map.size() ? img_map[(size_t) pos] : -1;
+                if (mv >= 0) {
+                    pipe_map_pin[0][0] = mv;
+                    CK(cudaMemcpyAsync(v0.d_map, pipe_map_pin[0], 4, cudaMemcpyHostToDevice, v0.st));
+                    map_on0 = true;
+                }
+            }
+            rows_mode = false;
+            pipeline_run_serial(1, pos, 1, false, map_on0);
+            pos += 1;
+            after_rows(1);
+            on_chunk(1);
+            return 1;
+        }
+        sync_stages();
+        ensure_session_pages(cur, pos + n);
+        kv_upload_page_row(cur, true);
+        const int64_t pos_base = pos;
+        const int nchunks = (int) ((n + tmax - 1) / tmax);
+        const int K = std::min(pipe_depth, std::max(1, nchunks));
+        auto chunk_T = [&](int c) -> int { return (int) std::min<int64_t>(tmax, n - (int64_t) c * tmax); };
+        auto processed_tokens = [&](int upto) -> int64_t {
+            int64_t t = 0;
+            for (int c = 0; c < upto; ++c) t += chunk_T(c);
+            return t;
+        };
+        auto launch_chunk = [&](int c) {
+            const int64_t off = (int64_t) c * tmax;
+            const int T = chunk_T(c);
+            const int slot = c % K;
+            const int64_t p0 = pos_base + off;
+            std::memcpy(pipe_tok_pin[(size_t) slot], toks + off, (size_t) T * sizeof(int32_t));
+            bool map_on0 = false;
+            const bool mtab_flag = img_active && p0 < img_prompt_cells;
+            if (img_active) {
+                bool any = false;
+                int32_t* mp = pipe_map_pin[(size_t) slot];
+                for (int j = 0; j < T; ++j) {
+                    const int64_t cell = p0 + j;
+                    const int32_t mv = cell < (int64_t) img_map.size() ? img_map[(size_t) cell] : -1;
+                    mp[j] = mv;
+                    any = any || mv >= 0;
+                }
+                map_on0 = any;
+            }
+            const size_t hb = (size_t) T * (size_t) N * 4;
+            for (int s = 0; s < n_stages; ++s) {
+                use_stage(s);
+                StageView& v = stage_views[(size_t) s];
+                if (s == 0) {
+                    CK(cudaMemcpyAsync(v.tok, pipe_tok_pin[(size_t) slot], (size_t) T * 4, cudaMemcpyHostToDevice, v.st));
+                    if (map_on0)
+                        CK(cudaMemcpyAsync(v.d_map, pipe_map_pin[(size_t) slot], (size_t) T * 4,
+                                           cudaMemcpyHostToDevice, v.st));
+                } else {
+                    CK(cudaStreamWaitEvent(v.st, pipe_ev_out[s - 1][slot], 0));
+                    CK(cudaMemcpyAsync(v.x, pipe_hidden_pin[(size_t) ((s - 1) * pipe_depth + slot)], hb,
+                                       cudaMemcpyHostToDevice, v.st));
+                }
+                int32_t* ppin = pipe_pos_pin[(size_t) (s * pipe_depth + slot)];
+                ppin[0] = (int32_t) p0;
+                CK(cudaMemcpyAsync(v.pos0, ppin, 4, cudaMemcpyHostToDevice, v.st));
+                mtab_now = mtab_flag ? v.d_mtab : nullptr;
+                map_on = (s == 0 && map_on0);
+                xq_ready = false; xq_post = false; grouped_by_route = false;
+                rows_mode = false; rows_G = 0;
+                pipeline_stage_layers(s, T, p0, (s == n_stages - 1 && c == nchunks - 1) ? 1 : 0, false, false);
+                if (s + 1 < n_stages) {
+                    CK(cudaMemcpyAsync(pipe_hidden_pin[(size_t) (s * pipe_depth + slot)], v.x, hb,
+                                       cudaMemcpyDeviceToHost, v.st));
+                    CK(cudaEventRecord(pipe_ev_out[s][slot], v.st));
+                } else {
+                    CK(cudaMemcpyAsync(hlast, v.hmain + (size_t) (T - 1) * N, (size_t) N * 4,
+                                       cudaMemcpyDeviceToDevice, v.st));
+                    CK(cudaEventRecord(pipe_ev_done[slot], v.st));
+                }
+            }
+        };
+        int next_launch = 0, next_cb = 0;
+        while (next_launch < nchunks && next_launch < K) launch_chunk(next_launch++);
+        while (next_cb < nchunks) {
+            const int slot = next_cb % K;
+            CK(cudaSetDevice(stage_views[(size_t) (n_stages - 1)].device));
+            CK(cudaEventSynchronize(pipe_ev_done[slot]));
+            const int64_t done = processed_tokens(next_cb + 1);
+            pos = pos_base + done;
+            const bool cont = on_chunk(done);
+            ++next_cb;
+            if (cont) {
+                if (next_launch < nchunks) launch_chunk(next_launch++);
+            } else {
+                while (next_cb < next_launch) {
+                    const int sl = next_cb % K;
+                    CK(cudaEventSynchronize(pipe_ev_done[sl]));
+                    ++next_cb;
+                }
+                sync_stages();
+                const int64_t proc = processed_tokens(next_cb);
+                pos = pos_base + proc;
+                return proc;
+            }
+        }
+        sync_stages();
+        const int64_t proc = processed_tokens(nchunks);
+        pos = pos_base + proc;
+        return proc;
+    }
+
     /// The tokens at the current position: a prompt in chunks (eager), one token from the decode graph.  The last
     /// token's logits stay in `logits` (its greedy pick in `pick`), hlast its normed hidden.  With the MTP block the
     /// prompt also runs through it (its K / V for every position: row q reads h_{q-1} and token q).  on_chunk(done) runs
@@ -4134,6 +5068,7 @@ struct Engine {
                 return on_chunk_(done);
             }
         };
+        if (pipeline) return process_pipeline(toks, n, on_chunk);
         if (n == 1) {
             CK(cudaStreamSynchronize(st));   // the pinned staging is free again
             ensure_session_pages(cur, pos + 1);
@@ -4207,6 +5142,58 @@ struct Engine {
     /// row's logits in `logits`.  Without verify the sessions' positions advance by their rows.
     void run_rows(const Group* gr, int G, bool verify) {
         sess[(size_t) cur].pos = pos;
+        if (pipeline) {
+            sync_stages();
+            int64_t pmax = 0;
+            int T = 0;
+            for (int g = 0; g < G; ++g) {
+                const Sess& ss = sess[(size_t) gr[g].slot];
+                hrow_gslot()[g] = gr[g].slot;
+                hrow_grow0()[g] = T;
+                hrow_gcnt()[g] = gr[g].n;
+                for (int j = 0; j < gr[g].n; ++j) {
+                    hrow_tok()[T] = gr[g].tok[j];
+                    hrow_cell()[T] = (int32_t) (ss.pos + j);
+                    hrow_slot()[T] = gr[g].slot;
+                    hrow_delta()[T] = ss.rdelta;
+                    ++T;
+                }
+                pmax = std::max<int64_t>(pmax, ss.pos + gr[g].n - 1);
+            }
+            for (int g = 0; g < G; ++g) ensure_session_pages(gr[g].slot, sess[(size_t) gr[g].slot].pos + gr[g].n);
+            for (int s = 0; s < n_stages; ++s) {
+                use_stage(s);
+                if (s == 0) CK(cudaMemcpyAsync(tok, hrow_tok(), (size_t) T * 4, cudaMemcpyHostToDevice, st));
+                CK(cudaMemcpyAsync(d_rcell, hrow_cell(), (size_t) T * 4, cudaMemcpyHostToDevice, st));
+                CK(cudaMemcpyAsync(d_rslot, hrow_slot(), (size_t) T * 4, cudaMemcpyHostToDevice, st));
+                CK(cudaMemcpyAsync(d_rdelta, hrow_delta(), (size_t) T * 4, cudaMemcpyHostToDevice, st));
+                CK(cudaMemcpyAsync(d_gslot, hrow_gslot(), (size_t) G * 4, cudaMemcpyHostToDevice, st));
+                CK(cudaMemcpyAsync(d_grow0, hrow_grow0(), (size_t) G * 4, cudaMemcpyHostToDevice, st));
+                CK(cudaMemcpyAsync(d_gcnt, hrow_gcnt(), (size_t) G * 4, cudaMemcpyHostToDevice, st));
+                for (int g = 0; g < G; ++g) {
+                    const int sid = gr[g].slot;
+                    CK(cudaMemcpyAsync((uint8_t*) d_page_tabs + (size_t) sid * page_blocks * 4,
+                                       sess[(size_t) sid].kv_page.data(), (size_t) page_blocks * 4,
+                                       cudaMemcpyHostToDevice, st));
+                }
+            }
+            StageView& vl = stage_views[(size_t) (n_stages - 1)];
+            CK(cudaSetDevice(vl.device));
+            rows_mode = true;
+            rows_G = G;
+            rows_deferred = true;
+            pipeline_run_serial(T, pmax, T, verify, false);
+            rows_deferred = false;
+            rows_mode = false;
+            CK(cudaMemcpyAsync(hrow_pick(), vl.pick, (size_t) T * 4, cudaMemcpyDeviceToHost, vl.st));
+            CK(cudaStreamSynchronize(vl.st));
+            for (int r = 0; r < T; ++r) rows_pick[r] = hrow_pick()[r];
+            if (!verify)
+                for (int g = 0; g < G; ++g) sess[(size_t) gr[g].slot].pos += gr[g].n;
+            pos = sess[(size_t) cur].pos;
+            rows_G_last = G;
+            return;
+        }
         CK(cudaStreamSynchronize(st));   // the pinned staging is free again
         int64_t pmax = 0;
         int T = 0;
@@ -4266,6 +5253,31 @@ struct Engine {
         const int HK = (int) g.ssm_k_heads, HV = (int) g.ssm_v_heads, C = (int) g.ssm_conv_channels;
         sess[(size_t) cur].pos = pos;
         for (int i = 0; i < G; ++i) hrow_gcnt()[i] = keep[i];   // (hrow's slot / first-row words are the window's, unchanged)
+        if (pipeline) {
+            sync_stages();
+            for (int s = 0; s < n_stages; ++s) {
+                use_stage(s);
+                CK(cudaMemcpyAsync(d_gcnt, hrow_gcnt(), (size_t) G * 4, cudaMemcpyHostToDevice, st));
+                rows_mode = true;
+                rows_G = G;
+                const int l0 = m->stage_l0[(size_t) s], l1 = m->stage_l1[(size_t) s];
+                for (int l = l0; l < l1; ++l) {
+                    const Layer& L = m->layers[(size_t) l];
+                    if (L.attn) continue;
+                    k_conv_seq<<<dim3(C / 128, G), 128, 0, st>>>(nullptr, v_qkv[(size_t) l], L.conv, hc, C, 2 * HK, m->eps, 1,
+                                                                 true, d_conv_tab + (size_t) l * n_sess, d_gslot,
+                                                                 d_grow0, d_gcnt);
+                    k_gdn_seq<<<dim3(HV, G), dim3(128, 4), 0, st>>>(nullptr, v_hc[(size_t) l], C, v_alpha[(size_t) l],
+                                                                    v_beta[(size_t) l], z, L.ssm_norm, m->eps, nullptr, HK,
+                                                                    HV, 1, true, d_S_tab + (size_t) l * n_sess, d_gslot,
+                                                                    d_grow0, d_gcnt);
+                }
+            }
+            sync_stages();
+            for (int i = 0; i < G; ++i) sess[(size_t) gr[i].slot].pos += keep[i];
+            pos = sess[(size_t) cur].pos;
+            return;
+        }
         CK(cudaMemcpyAsync(d_gcnt, hrow_gcnt(), (size_t) G * 4, cudaMemcpyHostToDevice, st));
         rows_mode = true;
         rows_G = G;
@@ -4354,6 +5366,14 @@ struct Engine {
             }
             return;
         }
+        if (pipeline) {
+            StageView& v = stage_views[(size_t) (n_stages - 1)];
+            CK(cudaSetDevice(v.device));
+            CK(cudaMemcpyAsync(out.data(), v.logits + (size_t) r * m->g.n_vocab, out.size() * 4,
+                               cudaMemcpyDeviceToHost, v.st));
+            CK(cudaStreamSynchronize(v.st));
+            return;
+        }
         CK(cudaMemcpyAsync(out.data(), logits + (size_t) r * m->g.n_vocab, out.size() * 4, cudaMemcpyDeviceToHost, st));
         CK(cudaStreamSynchronize(st));
     }
@@ -4362,6 +5382,13 @@ struct Engine {
     void hidden_host(std::vector<float>& out) {
         const size_t N = (size_t) m->g.n_embd;
         out.resize(N);
+        if (pipeline) {
+            StageView& v = stage_views[(size_t) (n_stages - 1)];
+            CK(cudaSetDevice(v.device));
+            CK(cudaMemcpyAsync(out.data(), hlast, N * 4, cudaMemcpyDeviceToHost, v.st));
+            CK(cudaStreamSynchronize(v.st));
+            return;
+        }
         CK(cudaMemcpyAsync(out.data(), hlast, N * 4, cudaMemcpyDeviceToHost, st));
         CK(cudaStreamSynchronize(st));
     }
@@ -4377,6 +5404,84 @@ struct Engine {
         if (ss.active) { err = "session busy"; return false; }
         ensure_session_state(slot);
         if (slot == cur) ss.pos = pos;
+        if (pipeline) {
+            const auto& g = m->g;
+            sync_stages();
+            const int prev = stage_device(active_stage);
+            std::ofstream f(path, std::ios::binary | std::ios::trunc);
+            if (!f) { err = "cannot open checkpoint for writing: " + path; return false; }
+            auto wr = [&](const void* p, size_t n) { if (n) f.write((const char*) p, (std::streamsize) n); };
+            size_t pbytes_total = 0;
+            for (int stg = 0; stg < n_stages; ++stg) pbytes_total += stage_views[(size_t) stg].kv_page_bytes;
+            const uint32_t magic0 = 0x5143364Bu, version = 2;
+            const uint32_t elem = (uint32_t) kv_type();
+            const uint32_t nstates = (uint32_t) ss.conv.size();
+            const uint64_t pbytes = (uint64_t) pbytes_total;
+            const int64_t pos64 = ss.pos;
+            const uint32_t ctx32 = (uint32_t) ctx, blocks32 = (uint32_t) page_blocks;
+            const uint32_t nlive = (uint32_t) ss.live.size(), nimgs = (uint32_t) ss.imgs.size();
+            wr(&magic0, 4); wr(&version, 4); wr(&elem, 4); wr(&nstates, 4); wr(&ctx32, 4); wr(&blocks32, 4);
+            wr(&pbytes, 8); wr(&pos64, 8); wr(&ss.rdelta, 4); wr(&nlive, 4); wr(&nimgs, 4);
+            wr(ss.live.data(), (size_t) nlive * 4);
+            for (const ImgKey& k : ss.imgs) { wr(&k.cell, 8); wr(&k.n, 8); wr(&k.hash, 8); }
+            std::vector<uint8_t> buf;
+            const size_t cbytes = (size_t) g.ssm_conv_channels * (g.ssm_d_conv - 1) * 4;
+            const size_t sbytes = (size_t) g.ssm_v_heads * g.ssm_state_size * g.ssm_state_size * 4;
+            for (size_t l = 0; l < ss.conv.size(); ++l) {
+                const uint8_t has = ss.conv[l] ? 1 : 0;
+                wr(&has, 1);
+                if (!has) continue;
+                CK(cudaSetDevice(layer_device((int) l)));
+                buf.resize(cbytes);
+                CK(cudaMemcpy(buf.data(), ss.conv[l], cbytes, cudaMemcpyDeviceToHost));
+                wr(buf.data(), cbytes);
+                buf.resize(sbytes);
+                CK(cudaMemcpy(buf.data(), ss.S[l], sbytes, cudaMemcpyDeviceToHost));
+                wr(buf.data(), sbytes);
+            }
+            CK(cudaSetDevice(m->last_device()));
+            buf.resize((size_t) g.n_embd * 4);
+            CK(cudaMemcpy(buf.data(), ss.hlast, buf.size(), cudaMemcpyDeviceToHost));
+            wr(buf.data(), buf.size());
+            const int nb = (int) std::min<int64_t>((int64_t) page_blocks, (ss.pos + kPageCells - 1) / kPageCells);
+            const uint32_t nb32 = (uint32_t) nb;
+            wr(&nb32, 4);
+            for (int blk = 0; blk < nb; ++blk) {
+                const int pid = ss.kv_page[(size_t) blk];
+                bool present = false;
+                if (pid >= 0) {
+                    for (int stg = 0; stg < n_stages; ++stg)
+                        if (kv_pages[(size_t) pid].dev[(size_t) stg] || kv_pages[(size_t) pid].host[(size_t) stg])
+                            present = true;
+                }
+                const uint8_t pr = present ? 1 : 0;
+                wr(&pr, 1);
+                for (int stg = 0; stg < n_stages; ++stg) {
+                    const size_t bytes = stage_views[(size_t) stg].kv_page_bytes;
+                    if (!present) {
+                        buf.assign(bytes, 0);
+                        wr(buf.data(), bytes);
+                        continue;
+                    }
+                    KvPage& pg = kv_pages[(size_t) pid];
+                    if (pg.dev[(size_t) stg]) {
+                        CK(cudaSetDevice(stage_views[(size_t) stg].device));
+                        buf.resize(bytes);
+                        CK(cudaMemcpy(buf.data(), pg.dev[(size_t) stg], bytes, cudaMemcpyDeviceToHost));
+                        wr(buf.data(), bytes);
+                    } else if (pg.host[(size_t) stg]) {
+                        wr(pg.host[(size_t) stg], bytes);
+                    } else {
+                        buf.assign(bytes, 0);
+                        wr(buf.data(), bytes);
+                    }
+                }
+            }
+            CK(cudaSetDevice(prev));
+            f.flush();
+            if (!f) { err = "checkpoint write failed"; return false; }
+            return true;
+        }
         CK(cudaStreamSynchronize(st));
         const auto& g = m->g;
         std::ofstream f(path, std::ios::binary | std::ios::trunc);
@@ -4416,7 +5521,7 @@ struct Engine {
         std::vector<uint8_t> zeros;
         for (int blk = 0; blk < nb; ++blk) {
             const int pid = ss.kv_page[(size_t) blk];
-            const uint8_t present = (pid >= 0 && (kv_pages[(size_t) pid].dev || kv_pages[(size_t) pid].host)) ? 1 : 0;
+            const uint8_t present = (pid >= 0 && (kv_pages[(size_t) pid].dev[0] || kv_pages[(size_t) pid].host[0])) ? 1 : 0;
             wr(&present, 1);
             if (!present) {
                 zeros.assign(kv_page_bytes, 0);
@@ -4424,12 +5529,12 @@ struct Engine {
                 continue;
             }
             KvPage& pg = kv_pages[(size_t) pid];
-            if (pg.dev) {
+            if (pg.dev[0]) {
                 buf.resize(kv_page_bytes);
-                CK(cudaMemcpy(buf.data(), pg.dev, kv_page_bytes, cudaMemcpyDeviceToHost));
+                CK(cudaMemcpy(buf.data(), pg.dev[0], kv_page_bytes, cudaMemcpyDeviceToHost));
                 wr(buf.data(), buf.size());
             } else {
-                wr(pg.host, kv_page_bytes);
+                wr(pg.host[0], kv_page_bytes);
             }
         }
         f.flush();
@@ -4446,6 +5551,111 @@ struct Engine {
         std::ifstream f(path, std::ios::binary);
         if (!f) { err = "cannot open checkpoint: " + path; return false; }
         auto rd = [&](void* p, size_t n) -> bool { if (!n) return true; f.read((char*) p, (std::streamsize) n); return (bool) f; };
+        if (pipeline) {
+            if (slot < 0) slot = cur;
+            if (slot < 0 || slot >= n_sess) { err = "bad slot"; return false; }
+            Sess& sp = sess[(size_t) slot];
+            if (sp.active) { err = "session busy"; return false; }
+            ensure_session_state(slot);
+            sync_stages();
+            uint32_t magic0 = 0, version = 0, elem = 0, nstates = 0, ctx32 = 0, blocks32 = 0;
+            uint64_t pbytes = 0;
+            int64_t pos64 = 0;
+            int32_t rdelta = 0;
+            uint32_t nlive = 0, nimgs = 0;
+            if (!rd(&magic0, 4) || !rd(&version, 4) || magic0 != 0x5143364Bu || (version != 1 && version != 2)) {
+                err = "not a q36 session checkpoint"; return false;
+            }
+            if (!rd(&elem, 4) || !rd(&nstates, 4) || !rd(&ctx32, 4) || !rd(&blocks32, 4) || !rd(&pbytes, 8) ||
+                !rd(&pos64, 8) || !rd(&rdelta, 4) || !rd(&nlive, 4) || !rd(&nimgs, 4)) {
+                err = "truncated checkpoint header"; return false;
+            }
+            size_t pbytes_total = 0;
+            for (int stg = 0; stg < n_stages; ++stg) pbytes_total += stage_views[(size_t) stg].kv_page_bytes;
+            const uint32_t want_elem = (uint32_t) (version == 1 ? (kv_fp16 ? 1 : 0) : kv_type());
+            const bool elem_ok = version == 1 ? ((kv_type() <= KV_F16) && (elem == (uint32_t) (kv_fp16 ? 2 : 4)))
+                                              : (elem == (uint32_t) kv_type());
+            if (!elem_ok || ctx32 != (uint32_t) ctx || blocks32 != (uint32_t) page_blocks ||
+                pbytes != (uint64_t) pbytes_total || nstates != (uint32_t) sp.conv.size() || pos64 < 0 || pos64 > ctx) {
+                err = "checkpoint does not match this engine (kv/ctx/layers)"; return false;
+            }
+            (void) want_elem;
+            if (nlive > (uint32_t) ctx || nimgs > 4096 || (uint64_t) nlive * 4 + (uint64_t) nimgs * 24 + 4096 > 64 * 1024 * 1024) {
+                err = "checkpoint metadata out of range"; return false;
+            }
+            std::vector<int32_t> live(nlive);
+            if (!rd(live.data(), live.size() * 4)) { err = "truncated live tokens"; return false; }
+            std::vector<ImgKey> imgs(nimgs);
+            for (uint32_t i = 0; i < nimgs; ++i)
+                if (!rd(&imgs[i].cell, 8) || !rd(&imgs[i].n, 8) || !rd(&imgs[i].hash, 8)) {
+                    err = "truncated images"; return false;
+                }
+            const size_t cbytes = (size_t) g.ssm_conv_channels * (g.ssm_d_conv - 1) * 4;
+            const size_t sbytes = (size_t) g.ssm_v_heads * g.ssm_state_size * g.ssm_state_size * 4;
+            std::vector<std::vector<uint8_t>> conv_idx(nstates), S_idx(nstates);
+            for (uint32_t l = 0; l < nstates; ++l) {
+                uint8_t has = 0;
+                if (!rd(&has, 1)) { err = "truncated state flags"; return false; }
+                const bool expect = sp.conv[l] != nullptr;
+                if (has && !expect) { err = "checkpoint state layout mismatch"; return false; }
+                if (!has) continue;
+                conv_idx[l].resize(cbytes);
+                S_idx[l].resize(sbytes);
+                if (!rd(conv_idx[l].data(), cbytes) || !rd(S_idx[l].data(), sbytes)) {
+                    err = "truncated recurrent state"; return false;
+                }
+            }
+            std::vector<uint8_t> hlast_b((size_t) g.n_embd * 4);
+            if (!rd(hlast_b.data(), hlast_b.size())) { err = "truncated hlast"; return false; }
+            uint32_t nb32 = 0;
+            if (!rd(&nb32, 4) || nb32 > (uint32_t) page_blocks) { err = "bad checkpoint page count"; return false; }
+            const int nb = (int) nb32;
+            sync_stages();
+            const int prev = stage_device(active_stage);
+            for (int& pid : sp.kv_page) { if (pid >= 0) kv_release_page(pid); pid = -1; }
+            std::vector<uint8_t> seg;
+            for (int blk = 0; blk < nb; ++blk) {
+                uint8_t present = 0;
+                if (!rd(&present, 1)) { err = "truncated page flag"; return false; }
+                const int pid = kv_take_page();
+                if (pid < 0) { err = "paged KV pool exhausted"; return false; }
+                for (int stg = 0; stg < n_stages; ++stg) {
+                    const size_t bytes = stage_views[(size_t) stg].kv_page_bytes;
+                    seg.resize(bytes);
+                    if (!rd(seg.data(), bytes)) { err = "truncated page data"; return false; }
+                    CK(cudaSetDevice(stage_views[(size_t) stg].device));
+                    if (present)
+                        CK(cudaMemcpy(kv_pages[(size_t) pid].dev[(size_t) stg], seg.data(), bytes, cudaMemcpyHostToDevice));
+                    else
+                        CK(cudaMemset(kv_pages[(size_t) pid].dev[(size_t) stg], 0, bytes));
+                }
+                sp.kv_page[(size_t) blk] = pid;
+            }
+            for (uint32_t l = 0; l < nstates; ++l) {
+                if (!sp.conv[l]) continue;
+                CK(cudaSetDevice(layer_device((int) l)));
+                if (conv_idx[l].empty()) {
+                    CK(cudaMemset(sp.conv[l], 0, cbytes));
+                    CK(cudaMemset(sp.S[l], 0, sbytes));
+                } else {
+                    CK(cudaMemcpy(sp.conv[l], conv_idx[l].data(), cbytes, cudaMemcpyHostToDevice));
+                    CK(cudaMemcpy(sp.S[l], S_idx[l].data(), sbytes, cudaMemcpyHostToDevice));
+                }
+            }
+            CK(cudaSetDevice(m->last_device()));
+            CK(cudaMemcpy(sp.hlast, hlast_b.data(), hlast_b.size(), cudaMemcpyHostToDevice));
+            CK(cudaSetDevice(prev));
+            kv_upload_page_row(slot, true);
+            sp.pos = pos64;
+            sp.rdelta = rdelta;
+            sp.live = std::move(live);
+            sp.imgs = std::move(imgs);
+            sp.used = ++use_clock;
+            invalidate_pipe_g1(slot);
+            if (slot == cur) load_cur();
+            sync_stages();
+            return true;
+        }
         uint32_t magic0 = 0, version = 0, elem = 0, nstates = 0, ctx32 = 0, blocks32 = 0;
         uint64_t pbytes = 0;
         int64_t pos64 = 0;
@@ -4513,9 +5723,9 @@ struct Engine {
             if (pid < 0) { err = "paged KV pool exhausted"; return false; }
             kv_ensure_dev(pid);
             if (present) {
-                CK(cudaMemcpy(kv_pages[(size_t) pid].dev, pbuf.data(), kv_page_bytes, cudaMemcpyHostToDevice));
+                CK(cudaMemcpy(kv_pages[(size_t) pid].dev[0], pbuf.data(), kv_page_bytes, cudaMemcpyHostToDevice));
             } else {
-                CK(cudaMemset(kv_pages[(size_t) pid].dev, 0, kv_page_bytes));
+                CK(cudaMemset(kv_pages[(size_t) pid].dev[0], 0, kv_page_bytes));
             }
             ss.kv_page[(size_t) blk] = pid;
         }
@@ -4550,6 +5760,64 @@ struct Engine {
         const size_t C = (size_t) g.ssm_conv_channels;
         ensure_session_state(src);
         ensure_session_state(dst);
+        if (pipeline) {
+            sync_stages();
+            const int prev = stage_device(active_stage);
+            for (int& pid : b.kv_page) {
+                if (pid >= 0) kv_release_page(pid);
+                pid = -1;
+            }
+            const int nb = (int) std::min<int64_t>((int64_t) page_blocks, (a.pos + kPageCells - 1) / kPageCells);
+            int n_shared = 0, n_copied = 0;
+            for (int blk = 0; blk < nb; ++blk) {
+                const int pid = a.kv_page[(size_t) blk];
+                if (pid < 0) continue;
+                kv_ensure_dev(pid);
+                if ((int64_t) (blk + 1) * kPageCells <= a.pos) {
+                    kv_pages[(size_t) pid].refs++;
+                    b.kv_page[(size_t) blk] = pid;
+                    ++n_shared;
+                } else {
+                    const int np = kv_take_page();
+                    if (np < 0) {
+                        std::fprintf(stderr, "strata-q36: paged KV pool exhausted during SharedKV copy\n");
+                        std::exit(1);
+                    }
+                    for (int stg = 0; stg < n_stages; ++stg) {
+                        const int dev = stage_views[(size_t) stg].device;
+                        const size_t bytes = stage_views[(size_t) stg].kv_page_bytes;
+                        CK(cudaSetDevice(dev));
+                        CK(cudaMemcpyAsync(kv_pages[(size_t) np].dev[(size_t) stg], kv_pages[(size_t) pid].dev[(size_t) stg],
+                                           bytes, cudaMemcpyDeviceToDevice, stage_views[(size_t) stg].st));
+                    }
+                    b.kv_page[(size_t) blk] = np;
+                    ++n_copied;
+                }
+            }
+            std::fprintf(stderr, "strata-q36: session %d <- %d SharedKV: pos=%lld shared=%d copied=%d\n",
+                         dst, src, (long long) a.pos, n_shared, n_copied);
+            for (size_t l = 0; l < a.conv.size(); ++l) {
+                if (!a.conv[l]) continue;
+                const int dev = layer_device((int) l);
+                CK(cudaSetDevice(dev));
+                cudaStream_t lstream = stage_views[(size_t) m->stage_of_layer((int) l)].st;
+                CK(cudaMemcpyAsync(b.conv[l], a.conv[l], C * (g.ssm_d_conv - 1) * 4, cudaMemcpyDeviceToDevice, lstream));
+                CK(cudaMemcpyAsync(b.S[l], a.S[l], (size_t) g.ssm_v_heads * g.ssm_state_size * g.ssm_state_size * 4,
+                                   cudaMemcpyDeviceToDevice, lstream));
+            }
+            CK(cudaSetDevice(m->last_device()));
+            CK(cudaMemcpyAsync(b.hlast, a.hlast, (size_t) g.n_embd * 4, cudaMemcpyDeviceToDevice,
+                               stage_views[(size_t) (n_stages - 1)].st));
+            CK(cudaSetDevice(prev));
+            sync_stages();
+            kv_upload_page_row(dst, true);
+            b.pos = a.pos;
+            b.rdelta = a.rdelta;
+            b.live = a.live;
+            b.imgs = a.imgs;
+            if (dst == cur) load_cur();
+            return;
+        }
         CK(cudaStreamSynchronize(st));
         // SharedKV: full 256-cell prefix blocks are shared by reference; the partial tail block is copied privately
         // (copy-on-write) so the destination can append to it without touching the source.
@@ -4573,7 +5841,7 @@ struct Engine {
                     std::fprintf(stderr, "strata-q36: paged KV pool exhausted during SharedKV copy\n");
                     std::exit(1);
                 }
-                CK(cudaMemcpyAsync(kv_pages[(size_t) np].dev, kv_pages[(size_t) pid].dev, kv_page_bytes,
+                CK(cudaMemcpyAsync(kv_pages[(size_t) np].dev[0], kv_pages[(size_t) pid].dev[0], kv_page_bytes,
                                    cudaMemcpyDeviceToDevice, st));
                 b.kv_page[(size_t) blk] = np;
                 ++n_copied;
@@ -4702,6 +5970,13 @@ struct Engine {
     }
 
     int greedy() {
+        if (pipeline) {
+            StageView& v = stage_views[(size_t) (n_stages - 1)];
+            CK(cudaSetDevice(v.device));
+            CK(cudaMemcpyAsync(hpin + 2, v.pick, 4, cudaMemcpyDeviceToHost, v.st));
+            CK(cudaStreamSynchronize(v.st));
+            return hpin[2];
+        }
         CK(cudaMemcpyAsync(hpin + 2, pick, 4, cudaMemcpyDeviceToHost, st));
         CK(cudaStreamSynchronize(st));
         return hpin[2];
@@ -4712,12 +5987,68 @@ struct Engine {
             host_logits_row(0, out);
             return;
         }
+        if (pipeline) {
+            StageView& v = stage_views[(size_t) (n_stages - 1)];
+            CK(cudaSetDevice(v.device));
+            CK(cudaMemcpyAsync(out.data(), v.logits, out.size() * 4, cudaMemcpyDeviceToHost, v.st));
+            CK(cudaStreamSynchronize(v.st));
+            return;
+        }
         CK(cudaMemcpyAsync(out.data(), logits, out.size() * 4, cudaMemcpyDeviceToHost, st));
         CK(cudaStreamSynchronize(st));
     }
 };
 
 // ------------------------------------------------------------------------------------------------ expert placement
+/// --layer-pipeline: every stage card holds ALL 256 routed experts of its own layers in one arena per layer (no peer
+/// tiers, no CPU pool, no per-layer activation traffic).
+static bool place_experts_pipeline(Model& m, Engine& E, double vram_gib, std::string& err) {
+    (void) E;
+    const auto t0 = Clock::now();
+    const auto& g = m.g;
+    const int64_t ne = g.n_expert;
+    for (int stg = 0; stg < m.n_stages; ++stg) {
+        const int dev = m.stage_devices[(size_t) stg];
+        CK(cudaSetDevice(dev));
+        const int l0 = m.stage_l0[(size_t) stg], l1 = m.stage_l1[(size_t) stg];
+        size_t total = 0;
+        for (int li = l0; li < l1; ++li) total += m.layers[(size_t) li].stride * (size_t) ne + kMmqTail;
+        size_t fr = 0, tot = 0;
+        CK(cudaMemGetInfo(&fr, &tot));
+        const size_t reserve = (size_t) 512 << 20;
+        const size_t need = total + reserve;
+        const size_t budget = vram_gib >= 0 ? (size_t) (vram_gib * (double) (1ull << 30)) : fr;
+        if (need > budget) {
+            err = "layer pipeline stage " + std::to_string(stg) + " on CUDA" + std::to_string(dev) + ": experts need " +
+                  std::to_string(total >> 20) + " MiB, only " + std::to_string(fr >> 20) + " MiB free (" +
+                  std::to_string(reserve >> 20) + " MiB reserved)";
+            return false;
+        }
+        std::vector<uint8_t> blob;
+        for (int li = l0; li < l1; ++li) {
+            Layer& L = m.layers[(size_t) li];
+            const size_t nb = L.stride * (size_t) ne + kMmqTail;
+            CK(cudaMalloc(&L.blobs, nb));
+            CK(cudaMemset(L.blobs, 0, nb));
+            blob.assign(L.L.bytes, 0);
+            for (int64_t e = 0; e < ne; ++e) {
+                expert_blob(L, e, blob.data());
+                CK(cudaMemcpy(L.blobs + (size_t) e * L.stride, blob.data(), L.L.bytes, cudaMemcpyHostToDevice));
+            }
+            L.n_slots = (int) ne;
+        }
+        size_t f2 = 0, t2 = 0;
+        CK(cudaMemGetInfo(&f2, &t2));
+        std::fprintf(stderr, "strata-q36: layer pipeline stage %d (CUDA%d): layers %d..%d, all %lld experts per layer "
+                     "(%.2f GiB), %.2f GiB free after placement\n", stg, dev, l0, l1 - 1, (long long) ne,
+                     (double) total / (double) (1ull << 30), (double) f2 / (double) (1ull << 30));
+    }
+    CK(cudaSetDevice(0));
+    std::fprintf(stderr, "strata-q36: layer pipeline experts placed in %.1f s (all main layers fully resident, hybrid off)\n",
+                 ms_since(t0) / 1000.0);
+    return true;
+}
+
 /// The routed experts after the engine's buffers: all in VRAM when they fit in `vram_gib` (< 0: the free VRAM less a
 /// reserve), else the hybrid mode - every expert in host memory, the same number of VRAM slots per layer, a decode
 /// batch's other experts on the CPU pool and a prompt chunk's streamed through two staging buffers.
@@ -5687,7 +7018,7 @@ struct Serve {
             if (done <= 0 || done >= fresh || want_hidden || !ir.imgs.empty()) return false;
             if (ys < 0 || ys >= (int) slots.size() || slots[(size_t) ys].active) return false;
             if (adm && ys != slot) return false;
-            if (fresh - done < 2LL * (int64_t) E.tmax) return false;   // leave at least two chunks for the next read
+            if (fresh - done < (2LL + (E.pipeline ? E.pipe_depth - 1 : 0)) * (int64_t) E.tmax) return false;   // leave at least two chunks for the next read
             yielded_slot = ys;
             yielded_at = done;
             return true;
@@ -5707,6 +7038,7 @@ struct Serve {
             if (stop.load() && done < fresh) { cancelled = true; return false; }
             return true;
         });
+        if (E.pipeline && yielded_at >= 0) yielded_at = got;   // pipeline drained its in-flight chunks: state holds `got`
         if (want_hidden && got > 0) record_hidden(ids[(size_t) (reuse + got - 1)]);
         ss.live.insert(ss.live.end(), ids.begin() + (long) reuse, ids.begin() + (long) reuse + (long) got);
         ss.imgs.clear();
@@ -5951,7 +7283,8 @@ int strata::qwen35::run(int argc, char** argv) {
     int peer_reserve = 600, sessions = 1;
     bool kv_fp16 = false, kv_q8 = false, offload_idle = false;
     int kv_pages_arg = 0;
-    bool head_split = false, dense_split = false;
+    bool head_split = false, dense_split = false, layer_pipeline = false;
+    std::vector<int> pipe_layers_arg, pipe_devices_arg;
     std::vector<double> dense_weights_arg;
     std::vector<int> peer_devices, peer_slots_vec;
     double expert_vram = -1.0;
@@ -6032,6 +7365,9 @@ int strata::qwen35::run(int argc, char** argv) {
         else if (a == "--offload-idle") offload_idle = true;
         else if (a == "--head-split") head_split = true;
         else if (a == "--dense-split") dense_split = true;
+        else if (a == "--layer-pipeline") layer_pipeline = true;
+        else if (a == "--layer-pipeline-layers") pipe_layers_arg = csv_ints(next());
+        else if (a == "--layer-pipeline-devices") pipe_devices_arg = csv_ints(next());
         else if (a == "--dense-split-weights") dense_weights_arg = csv_doubles(next());
         else if (a == "--kv-pages") kv_pages_arg = std::atoi(next().c_str());
         else if (a == "--peer-device" || a == "--peer-devices") {
@@ -6095,6 +7431,42 @@ int strata::qwen35::run(int argc, char** argv) {
     if (mtp_d < 0 || mtp_d > 7) { std::fprintf(stderr, "strata-q36: --mtp takes 0 .. 7 drafts\n"); return 2; }
     if (chunk < 0 || chunk > 4096 || ctx < 256) { std::fprintf(stderr, "strata-q36: bad --chunk / --max-context\n"); return 2; }
     if (kv_fp16 && kv_q8) { std::fprintf(stderr, "strata-q36: --kv-fp16 and --kv-q8 are mutually exclusive\n"); return 2; }
+    if (layer_pipeline) {
+        if (!peer_devices.empty() || !peer_slots_vec.empty() || expert_slots > 0 || dense_split || head_split ||
+            !dense_weights_arg.empty()) {
+            std::fprintf(stderr, "strata-q36: --layer-pipeline ignores --peer-devices/--peer-slots/--expert-slots/"
+                                 "--dense-split/--head-split\n");
+        }
+        peer_devices.clear();
+        peer_slots_vec.clear();
+        expert_slots = 0;
+        dense_split = false;
+        head_split = false;
+        dense_weights_arg.clear();
+        if (mtp_d > 0) {
+            std::fprintf(stderr, "strata-q36: --layer-pipeline disables MTP (--mtp %d ignored)\n", mtp_d);
+            mtp_d = 0;
+        }
+        int nd = 0;
+        if (cudaGetDeviceCount(&nd) != cudaSuccess) { (void) cudaGetLastError(); nd = 0; }
+        if (pipe_devices_arg.empty()) {
+            if (nd < 2) { std::fprintf(stderr, "strata-q36: --layer-pipeline needs at least two CUDA devices\n"); return 2; }
+            pipe_devices_arg.push_back(0);
+            pipe_devices_arg.push_back(1);
+            if (nd >= 3) pipe_devices_arg.push_back(2);
+        }
+        for (int d : pipe_devices_arg)
+            if (d < 0 || d >= nd) {
+                std::fprintf(stderr, "strata-q36: --layer-pipeline device %d not available (%d devices)\n", d, nd);
+                return 2;
+            }
+        for (size_t i = 0; i < pipe_devices_arg.size(); ++i)
+            for (size_t j = i + 1; j < pipe_devices_arg.size(); ++j)
+                if (pipe_devices_arg[i] == pipe_devices_arg[j]) {
+                    std::fprintf(stderr, "strata-q36: --layer-pipeline devices must be unique\n");
+                    return 2;
+                }
+    }
     Model m;
     std::string err;
     std::vector<int> head_devs, dense_devs;
@@ -6132,7 +7504,9 @@ int strata::qwen35::run(int argc, char** argv) {
             std::fprintf(stderr, "strata-q36: --head-split needs at least two GPUs; keeping the full head on GPU0\n");
     }
     try {
-        if (!load(model, m, err, mtp_d > 0, head_devs, dense_devs, dense_weights)) {
+        if (!load(model, m, err, mtp_d > 0, head_devs, dense_devs, dense_weights,
+                  layer_pipeline ? pipe_devices_arg : std::vector<int>{},
+                  layer_pipeline ? pipe_layers_arg : std::vector<int>{})) {
             std::fprintf(stderr, "strata-q36: %s\n", err.c_str());
             return 1;
         }
@@ -6146,6 +7520,9 @@ int strata::qwen35::run(int argc, char** argv) {
     }
     Engine E;
     E.use_graph = graph && m.head_parts.size() < 2 && !m.dense_split;
+    if (m.pipeline && graph)
+        std::fprintf(stderr, "strata-q36: layer pipeline: per-stage CUDA graphs enabled for decode / row windows "
+                             "(set STRATA_Q36_NO_GRAPH=1 to run eager)\n");
     if (m.head_parts.size() >= 2)
         std::fprintf(stderr, "strata-q36: LM head split across %zu GPUs: %s\n", m.head_parts.size(),
                      [&] {
@@ -6156,6 +7533,7 @@ int strata::qwen35::run(int argc, char** argv) {
                          }
                          return t;
                      }().c_str());
+    if (chunk == 0 && m.pipeline) chunk = 512;
     if (chunk == 0) {
         // auto: the largest chunk (4096 .. 1024) that fits beside every expert in VRAM; 2048 when they will not all fit (a prompt chunk streams every layer's
         // experts over PCIe once, so a bigger chunk pays that once for more tokens)
@@ -6210,12 +7588,17 @@ int strata::qwen35::run(int argc, char** argv) {
     E.init(m, ctx, chunk, batch > 0 ? batch : sessions, vision);
     if (std::getenv("STRATA_Q36_NO_GRAPH")) E.use_graph = false;
     if (std::getenv("STRATA_Q36_PROFILE")) E.prof_on = true;
-    if (!place_experts(m, E, expert_vram, cpu_threads, hybrid_rows, expert_slots,
-                       peer_devices, peer_slots_vec, peer_reserve, err)) {
+    if (m.pipeline) {
+        if (!place_experts_pipeline(m, E, expert_vram, err)) {
+            std::fprintf(stderr, "strata-q36: %s\n", err.c_str());
+            return 1;
+        }
+    } else if (!place_experts(m, E, expert_vram, cpu_threads, hybrid_rows, expert_slots,
+                              peer_devices, peer_slots_vec, peer_reserve, err)) {
         std::fprintf(stderr, "strata-q36: %s\n", err.c_str());
         return 1;
     }
-    if (std::getenv("STRATA_Q36_PEER_THREADS")) E.start_peer_runners();
+    if (!m.pipeline && std::getenv("STRATA_Q36_PEER_THREADS")) E.start_peer_runners();
     struct Report {
         Engine& E;
         ~Report() {
