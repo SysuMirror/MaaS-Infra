@@ -957,10 +957,23 @@ __global__ void __launch_bounds__(128) k_gdn_norm(const float* o_raw, const floa
 }
 
 // ------------------------------------------------------------------------------------------------ the model
+struct MatSlice {
+    int device = 0;
+    int row0 = 0, rows = 0;
+    uint8_t* d = nullptr;         // device slice, GGUF blocks
+};
 struct Mat {
-    const uint8_t* d = nullptr;   // device, GGUF blocks
+    const uint8_t* d = nullptr;   // device, GGUF blocks (the first slice when split)
     int type = -1;
     int n_in = 0, n_out = 0;
+    std::vector<MatSlice> slices; // --dense-split: output-row slices on several GPUs (empty: one device)
+    bool split() const { return !slices.empty(); }
+};
+struct PackedCopy {
+    const uint8_t* d = nullptr;
+    uint8_t* pd = nullptr;
+    size_t bytes = 0;
+    int device = 0;
 };
 
 struct Layer {
@@ -993,7 +1006,13 @@ struct Model {
     std::shared_ptr<strata::GgufModel> file;   // kept mapped: the experts are placed after the engine's buffers
     bool hybrid = false;                       // not every expert fits in VRAM: slots + the CPU pool
     // the packed Q8_0 decode copies (gguf weights, packed copy, bytes): given back when that lets every expert fit
-    std::vector<std::tuple<const uint8_t*, uint8_t*, size_t>> packed;
+    std::vector<PackedCopy> packed;
+    // --dense-split: every dense layer matrix (GDN / attention / shared expert / MTP eh_proj) is split by output rows
+    // across several GPUs; the peers' slices are dispatched on their own streams against the GPU0 activation image.
+    bool dense_split = false;
+    std::vector<int> dense_devs;
+    std::vector<double> dense_weights;
+    int dense_shared_dev = -1;   // --dense-split: the shared expert lives whole on this peer card (off GPU0)
     // the GGUF-native MTP block (blk.<n_layers>, loaded with --mtp): eh_proj over [enorm(e) | hnorm(h)], then an
     // attention + MoE layer, shared_head_norm, the main head
     bool has_mtp = false;
@@ -1120,8 +1139,13 @@ float* upload_f32(const strata::TensorInfo& t, const uint8_t* src) {
     return d;
 }
 
-bool load(const std::string& path, Model& m, std::string& err, bool want_mtp, const std::vector<int>& head_devs = {}) {
+bool load(const std::string& path, Model& m, std::string& err, bool want_mtp, const std::vector<int>& head_devs = {},
+          const std::vector<int>& dense_devs = {}, const std::vector<double>& dense_weights = {}) {
     const auto t0 = Clock::now();
+    m.dense_split = !dense_devs.empty();
+    m.dense_devs = dense_devs;
+    m.dense_weights = dense_weights;
+    m.dense_shared_dev = dense_devs.size() >= 2 ? dense_devs.back() : -1;
     m.file = std::make_shared<strata::GgufModel>(strata::GgufModel::open(path));
     const strata::GgufModel& gm = *m.file;
     if (!strata::core::geometry_from_gguf(gm.meta(), m.g, m.top_k, err)) return false;
@@ -1167,21 +1191,113 @@ bool load(const std::string& path, Model& m, std::string& err, bool want_mtp, co
             std::exit(1);
         }
         const uint64_t nb = strata::tensor_payload_bytes(*t);
+        const uint8_t* src = gm.shard(s).tensor_data(*t);
+        const bool shexp = name.find("_shexp.") != std::string::npos;
+        if (m.dense_split && name != "output.weight" && shexp && m.dense_shared_dev > 0) {
+            const size_t rb = row_bytes(w.type, w.n_in);
+            if (!rb) {
+                std::fprintf(stderr, "strata-q36: %s row size unknown for dense split\n", name.c_str());
+                std::exit(1);
+            }
+            const int dev = m.dense_shared_dev;
+            const size_t sb = (size_t) w.n_out * rb;
+            CK(cudaSetDevice(dev));
+            uint8_t* d = nullptr;
+            CK(cudaMalloc((void**) &d, sb));
+            CK(cudaMemcpy(d, src, sb, cudaMemcpyHostToDevice));
+            bytes += sb;
+            if (w.type == 8 && K::native_q8_0_packed_enabled() && K::native_q8_0_packed_eligible(w.n_in, w.n_out)) {
+                std::vector<uint8_t> packed(sb);
+                K::native_q8_0_pack_host(src, packed.data(), w.n_in, w.n_out);
+                uint8_t* pd = nullptr;
+                CK(cudaMalloc((void**) &pd, sb));
+                CK(cudaMemcpy(pd, packed.data(), sb, cudaMemcpyHostToDevice));
+                K::native_q8_0_packed_register(d, pd, w.n_in, w.n_out);
+                m.packed.push_back(PackedCopy{d, pd, sb, dev});
+                bytes += sb;
+            }
+            CK(cudaSetDevice(0));
+            w.slices.push_back(MatSlice{dev, 0, w.n_out, d});
+            w.d = d;
+            return w;
+        }
+        const bool dense_skip = name == "output.weight";
+        if (m.dense_split && !dense_skip) {
+            const size_t rb = row_bytes(w.type, w.n_in);
+            if (!rb) {
+                std::fprintf(stderr, "strata-q36: %s row size unknown for dense split\n", name.c_str());
+                std::exit(1);
+            }
+            const int nd = (int) m.dense_devs.size();
+            std::vector<double> wts((size_t) nd, 1.0);
+            if (m.dense_weights.size() == (size_t) nd) {
+                bool ok = true;
+                for (double v : m.dense_weights) ok = ok && v > 0.0;
+                if (ok) wts = m.dense_weights;
+            }
+            double sw = 0.0;
+            for (double v : wts) sw += v;
+            std::vector<int> rows((size_t) nd, 0);
+            int left = w.n_out;
+            for (int i = 0; i < nd; ++i) {
+                if (i + 1 == nd) {
+                    rows[(size_t) i] = left;
+                } else {
+                    int r = (int) std::floor((double) w.n_out * wts[(size_t) i] / sw);
+                    if (r < 1 && w.n_out >= nd) r = 1;
+                    const int later = nd - 1 - i;
+                    if (r > left - later) r = std::max(0, left - later);
+                    rows[(size_t) i] = r;
+                    left -= r;
+                }
+            }
+            int row0 = 0;
+            for (int i = 0; i < nd; ++i) {
+                const int r = rows[(size_t) i];
+                if (r <= 0) continue;
+                const int dev = m.dense_devs[(size_t) i];
+                CK(cudaSetDevice(dev));
+                uint8_t* d = nullptr;
+                const size_t sb = (size_t) r * rb;
+                CK(cudaMalloc((void**) &d, sb));
+                CK(cudaMemcpy(d, src + (size_t) row0 * rb, sb, cudaMemcpyHostToDevice));
+                bytes += sb;
+                if (w.type == 8 && K::native_q8_0_packed_enabled() && K::native_q8_0_packed_eligible(w.n_in, r)) {
+                    std::vector<uint8_t> packed(sb);
+                    K::native_q8_0_pack_host(src + (size_t) row0 * rb, packed.data(), w.n_in, r);
+                    uint8_t* pd = nullptr;
+                    CK(cudaMalloc((void**) &pd, sb));
+                    CK(cudaMemcpy(pd, packed.data(), sb, cudaMemcpyHostToDevice));
+                    K::native_q8_0_packed_register(d, pd, w.n_in, r);
+                    m.packed.push_back(PackedCopy{d, pd, sb, dev});
+                    bytes += sb;
+                }
+                w.slices.push_back(MatSlice{dev, row0, r, d});
+                row0 += r;
+            }
+            CK(cudaSetDevice(0));
+            if (w.slices.empty()) {
+                std::fprintf(stderr, "strata-q36: %s: dense split produced no slices\n", name.c_str());
+                std::exit(1);
+            }
+            w.d = w.slices[0].d;
+            return w;
+        }
         uint8_t* d = nullptr;
         CK(cudaMalloc(&d, nb));
-        CK(cudaMemcpy(d, gm.shard(s).tensor_data(*t), nb, cudaMemcpyHostToDevice));
+        CK(cudaMemcpy(d, src, nb, cudaMemcpyHostToDevice));
         bytes += nb;
         w.d = d;
         // STRATA_Q8_PACKED (on by default here): the lossless qs / d plane copy the Q8_0 decode kernels read instead,
         // bitwise the same outputs
         if (w.type == 8 && K::native_q8_0_packed_enabled() && K::native_q8_0_packed_eligible(w.n_in, w.n_out)) {
             std::vector<uint8_t> packed(nb);
-            K::native_q8_0_pack_host(gm.shard(s).tensor_data(*t), packed.data(), w.n_in, w.n_out);
+            K::native_q8_0_pack_host(src, packed.data(), w.n_in, w.n_out);
             uint8_t* pd = nullptr;
             CK(cudaMalloc(&pd, nb));
             CK(cudaMemcpy(pd, packed.data(), nb, cudaMemcpyHostToDevice));
             K::native_q8_0_packed_register(d, pd, w.n_in, w.n_out);
-            m.packed.emplace_back(d, pd, (size_t) nb);
+            m.packed.push_back(PackedCopy{d, pd, (size_t) nb, 0});
             bytes += nb;
         }
         return w;
@@ -1475,6 +1591,47 @@ struct Engine {
     int32_t* head_pick_host = nullptr;
     int head_max_rows = 0;
     int kv_pages_arg = 0;
+    // ---- dense multi-GPU split (--dense-split): the dense matrices' output-row slices live on m->dense_devs (the
+    // first slice on GPU0, the others on the peer cards).  Each peer has its own input image, output buffer and stream;
+    // the partial outputs come back through pinned host slots and are scattered into the GPU0 full output with 2D copies.
+    struct DensePeer {
+        int device = -1;
+        cudaStream_t stream = nullptr;
+        void* q8_in = nullptr;
+        __half* x16_in = nullptr;
+        float* part = nullptr;
+        // shared expert run whole on this peer card (dense_shared_dev): local scratch buffers
+        void* sh_q8 = nullptr;
+        void* sh_x16 = nullptr;
+        void* sh_hq = nullptr;
+        float *sh_g = nullptr, *sh_u = nullptr, *sh_h = nullptr, *sh_sy = nullptr;
+        std::unique_ptr<strata::prefill::Gemm> gemm;
+        struct Slot {
+            void* host = nullptr;
+            cudaEvent_t ready = nullptr, free = nullptr;
+        };
+        std::vector<Slot> slots;
+        int slot_next = 0;
+        int max_rows = 0;
+        uint64_t staged_gen = 0;
+    };
+    std::vector<DensePeer> dense_peers;
+    bool dense_mode = false;
+    uint64_t dense_gen = 1, dense_pub_gen = 0;
+    size_t dense_pub_bytes = 0;
+    bool dense_pub_q8 = true;
+    void* dense_in_host = nullptr;
+    size_t dense_in_bytes = 0;
+    float* dense_part0 = nullptr;
+    size_t dense_part0_bytes = 0;
+    int dense0_rows = 0;
+    cudaEvent_t dense_ev_in = nullptr;
+    int dense_shared_pi = -1;
+    void* sh_in_host = nullptr;
+    size_t sh_in_bytes = 0;
+    float* sh_out_host = nullptr;
+    cudaEvent_t sh_ev_in = nullptr, sh_ready = nullptr, sh_out_free = nullptr;
+    static constexpr int kDenseSlots = 4;
     int kv_type() const { return kv_q8 ? KV_I8 : (kv_fp16 ? KV_F16 : KV_F32); }
     size_t kv_elem_bytes() const { return kv_fp16 ? 2 : 4; }
     size_t kv_bytes_per_cell(size_t n_attn) const {
@@ -1584,6 +1741,23 @@ struct Engine {
             if (!R) continue;
             R->state.store(3, std::memory_order_release);
             if (R->thread.joinable()) R->thread.join();
+        }
+        for (DensePeer& dp : dense_peers) {
+            if (dp.device > 0 && cudaSetDevice(dp.device) != cudaSuccess) {
+                (void) cudaGetLastError();
+                continue;
+            }
+            dp.gemm.reset();
+            for (auto& sl : dp.slots) {
+                if (sl.ready) (void) cudaEventDestroy(sl.ready);
+                if (sl.free) (void) cudaEventDestroy(sl.free);
+                if (sl.host) (void) cudaFreeHost(sl.host);
+            }
+            if (dp.stream) (void) cudaStreamDestroy(dp.stream);
+            if (dp.part) (void) cudaFree(dp.part);
+            if (dp.q8_in) (void) cudaFree(dp.q8_in);
+            if (dp.x16_in) (void) cudaFree(dp.x16_in);
+            if (dp.device > 0) (void) cudaSetDevice(0);
         }
     }
     std::vector<std::vector<int8_t>> peer_owner;   // [layer][expert] -> peer tier index (-1: none); built after placement
@@ -1898,6 +2072,146 @@ struct Engine {
         return true;
     }
 
+    void dense_touch() {
+        if (dense_mode) ++dense_gen;
+    }
+    void dense_init() {
+        dense_peers.clear();
+        dense_mode = m && m->dense_split && !m->dense_devs.empty();
+        if (!dense_mode) return;
+        if (m->dense_devs[0] != 0) {
+            std::fprintf(stderr, "strata-q36: dense split needs GPU0 as its first device\n");
+            std::exit(1);
+        }
+        const auto& g = m->g;
+        const size_t T = (size_t) tmax;
+        const size_t max_in = (size_t) std::max<int64_t>({2 * g.n_embd, g.ssm_value_dim, g.n_head * g.head_dim, g.n_ff_shexp});
+        const size_t qmax = K::native_q8_1_bytes((int) max_in, 1) * T;
+        const size_t xmax = max_in * T * 2;
+        dense_in_bytes = std::max(qmax, xmax);
+        CK(cudaHostAlloc(&dense_in_host, dense_in_bytes, cudaHostAllocDefault));
+        CK(cudaEventCreateWithFlags(&dense_ev_in, cudaEventDisableTiming));
+        const int nd = (int) m->dense_devs.size();
+        std::vector<size_t> max_rows((size_t) nd, 0), max_elems((size_t) nd, 0);
+        auto scan = [&](const Mat& w) {
+            if (!w.split()) return;
+            for (const MatSlice& sl : w.slices) {
+                int di = -1;
+                for (int i = 0; i < nd; ++i)
+                    if (m->dense_devs[(size_t) i] == sl.device) { di = i; break; }
+                if (di < 0) continue;
+                max_rows[(size_t) di] = std::max(max_rows[(size_t) di], (size_t) sl.rows);
+                max_elems[(size_t) di] = std::max(max_elems[(size_t) di], (size_t) w.n_in * (size_t) sl.rows);
+            }
+        };
+        auto scan_layer = [&](const Layer& L) {
+            for (const Mat* w : {&L.qkv, &L.zg, &L.ssm_out, &L.wq, &L.wk, &L.wv, &L.wo, &L.sh_gate, &L.sh_up, &L.sh_down})
+                scan(*w);
+        };
+        for (const Layer& L : m->layers) scan_layer(L);
+        if (m->has_mtp) {
+            scan_layer(m->mtp);
+            scan(m->eh_proj);
+        }
+        scan(m->head);
+        std::vector<size_t> group_rows((size_t) nd, 0);
+        auto srows_dev = [&](const Mat& w, int dev) -> size_t {
+            if (!w.split()) return 0;
+            for (const MatSlice& sl : w.slices)
+                if (sl.device == dev) return (size_t) sl.rows;
+            return 0;
+        };
+        auto scan_groups = [&](const Layer& L) {
+            for (int di = 0; di < nd; ++di) {
+                const int dev = m->dense_devs[(size_t) di];
+                const size_t g1 = srows_dev(L.qkv, dev) + srows_dev(L.zg, dev);
+                const size_t g2 = srows_dev(L.wq, dev) + srows_dev(L.wk, dev) + srows_dev(L.wv, dev);
+                group_rows[(size_t) di] = std::max(group_rows[(size_t) di], std::max(g1, g2));
+            }
+        };
+        for (const Layer& L : m->layers) scan_groups(L);
+        if (m->has_mtp) scan_groups(m->mtp);
+        dense0_rows = (int) max_rows[0];
+        dense_part0_bytes = T * (size_t) std::max(1, dense0_rows) * 4;
+        CK(cudaMalloc((void**) &dense_part0, dense_part0_bytes));
+        CK(cudaMemset(dense_part0, 0, dense_part0_bytes));
+        int prev = 0;
+        if (cudaGetDevice(&prev) != cudaSuccess) { (void) cudaGetLastError(); prev = 0; }
+        std::string desc;
+        for (int i = 1; i < nd; ++i) {
+            DensePeer dp;
+            dp.device = m->dense_devs[(size_t) i];
+            dp.max_rows = (int) std::max(max_rows[(size_t) i], group_rows[(size_t) i]);
+            const size_t rows = (size_t) std::max(1, dp.max_rows);
+            const size_t outb = T * rows * 4;
+            CK(cudaSetDevice(dp.device));
+            CK(cudaStreamCreateWithFlags(&dp.stream, cudaStreamNonBlocking));
+            CK(cudaMalloc(&dp.q8_in, qmax));
+            CK(cudaMalloc((void**) &dp.x16_in, xmax));
+            CK(cudaMalloc((void**) &dp.part, outb));
+            CK(cudaMemset(dp.part, 0, outb));
+            dp.gemm = std::make_unique<strata::prefill::Gemm>();
+            std::string gerr;
+            if (!dp.gemm->init(dp.stream, (int64_t) max_elems[(size_t) i], gerr)) {
+                std::fprintf(stderr, "strata-q36: dense split GEMM on CUDA%d: %s\n", dp.device, gerr.c_str());
+                std::exit(1);
+            }
+            for (int s = 0; s < kDenseSlots; ++s) {
+                DensePeer::Slot slot;
+                CK(cudaHostAlloc(&slot.host, outb, cudaHostAllocDefault));
+                CK(cudaEventCreateWithFlags(&slot.ready, cudaEventDisableTiming));
+                CK(cudaSetDevice(0));
+                CK(cudaEventCreateWithFlags(&slot.free, cudaEventDisableTiming));
+                CK(cudaEventRecord(slot.free, st));
+                CK(cudaSetDevice(dp.device));
+                dp.slots.push_back(slot);
+            }
+            CK(cudaSetDevice(prev));
+            if (i > 1) desc += ", ";
+            desc += "CUDA" + std::to_string(dp.device) + "(" + std::to_string(dp.max_rows) + " rows)";
+            dense_peers.push_back(std::move(dp));
+        }
+        CK(cudaSetDevice(0));
+        if (dense_part0 && dense0_rows <= 0) {
+            std::fprintf(stderr, "strata-q36: dense split has no GPU0 slice\n");
+            std::exit(1);
+        }
+        dense_shared_pi = -1;
+        if (m->dense_shared_dev > 0) {
+            for (int i = 0; i < (int) dense_peers.size(); ++i)
+                if (dense_peers[(size_t) i].device == m->dense_shared_dev) { dense_shared_pi = i; break; }
+            if (dense_shared_pi >= 0) {
+                DensePeer& dp = dense_peers[(size_t) dense_shared_pi];
+                const size_t N = (size_t) g.n_embd, FS = (size_t) g.n_ff_shexp;
+                const size_t shq = K::native_q8_1_bytes((int) N, 1) * T;
+                const size_t shx = N * T * 2;
+                const size_t shhq = K::native_q8_1_bytes((int) FS, 1) * T;
+                CK(cudaSetDevice(dp.device));
+                CK(cudaMalloc(&dp.sh_q8, shq));
+                CK(cudaMalloc(&dp.sh_x16, shx));
+                CK(cudaMalloc(&dp.sh_hq, shhq));
+                CK(cudaMalloc((void**) &dp.sh_g, T * FS * 4));
+                CK(cudaMalloc((void**) &dp.sh_u, T * FS * 4));
+                CK(cudaMalloc((void**) &dp.sh_h, T * FS * 4));
+                CK(cudaMalloc((void**) &dp.sh_sy, T * N * 4));
+                CK(cudaMemset(dp.sh_sy, 0, T * N * 4));
+                CK(cudaSetDevice(0));
+                sh_in_bytes = std::max(shq, shx);
+                CK(cudaHostAlloc(&sh_in_host, sh_in_bytes, cudaHostAllocDefault));
+                CK(cudaHostAlloc((void**) &sh_out_host, T * N * 4, cudaHostAllocDefault));
+                CK(cudaEventCreateWithFlags(&sh_ev_in, cudaEventDisableTiming));
+                CK(cudaSetDevice(dp.device));
+                CK(cudaEventCreateWithFlags(&sh_ready, cudaEventDisableTiming));
+                CK(cudaSetDevice(0));
+                CK(cudaEventCreateWithFlags(&sh_out_free, cudaEventDisableTiming));
+                CK(cudaEventRecord(sh_out_free, st));
+            }
+        }
+        std::fprintf(stderr, "strata-q36: dense split across %d GPUs: CUDA0(%d rows), %s "
+                     "(attention/GDN row slices; shared expert on CUDA%d; MTP eh_proj)\n",
+                     nd, dense0_rows, desc.c_str(), m->dense_shared_dev);
+    }
+
     void init(const Model& model, int ctx_, int tmax_, int n_sessions = 1, bool vision_ = false) {
         m = &model;
         ctx = ctx_;
@@ -2138,7 +2452,7 @@ struct Engine {
                     max_layer = std::max(max_layer, L.stride * ne);
                 }
                 if (m->has_mtp) max_layer = std::max(max_layer, m->mtp.stride * ne);
-                for (const auto& pk : m->packed) packed += std::get<2>(pk);
+                for (const auto& pk : m->packed) packed += pk.bytes;
                 const strata::qwen35::OneSessionFit f = strata::qwen35::one_session_fit(
                     {(size_t) ctx, kv_tok, shared_tok, per - kv_tok * (size_t) ctx, fr0, total_main, packed,
                      kAttScoreFloats > ((size_t) 16 << 20) ? (kAttScoreFloats - ((size_t) 16 << 20)) * 6 : 0,
@@ -2196,6 +2510,7 @@ struct Engine {
             CK(cudaHostAlloc((void**) &h_map, T * sizeof(int32_t), cudaHostAllocDefault));
         }
         d_delta = dalloc_t<int32_t>(1);
+        dense_init();
         cur = 0;
         load_cur();
         CK(cudaDeviceSynchronize());   // every legacy-stream cudaMemset of the buffers above is done
@@ -2222,6 +2537,220 @@ struct Engine {
         set_delta(0);
     }
 
+    /// Prepare the peers' input image for the next dense matmul group: GPU0's q8_1 (T <= kGemmT) or FP16 (prompt)
+    /// image is copied to pinned host memory once per input generation, then each peer copies it on its own stream.
+    void dense_prepare(const void* src, int n, int T) {
+        if (!dense_mode) return;
+        if (dense_pub_gen == dense_gen) return;
+        const bool q8 = T <= kGemmT;
+        const size_t bytes = q8 ? K::native_q8_1_bytes(n, 1) * (size_t) T : (size_t) n * (size_t) T * 2;
+        if (bytes > dense_in_bytes) {
+            std::fprintf(stderr, "strata-q36: dense split input %zu bytes exceeds staging %zu\n", bytes, dense_in_bytes);
+            std::exit(1);
+        }
+        CK(cudaMemcpyAsync(dense_in_host, src, bytes, cudaMemcpyDeviceToHost, st));
+        CK(cudaEventRecord(dense_ev_in, st));
+        dense_pub_bytes = bytes;
+        dense_pub_q8 = q8;
+        dense_pub_gen = dense_gen;
+    }
+    void dense_launch_slice(const Mat& w, const MatSlice& sl, const void* inp, float* dst, int T,
+                            cudaStream_t stream, strata::prefill::Gemm* g) {
+        if (T > kGemmT) {
+            g->native((const uint16_t*) inp, w.type, sl.d, dst, T, sl.rows, w.n_in);
+            return;
+        }
+        const size_t qb = K::native_q8_1_bytes(w.n_in, 1);
+        for (int c0 = 0; c0 < T; c0 += 8) {
+            const int nc = std::min(8, T - c0);
+            K::native_mmvq(w.type, sl.d, (const char*) inp + (size_t) c0 * qb,
+                           dst + (size_t) c0 * sl.rows, w.n_in, sl.rows, nc, stream);
+        }
+    }
+    void dense_mmq_slice(const Mat& w, const MatSlice& sl, const void* inp, float* out, int T, cudaStream_t stream) {
+        const size_t qb = K::native_q8_1_bytes(w.n_in, 1);
+        for (int c0 = 0; c0 < T; c0 += 8) {
+            const int nc = std::min(8, T - c0);
+            K::native_mmvq(w.type, sl.d, (const char*) inp + (size_t) c0 * qb,
+                           out + (size_t) c0 * sl.rows, w.n_in, sl.rows, nc, stream);
+        }
+    }
+    /// y [T][n_out] = W x with W's output rows split across dense_devs: each card computes its row slice, the peers'
+    /// slices return through pinned host slots and are written into the full GPU0 output with 2D copies.
+    void dense_apply(const Mat& w, const void* q, float* out, int T) {
+        const bool q8 = T <= kGemmT;
+        const void* in0 = q8 ? q : (const void*) x16;
+        const MatSlice& s0 = w.slices[0];
+        if (dense_peers.empty()) {
+            dense_launch_slice(w, s0, in0, out, T, st, &gemm);
+            return;
+        }
+        dense_prepare(in0, w.n_in, T);
+        dense_launch_slice(w, s0, in0, dense_part0, T, st, &gemm);
+        CK(cudaMemcpy2DAsync(out + s0.row0, (size_t) w.n_out * 4, dense_part0, (size_t) s0.rows * 4,
+                             (size_t) s0.rows * 4, (size_t) T, cudaMemcpyDeviceToDevice, st));
+        for (DensePeer& dp : dense_peers) {
+            const MatSlice* ps = nullptr;
+            for (const MatSlice& sl : w.slices)
+                if (sl.device == dp.device) { ps = &sl; break; }
+            if (!ps) continue;
+            CK(cudaSetDevice(dp.device));
+            if (dp.staged_gen != dense_pub_gen) {
+                CK(cudaStreamWaitEvent(dp.stream, dense_ev_in, 0));
+                void* idst = dense_pub_q8 ? dp.q8_in : (void*) dp.x16_in;
+                CK(cudaMemcpyAsync(idst, dense_in_host, dense_pub_bytes, cudaMemcpyHostToDevice, dp.stream));
+                dp.staged_gen = dense_pub_gen;
+            }
+            const void* pinp = dense_pub_q8 ? (const void*) dp.q8_in : (const void*) dp.x16_in;
+            DensePeer::Slot& slot = dp.slots[(size_t) (dp.slot_next++ % (int) dp.slots.size())];
+            dense_launch_slice(w, *ps, pinp, dp.part, T, dp.stream, dp.gemm.get());
+            CK(cudaStreamWaitEvent(dp.stream, slot.free, 0));
+            const size_t sb = (size_t) T * (size_t) ps->rows * 4;
+            CK(cudaMemcpyAsync(slot.host, dp.part, sb, cudaMemcpyDeviceToHost, dp.stream));
+            CK(cudaEventRecord(slot.ready, dp.stream));
+            CK(cudaSetDevice(0));
+            CK(cudaStreamWaitEvent(st, slot.ready, 0));
+            CK(cudaMemcpy2DAsync(out + ps->row0, (size_t) w.n_out * 4, slot.host, (size_t) ps->rows * 4,
+                                 (size_t) ps->rows * 4, (size_t) T, cudaMemcpyHostToDevice, st));
+            CK(cudaEventRecord(slot.free, st));
+        }
+        CK(cudaSetDevice(0));
+    }
+    /// A group of matrices sharing one input (qkv + gate, or q + k + v): one peer input staging, one output D2H
+    /// and one ready event per peer for the whole group.
+    void dense_apply_group(const Mat* const* ws, float* const* outs, int cnt, const void* q, int T) {
+        if (cnt <= 0) return;
+        bool ok = dense_mode && !dense_peers.empty();
+        for (int i = 0; i < cnt && ok; ++i) {
+            if (!ws[i] || !ws[i]->split() || ws[i]->n_in != ws[0]->n_in) ok = false;
+        }
+        if (ok) {
+            for (const DensePeer& dp : dense_peers) {
+                for (int i = 0; i < cnt && ok; ++i) {
+                    bool found = false;
+                    for (const MatSlice& sl : ws[i]->slices)
+                        if (sl.device == dp.device) found = true;
+                    if (!found) ok = false;
+                }
+            }
+        }
+        if (!ok) {
+            for (int i = 0; i < cnt; ++i)
+                if (ws[i] && ws[i]->split()) dense_apply(*ws[i], q, outs[i], T);
+                else if (ws[i]) apply(*ws[i], q, outs[i], T);
+            return;
+        }
+        const bool q8 = T <= kGemmT;
+        const void* in0 = q8 ? q : (const void*) x16;
+        dense_prepare(in0, ws[0]->n_in, T);
+        for (int i = 0; i < cnt; ++i) {
+            const MatSlice& s0 = ws[i]->slices[0];
+            dense_launch_slice(*ws[i], s0, in0, dense_part0, T, st, &gemm);
+            CK(cudaMemcpy2DAsync(outs[i] + s0.row0, (size_t) ws[i]->n_out * 4, dense_part0,
+                                 (size_t) s0.rows * 4, (size_t) s0.rows * 4, (size_t) T,
+                                 cudaMemcpyDeviceToDevice, st));
+        }
+        for (DensePeer& dp : dense_peers) {
+            CK(cudaSetDevice(dp.device));
+            if (dp.staged_gen != dense_pub_gen) {
+                CK(cudaStreamWaitEvent(dp.stream, dense_ev_in, 0));
+                void* idst = dense_pub_q8 ? dp.q8_in : (void*) dp.x16_in;
+                CK(cudaMemcpyAsync(idst, dense_in_host, dense_pub_bytes, cudaMemcpyHostToDevice, dp.stream));
+                dp.staged_gen = dense_pub_gen;
+            }
+            const void* pinp = dense_pub_q8 ? (const void*) dp.q8_in : (const void*) dp.x16_in;
+            const MatSlice* ps[8] = {};
+            size_t off_f[8] = {};
+            int idx[8] = {};
+            int n = 0;
+            size_t total_f = 0;
+            for (int i = 0; i < cnt; ++i) {
+                for (const MatSlice& sl : ws[i]->slices)
+                    if (sl.device == dp.device) {
+                        ps[n] = &sl;
+                        idx[n] = i;
+                        off_f[n] = total_f;
+                        total_f += (size_t) T * (size_t) sl.rows;
+                        ++n;
+                        break;
+                    }
+            }
+            if (n == 0) {
+                CK(cudaSetDevice(0));
+                continue;
+            }
+            DensePeer::Slot& slot = dp.slots[(size_t) (dp.slot_next++ % (int) dp.slots.size())];
+            for (int j = 0; j < n; ++j)
+                dense_launch_slice(*ws[idx[j]], *ps[j], pinp, dp.part + off_f[j], T, dp.stream, dp.gemm.get());
+            CK(cudaStreamWaitEvent(dp.stream, slot.free, 0));
+            const size_t sb = total_f * 4;
+            CK(cudaMemcpyAsync(slot.host, dp.part, sb, cudaMemcpyDeviceToHost, dp.stream));
+            CK(cudaEventRecord(slot.ready, dp.stream));
+            CK(cudaSetDevice(0));
+            CK(cudaStreamWaitEvent(st, slot.ready, 0));
+            for (int j = 0; j < n; ++j) {
+                const size_t offb = off_f[j] * 4;
+                CK(cudaMemcpy2DAsync(outs[idx[j]] + ps[j]->row0, (size_t) ws[idx[j]]->n_out * 4,
+                                     (const uint8_t*) slot.host + offb, (size_t) ps[j]->rows * 4,
+                                     (size_t) ps[j]->rows * 4, (size_t) T, cudaMemcpyHostToDevice, st));
+            }
+            CK(cudaEventRecord(slot.free, st));
+        }
+        CK(cudaSetDevice(0));
+    }
+    bool dense_shared_active(const Layer& L) const {
+        if (!dense_mode || dense_shared_pi < 0 || dense_shared_pi >= (int) dense_peers.size()) return false;
+        const int dev = dense_peers[(size_t) dense_shared_pi].device;
+        return L.sh_gate.split() && L.sh_gate.slices[0].device == dev && L.sh_up.split() &&
+               L.sh_up.slices[0].device == dev && L.sh_down.split() && L.sh_down.slices[0].device == dev;
+    }
+    void dense_shared_launch(const Layer& L, int T) {
+        if (!dense_shared_active(L)) return;
+        DensePeer& dp = dense_peers[(size_t) dense_shared_pi];
+        const auto& g = m->g;
+        const int N = (int) g.n_embd, FS = (int) g.n_ff_shexp;
+        const bool q8 = T <= kGemmT;
+        const size_t inb = q8 ? K::native_q8_1_bytes(N, 1) * (size_t) T : (size_t) N * (size_t) T * 2;
+        if (inb > sh_in_bytes) {
+            std::fprintf(stderr, "strata-q36: shared expert input %zu exceeds staging %zu\n", inb, sh_in_bytes);
+            std::exit(1);
+        }
+        CK(cudaMemcpyAsync(sh_in_host, q8 ? (const void*) xq : (const void*) x16, inb,
+                           cudaMemcpyDeviceToHost, st));
+        CK(cudaEventRecord(sh_ev_in, st));
+        CK(cudaSetDevice(dp.device));
+        CK(cudaStreamWaitEvent(dp.stream, sh_ev_in, 0));
+        if (q8) CK(cudaMemcpyAsync(dp.sh_q8, sh_in_host, inb, cudaMemcpyHostToDevice, dp.stream));
+        else CK(cudaMemcpyAsync(dp.sh_x16, sh_in_host, inb, cudaMemcpyHostToDevice, dp.stream));
+        const MatSlice& sg = L.sh_gate.slices[0];
+        const MatSlice& su = L.sh_up.slices[0];
+        const MatSlice& sd = L.sh_down.slices[0];
+        if (!q8) {
+            dp.gemm->native((const uint16_t*) dp.sh_x16, L.sh_gate.type, sg.d, dp.sh_g, T, FS, N);
+            dp.gemm->native((const uint16_t*) dp.sh_x16, L.sh_up.type, su.d, dp.sh_u, T, FS, N);
+            k_swiglu<<<grid1((int64_t) T * FS), kThreads, 0, dp.stream>>>(dp.sh_g, dp.sh_u, dp.sh_h,
+                                                                          (int64_t) T * FS);
+            k_to_f16<<<grid1((int64_t) T * FS), kThreads, 0, dp.stream>>>(dp.sh_h, (__half*) dp.sh_x16,
+                                                                          (int64_t) T * FS);
+            dp.gemm->native((const uint16_t*) dp.sh_x16, L.sh_down.type, sd.d, dp.sh_sy, T, N, FS);
+        } else {
+            dense_mmq_slice(L.sh_gate, sg, dp.sh_q8, dp.sh_g, T, dp.stream);
+            dense_mmq_slice(L.sh_up, su, dp.sh_q8, dp.sh_u, T, dp.stream);
+            K::native_swiglu_quantize_q8_1(dp.sh_g, dp.sh_u, dp.sh_hq, FS, T, dp.stream);
+            dense_mmq_slice(L.sh_down, sd, dp.sh_hq, dp.sh_sy, T, dp.stream);
+        }
+        CK(cudaStreamWaitEvent(dp.stream, sh_out_free, 0));
+        CK(cudaMemcpyAsync(sh_out_host, dp.sh_sy, (size_t) T * N * 4, cudaMemcpyDeviceToHost, dp.stream));
+        CK(cudaEventRecord(sh_ready, dp.stream));
+        CK(cudaSetDevice(0));
+    }
+    void dense_shared_finish(int T) {
+        if (dense_shared_pi < 0) return;
+        const int N = (int) m->g.n_embd;
+        CK(cudaStreamWaitEvent(st, sh_ready, 0));
+        CK(cudaMemcpyAsync(sy, sh_out_host, (size_t) T * N * 4, cudaMemcpyHostToDevice, st));
+        CK(cudaEventRecord(sh_out_free, st));
+    }
     /// y [T][n_out] = W x [T][n_in] on the native MMVQ, 8 columns per launch.
     void mm(const Mat& w, const float* xin, float* out, int T) {
         prep(xin, w.n_in, T, q8);
@@ -2262,15 +2791,23 @@ struct Engine {
     /// blocks dequantized to FP16, the activations FP16); a decode batch on the native MMVQ (q8_1 activations).
     static constexpr int kGemmT = 8;
     void prep(const float* xin, int n, int T, void* q) {
-        if (T > kGemmT) k_to_f16<<<grid1((int64_t) n * T), kThreads, 0, st>>>(xin, x16, (int64_t) n * T);
-        else quant(xin, n, T, q);
+        if (T > kGemmT) {
+            k_to_f16<<<grid1((int64_t) n * T), kThreads, 0, st>>>(xin, x16, (int64_t) n * T);
+            dense_touch();
+        } else {
+            quant(xin, n, T, q);
+        }
     }
     void apply(const Mat& w, const void* q, float* out, int T) {
+        if (w.split()) { dense_apply(w, q, out, T); return; }
         if (T > kGemmT) gemm.native((const uint16_t*) x16, w.type, w.d, out, T, w.n_out, w.n_in);
         else mmq(w, q, out, T);
     }
     /// x [T][n] -> its q8_1 image (T contiguous columns: one vector of T * n), for every matrix that reads x.
-    void quant(const float* xin, int n, int T, void* q) { K::native_quantize_q8_1(xin, q, n * T, 1, st); }
+    void quant(const float* xin, int n, int T, void* q) {
+        K::native_quantize_q8_1(xin, q, n * T, 1, st);
+        dense_touch();
+    }
     // ---- decode kernels of this engine (q36_kernels.cuh), each the old kernel's bits (STRATA_Q36_VERIFY=1 compares)
     bool fast_k = std::getenv("STRATA_Q36_OLD_KERNELS") == nullptr;
     bool verify_k = std::getenv("STRATA_Q36_VERIFY") != nullptr;
@@ -2296,7 +2833,7 @@ struct Engine {
     /// rows) for T <= 8 columns: one warp per row (q36k::k_q8_rows) in place of the 4-warp block of
     /// native_small_mmvq_kernel; the same bits.
     bool q8_small(const Mat& w, const void* q, float* out, int T) {
-        if (!fast_k || w.type != 8 || T < 1 || T > 8 || w.n_in % 32 != 0) return false;
+        if (w.split() || !fast_k || w.type != 8 || T < 1 || T > 8 || w.n_in % 32 != 0) return false;
         if (K::native_q8_0_packed_eligible(w.n_in, w.n_out) && K::native_q8_0_packed_enabled()) return false;
         const int nb = w.n_in / 32;
         if (nb > 64) return false;
@@ -2385,6 +2922,7 @@ struct Engine {
             }
             q36k::k_add_rms_q<<<T, 256, 0, st>>>(x, y, L.post_norm, h, (q36k::QB*) xq, N, m->eps);
             xq_post = true;
+            dense_touch();
             if (verify_k) {
                 verify_cmp("add_rms x", x, vx_, (size_t) T * N, " T " + std::to_string(T));
                 verify_cmp("add_rms h", h, vh_, (size_t) T * N, " T " + std::to_string(T));
@@ -2393,11 +2931,13 @@ struct Engine {
             return;
         }
         k_add_rms<<<T, kThreads, 0, st>>>(x, y, L.post_norm, h, N, m->eps);
+        dense_touch();
     }
     /// The shared expert's gate + up + SwiGLU + q8_1 image (into q8) for T <= 4 rows in one launch (q36k::k_sh_gu), else false.
     bool shared_gu(const Layer& L, int T) {
         const int FS = (int) m->g.n_ff_shexp;
         const Mat &a = L.sh_gate, &b = L.sh_up;
+        if (a.split() || b.split()) return false;
         if (!fast_k || T < 1 || T > 4 || a.type != 8 || b.type != 8 || a.n_in != b.n_in || a.n_out != FS || b.n_out != FS ||
             a.n_in % 32 != 0 || a.n_in / 32 > 64 || a.n_in / 32 <= 32 || FS % 32 != 0 ||
             (K::native_q8_0_packed_eligible(a.n_in, a.n_out) && K::native_q8_0_packed_enabled()))
@@ -2553,6 +3093,7 @@ struct Engine {
             q36k::k_moe_out_small<<<T, 1024, 0, st>>>(x, eparts, prow, ewts, Kp, shared, sgate, sgs, wn, hout, N, m->eps,
                                                       mkq ? (q36k::QB*) xq : nullptr);
             xq_ready = mkq;
+            if (mkq) dense_touch();
             if (verify_k) {
                 if (mkq) verify_q8("moe_out q8", hout, T, " T " + std::to_string(T));
                 verify_cmp("moe_out x", x, vx_, (size_t) T * N, " T " + std::to_string(T));
@@ -2565,6 +3106,7 @@ struct Engine {
     }
     /// y [T][n_out] = W x from x's q8_1 image, 8 columns per launch.
     void mmq(const Mat& w, const void* q, float* out, int T) {
+        if (w.split()) { dense_apply(w, q, out, T); return; }
         if (q8_small(w, q, out, T)) return;
         const size_t qb = K::native_q8_1_bytes(w.n_in, 1);
         for (int c0 = 0; c0 < T; c0 += 8) {
@@ -2590,8 +3132,11 @@ struct Engine {
             float* al_b = verify ? v_alpha[li] : alpha;
             float* be_b = verify ? v_beta[li] : beta;
             prep_in(T);
-            apply(L.qkv, xq, qkv_b, T);
-            apply(L.zg, xq, z, T);
+            {
+                const Mat* gw[2] = {&L.qkv, &L.zg};
+                float* go[2] = {qkv_b, z};
+                dense_apply_group(gw, go, 2, xq, T);
+            }
             if (T <= kGemmT) {
                 k_gdn_ab<<<dim3(rows8(2 * HV), T), kThreads, 0, st>>>(L.alpha, L.beta, h, L.dt, L.ssm_a, al_b, be_b, N,
                                                                       HV);
@@ -2627,9 +3172,11 @@ struct Engine {
             mm(L.ssm_out, gdn_y, y, T);
         } else {
             prep_in(T);
-            apply(L.wq, xq, qg, T);
-            apply(L.wk, xq, kx, T);
-            apply(L.wv, xq, vx, T);
+            {
+                const Mat* aw[3] = {&L.wq, &L.wk, &L.wv};
+                float* ao[3] = {qg, kx, vx};
+                dense_apply_group(aw, ao, 3, xq, T);
+            }
             RowSel rs;
             rs.kv_ptrs = d_kv_ptrs;
             rs.layer_k_off = li < kv_koff.size() ? kv_koff[li] : 0;
@@ -2729,6 +3276,19 @@ struct Engine {
             mm(L.wo, att, y, T);
         }
         add_rms_post(L, T);
+        const bool dense_sh = dense_shared_active(L);
+        if (dense_sh) {
+            if (T <= kGemmT) {
+                if (!xq_post) {
+                    quant(h, N, T, xq);
+                    xq_post = true;
+                }
+            } else {
+                k_to_f16<<<grid1((int64_t) N * T), kThreads, 0, st>>>(h, x16, (int64_t) N * T);
+                dense_touch();
+            }
+            dense_shared_launch(L, T);
+        }
         // routed experts (one token: the router and the shared expert's gate in one product, the gate its last row)
         const bool one = T == 1;
         // a decode batch of up to 8 rows takes the router and the shared expert's gate in one product too (rows of 257) when the fused
@@ -2823,19 +3383,27 @@ struct Engine {
                                      std::min<int64_t>(n_ent, g.n_expert), n_ent, xq, escr, eparts, st);
         }
         // the shared expert, scaled by sigmoid(w . h)
-        if (T > kGemmT) k_to_f16<<<grid1((int64_t) N * T), kThreads, 0, st>>>(h, x16, (int64_t) N * T);
-        if (T <= kGemmT) {
-            if (!shared_gu(L, T)) {
+        if (dense_sh) {
+            dense_shared_finish(T);
+        } else {
+            if (T > kGemmT) {
+                k_to_f16<<<grid1((int64_t) N * T), kThreads, 0, st>>>(h, x16, (int64_t) N * T);
+                dense_touch();
+            }
+            if (T <= kGemmT) {
+                if (!shared_gu(L, T)) {
+                    apply(L.sh_gate, xq, sg, T);
+                    apply(L.sh_up, xq, su, T);
+                    K::native_swiglu_quantize_q8_1(sg, su, q8, FS, T, st);   // SwiGLU and its q8_1 image in one launch
+                    dense_touch();
+                }
+                mmq(L.sh_down, q8, sy, T);
+            } else {
                 apply(L.sh_gate, xq, sg, T);
                 apply(L.sh_up, xq, su, T);
-                K::native_swiglu_quantize_q8_1(sg, su, q8, FS, T, st);   // SwiGLU and its q8_1 image in one launch
+                k_swiglu<<<grid1((int64_t) T * FS), kThreads, 0, st>>>(sg, su, shh, (int64_t) T * FS);
+                mm(L.sh_down, shh, sy, T);
             }
-            mmq(L.sh_down, q8, sy, T);
-        } else {
-            apply(L.sh_gate, xq, sg, T);
-            apply(L.sh_up, xq, su, T);
-            k_swiglu<<<grid1((int64_t) T * FS), kThreads, 0, st>>>(sg, su, shh, (int64_t) T * FS);
-            mm(L.sh_down, shh, sy, T);
         }
         if (!ext) f32mm(L.sh_gate_inp, h, sgate, N, 1, T);
         if (hy_rows) moe_hybrid_cpu(li, T);   // the CPU pool's experts (while the GPU runs the rest), merged
@@ -2977,7 +3545,7 @@ struct Engine {
     /// rejected draft and nothing else - the answer is the plain greedy answer whatever draft_n is.  0 = the whole vocabulary.
     int draft_n = 0;
     void head_draft(const float* hn) {
-        if (head_split()) {
+        if (head_split() || m->head.split()) {
             head_rows(hn, 1, logits_m, pick_m);
             return;
         }
@@ -2991,7 +3559,7 @@ struct Engine {
         quant(hn, N, 1, q8);
         const uint8_t* pk = nullptr;
         for (const auto& p : m->packed)
-            if (std::get<0>(p) == hd.d) pk = std::get<1>(p);
+            if (p.d == hd.d) pk = p.pd;
         if (pk) {
             const half* dpl = reinterpret_cast<const half*>(pk + (size_t) hd.n_in * hd.n_out);
             q36k::launch_q8_rows<1, 2, true>(pk, dpl, q8, logits_m, 64, draft_n, st);
@@ -4316,7 +4884,7 @@ static bool place_experts(Model& m, Engine& E, double vram_gib, int threads, int
     // slower - rather than run the hybrid mode with its CPU share and streamed prompt layers.  STRATA_Q36_KEEP_PACKED=1
     // keeps them (and the hybrid mode).
     size_t packed_bytes = 0;
-    for (const auto& pk : m.packed) packed_bytes += std::get<2>(pk);
+    for (const auto& pk : m.packed) packed_bytes += pk.bytes;
     size_t main_need = 0;   // the main layers' experts (the MTP block's can go to the CPU, see below)
     for (Layer& L : m.layers) main_need += L.stride * (size_t) ne + kMmqTail;
     const size_t slack = ((size_t) 512 << 20) + (E.kAttScoreFloats - ((size_t) 16 << 20)) * 6;   // reserve + scores
@@ -4326,8 +4894,10 @@ static bool place_experts(Model& m, Engine& E, double vram_gib, int threads, int
         std::getenv("STRATA_Q36_KEEP_PACKED") == nullptr) {
         CK(cudaDeviceSynchronize());
         for (const auto& pk : m.packed) {
-            K::native_q8_0_packed_unregister(std::get<0>(pk));
-            CK(cudaFree(std::get<1>(pk)));
+            K::native_q8_0_packed_unregister(pk.d);
+            if (pk.device != 0) CK(cudaSetDevice(pk.device));
+            CK(cudaFree(pk.pd));
+            if (pk.device != 0) CK(cudaSetDevice(0));
         }
         m.packed.clear();
         E.reset_graphs();
@@ -5348,12 +5918,26 @@ int strata::qwen35::run(int argc, char** argv) {
     int peer_reserve = 600, sessions = 1;
     bool kv_fp16 = false, kv_q8 = false, offload_idle = false;
     int kv_pages_arg = 0;
-    bool head_split = false;
+    bool head_split = false, dense_split = false;
+    std::vector<double> dense_weights_arg;
     std::vector<int> peer_devices, peer_slots_vec;
     double expert_vram = -1.0;
     bool warm = true;
     int expert_slots = 0, batch = 0, draft_vocab = -1, cpu_assist_pct = 0, cpu_assist_min_rows = 4;
     bool serve_mode = false, graph = true, vision = false, batch_mtp = false;
+    auto csv_doubles = [](const std::string& v) {
+        std::vector<double> out;
+        const char* q = v.c_str();
+        while (*q) {
+            char* e = nullptr;
+            const double x = std::strtod(q, &e);
+            if (e == q) break;
+            out.push_back(x);
+            q = *e == ',' ? e + 1 : e;
+            if (*e != ',' && *e != '\0') break;
+        }
+        return out;
+    };
     auto csv_ints = [](const std::string& v) {
         std::vector<int> out;
         const char* q = v.c_str();
@@ -5414,6 +5998,8 @@ int strata::qwen35::run(int argc, char** argv) {
         else if (a == "--kv-q8" || a == "--kv-int8") kv_q8 = true;
         else if (a == "--offload-idle") offload_idle = true;
         else if (a == "--head-split") head_split = true;
+        else if (a == "--dense-split") dense_split = true;
+        else if (a == "--dense-split-weights") dense_weights_arg = csv_doubles(next());
         else if (a == "--kv-pages") kv_pages_arg = std::atoi(next().c_str());
         else if (a == "--peer-device" || a == "--peer-devices") {
             const auto v = csv_ints(next());
@@ -5478,7 +6064,26 @@ int strata::qwen35::run(int argc, char** argv) {
     if (kv_fp16 && kv_q8) { std::fprintf(stderr, "strata-q36: --kv-fp16 and --kv-q8 are mutually exclusive\n"); return 2; }
     Model m;
     std::string err;
-    std::vector<int> head_devs;
+    std::vector<int> head_devs, dense_devs;
+    std::vector<double> dense_weights;
+    if (dense_split) {
+        int nd = 0;
+        if (cudaGetDeviceCount(&nd) == cudaSuccess && nd >= 2) {
+            dense_devs.push_back(0);
+            for (int d : peer_devices)
+                if (d > 0 && d < nd && std::find(dense_devs.begin(), dense_devs.end(), d) == dense_devs.end())
+                    dense_devs.push_back(d);
+            for (int d = 1; d < nd && (int) dense_devs.size() < 3; ++d)
+                if (std::find(dense_devs.begin(), dense_devs.end(), d) == dense_devs.end()) dense_devs.push_back(d);
+            if (dense_devs.size() < 2) dense_devs.clear();
+        }
+        if (dense_devs.empty())
+            std::fprintf(stderr, "strata-q36: --dense-split needs at least two GPUs; keeping the dense weights on GPU0\n");
+        if (dense_weights_arg.size() == dense_devs.size()) dense_weights = dense_weights_arg;
+        else if (!dense_weights_arg.empty())
+            std::fprintf(stderr, "strata-q36: --dense-split-weights needs %zu values, got %zu; using equal shares\n",
+                         dense_devs.size(), dense_weights_arg.size());
+    }
     if (head_split) {
         int nd = 0;
         if (cudaGetDeviceCount(&nd) == cudaSuccess && nd >= 2) {
@@ -5494,7 +6099,10 @@ int strata::qwen35::run(int argc, char** argv) {
             std::fprintf(stderr, "strata-q36: --head-split needs at least two GPUs; keeping the full head on GPU0\n");
     }
     try {
-        if (!load(model, m, err, mtp_d > 0, head_devs)) { std::fprintf(stderr, "strata-q36: %s\n", err.c_str()); return 1; }
+        if (!load(model, m, err, mtp_d > 0, head_devs, dense_devs, dense_weights)) {
+            std::fprintf(stderr, "strata-q36: %s\n", err.c_str());
+            return 1;
+        }
     } catch (const std::exception& e) {
         std::fprintf(stderr, "strata-q36: %s\n", e.what());
         return 1;
@@ -5504,7 +6112,7 @@ int strata::qwen35::run(int argc, char** argv) {
         return 2;
     }
     Engine E;
-    E.use_graph = graph && m.head_parts.size() < 2;
+    E.use_graph = graph && m.head_parts.size() < 2 && !m.dense_split;
     if (m.head_parts.size() >= 2)
         std::fprintf(stderr, "strata-q36: LM head split across %zu GPUs: %s\n", m.head_parts.size(),
                      [&] {
@@ -5524,7 +6132,7 @@ int strata::qwen35::run(int argc, char** argv) {
         const size_t fr_raw = fr;   // before the packed Q8_0 copies count as given back
         // (the MTP block's experts can go to the CPU, the packed Q8_0 copies can be given back: see place_experts)
         size_t packed = 0;
-        for (const auto& pk : m.packed) packed += std::get<2>(pk);
+        for (const auto& pk : m.packed) packed += pk.bytes;
         fr += packed;
         // the engine's buffers at 512 (~1.1 GiB on gfx1201 at 8K, less the scores buffer's shrink) + the small reserve
         const double want = (double) experts + 1.1 * (1ull << 30);
