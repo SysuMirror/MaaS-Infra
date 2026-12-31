@@ -67,14 +67,14 @@ class RealtimeProtocolPlugin(ProtocolPlugin):
             return
         self._loop_custom(ws, svc, first)
 
-    def _dispatch_custom_input(self, ws: WSConn, svc, session, inp: dict) -> bool:
+    def _dispatch_custom_input(self, ws: WSConn, svc, session, inp: dict, cancel=None) -> bool:
         """Run one unit on the conversation session; returns False if the session must close."""
         def emit(ev):
             ev = dict(ev)
             ev.setdefault("session_id", session.session_id)
             ws.send_json(ev)
         try:
-            res = session.handle_input(svc, inp, emit=emit)
+            res = session.handle_input(svc, inp, emit=emit, cancel=cancel)
         except Exception as e:
             if session.fc_duplex:
                 ws.send_json({"type": "session.closed", "reason": "model_protocol_error",
@@ -93,8 +93,11 @@ class RealtimeProtocolPlugin(ProtocolPlugin):
                     done["audio"] = res.audio_b64
                 ws.send_json(done)
             elif not session.fc_duplex:
+                if getattr(res, "interrupted", False):
+                    ws.send_json({"type": "response.interrupted", **base, "reason": "barge_in"})
                 ws.send_json({"type": "response.unit.metrics", **base})
-                ws.send_json({"type": "response.unit.committed", **base, "text": res.text})
+                ws.send_json({"type": "response.unit.committed", **base, "text": res.text,
+                              **({"interrupted": True} if getattr(res, "interrupted", False) else {})})
             else:
                 if not getattr(res, "metrics_sent", False):
                     ws.send_json({"type": "response.unit.metrics", **base, "status": "ok"})
@@ -109,7 +112,7 @@ class RealtimeProtocolPlugin(ProtocolPlugin):
         pending_first = first
         st: dict = {"stream": None, "sample_rate": 16000, "vad": True, "chunk_ms": 1000,
                     "vad_params": {}, "seq": 0, "worker": None, "stop": threading.Event(),
-                    "tasks": queue.Queue(), "closed": False, "busy": 0,
+                    "tasks": queue.Queue(), "closed": False, "busy": 0, "cancel": None,
                     "busy_lock": threading.Lock(), "preempt_worker": None,
                     "preempt_session": None, "preempt_tasks": queue.Queue()}
 
@@ -128,13 +131,17 @@ class RealtimeProtocolPlugin(ProtocolPlugin):
                     try:
                         for ev in prefix:
                             ws.send_json(ev)
+                        cancel_ev = threading.Event()
                         with st["busy_lock"]:
                             st["busy"] += 1
+                            st["cancel"] = cancel_ev
                         try:
-                            ok = self._dispatch_custom_input(ws, svc, session, inp)
+                            ok = self._dispatch_custom_input(ws, svc, session, inp, cancel=cancel_ev)
                         finally:
                             with st["busy_lock"]:
                                 st["busy"] = max(0, st["busy"] - 1)
+                                if st.get("cancel") is cancel_ev:
+                                    st["cancel"] = None
                         if not ok:
                             st["stop"].set()
                             break
@@ -158,7 +165,14 @@ class RealtimeProtocolPlugin(ProtocolPlugin):
                 return True
             pre = ConversationSession(session_id=session.session_id, mode="full_duplex",
                                       use_tts=session.use_tts, generate_audio=session.generate_audio,
-                                      fc_duplex=False, system_text=session.system_text, fc_payload={})
+                                      fc_duplex=bool(session.fc_duplex), system_text=session.system_text,
+                                      fc_payload=dict(session.fc_payload or {}))
+            # Same-session FC preempt branch: clone committed FC history (system, tools, prior units, FSM) so the
+            # preempting unit speaks the FC protocol with tool calls and context; calls use a disjoint id range.
+            if session.fc_duplex:
+                native = getattr(session, "_native", None)
+                if native is not None and hasattr(native, "fork_committed"):
+                    pre._native = native.fork_committed(session.session_id)
             st["preempt_session"] = pre
 
             def run_preempt():
@@ -186,6 +200,12 @@ class RealtimeProtocolPlugin(ProtocolPlugin):
             """Route a unit: while a long FC unit is busy, voice/input preempts on the sub-session."""
             with st["busy_lock"]:
                 busy = st["busy"] > 0 or not st["tasks"].empty()
+                cancel_current = st.get("cancel")
+                if busy and session is not None and session.mode == "full_duplex" and not session.fc_duplex \
+                        and cancel_current is not None:
+                    # real-time barge-in: a new input/speech while an answer is in flight cancels the
+                    # partial unit and answers the new one right after the engine STOP acknowledges it.
+                    cancel_current.set()
             if busy and ensure_preempt_worker():
                 pinp = dict(inp)
                 oid = str(pinp.get("input_id") or f"u{st['seq']}")
@@ -213,6 +233,11 @@ class RealtimeProtocolPlugin(ProtocolPlugin):
         def handle_stream_events(events) -> None:
             for ev in events:
                 if ev.type == "speech_started":
+                    with st["busy_lock"]:
+                        c = st.get("cancel")
+                        if st["busy"] > 0 and c is not None and session is not None and \
+                                session.mode == "full_duplex" and not session.fc_duplex:
+                            c.set()   # barge-in: caller started speaking while the assistant is generating
                     ws.send_json({"type": "input.audio.speech_started", "session_id": session.session_id,
                                   "stream_id": st["seq"] + 1})
                 elif ev.type == "utterance":
@@ -356,7 +381,21 @@ class RealtimeProtocolPlugin(ProtocolPlugin):
                     ws.send_json({"type": "session.closed", "reason": "unexpected_message_type",
                                   "session_id": session.session_id})
                     return
-                ok, err = session.queue_upstream(up_type, up_payload.get("payload") if isinstance(up_payload.get("payload"), dict) else up_payload)
+                payload = up_payload.get("payload") if isinstance(up_payload.get("payload"), dict) else up_payload
+                ok = False
+                err = ""
+                handled = False
+                pre = st.get("preempt_session")
+                if pre is not None and up_type in ("tool_result", "tool_result.delta", "tool_result.done"):
+                    cid = str((payload or {}).get("tool_call_id") or "")
+                    pre_native = getattr(pre, "_native", None)
+                    if pre_native is not None and hasattr(pre_native, "owns_call") and pre_native.owns_call(cid):
+                        ok, err = pre.queue_upstream(up_type, payload)
+                        handled = True
+                if not handled:
+                    if session.fc_duplex and hasattr(session, "ensure_native"):
+                        session.ensure_native(svc)
+                    ok, err = session.queue_upstream(up_type, payload)
                 if not ok:
                     ws.send_json({"type": "session.closed", "reason": "tool_result_error",
                                   "message": err, "session_id": session.session_id})

@@ -72,8 +72,8 @@ class MiniCPMModelPlugin(ModelPlugin):
         from maas.llm.plugins.minicpmo.duplex import MiniCPMDuplexSession
         return MiniCPMDuplexSession(svc, self, system_text, session_id=session_id)
 
-    def duplex_step(self, svc, state, inp: dict, want_audio: bool, emit=None):
-        return state.step(svc, inp, want_audio, emit=emit)
+    def duplex_step(self, svc, state, inp: dict, want_audio: bool, emit=None, cancel=None):
+        return state.step(svc, inp, want_audio, emit=emit, cancel=cancel)
 
     def fc_open(self, svc, payload: dict, session_id: str = ""):
         from maas.llm.plugins.minicpmo.fc import MiniCPMFCState

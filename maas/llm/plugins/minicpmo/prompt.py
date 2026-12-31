@@ -50,9 +50,13 @@ def _media_item(item: dict):
     return None
 
 
-def _replace_media(messages: list[dict]) -> tuple[list[dict], list[tuple[str, str]]]:
+def _replace_media(messages: list[dict], video_options: dict | None = None) -> tuple[list[dict], list[tuple[str, str]]]:
     media: list[tuple[str, str]] = []
     out: list[dict] = []
+    has_explicit_audio = any(
+        isinstance(item, dict) and (item.get("type") in ("audio", "input_audio"))
+        for m in messages for item in (m.get("content") if isinstance(m.get("content"), list) else [])
+    )
     for m in messages:
         msg = dict(m)
         content = msg.get("content")
@@ -65,14 +69,26 @@ def _replace_media(messages: list[dict]) -> tuple[list[dict], list[tuple[str, st
                         kind, src = got
                         if kind == "video":
                             # decode the video into frames (ffmpeg) and treat each frame as an image part
-                            from maas.llm.plugins.minicpmo.workers import video_frames
+                            from maas.llm.plugins.minicpmo.workers import video_frames, video_audio, video_options as _vo
                             import base64 as _b64
-                            frames = video_frames(src)
+                            opts = _vo({"video_options": video_options or {}}, item)
+                            frames = video_frames(src, max_frames=opts["max_frames"], fps=opts["fps"],
+                                                  max_side=opts["max_side"])
                             sentinels = []
                             for frame in frames:
                                 idx = len(media)
                                 media.append(("image", "data:image/png;base64," + _b64.b64encode(frame).decode("ascii")))
                                 sentinels.append(f"@@STRATA_MEDIA_{idx}@@")
+                            if (not has_explicit_audio) and opts.get("extract_audio", True):
+                                try:
+                                    wav = video_audio(src)
+                                except Exception:
+                                    wav = None
+                                if wav:
+                                    has_explicit_audio = True
+                                    idx = len(media)
+                                    media.append(("audio", wav))
+                                    sentinels.append(f"@@STRATA_MEDIA_{idx}@@")
                             parts.append({"type": "text", "text": "\n".join(sentinels)})
                             continue
                         idx = len(media)
@@ -113,9 +129,10 @@ def _audio_tokens(stream) -> list[int]:
 
 
 def build_prompt(svc, plugin, messages: list[dict], tools, kwargs: dict, max_new):
-    proc_messages, media = _replace_media(messages)
+    proc_messages, media = _replace_media(messages, (kwargs or {}).get("video_options"))
     proc_messages, tools = svc.sanitize_prompt_inputs(proc_messages, tools)
     render_kwargs = dict(kwargs or {})
+    render_kwargs.pop("video_options", None)
     # MiniCPM-o 5.5: non-thinking is the template default when enable_thinking is absent.
     prompt = svc.template.render(proc_messages, tools=tools, **render_kwargs)
     ids: list[int] = []
