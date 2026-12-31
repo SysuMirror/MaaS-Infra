@@ -654,3 +654,30 @@
 - audio+MCP 的真实 MCP 服务端到端（非 mock）尚未在 GPU 服务上跑；CPU mock 已覆盖非流式/流式事件与音频。FC 抢占子会话的 committed unit 未回并到主 FC 历史（fork 读取主历史，主分支继续时不含抢占分支）。
 - 视频自动音轨只取首个视频首条音轨；视频 options 有 clamp；TTS 参考音色未接外部 speaker 验证。
 - 生产恢复：测试完成后已重启 `strata-a` + `health-watchdog`，`verify_contract.py` **20/20 PASS**（Qwen4 在线）。
+
+## 18. dense 层内 3 卡切分（`--dense-split`）与 OpenAI Realtime 异步 barge-in（2026-12-31 19:18 北京时间）
+
+### 18.1 dense 层内多卡切分（`--dense-split`）
+- **实现（q36 引擎）**：`Mat` 增加 `MatSlice{device,row0,rows,d}`；`--dense-split` 在加载时把每层 attention/GDN/MTP dense 投影矩阵（`attn_qkv/attn_gate/ssm_out/attn_q/attn_k/attn_v/attn_output` 与 `nextn.eh_proj`）按输出行切分到 `dense_devs`（GPU0 + peer devices，最多 3 卡；`--dense-split-weights w0,w1,w2` 可调比例）。
+- **分组与同步**：`dense_apply_group` 把共享输入的矩阵合并为一个阶段（GDN `qkv+gate`；attention `q+k+v`），每 peer 一次输入 staging、一次输出 D2H/ready 事件；`dense_apply` 处理单矩阵（`ssm_out`/`wo`）；激活经 pinned host 暂存、per-peer 非阻塞 stream + CUDA event 往返、2D `cudaMemcpy2DAsync` 写回 GPU0 完整输出。
+- **shared expert 放置**：`ffn_gate/up/down_shexp` 整矩阵放到最后一张 peer 卡（`dense_shared_dev`），在 peer 本地完成 gate/up→SwiGLU→q8→down，异步与 GPU0 MoE experts 重叠；GPU0 只收最终 `sy`，避免每层共享专家两次跨卡同步。
+- **状态/兼容**：KV/GDN 状态仍走原有 paged KV/SharedKV/offload-idle/checkpoint 路径；`--head-split`、3 卡 expert tiers、batch16、INT8 KV、`--offload-idle` 与 dense split 可组合；`dense_touch()` 跟踪 `prep/quant/add_rms_q/moe_out_small/swiglu_quantize` 输入代次，避免 peer 复用旧激活。
+- **正确性**：
+  - 构造 tiny synthetic qwen35moe GGUF（4 层、N=256、256 experts/top8、head_dim=256、3 GPU）：`--dense-split` 与 baseline 在 T=1/T=4/T=16/T=40、serve `GEN`（含 temperature/top_k 采样）、`--head-split` 组合、`--kv-q8/--kv-fp16/--offload-idle` 下输出 token 一致，无错误。
+  - 真实 MiniCPM-o 5.5 Q8_0（3×4090D，profile h 参数 + `--dense-split`）：T=4 prompt + 8/16 token greedy 输出与 release h baseline 一致。
+- **性能实测（同机 3×4090D，`cudaDeviceCanAccessPeer=0` 无 P2P，PCIe/host staging 路径）**：
+  - release h baseline（profile 参数 + `STRATA_Q36_PEER_THREADS=1`，n=16）：**156.9 tok/s**；dev baseline 与 release h 基本一致（149.3 vs 150.6 tok/s）。
+  - `--dense-split` 全量切分 eager：n=8 **108.8 tok/s**（未开 peer 线程；开启 peer 线程后把 ssm_out/wo 留在 GPU0 的变体 n=16 **126.8 tok/s**）；prompt `--bench-pp 512` 约 **892 tok/s**。
+  - 阶段微基准：单次跨卡阶段（flag/D2H/H2D/小核/事件）约 **44 µs**；每 token 120 阶段（qkv+gate、ssm_out、shared 约 3×40）仅阶段开销约 5 ms。尽管 dense 权重读写从 GPU0 分摊到 3 卡，**每层 2–3 次 PCIe 往返的延迟超过了带宽收益**，当前硬件/无 P2P 条件下单流反而比 GPU0 驻留 dense 慢。
+- **决策**：`--dense-split` 作为**可选实验能力**保留并验证完整正确性；release `qwen4-minicpmo-20261231i` 的 profile 不含该参数（生产单流最优仍为 GPU0 dense + 3 卡 expert/head split + INT8 paged KV）。有 P2P/NVLink 或需多流吞吐时可通过 flag 启用（`--dense-split --dense-split-weights ...`）。q36 sha256 `d924a4d546406c8a260bbcd21ae5f852776674b920b9919231cedbd98e7c90de`。
+
+### 18.2 OpenAI `/v1/realtime` server_vad 异步 barge-in
+- `_loop_openai` 响应对 worker 线程异步执行：`resp_state` 保存线程/cancel event/rid；VAD `speech_started` 立即 set 当前 cancel，`respond()` 取消并 join 上一响应后启动新响应；`response.done` 按 `Response.interrupted`/cancel 输出 `cancelled`，正常输出 `completed`；`nid` 加锁，worker 内部发送做断连容错。
+- 共享取消链路：`ConversationSession.handle_input(..., cancel=)` 传入 `duplex_step`/`generate_raw`；取消后 partial unit 不写入历史，TTS abort 且后续 audio delta 不再发送；OpenAI realtime 与 native `/backend` 共用该语义。
+- 新增 CPU mock 测试 `test_server_vad_speech_started_cancels_inflight_response`（24k PCM VAD 流式，首响应流式中途语音 barge-in → 第一响应 `response.done cancelled`、第二响应 `completed`、无错误、cancel 后无 late delta）；`test_minicpmo_protocol_gaps` 5/5、`test_minicpmo_stream_audio` 7/7、`test_minicpmo_plugins` 8/8 全过。提交 main `2a750d53`。
+
+### 18.3 提交/备份/生产状态
+- 提交：main `2a750d53`（realtime 异步取消）；outer `d24baa49` / inner `b0e2d0b59`（q36 dense split）。
+- 发布：`qwen4-minicpmo-20261231i`（base h，profile 仍为 h 参数不启用 dense split；strata-q36 sha `d924a4d5...`）；已备份报告/发布元数据到 MinIO 桶 `qwen-3.8-flash`。
+- 生产：本轮经用户明确同意临时停 `strata-a` + `health-watchdog` 做真实 MiniCPM 测试；测试后已恢复 `strata-a`（Qwen4，pid 3084827）与 `health-watchdog`，`/usr/bin/python3 /home/cloud/tools/verify_contract.py` **20/20 PASS**。
+- 仍未完成/边界：真正跨卡 layer pipeline（按层分 stage，状态/权重按层放置）未做——其单流串行阶段不减少 dense 计算时间，主要面向多流吞吐；dense split 受本机无 P2P 的 PCIe 往返延迟限制未在生产启用；OpenAI realtime 异步取消在 CPU mock 实测，GPU 端真流式尚未单独复测（native /backend 场景已实测）；共享专家整卡放 peer（非 3 卡 row-split）是性能取舍。
