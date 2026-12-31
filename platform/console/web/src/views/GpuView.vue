@@ -107,14 +107,15 @@ async function release(idx) {
 </script>
 
 <template>
-  <div>
+  <div data-view="gpu">
+    <h1 class="sr-only">显卡与算力监控</h1>
     <!-- 3x 4090D Cards -->
-    <div class="grid g-3">
+    <section class="grid g-3" aria-label="本机显卡" data-testid="gpu-cards">
       <GpuCard v-for="g in gpus" :key="g.index" :gpu="g" />
-    </div>
+    </section>
 
     <!-- Spark GB10 Card -->
-    <div v-if="sparkCard" class="card sec-gap">
+    <section v-if="sparkCard" class="card sec-gap" aria-label="远端算力节点" data-testid="gpu-spark">
       <div class="card-h" style="margin-bottom:4px">
         <h2>远端 · {{ sparkCard.name }}</h2>
         <span class="pill info">
@@ -128,10 +129,10 @@ async function release(idx) {
       <div class="bar">
         <i :style="{ width: Math.min(100, (sparkCard.used_mib * 100) / Math.max(1, sparkCard.total_mib)).toFixed(1) + '%', background: '#7c3aed' }"></i>
       </div>
-    </div>
+    </section>
 
     <!-- 4 GPU Charts (Interactive Hover) -->
-    <div class="grid g-2 sec-gap">
+    <section class="grid g-2 sec-gap" aria-label="显卡时序曲线" data-testid="gpu-charts">
       <div class="card">
         <div class="card-h"><h2>GPU 算力利用率</h2></div>
         <LineChart :series="series" :lines="utilLines" :y-max="100" unit="%" />
@@ -148,10 +149,10 @@ async function release(idx) {
         <div class="card-h"><h2>GPU 功耗</h2></div>
         <LineChart :series="series" :lines="powerLines" :y-max="450" unit="W" />
       </div>
-    </div>
+    </section>
 
     <!-- Host CPU/RAM & Network I/O -->
-    <div class="grid g-2 sec-gap">
+    <section class="grid g-2 sec-gap" aria-label="宿主机指标" data-testid="host-charts">
       <div class="card">
         <div class="card-h"><h2>主机 CPU 与内存</h2></div>
         <LineChart :series="series" :lines="cpuRamLines" :y-max="100" unit="%" :height="155" />
@@ -160,10 +161,10 @@ async function release(idx) {
         <div class="card-h"><h2>主机网络吞吐</h2></div>
         <LineChart :series="series" :lines="netLines" unit=" KB/s" :height="155" />
       </div>
-    </div>
+    </section>
 
-    <!-- Live GPU Compute Processes -->
-    <div class="card sec-gap">
+    <!-- Live GPU Compute Processes (Admin sees full PID/cmd table; guests see clean per-GPU summary) -->
+    <div v-if="store.isAdmin" class="card sec-gap">
       <div class="card-h">
         <h2>显卡实时进程</h2>
         <span class="pill">{{ allProcs.length }} 个计算进程</span>
@@ -199,15 +200,17 @@ async function release(idx) {
           <span class="pill info">当前 [{{ (store.overview?.services?.llm?.gpus || []).join(", ") }}]</span>
         </div>
         <div class="gpu-pick" style="margin-bottom:12px">
-          <div
+          <button
             v-for="idx in [0, 1, 2]"
             :key="idx"
+            type="button"
             class="gpu-opt"
+            :aria-pressed="selectedGpus.includes(idx)"
             :class="{ on: selectedGpus.includes(idx) }"
             @click="toggleGpu(idx)"
           >
             GPU {{ idx }}
-          </div>
+          </button>
         </div>
         <div class="btn-row">
           <button class="btn primary" @click="applyLlm(false)">应用切卡</button>
@@ -235,10 +238,6 @@ async function release(idx) {
           <button class="btn danger sm" @click="release(2)">释放 GPU 2</button>
         </div>
       </div>
-    </div>
-    <div v-else class="readonly-hint sec-gap">
-      <span>当前为公开只读展示模式，登录管理员账号可进行显卡切卡与释放调度。</span>
-      <button class="btn sm primary" @click="store.loginModalOpen = true">管理员登录</button>
     </div>
   </div>
 </template>

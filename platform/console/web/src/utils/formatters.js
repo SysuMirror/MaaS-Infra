@@ -33,6 +33,16 @@ const PARAM_LABELS = {
   end_line: "结束行",
   preset: "诊断命令",
   kind: "巡检项目",
+  route: "目标页面",
+  ref_id: "控件编号",
+  label: "控件名称",
+  reason: "操作说明",
+  option: "目标选项",
+  note: "讲解气泡",
+  direction: "滚动方向",
+  text: "输入文本",
+  risk: "风险等级",
+  include_summary: "包含指标摘要",
 };
 
 const PROBE_LABELS = {
@@ -89,6 +99,11 @@ export function formatConfirmMeta(c) {
       rows.push({ label: "释放卡号", value: `GPU ${a.gpu ?? "-"}` });
       impact = "迁走本 Pod 在该卡上的全部服务，腾出显存供他人使用。";
     }
+  } else if (name === "ui_click") {
+    badge = "页面高危操作";
+    rows.push({ label: "目标控件", value: a.target || a.ref_id || "-", mono: false });
+    if (a.reason) rows.push({ label: "操作说明", value: a.reason });
+    impact = "运维Agent 将模拟光标点击该高危按钮并触发对应操作，请确认后放行。";
   } else if (name === "cleanup_storage") {
     badge = "存储清理";
     rows.push({ label: "清理对象", value: CLEANUP_LABELS[a.target] || a.target || "-" });

@@ -17,7 +17,39 @@ from pathlib import Path
 from typing import Any, Callable
 
 HOME = Path("/home/cloud")
-LLM_PROFILE = HOME / "maas" / "llm" / "profiles" / "qwen4-iq3-2gpu.json"
+ACTIVE_A_ENV = HOME / "deploy" / "engines" / "active-a.env"
+DEFAULT_LLM_PROFILE = HOME / "maas" / "llm" / "profiles" / "qwen4-uncensored.json"
+
+
+def get_active_llm_profile() -> Path:
+    try:
+        if ACTIVE_A_ENV.exists():
+            for line in ACTIVE_A_ENV.read_text(encoding="utf-8").splitlines():
+                line = line.strip()
+                if not line or line.startswith("#") or "=" not in line:
+                    continue
+                k, v = line.split("=", 1)
+                if k.strip() == "CONFIG":
+                    cand = Path(v.strip().strip('"').strip("'"))
+                    if cand.exists():
+                        return cand
+    except Exception:
+        pass
+    return DEFAULT_LLM_PROFILE
+
+
+def get_active_llm_log() -> Path:
+    prof = get_active_llm_profile()
+    try:
+        lp = json.loads(prof.read_text(encoding="utf-8")).get("log")
+        if lp:
+            return Path(str(lp))
+    except Exception:
+        pass
+    return HOME / "data" / "strata" / "models" / "Qwen4-35B-A3B-unc" / "logs" / "qwen4-uncensored.log"
+
+
+LLM_PROFILE = get_active_llm_profile()
 INFER_DB = HOME / "logs" / "infer.db"
 ALERT_RULES_FILE = HOME / "deploy" / "infra-alert-rules.json"
 
@@ -40,7 +72,7 @@ def _now_iso() -> str:
 
 def _read_llm_api_key() -> str:
     try:
-        return str(json.loads(LLM_PROFILE.read_text(encoding="utf-8")).get("api_key") or "")
+        return str(json.loads(get_active_llm_profile().read_text(encoding="utf-8")).get("api_key") or "")
     except Exception:
         return ""
 
@@ -396,7 +428,7 @@ class TelemetryStore:
         now = time.time()
         if now - self._vram_breakdown_cache[0] < 30.0 and self._vram_breakdown_cache[1]:
             return self._vram_breakdown_cache[1]
-        log_path = HOME / "data" / "strata" / "models" / "Qwen4-35B-A3B" / "logs" / "qwen4-iq3-2gpu.log"
+        log_path = get_active_llm_log()
         if not log_path.exists():
             return {}
         try:
@@ -410,31 +442,45 @@ class TelemetryStore:
             idx = text.rfind(marker)
             if idx < 0:
                 return {}
-            block = text[idx:idx + 12000]
+            block = text[idx:idx + 16000]
             import re
             def _m(pat, default=0.0):
                 m = re.search(pat, block)
                 return float(m.group(1)) if m else default
+            exp0_n = int(_m(r"expert cache (\d+) slots,\s*[0-9.]+ GiB of VRAM", 5120))
             exp0 = _m(r"expert cache \d+ slots,\s*([0-9.]+) GiB of VRAM")
+            exp1_n = int(_m(r"CUDA1 runs layers [^,]+, expert cache (\d+) slots", 5120))
             exp1 = _m(r"CUDA1 runs layers [^,]+, expert cache \d+ slots \(([0-9.]+) GiB\)")
             slot0 = _m(r"--batch \d+: the slot sessions take ([0-9.]+) GiB")
             pb0 = _m(r"CUDA0 keeps its own prompt buffers \(([0-9.]+) GiB")
             pb1 = _m(r"CUDA1 keeps its own prompt buffers \(([0-9.]+) GiB")
+            own_pf = "the prompt path allocates its own buffers" in block
+            if own_pf and pb0 <= 0:
+                pb0 = 1.05
+            if own_pf and pb1 <= 0:
+                pb1 = 1.05
+            df2_head = _m(r"strata dflash2: \d+-token draft head \(([0-9.]+) MiB\)")
+            df2_mib = _m(r"strata dflash2: .*?drafter ([0-9.]+) MiB of VRAM")
             mtp_mib = _m(r"strata mtp: draft layer loaded,\s*([0-9.]+) MiB")
             head_mib = _m(r"strata mtp: draft head over \d+ tokens \(([0-9.]+) MiB\)")
-            mtp_gib = round((mtp_mib + head_mib) / 1024.0, 2)
+            if df2_mib > 0:
+                draft_label = "DFlash2 草稿+Head"
+                draft_gib = round((df2_mib + df2_head) / 1024.0, 2)
+            else:
+                draft_label = "MTP 草稿层+Head"
+                draft_gib = round((mtp_mib + head_mib) / 1024.0, 2)
             res: dict[int, list[dict[str, Any]]] = {}
             if exp0 > 0:
                 res[0] = [
-                    {"label": "路由专家 (5,120)", "gib": round(exp0, 2), "color": "#1a7cf8"},
+                    {"label": f"路由专家 ({exp0_n:,})", "gib": round(exp0, 2), "color": "#1a7cf8"},
                     {"label": "8槽 KV 缓存", "gib": round(slot0, 2), "color": "#0e9f6e"},
                     {"label": "Prefill 缓冲", "gib": round(pb0, 2), "color": "#7c3aed"},
                 ]
             if exp1 > 0:
                 res[1] = [
-                    {"label": "路由专家 (5,120)", "gib": round(exp1, 2), "color": "#1a7cf8"},
+                    {"label": f"路由专家 ({exp1_n:,})", "gib": round(exp1, 2), "color": "#1a7cf8"},
                     {"label": "8槽 KV 缓存", "gib": round(slot0, 2), "color": "#0e9f6e"},
-                    {"label": "MTP 草稿层+Head", "gib": mtp_gib, "color": "#e0283f"},
+                    {"label": draft_label, "gib": draft_gib, "color": "#e0283f"},
                     {"label": "Prefill 缓冲", "gib": round(pb1, 2), "color": "#7c3aed"},
                 ]
             self._vram_breakdown_cache = (now, res)
@@ -457,7 +503,7 @@ class TelemetryStore:
                           SUM(CASE WHEN http_status >= 200 AND http_status < 300 THEN 1 ELSE 0 END),
                           SUM(CASE WHEN http_status >= 400 OR error IS NOT NULL THEN 1 ELSE 0 END),
                           SUM(COALESCE(prompt_tokens, 0)),
-                          SUM(COALESCE(cached_tokens, 0)),
+                          SUM(MIN(COALESCE(cached_tokens, 0), COALESCE(prompt_tokens, 0))),
                           SUM(COALESCE(completion_tokens, 0)),
                           AVG(CASE WHEN ttft_ms > 0 AND ttft_ms < 600000 THEN ttft_ms END),
                           AVG(CASE WHEN decode_tok_s > 0 AND decode_tok_s < 2000 THEN decode_tok_s END)
@@ -526,7 +572,7 @@ class TelemetryStore:
                     "success_rate_pct": round(ok_cnt * 100.0 / reqs, 2) if reqs > 0 else 100.0,
                     "prompt_tokens": ptok,
                     "cached_tokens": ctok,
-                    "prefix_hit_pct": round(ctok * 100.0 / ptok, 1) if ptok > 0 else 0.0,
+                    "prefix_hit_pct": round(min(100.0, ctok * 100.0 / ptok), 1) if ptok > 0 else 0.0,
                     "completion_tokens": gtok,
                     "total_tokens": ptok + gtok,
                     "avg_ttft_ms": round(float(tot[6]), 1) if tot[6] is not None else 0.0,
@@ -871,7 +917,7 @@ class TelemetryStore:
                 tool_cnt += 1
 
             p_i = int(ptok or 0)
-            c_i = int(ctok or 0)
+            c_i = min(int(ctok or 0), p_i)
             o_i = int(cmp_tok or 0)
             ptok_sum += p_i
             ctok_sum += c_i
@@ -946,7 +992,7 @@ class TelemetryStore:
             "cached_tokens": ctok_sum,
             "completion_tokens": cmp_sum,
             "total_tokens": ptok_sum + cmp_sum,
-            "prefix_hit_pct": round(ctok_sum * 100.0 / ptok_sum, 1) if ptok_sum else 0.0,
+            "prefix_hit_pct": round(min(100.0, ctok_sum * 100.0 / ptok_sum), 1) if ptok_sum else 0.0,
             "avg_ttft_ms": round(sum(ttfts) / len(ttfts), 1) if ttfts else None,
             "p50_ttft_ms": _pct(ttfts, 0.50),
             "p90_ttft_ms": _pct(ttfts, 0.90),

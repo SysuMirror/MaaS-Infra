@@ -12,6 +12,7 @@ import path from "node:path";
 import { promisify } from "node:util";
 import { Type } from "@mariozechner/pi-ai";
 import { webFetch, webFetchBatch, webSearch, webSearchBatch } from "./web_tools.mjs";
+import { createBrowserUiTools } from "./ui_tools.mjs";
 
 const execFileAsync = promisify(execFile);
 const HOME = "/home/cloud";
@@ -117,7 +118,7 @@ export function describeConfirmation(toolName, args) {
   return `执行变更工具 ${toolName}`;
 }
 
-export function createOpsTools(role = "admin") {
+export function createOpsTools(role = "admin", uiBridge = null) {
   const isAdmin = role === "admin";
   const fetchRole = isAdmin ? "admin" : "guest";
 
@@ -361,8 +362,9 @@ export function createOpsTools(role = "admin") {
     },
   ];
 
+  const uiTools = createBrowserUiTools(role, uiBridge);
   if (!isAdmin) {
-    return publicReadOnlyTools;
+    return [...publicReadOnlyTools, ...uiTools];
   }
 
   const adminOnlyTools = [
@@ -408,7 +410,7 @@ export function createOpsTools(role = "admin") {
         if (!allowedRoots.some((p) => rel === p || rel.startsWith(p))) {
           throw new Error("仅允许读取 platform/maas/apps/tools/deploy/docs 或根规范文档");
         }
-        const forbidden = [".session-secret", "token", "secret", ".key", ".env", "config.json", "admins.json", "qwen4-iq3-2gpu.json", "hy4-deploy-brief"];
+        const forbidden = [".session-secret", "token", "secret", ".key", ".env", "config.json", "admins.json", "qwen4-iq3-2gpu.json", "qwen4-uncensored", "maas/llm/profiles/", "hy4-deploy-brief"];
         if (forbidden.some((f) => rel.toLowerCase().includes(f))) {
           throw new Error("禁止读取含敏感凭据的文件");
         }
@@ -568,5 +570,5 @@ export function createOpsTools(role = "admin") {
     },
   ];
 
-  return [...publicReadOnlyTools, ...adminOnlyTools];
+  return [...publicReadOnlyTools, ...adminOnlyTools, ...uiTools];
 }

@@ -4,6 +4,7 @@ import { infraApi } from "../api/client";
 import { showToast, store, toggleAgentCenter } from "../stores/console";
 import { renderMarkdown } from "../utils/markdown";
 import { formatArgChips, formatConfirmMeta, summarizeToolOutput } from "../utils/formatters";
+import { browserAgent, executeUiAction, setTakeoverState } from "../composables/useBrowserAgent";
 import GlassSwitch from "./ui/GlassSwitch.vue";
 import Icon from "./ui/Icon.vue";
 
@@ -49,6 +50,8 @@ const sessionMetrics = ref({
   cacheReadTokens: 0,
   cacheHitPct: null,
   outputTokens: 0,
+  tokenSource: "idle",
+  estimated: false,
   messageCount: 0,
   activeMessageCount: 0,
   windowLimit: 32,
@@ -62,7 +65,7 @@ const contextBuckets = computed(() => {
   const win = Math.max(1, m.contextWindow || 131072);
   const pct = (v) => Number(((v * 100) / win).toFixed(2));
   return [
-    { key: "system", label: store.isAdmin ? "系统提示与 15 工具定义" : "系统提示与 8 只读工具", tokens: bd.system || 0, pct: pct(bd.system || 0), color: "#64748b" },
+    { key: "system", label: store.isAdmin ? "系统提示与 22 工具定义" : "系统提示与 15 只读工具", tokens: bd.system || 0, pct: pct(bd.system || 0), color: "#64748b" },
     { key: "user", label: "用户输入与附件", tokens: bd.user || 0, pct: pct(bd.user || 0), color: "#1ea896" },
     { key: "tools", label: "工具调用与返回数据", tokens: bd.tools || 0, pct: pct(bd.tools || 0), color: "#d98a2b" },
     { key: "assistant", label: "思考过程与助手回复", tokens: bd.assistant || 0, pct: pct(bd.assistant || 0), color: "#7c6ae6" },
@@ -74,6 +77,28 @@ function fmtTokCompact(n) {
   if (v >= 1000) return `${(v / 1000).toFixed(v >= 10000 ? 0 : 1)}K`;
   return String(Math.round(v));
 }
+
+/** Context occupancy is "当前上下文占用（含系统提示与工具定义）", not cumulative usage. */
+const ctxEstimate = computed(() => {
+  const src = sessionMetrics.value.tokenSource;
+  return src ? src !== "usage" : !!sessionMetrics.value.estimated;
+});
+const ctxSourceLabel = computed(() => {
+  const src = sessionMetrics.value.tokenSource;
+  if (src === "usage") return "服务端 usage 实测";
+  if (src === "usage_plus_estimate") return "最近一次 usage + 新增消息估算";
+  if (src === "estimate") return "按字符估算（尚未收到服务端 usage）";
+  return "无对话";
+});
+const ctxUnderbarTitle = computed(() => {
+  const m = sessionMetrics.value;
+  if (!(m.contextTokens > 0)) return "上下文窗口 131K（当前无对话；点击查看说明）";
+  const usage =
+    m.inputTokens || m.cacheReadTokens || m.outputTokens
+      ? `输入 ${m.inputTokens || 0} + 缓存命中 ${m.cacheReadTokens || 0} + 输出 ${m.outputTokens || 0}`
+      : "尚未收到服务端 usage";
+  return `当前上下文占用（含系统提示与工具定义，非累计消耗）\n约占 ${m.contextPct || 0}% · ${ctxSourceLabel.value}\n${usage} / 窗口上限 ${fmtTokCompact(m.contextWindow)}`;
+});
 const pendingAttachments = ref([]);
 const pendingMentions = ref([]);
 const mentionOpen = ref(false);
@@ -103,6 +128,7 @@ const MENTION_ITEMS = [
 ];
 
 const SLASH_COMMANDS = [
+  { cmd: "/tour", label: "/tour", desc: "开启浏览器接管，模拟光标带看巡检 /infra 关键面板", icon: "spark", prompt: "请开启页内浏览器操控模式，用模拟光标带我依次巡检 /infra 的总览、显卡和推理面板，并高亮讲解最关键的实时指标。" },
   { cmd: "/health", label: "/health", desc: "全面体检集群状态、告警与 GPU 利用率", icon: "activity", prompt: "全面体检当前集群状态、告警和 GPU 利用率" },
   { cmd: "/gpu", label: "/gpu", desc: "查看 3 张 4090D 与 Spark 显存及进程归属", icon: "cpu", prompt: "查看 3 张 4090D 和 Spark GB10 的显存占用、温度和具体进程归属" },
   { cmd: "/infer", label: "/infer", desc: "分析近 24h 延迟分位（P50/P95/P99）与缓存命中", icon: "chart", prompt: "分析近 24h 推理延迟分位（P50/P95/P99）、解码吞吐和 KV 缓存命中率" },
@@ -422,6 +448,13 @@ const toolLabels = {
   cleanup_storage: "清理临时存储",
   web_search: "联网搜索",
   web_fetch: "读取网页正文",
+  ui_inspect_page: "感知当前页面",
+  ui_navigate: "切换控制台页面",
+  ui_click: "点击页面控件",
+  ui_type: "输入页面内容",
+  ui_select: "选择下拉选项",
+  ui_highlight: "高亮讲解元素",
+  ui_scroll: "滚动页面视图",
 };
 
 const toolIcons = {
@@ -440,6 +473,13 @@ const toolIcons = {
   cleanup_storage: "trash",
   web_search: "globe",
   web_fetch: "globe",
+  ui_inspect_page: "scan",
+  ui_navigate: "spark",
+  ui_click: "spark",
+  ui_type: "terminal",
+  ui_select: "sliders",
+  ui_highlight: "spark",
+  ui_scroll: "activity",
 };
 
 function toolStateClass(blk) {
@@ -466,6 +506,11 @@ const routePrompts = {
     "查一下最近失败/超时的异常推理请求并定位原因",
     "触发一次文本 3 题在线探活检查服务质量",
   ],
+  test: [
+    "在测试页运行一次并发 Prompt（4 路短 prompt），解读 TTFT 与 decode 速度",
+    "测试页同时启动 2 个 Claude 进程，查看进程级 TTFT 和速度",
+    "帮我看最近一次并发 Tool 测试的 TTFT、速度与工具调用成功率",
+  ],
   services: [
     "检查所有 Supervisord 托管进程和 6 个下游节点的健康状态",
     "运行一次 20/20 接口契约门禁巡检",
@@ -487,7 +532,7 @@ const guestQuickPrompts = [
   "看看当前集群 GPU 显存、温度与在线状态",
   "分析近 24h 推理速度、TTFT 延迟与 KV 缓存命中率",
   "检查各模型路由与下游推理节点的在线延迟",
-  "介绍一下 SysuMirror Strata 引擎的推理加速架构",
+  "介绍一下 Mirror Strata 引擎的推理加速架构",
 ];
 const quickPrompts = computed(() =>
   store.isAdmin ? (routePrompts[store.route] || routePrompts.overview) : guestQuickPrompts
@@ -853,8 +898,36 @@ async function consumeSseStream(res, sid) {
       return;
     }
 
+    if (evt === "ui_takeover") {
+      setTakeoverState(!!data.active, { sessionId: currentId.value });
+      return;
+    }
+
+    if (evt === "ui_action") {
+      const sid = data.session_id || currentId.value;
+      const callId = data.call_id;
+      (async () => {
+        let result;
+        try {
+          result = await executeUiAction({ op: data.op, args: data.args || {} }, sid);
+        } catch (err) {
+          result = { ok: false, error: String(err?.message || err) };
+        }
+        try {
+          await fetch(`/api/infra/agent/sessions/${encodeURIComponent(sid)}/ui-result`, {
+            method: "POST",
+            credentials: "same-origin",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ call_id: callId, result }),
+          });
+        } catch {}
+      })();
+      return;
+    }
+
     if (evt === "aborted") {
       receivedTerminal = true;
+      setTakeoverState(false);
       const target = findOrCreateActiveAssistant();
       closeOpenBlocks(target, true);
       target.aborted = true;
@@ -865,15 +938,18 @@ async function consumeSseStream(res, sid) {
 
     if (evt === "error") {
       receivedTerminal = true;
+      setTakeoverState(false);
       const target = findOrCreateActiveAssistant();
       closeOpenBlocks(target);
       target.error = data.message || "执行出错";
       target.streaming = false;
+      streaming.value = false;
       return;
     }
 
     if (evt === "done") {
       receivedTerminal = true;
+      setTakeoverState(false);
       const target = items.value[items.value.length - 1];
       if (target && target.role === "assistant") {
         closeOpenBlocks(target);
@@ -1362,6 +1438,7 @@ function onKeyGlobal(e) {
     return;
   }
   if (e.key === "Escape") {
+    if (browserAgent.active) return;
     if (lightboxSrc.value) { lightboxSrc.value = ""; return; }
     if (showContextPop.value) { showContextPop.value = false; return; }
     if (store.agentOpen) {
@@ -1432,7 +1509,7 @@ onUnmounted(() => {
       <section
         v-if="store.agentOpen"
         class="agent-panel"
-        :class="{ wide, 'drag-over': dragOver }"
+        :class="{ wide, 'drag-over': dragOver, 'ba-dodged': browserAgent.active && browserAgent.dockDodge && browserAgent.mood !== 'confirm', 'ba-confirm-left': browserAgent.active && browserAgent.mood === 'confirm' && browserAgent.confirmLeft }"
         aria-label="运维 Agent"
         @dragenter="onPanelDragEnter"
         @dragover="onPanelDragOver"
@@ -1456,7 +1533,6 @@ onUnmounted(() => {
               <Icon name="loader" :size="11" class="ico-spin" />
               <span>运行中</span>
             </span>
-            <span v-else class="ap-model-pill">Qwen4</span>
             <span v-if="!store.isAdmin" class="ap-role-pill" title="公开只读体验模式：仅可查公开脱敏指标，无写入权限">只读</span>
           </div>
           <div class="btn-row">
@@ -1487,29 +1563,44 @@ onUnmounted(() => {
           </div>
         </header>
 
-        <!-- Sessions Drawer Overlay -->
+        <!-- Floating History Popover -->
+        <div v-if="showSessions" class="ap-sessions-mask" @click="showSessions = false"></div>
         <Transition name="pop-spring">
-          <div v-if="showSessions" class="ap-sessions">
-            <div v-if="!sessions.length" class="muted" style="font-size:12px;padding:12px;text-align:center">
-              暂无历史会话
+          <div v-if="showSessions" class="ap-sessions" role="dialog" aria-label="历史对话" @click.stop>
+            <div class="ap-sess-head">
+              <span class="ap-sess-htitle">
+                历史对话
+                <span v-if="sessions.length" class="ap-sess-cnt mono">{{ sessions.length }}</span>
+              </span>
+              <button type="button" class="ap-sess-new" @click="startNewDraft">
+                <Icon name="plus" :size="12" />
+                <span>新建</span>
+              </button>
             </div>
-            <div
-              v-for="s in sessions"
-              :key="s.id"
-              class="ap-sess-row"
-              :class="{ active: s.id === currentId }"
-              @click="openSession(s.id)"
-            >
-              <span class="ap-sess-ico" :class="s.pendingConfirmCount ? 'st-warn' : s.isRunning ? 'st-ok' : ''"><Icon name="chat" :size="13" /></span>
-              <div style="min-width:0;flex:1">
-                <div class="ap-sess-title">{{ s.title }}</div>
-                <div class="mono muted" style="font-size:10.5px">
-                  {{ fmtLocalTime(s.updatedAt) }} · {{ s.messageCount }} 轮
-                  <span v-if="s.isRunning" style="color:var(--accent);font-weight:600"> · 运行中</span>
+            <div class="ap-sess-list">
+              <div v-if="!sessions.length" class="ap-sess-empty muted">
+                暂无历史对话
+              </div>
+              <div
+                v-for="s in sessions"
+                :key="s.id"
+                class="ap-sess-row"
+                :class="{ active: s.id === currentId }"
+                @click="openSession(s.id)"
+              >
+                <span class="ap-sess-ico" :class="s.pendingConfirmCount ? 'st-warn' : s.isRunning ? 'st-ok' : ''"><Icon name="chat" :size="13" /></span>
+                <div class="ap-sess-meta">
+                  <div class="ap-sess-title">{{ s.title }}</div>
+                  <div class="ap-sess-sub mono muted">
+                    <span>{{ fmtLocalTime(s.updatedAt) }} · {{ s.messageCount }} 轮</span>
+                    <span v-if="s.isRunning" class="ap-sess-running">· 运行中</span>
+                  </div>
+                </div>
+                <div class="ap-sess-actions">
+                  <button type="button" class="ap-sess-act" title="重命名" aria-label="重命名" @click.stop="renameSessionPrompt(s)"><Icon name="edit" :size="13" /></button>
+                  <button type="button" class="ap-sess-act danger" title="删除会话" aria-label="删除会话" @click.stop="removeSession(s.id)"><Icon name="trash" :size="13" /></button>
                 </div>
               </div>
-              <button class="btn icon-btn sm-ico" title="重命名" aria-label="重命名" @click.stop="renameSessionPrompt(s)"><Icon name="wrench" :size="12" /></button>
-              <button class="btn icon-btn sm-ico danger" title="删除会话" aria-label="删除会话" @click.stop="removeSession(s.id)"><Icon name="trash" :size="13" /></button>
             </div>
           </div>
         </Transition>
@@ -1526,11 +1617,11 @@ onUnmounted(() => {
             <div class="ap-wel-orb">
               <Icon name="bot" :size="24" />
             </div>
-            <h3>SysuMirror 运维助手</h3>
+            <h3>Mirror 运维助手</h3>
             <p class="muted">
               {{ store.isAdmin
-                ? "直连自部署多模态 Qwen4，支持截图与附件分析，实时读取集群指标与 13 路日志，高危变更弹窗确认。"
-                : "直连自部署多模态 Qwen4（访客只读模式），可实时查询脱敏集群指标、GPU 状态与推理性能。" }}
+                ? "支持多模态截图与附件分析，实时读取集群指标与日志并可联动页面可视化巡检，高危变更弹窗确认。"
+                : "访客只读模式，支持实时查询公开集群指标、GPU 状态、推理性能与页面可视化导览。" }}
             </p>
             <div class="ap-quick">
               <button
@@ -1799,8 +1890,8 @@ onUnmounted(() => {
           <Transition name="pop-spring">
             <div v-if="showContextPop" class="ap-ctx-pop" role="dialog" aria-label="上下文占用构成">
               <div class="ap-mp-head">
-                <span>上下文占用构成</span>
-                <span class="mono">{{ sessionMetrics.contextPct || 0 }}% · {{ fmtTokCompact(sessionMetrics.contextTokens) }} / {{ fmtTokCompact(sessionMetrics.contextWindow) }}</span>
+                <span>当前上下文占用（非累计）</span>
+                <span class="mono">{{ ctxEstimate ? "≈ " : "" }}{{ sessionMetrics.contextPct || 0 }}% · {{ fmtTokCompact(sessionMetrics.contextTokens) }} / {{ fmtTokCompact(sessionMetrics.contextWindow) }}</span>
               </div>
               <div class="ap-ctx-pop-body">
                 <!-- Segmented Token Bar -->
@@ -1829,11 +1920,18 @@ onUnmounted(() => {
                 <div class="ap-ctx-meta mono">
                   <span>
                     KV 缓存命中:
-                    <strong>{{ sessionMetrics.cacheHitPct != null ? `${sessionMetrics.cacheHitPct}% (${fmtTokCompact(sessionMetrics.cacheReadTokens)})` : "-" }}</strong>
+                    <strong v-if="sessionMetrics.inputTokens || sessionMetrics.cacheReadTokens">{{ sessionMetrics.cacheHitPct != null ? `${sessionMetrics.cacheHitPct}% (${fmtTokCompact(sessionMetrics.cacheReadTokens)})` : "-" }}</strong>
+                    <strong v-else>等待服务端 usage</strong>
                   </span>
                   <span>
                     滑窗: {{ sessionMetrics.activeMessageCount || 0 }}/{{ sessionMetrics.windowLimit || 32 }} 条
                   </span>
+                </div>
+                <div class="ap-ctx-meta mono">
+                  <span>数据来源：{{ ctxSourceLabel }}</span>
+                </div>
+                <div class="ap-ctx-note">
+                  上下文占用 = 系统提示与工具定义 + 对话历史（最近一次请求输入 + 输出），表示“下一轮还剩多少窗口”，不是累计消耗；全站累计消耗见 Token 账本页。
                 </div>
                 <div class="ap-ctx-foot">
                   <button
@@ -2001,18 +2099,13 @@ onUnmounted(() => {
                 v-if="!store.isAdmin"
                 type="button"
                 class="ap-ub-readonly"
-                title="点击登录管理员账号解锁完整运维工具"
+                title="登录"
                 @click="store.loginModalOpen = true"
               >
-                只读模式 · 登录解锁运维
+                只读模式
               </button>
             </div>
-            <div
-              class="ap-ub-right"
-              :title="sessionMetrics.contextTokens > 0
-                ? `输入 ${sessionMetrics.inputTokens || 0} + 缓存命中 ${sessionMetrics.cacheReadTokens || 0} + 输出 ${sessionMetrics.outputTokens || 0} / 上限 ${fmtTokCompact(sessionMetrics.contextWindow)}`
-                : '上下文窗口 131K'"
-            >
+            <div class="ap-ub-right" :title="ctxUnderbarTitle">
               <span v-if="sessionMetrics.tps" class="ap-ub-tps" :class="{ live: streaming }">
                 {{ sessionMetrics.tps.toFixed(0) }} t/s
               </span>
@@ -2034,7 +2127,7 @@ onUnmounted(() => {
                     transform="rotate(-90 7 7)"
                   />
                 </svg>
-                <span>{{ sessionMetrics.contextTokens > 0 ? `${fmtTokCompact(sessionMetrics.contextTokens)}/${fmtTokCompact(sessionMetrics.contextWindow)}` : "0/131K" }}</span>
+                <span>{{ sessionMetrics.contextTokens > 0 ? `${ctxEstimate ? "≈ " : ""}上下文 ${fmtTokCompact(sessionMetrics.contextTokens)}/${fmtTokCompact(sessionMetrics.contextWindow)}` : "上下文 0/131K" }}</span>
               </button>
             </div>
           </div>
@@ -2047,7 +2140,7 @@ onUnmounted(() => {
       type="button"
       class="agent-orb"
       :class="{ open: store.agentOpen, busy: anyRunning || totalPendingConfirms > 0 }"
-      title="Pi 运维 Agent (⌘J)"
+      title="运维助手 (⌘J)"
       @click="toggleAgentCenter()"
     >
       <svg v-if="anyRunning" class="orb-spin" viewBox="0 0 44 44" width="44" height="44" fill="none">

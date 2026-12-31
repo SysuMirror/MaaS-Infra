@@ -21,21 +21,25 @@ from typing import Any, Callable
 from console.telemetry_store import (
     TelemetryStore,
     fetch_strata_status,
+    get_active_llm_log,
+    get_active_llm_profile,
     read_cgroup_ram,
     read_process_fds,
 )
+from console.test_runner import TestRunner
+from console.token_ledger import get_token_ledger
 
 HOME = Path("/home/cloud")
 GPU_CTL_PATH = HOME / "tools" / "gpu-ctl.py"
 RELEASES_DIR = HOME / "maas" / "llm" / "releases"
-LLM_PROFILE = HOME / "maas" / "llm" / "profiles" / "qwen4-iq3-2gpu.json"
+LLM_PROFILE = get_active_llm_profile()
 GW_CONFIG = HOME / "platform" / "gateway" / "runtime" / "config.json"
 LOGS_DIR = HOME / "logs"
 DEPLOY_LOGS_DIR = HOME / "deploy" / "logs"
 AUDIT_LOG = LOGS_DIR / "infra-console-audit.jsonl"
 
 LOG_SOURCES: dict[str, Path] = {
-    "strata-llm": HOME / "data" / "strata" / "models" / "Qwen4-35B-A3B" / "logs" / "qwen4-iq3-2gpu.log",
+    "strata-llm": get_active_llm_log(),
     "strata-server-out": DEPLOY_LOGS_DIR / "strata-a.out.log",
     "strata-server-err": DEPLOY_LOGS_DIR / "strata-a.err.log",
     "rag-proxy-out": DEPLOY_LOGS_DIR / "rag-proxy.out.log",
@@ -53,15 +57,53 @@ LOG_SOURCES: dict[str, Path] = {
 ALLOWED_SERVICES = {"strata-a", "face-service", "health-watchdog", "tts-tunnel", "rag-proxy", "infra-agent"}
 ALLOWED_ENV_KEYS = {
     "STRATA_KV_PAGED_COW": {"0", "1"},
-    "STRATA_PIPED_MTP": {"0", "1"},
+    "STRATA_PIPED_MTP": {"0", "1", "2", "3"},
     "STRATA_SPLIT_OVERLAP": {"0", "1"},
     "STRATA_PIPED_CONCURRENT": {"0", "1"},
+    "STRATA_BATCH_SELF_COMMIT": {"0", "1"},
+    "STRATA_PREFILL_STREAM_MIN": None,
+    "STRATA_SIDE_MIXER": {"0", "1", "2"},
+    "STRATA_ATTN_V3": {"0", "1"},
+    "STRATA_GRAPH_PRIO": {"0", "1"},
+    "STRATA_HANDOFF_PIPE": None,
+    "STRATA_PIPED_CONCURRENT_MIN": None,
+    "STRATA_LFUSE": {"0", "1"},
+    "STRATA_QFUSE": {"0", "1"},
+    "STRATA_DF_PLE": {"0", "1"},
+    "STRATA_VERIFY_QDEDUP": {"0", "1"},
+    "STRATA_KV_FREE_IDLE_MIN_TOKENS": None,
+    "STRATA_PARK_ASYNC": {"0", "1"},
+    "STRATA_CKPT_POOL": {"0", "1"},
+    "STRATA_CKPT_THREADS": {"0", "1"},
+    "STRATA_CKPT_ASYNC": {"0", "1"},
+    "STRATA_CKPT_GATHER": {"0", "1"},
+    "STRATA_CKPT_VRAM_SLOTS": None,
+    "STRATA_SLOT_CKPT_MOVE": {"0", "1"},
+    "STRATA_SLOT_COPY_BATCHSYNC": {"0", "1"},
+    "STRATA_ADMIT_MERGE_FIRST": {"0", "1"},
+    "STRATA_PIPE_BYIELD_NODRAIN": {"0", "1"},
+    "STRATA_PARK_SEGPOOL_MIB": None,
+    "STRATA_DF2_LOG_MIB": None,
     "STRATA_BATCH_TRACE": {"0", "1"},
     "STRATA_P4_TIMING": {"0", "1"},
     "STRATA_KV_POOL_LAZY": {"0", "1"},
     "STRATA_KV_POOL_RELEASE": {"0", "1"},
     "STRATA_KV_FREE_IDLE": {"0", "1"},
     "STRATA_HYBRID_PREFIX_MIB": None,
+    "STRATA_PIPED_DF2": {"0", "1"},
+    "STRATA_PIPED_DF2_RPG": None,
+    "STRATA_DF2_HEAD": {"native", "pruned"},
+    "STRATA_DF2_STAGE": {"first", "last"},
+    "CUDA_MODULE_LOADING": {"LAZY", "EAGER"},
+    "STRATA_PIPED_DF2_SUFFIX": {"0", "1"},
+    "STRATA_PIPED_DF2_MAX_DRAFTS": None,
+    "STRATA_GU_SWIGLU": {"0", "1"},
+    "STRATA_BATCH_ATTN_ROWS": {"0", "1"},
+    "STRATA_SOLO_MERGE_FIRST": {"0", "1"},
+    "STRATA_TURN_CKPT_MIN": None,
+    "STRATA_KV_PAGED_LOOKAHEAD": None,
+    "STRATA_SHORT_READ_W16": {"0", "1"},
+    "STRATA_NATIVE_ROUTER_256": {"0", "1"},
 }
 
 BENCH_NAME_RE = re.compile(r"^[A-Za-z0-9._-]+\.json$")
@@ -193,6 +235,7 @@ class JobManager:
 class ConsoleOps:
     def __init__(self, audit_log: Path | str | None = None):
         self.jobs = JobManager()
+        self.test_runner = TestRunner()
         self.telemetry = TelemetryStore(max_points=120, interval_s=3.0)
         self._plugins_cache: tuple[float, dict[str, Any]] = (0.0, {})
         self._gpu_ctl = None
@@ -383,9 +426,10 @@ class ConsoleOps:
 
     def get_config(self) -> dict[str, Any]:
         llm_cfg: dict[str, Any] = {}
-        if LLM_PROFILE.exists():
+        prof = get_active_llm_profile()
+        if prof.exists():
             try:
-                raw = json.loads(LLM_PROFILE.read_text(encoding="utf-8"))
+                raw = json.loads(prof.read_text(encoding="utf-8"))
                 llm_cfg = {
                     "model_name": raw.get("model_name"),
                     "port": raw.get("port"),
@@ -417,7 +461,7 @@ class ConsoleOps:
                 gw_cfg = {"error": str(e)}
 
         return {
-            "llm_profile_path": str(LLM_PROFILE),
+            "llm_profile_path": str(get_active_llm_profile()),
             "llm": llm_cfg,
             "gateway": gw_cfg,
             "editable_env_keys": {k: (sorted(v) if v else "number") for k, v in ALLOWED_ENV_KEYS.items()},
@@ -426,7 +470,8 @@ class ConsoleOps:
     def update_llm_env(self, updates: dict[str, Any], dry_run: bool = True, actor: str = "admin") -> dict[str, Any]:
         if not isinstance(updates, dict) or not updates:
             raise ValueError("updates must be a non-empty object")
-        cfg = json.loads(LLM_PROFILE.read_text(encoding="utf-8"))
+        prof = get_active_llm_profile()
+        cfg = json.loads(prof.read_text(encoding="utf-8"))
         env = dict(cfg.get("env") or {})
         diff = []
         for k, v in updates.items():
@@ -448,18 +493,18 @@ class ConsoleOps:
 
         ctl = self._ctl()
         ctl.BACKUP_DIR.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(LLM_PROFILE, ctl.BACKUP_DIR / f"qwen4-iq3-2gpu.json.{int(time.time())}")
+        shutil.copy2(prof, ctl.BACKUP_DIR / f"{prof.name}.{int(time.time())}")
         cfg["env"] = env
-        tmp = LLM_PROFILE.with_suffix(".json.tmp")
+        tmp = prof.with_suffix(".json.tmp")
         tmp.write_text(json.dumps(cfg, ensure_ascii=False, indent=1) + "\n", encoding="utf-8")
-        os.replace(tmp, LLM_PROFILE)
+        os.replace(tmp, prof)
         ctl.write_audit("config.env", {"diff": diff}, True, "saved (restart strata-a to apply)", actor=actor)
         return {"ok": True, "dry_run": False, "diff": diff, "note": "Saved to profile. Restart strata-a to apply."}
 
     def tail_log(self, source: str, lines: int = 200, query: str = "") -> dict[str, Any]:
         if source not in LOG_SOURCES:
             raise ValueError(f"Unknown log source '{source}'. Allowed: {sorted(LOG_SOURCES)}")
-        path = LOG_SOURCES[source]
+        path = get_active_llm_log() if source == "strata-llm" else LOG_SOURCES[source]
         lines = max(10, min(2000, int(lines)))
         if not path.exists():
             return {"source": source, "path": str(path), "exists": False, "lines": [], "size_bytes": 0, "mtime": None}
@@ -766,6 +811,11 @@ class ConsoleOps:
 
     def get_infer_analytics(self, range_key: str = "24h") -> dict[str, Any]:
         return self.telemetry.get_infer_analytics(range_key)
+
+    def get_token_ledger(
+        self, period: str = "", date_from: str = "", date_to: str = "", model: str = ""
+    ) -> dict[str, Any]:
+        return get_token_ledger(period=period, date_from=date_from, date_to=date_to, model=model)
 
     def query_infer_requests(
         self, q: str = "", model: str = "", errors_only: bool = False, limit: int = 40, offset: int = 0
