@@ -13,6 +13,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from maas.llm.plugins.minicpmo import hidden as hidden_mod
+from maas.llm.plugins.minicpmo.workers import video_sources as _video_sources
 from maas.llm.plugins.minicpmo import prompt as prompt_mod
 from maas.llm.plugins.mme1 import MediaRecord, MediaStream, concatenate
 from maas.llm.plugins.protocols.common import decode_text, wav_to_f32_b64
@@ -145,6 +146,10 @@ class MiniCPMDuplexSession:
         streams: list[MediaStream] = []
         frames = inp.get("video_frames") or []
         audio = inp.get("audio_base64")
+        video_srcs = []
+        for key in ("video", "video_url", "input_video"):
+            if inp.get(key):
+                video_srcs.extend(_video_sources(inp.get(key)))
         if not frames and not audio and inp.get("messages"):
             # tolerate text-only / turn-shaped payloads on a full-duplex session
             for m in inp["messages"]:
@@ -158,8 +163,14 @@ class MiniCPMDuplexSession:
                         elif isinstance(it, dict) and it.get("type") == "image":
                             src = it.get("data") or it.get("source") or ""
                             frames.append(src)
+                        elif isinstance(it, dict) and it.get("type") in ("video", "video_url", "input_video"):
+                            video_srcs.extend(_video_sources(it))
                         elif isinstance(it, dict) and it.get("type") == "audio":
                             audio = it.get("data") or audio
+        if video_srcs:
+            for src in video_srcs:
+                for raw in workers.video_frames(src):
+                    frames.append(base64.b64encode(raw).decode("ascii"))
         if frames:
             tokens.append(K_USER_VIDEO_START)
             for fr in frames:

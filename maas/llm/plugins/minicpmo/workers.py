@@ -121,6 +121,33 @@ class _ResidentWorker:
         self.proc = None
 
 
+
+def video_source_url(src) -> str:
+    """Normalize a video source (str / OpenAI-style dict / nested video_url) to a loadable URL or path."""
+    if isinstance(src, str):
+        return src
+    if isinstance(src, dict):
+        for key in ("video_url", "url", "data", "source"):
+            if key in src:
+                url = video_source_url(src.get(key))
+                if url:
+                    return url
+    return ""
+
+
+def video_sources(value) -> list[str]:
+    """Flatten a video field (single source, list, or message content part) into source strings."""
+    if value is None:
+        return []
+    if isinstance(value, (list, tuple)):
+        out: list[str] = []
+        for item in value:
+            out.extend(video_sources(item))
+        return out
+    url = video_source_url(value)
+    return [url] if url else []
+
+
 def _load_media_bytes(source: str) -> bytes:
     if isinstance(source, (bytes, bytearray)):
         return bytes(source)
@@ -284,6 +311,11 @@ class MiniCPMWorkers:
             self._cache_put(key, em)
             return em
 
+    def video_frames(self, source: str | bytes, max_frames: int = 8, fps: float = 1.0) -> list[bytes]:
+        """Decode a video source into PNG frame bytes (ffmpeg); see module-level video_frames."""
+        self.last_used = time.time()
+        return _decode_video_frames(source, max_frames=max_frames, fps=fps)
+
     def _cache_put(self, key: str, em: EncodedMedia) -> None:
         self._cache[key] = em
         while len(self._cache) > max(1, self._cache_max):
@@ -409,8 +441,8 @@ class MiniCPMWorkers:
             pass
 
 
-def video_frames(source: str | bytes, max_frames: int = 8, fps: float = 1.0,
-                 ffmpeg: str = "/shared/opt/ffmpeg/7/bin/ffmpeg") -> list[bytes]:
+def _decode_video_frames(source: str | bytes, max_frames: int = 8, fps: float = 1.0,
+                         ffmpeg: str = "/shared/opt/ffmpeg/7/bin/ffmpeg") -> list[bytes]:
     """Decode a video file / URL / base64 blob into up to ``max_frames`` PNG frames (ffmpeg)."""
     import shutil
     import subprocess
@@ -440,3 +472,6 @@ def video_frames(source: str | bytes, max_frames: int = 8, fps: float = 1.0,
         return frames[:max_frames]
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
+
+
+video_frames = _decode_video_frames

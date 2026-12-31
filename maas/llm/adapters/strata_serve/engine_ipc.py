@@ -168,15 +168,16 @@ class _CtlPriorityLock:
     def _is_best_locked(self, my_seq: int, now: float) -> bool:
         best_seq = None
         best_key = None
-        for seq, ptok, arrived in self._waiters:
+        for seq, ptok, arrived, prio in self._waiters:
             score = float(ptok) - (now - arrived) * self.aging_tok_s
-            key = (score, seq)
+            key = (int(prio), score, seq)
             if best_key is None or key < best_key:
                 best_key = key
                 best_seq = seq
         return best_seq == my_seq
 
-    def acquire(self, blocking: bool = True, timeout: float = -1.0, *, prompt_tokens: int = 0) -> bool:
+    def acquire(self, blocking: bool = True, timeout: float = -1.0, *, prompt_tokens: int = 0,
+                priority: int = 1) -> bool:
         with self._cv:
             if not self._held and not self._waiters:
                 self._held = True
@@ -186,7 +187,7 @@ class _CtlPriorityLock:
             self._seq += 1
             my_seq = self._seq
             now = time.monotonic()
-            entry = [my_seq, max(0, int(prompt_tokens)), now]
+            entry = [my_seq, max(0, int(prompt_tokens)), now, max(0, int(priority))]
             self._waiters.append(entry)
             deadline = None if timeout is None or timeout < 0 else (now + float(timeout))
             try:
@@ -280,6 +281,7 @@ def _ctl_preempt_cfg() -> tuple[bool, int, int, int]:
 
 
 class StrataEngine:
+    supports_priority = True   # _CtlPriorityLock understands priority (voice 0 > normal 1 > low 2)
     """The resident engine: `strata --serve` reads `GEN <max_new> <ids>` lines and streams `T <id>` lines, then
     `DONE ...`.  Requests are serialized by the service's FIFO, so one pipe is enough.
 
@@ -954,7 +956,7 @@ class StrataEngine:
                 self.slot_cv.notify_all()
         threading.Thread(target=wait, daemon=True).start()
 
-    def generate_batched(self, ids, max_new, sampling, cancel, embeddings=None, hidden_out=None):
+    def generate_batched(self, ids, max_new, sampling, cancel, embeddings=None, hidden_out=None, priority=1):
         """--batch.  Alone (no slot busy, nobody waiting): the solo path (GEN, with drafts: the fastest stream)
         - and when another request arrives meanwhile, this one is STOPped and continues in a batch slot (BGEN with
         its prompt + what it generated: the engine reuses that prefix).  Otherwise: BGEN into a free slot, then the
@@ -1009,7 +1011,7 @@ class StrataEngine:
         t_wait0 = time.time()
         ctl_acquired = False
         try:
-            _ctl_kw = {"prompt_tokens": len(ids)} if isinstance(my_ctl, _CtlPriorityLock) else {}
+            _ctl_kw = {"prompt_tokens": len(ids), "priority": priority} if isinstance(my_ctl, _CtlPriorityLock) else {}
             while not my_ctl.acquire(timeout=10.0, **_ctl_kw):
                 if cancel.is_set():
                     return
@@ -1090,7 +1092,7 @@ class StrataEngine:
                 self.slot_cv.notify_all()
 
         def _make_yield_state(slot_value, total):
-            if (hidden_out or not (preempt_on and not embeddings and preempt_max_yields > 0
+            if (hidden_out or int(max_new) <= 1 or not (preempt_on and not embeddings and preempt_max_yields > 0
                     and yield_count < preempt_max_yields and total >= preempt_min_prompt)):
                 return None
             chunk = int(getattr(self, "prefill_chunk", 0) or 0)
@@ -1112,7 +1114,7 @@ class StrataEngine:
                 self.waiting += 1
             t0 = time.time()
             try:
-                _kw = ({"prompt_tokens": max(1, total - int(yq))}
+                _kw = ({"prompt_tokens": max(1, total - int(yq)), "priority": priority}
                        if isinstance(my_ctl, _CtlPriorityLock) else {})
                 while not my_ctl.acquire(timeout=10.0, **_kw):
                     if cancel.is_set():
@@ -1144,7 +1146,7 @@ class StrataEngine:
         try:
             with self.slot_cv:
                 alone = not any(self.slot_busy) and self.waiting == 0
-            if alone and left > 1:
+            if alone and left >= 1:
                 head = (f"GENI {left}{keys}{extra} {embeddings}" if embeddings
                         else f"GEN {left}{keys}{extra}")
                 self._send(f"{head} {_ids_csv(prompt)}", epoch=epoch0)
@@ -1420,14 +1422,56 @@ class StrataEngine:
                         self.slot_mtp[slot] = None           # [SSE 2026-12-02] drop the engine's last MTP line too
                         self.slot_cv.notify_all()
 
-    def generate(self, ids, max_new, sampling, cancel, embeddings=None, hidden_out=None):
+    def _session_admin_cmd(self, cmd: str, expect: str, timeout: float = 300.0) -> str:
+        """Send a control-line session command (SNAP/REST) while holding the ctl lock and read its answer."""
+        if not self.alive():
+            raise EngineDied("the engine is not running")
+        epoch0 = self.epoch
+        got = self.ctl.acquire(timeout=30.0)
+        if not got:
+            raise TimeoutError("control line busy")
+        try:
+            self._send(cmd, epoch=epoch0)
+            deadline = time.monotonic() + float(timeout)
+            while time.monotonic() < deadline:
+                try:
+                    line = self.lines.get(timeout=1.0)
+                except queue.Empty:
+                    if not self.alive():
+                        raise EngineDied("the engine stopped during a session checkpoint command")
+                    continue
+                if line is None:
+                    raise EngineDied("the engine stopped during a session checkpoint command")
+                if line.startswith(expect):
+                    return line.strip()
+                if line.startswith("ERR "):
+                    raise ValueError(line.strip()[4:])
+            raise TimeoutError("session checkpoint command timed out")
+        finally:
+            try:
+                self.ctl.release()
+            except Exception:
+                pass
+
+    def session_checkpoint_save(self, slot: int, path: str, timeout: float = 300.0) -> str:
+        if "\n" in str(path) or "\r" in str(path):
+            raise ValueError("checkpoint path must be a single line")
+        return self._session_admin_cmd(f"SNAP {int(slot)} {path}", "SAVED ", timeout=timeout)
+
+    def session_checkpoint_load(self, path: str, slot: int, timeout: float = 300.0) -> str:
+        if "\n" in str(path) or "\r" in str(path):
+            raise ValueError("checkpoint path must be a single line")
+        return self._session_admin_cmd(f"REST {int(slot)} {path}", "LOADED ", timeout=timeout)
+
+    def generate(self, ids, max_new, sampling, cancel, embeddings=None, hidden_out=None, priority=1):
         """Yields token ids, and None as a heartbeat every 10 s while the engine is quiet (reading a long prompt):
         the HTTP layer turns it into an SSE comment, which keeps clients' watchdogs calm and notices a client that
         has gone.  A consumer that stops early (or `cancel`) makes the engine STOP, so it does not run to max_new.
         ``hidden_out`` asks the qwen35 single-request path to write every fed prompt/generated token's hidden state
         to a HID1 stream (model plugins such as MiniCPM-o TTS consume it)."""
         if getattr(self, "batch", 0):
-            yield from self.generate_batched(ids, max_new, sampling, cancel, embeddings, hidden_out=hidden_out)
+            yield from self.generate_batched(ids, max_new, sampling, cancel, embeddings, hidden_out=hidden_out,
+                                             priority=priority)
             return
         self.progress = None
         self.prefill_tok_s_mean = None

@@ -17,6 +17,7 @@ import uuid
 from pathlib import Path
 
 from maas.llm.plugins.minicpmo import hidden as hidden_mod
+from maas.llm.plugins.minicpmo.workers import video_sources as _video_sources
 from maas.llm.plugins.minicpmo import prompt as prompt_mod
 from maas.llm.plugins.minicpmo.duplex import (
     DEFAULT_REF_AUDIO, K_AI_NON_SPOKEN_END, K_AI_NON_SPOKEN_START, K_AI_SPOKEN_END,
@@ -347,13 +348,14 @@ class MiniCPMFCState:
 
     # ------------------------------------------------------------------ unit step
     def step(self, svc, inp: dict, emit=None) -> TurnResult:
+        input_id = str(inp.get("input_id") or f"unit_{self.unit_index}")
+
         def send(ev: dict) -> None:
             if emit is not None:
                 ev = dict(ev)
                 ev.setdefault("session_id", self.session_id)
+                ev.setdefault("input_id", input_id)
                 emit(ev)
-
-        input_id = str(inp.get("input_id") or f"unit_{self.unit_index}")
         if not self.system_done:
             if not self.fsm.advance(Sym.SystemPrefill, "any"):
                 raise ValueError("FC FSM rejected SystemPrefill")
@@ -366,6 +368,10 @@ class MiniCPMFCState:
         unit_streams: list[MediaStream] = []
         tokens: list[int] = [K_UNIT]
         frames = inp.get("video_frames") or []
+        video_srcs = []
+        for key in ("video", "video_url", "input_video"):
+            if inp.get(key):
+                video_srcs.extend(_video_sources(inp.get(key)))
         if not frames and inp.get("messages"):
             # tolerate turn-shaped payloads on an FC session: only media parts are meaningful
             for m in inp.get("messages") or []:
@@ -373,9 +379,15 @@ class MiniCPMFCState:
                     if isinstance(it, dict):
                         if it.get("type") == "image":
                             frames.append(it.get("data") or it.get("source") or "")
+                        elif it.get("type") in ("video", "video_url", "input_video"):
+                            video_srcs.extend(_video_sources(it))
                         elif it.get("type") == "audio":
                             inp = dict(inp)
                             inp["audio_base64"] = it.get("data") or inp.get("audio_base64")
+        if video_srcs:
+            for src in video_srcs:
+                for raw in self.workers.video_frames(src):
+                    frames.append(base64.b64encode(raw).decode("ascii"))
         if self.input_mode == "omni" and len(frames) > 1:
             frames = frames[:1]
         if frames:
