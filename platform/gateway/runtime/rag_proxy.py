@@ -717,6 +717,37 @@ def _serve_skill_md(handler, method: str = "GET") -> bool:
     return True
 
 
+# 转发到引擎上游时剥掉的请求头。
+# 浏览器来源头（Origin/Referer）只在网关这一层有意义：同源页面经网关登录/API token 鉴权后，
+# 由网关代持引擎凭据；引擎进程本身没有 api_key，会按 web-page origin guard 拒绝任何带 Origin
+# 的请求（即使是 loopback 来的、带 x-api-key 也 403），因此绝不能把浏览器 Origin 透传给上游。
+# Host/Cookie 等是网关本机上下文，同样不往上游泄。
+_DROP_UPSTREAM_REQ_HEADERS = frozenset({
+    "host", "content-length", "connection", "x-strata-session", "cookie",
+    "origin", "referer",
+})
+
+
+def filter_upstream_headers(headers, *, inject_key: str = "", backend_has_key: bool = False) -> list[tuple[str, str]]:
+    """Filter client request headers before forwarding to the upstream engine.
+
+    - drops hop-by-hop / gateway-local headers (Host, Cookie, ...) and browser origin
+      headers (Origin, Referer) so the engine's web-page origin guard never rejects
+      already-authenticated same-origin browser traffic;
+    - when the gateway injects an upstream credential (session cookie or backend api_key),
+      drops the client's own Authorization / x-api-key so session/backend wins.
+    """
+    out: list[tuple[str, str]] = []
+    for k, v in headers.items():
+        lk = k.lower()
+        if lk in _DROP_UPSTREAM_REQ_HEADERS:
+            continue
+        if (inject_key or backend_has_key) and lk in ("authorization", "x-api-key"):
+            continue
+        out.append((k, v))
+    return out
+
+
 class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     server_version = "strata-rag-proxy/0.1"
@@ -950,12 +981,11 @@ class Handler(BaseHTTPRequestHandler):
         req = urllib.request.Request(url, data=new_body if new_body is not None else body, method=method)
         backend_spec = backend_registry().by_url(up or CFG["upstream"])
         inject_key = self._upstream_key(path)
-        for k, v in self.headers.items():
-            if k.lower() in ("host", "content-length", "connection", "x-strata-session",
-                             "cookie"):                      # Cookie 是本机会话，不往上游泄
-                continue
-            if (inject_key or (backend_spec and backend_spec.api_key)) and k.lower() in ("authorization", "x-api-key"):
-                continue                                        # 会话优先：丢掉客户端自带的 key，用账号/后端的
+        for k, v in filter_upstream_headers(
+            self.headers,
+            inject_key=inject_key,
+            backend_has_key=bool(backend_spec and backend_spec.api_key),
+        ):
             req.add_header(k, v)
         if backend_spec and backend_spec.api_key:
             req.add_header("Authorization", f"Bearer {backend_spec.api_key}")
