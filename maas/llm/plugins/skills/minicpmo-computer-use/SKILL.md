@@ -13,9 +13,9 @@ description: 用 MiniCPM-o 5.5 的 WebSocket /backend 全双工接口 + 视频�
 - MiniCPM-o 5.5 输出只有 **文本 + 24kHz 语音 + tool_call**；输入 text/image/audio/video frames；**不能生图/生视频**。
 
 **当前部署注意**：
-- MiniCPM-o 5.5 已打进不可变 release `/home/cloud/maas/llm/releases/qwen4-minicpmo-20261230g`
-  （`profiles/minicpmo-o55.json`；Q8 + batch16 + FP16 paged KV + 3-GPU experts）。
-- 测试/调试 MiniCPM 服务可用：`/home/cloud/logs/minicpmo-server/config-q8-g.json`（端口 18093；最终 3-GPU 配置）。
+- MiniCPM-o 5.5 已打进不可变 release `/home/cloud/maas/llm/releases/qwen4-minicpmo-20261230h`
+  （`profiles/minicpmo-o55.json`；Q8 + batch16 + INT8 paged KV + 3-GPU LM-head split + 3-GPU experts）。
+- 测试/调试 MiniCPM 服务可用：`/home/cloud/logs/minicpmo-server/config-q8-g-final.json`（端口 18093；batch16 + `--kv-q8` + `--head-split`）。
   启动前确认 GPU0/1 空闲（生产 Qwen4 会占满三卡），测试结束恢复生产，别在生产窗口随意重启。
 - 鉴权：如果服务配置了 `api_key`，WebSocket 握手带 `Authorization: Bearer <key>` 或 `x-api-key: <key>`。
   密钥只放环境变量/密钥管理，不写进代码/git/文档。
@@ -230,14 +230,14 @@ FC 会话的 non-spoken（think/tool）unit 运行期间，在同一条 `/backen
 `POST /v1/sessions/save` / `POST /v1/sessions/load`（需 `application/json`，与 `/v1/load` 同样的同源/API key 保护）：
 
 ```json
-POST /v1/sessions/save  {"slot": 0, "path": "/tmp/session.ckpt"}
+POST /v1/sessions/save  {"slot": -1, "path": "/tmp/session.ckpt"}   # -1 = 最近使用的会话（默认）；也可指定 0..batch-1
 POST /v1/sessions/load  {"slot": 0, "path": "/tmp/session.ckpt"}
 ```
 
 - 保存内容：session 的 paged KV（全部已分配页）、GDN 循环状态（conv + S）、hlast、`live` token 序列、图片 key、
   `pos` / `rdelta`；文件头带几何/量化校验，不能跨不同 KV 布局或 ctx 加载。
 - 典型用途：长对话在服务重启/换卡/空闲回收后恢复 KV，无需重新 prefill；加载后继续对话能直接复用前缀
-  （实测 1229 token 对话：save 0.065s / load 0.058s，续写只读 23 token、`cache_n=1229`）。
+  （实测 1229 token 对话：save 0.065s / load 0.058s，续写只读 23 token、`cache_n=1229`；INT8 KV 版本 2 checkpoint 跨重启恢复同样命中）。
 - 测试：`plugins/tests/minicpmo_checkpoint_test.py --port 18093 --slot 0`。
 
 ---
@@ -326,5 +326,7 @@ ws.close()
   ```
 - 代码：`maas/llm/plugins/minicpmo/duplex.py`（O5 全双工）、`maas/llm/plugins/minicpmo/fc.py`（FC）、
   `maas/llm/plugins/protocols/realtime.py`（WS `/backend` 线协议）、`workers.py`（图像/音频/TTS 编码）。
-- 发布 profile：`/home/cloud/maas/llm/releases/qwen4-minicpmo-20261230g/profiles/minicpmo-o55.json`（Q8 + `--batch 16 --kv-fp16` + 3-GPU experts）。
-- 性能/限制报告：`docs/reports/MiniCPM-o-5.5-主干插件化-2026-12-30.md` §11–15。
+- 发布 profile：`/home/cloud/maas/llm/releases/qwen4-minicpmo-20261230h/profiles/minicpmo-o55.json`（Q8 + `--batch 16 --kv-q8 --head-split` + 3-GPU experts）。
+- 引擎 KV/offload 选项：`--kv-q8`（INT8 每 head/cell scale，2.54MiB/页；推荐）、`--kv-fp16`（5MiB/页）、`--offload-idle`（空闲会话 attention KV 页 + GDN conv/S 状态一起 D2H 到 pinned host 并释放显存；默认 profile 未开，burst 并发会多拷贝）、`--head-split`（LM head 词表行 3 卡切分，单流约 +7–9%，输出 bitwise 等价）。
+- 注：dense 仅输出头做了多卡切分；attention/GDN/shared-expert 的层内 dense 权重仍在 GPU0，真跨卡层 pipeline 未实现。
+- 性能/限制报告：`docs/reports/MiniCPM-o-5.5-主干插件化-2026-12-30.md` §11–16。
