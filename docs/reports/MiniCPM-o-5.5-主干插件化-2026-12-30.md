@@ -700,3 +700,9 @@
   - 兼容 `/skill/minicpmo-computer-use.md` 与无 `.md` 别名；`Content-Type: text/markdown; charset=utf-8`、`Content-Disposition: inline`、`Access-Control-Allow-Origin: *`。
   - 实现：`platform/gateway/runtime/rag_proxy.py` 的 `_serve_skill_md()`（GET/HEAD），热读文件，不缓存旧内容。
 - 验证：经用户同意短暂重启 `rag-proxy`（不改模型 `strata-a`），`curl https://ai.ssemarket.cn/skills/minicpmo-computer-use.md` 返回 **200 / 19,941 bytes / text/markdown**，本地 `/tmp/skill_public.md` 与仓库 `SKILL.md` 逐字节一致；主站恢复旧 `app-Cd39q_jt.js`（无 skill tab）；`verify_contract.py` **20/20 PASS**。
+
+## 21. 生产上线 MiniCPM-o 5.5 + Qwen model-id 兼容（2026-12-31 21:00 北京时间）
+
+- 经用户要求“先上去跑跑试试”，已将 `strata-a`（8093，gateway 单上游）切到 release i MiniCPM profile：`active-a.env` 备份 `active-a.env.bak-pre-minicpmo-20261231-*`，`CONFIG=.../qwen4-minicpmo-20261231i/profiles/minicpmo-o55.json`、`CWD=.../qwen4-minicpmo-20261231i`；profile 增加 `aliases:["qwen4-35ba3b","qwen3.8-flash","qwen3.8-flash-fast","strata-a","strata-b"]` 与 `CUDA_MPS_PIPE_DIRECTORY=/tmp/no-mps`（本 pod 共享 MPS client 不可用，Qwen4 profile 本就走 direct CUDA）；profile sha `335299d6…`。
+- 上线验证：`/health` 返回 model `MiniCPM-o-5.5`、engine `0.1.61-minicpmo-20261231i`、loaded=true；公网 `https://ai.ssemarket.cn/v1/chat/completions` 用原 Qwen id `qwen4-35ba3b`/`qwen3.8-flash`/`qwen3.8-flash-fast`/`strata-a`/`strata-b` 非流式/流式全部 HTTP 200 且响应 model 回显请求 id；`MiniCPM-o-5.5` 也可经默认上游调用；图片 `image_url` 返回“红色正方形边框+蓝色圆形”；`verify_contract.py` **20/20 PASS**（含 qwen4-35ba3b 非流式 391、qwen3.8-flash 流式 247、Anthropic 399）；health-watchdog 已恢复。
+- 已知差异/边界：`/health.images=false` 因为 MiniCPM 的视觉走插件而非顶层 `vision`（API image_url 实测可用，Web UI 能力位待后续修）；gateway `/v1/models` 仍列原 5 个 Qwen route id（兼容目标），`/v1/status` 已显示 MiniCPM-o-5.5；监控 lane_labels 仍写 “Qwen4 池”（仅展示标签）；回滚：恢复 `active-a.env.bak-pre-minicpmo-*` 并 `supervisorctl restart strata-a`（Qwen4 约 3 分钟冷启动）。
