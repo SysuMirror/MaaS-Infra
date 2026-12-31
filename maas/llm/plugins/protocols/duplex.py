@@ -11,6 +11,7 @@ from __future__ import annotations
 import base64
 import uuid
 from dataclasses import dataclass, field
+from pathlib import Path
 
 from maas.llm.plugins.protocols.common import decode_text, normalize_ws_content, wav_to_f32_b64
 
@@ -137,7 +138,7 @@ class ConversationSession:
             emitted = {"text": ""}
 
             def on_pcm(data: bytes):
-                if data:
+                if data and not (cancel is not None and cancel.is_set()):
                     _emit({"type": "response.output.delta", "kind": "audio",
                            "audio": _b64.b64encode(data).decode("ascii"), "sample_rate": 24000})
 
@@ -145,6 +146,8 @@ class ConversationSession:
                 stream_ids.append(tok)
                 full = decode_text(svc, stream_ids)
                 prev = emitted["text"]
+                if cancel is not None and cancel.is_set():
+                    return
                 if full != prev:
                     piece = full[len(prev):] if full.startswith(prev) else full
                     emitted["text"] = full
@@ -170,6 +173,18 @@ class ConversationSession:
                 except Exception:
                     pass
                 raise
+            if cancel is not None and cancel.is_set():
+                if tts is not None:
+                    try:
+                        tts.abort()
+                    except Exception:
+                        pass
+                try:
+                    Path(hid).unlink(missing_ok=True)
+                except Exception:
+                    pass
+                return TurnResult(input_id=input_id, text=emitted["text"], finish="interrupted",
+                                  unit_index=self.unit_index, native_events=True, interrupted=True)
             text = decode_text(svc, tokens)
             prev = emitted["text"]
             if text != prev:
@@ -197,6 +212,13 @@ class ConversationSession:
                                           hidden_out=hid,
                                           priority="voice" if self.mode == "full_duplex" else "normal",
                                           cancel=cancel)
+        if cancel is not None and cancel.is_set():
+            try:
+                Path(hid).unlink(missing_ok=True)
+            except Exception:
+                pass
+            return TurnResult(input_id=input_id, text="", finish="interrupted", unit_index=self.unit_index,
+                              native_events=True, interrupted=True)
         text = decode_text(svc, tokens)
         self.messages.append({"role": "assistant", "content": text})
         audio_b64 = ""
