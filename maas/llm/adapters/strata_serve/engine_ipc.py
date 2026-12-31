@@ -232,14 +232,19 @@ class _CtlPriorityLock:
 
 
 def _prefill_chunk_from_args(args: list[str], env: dict | None = None) -> int:
-    """The engine's prompt chunk size from --prefill (its auto ceiling when --prefill auto).
+    """The engine's prompt chunk size from --prefill / --chunk (its auto ceiling when --prefill auto).
 
     Cooperative BYIELD can only be taken at a prompt-chunk boundary when more than one chunk (and more than
     a short read) remains; deriving the minimum remaining tokens from this avoids sending BYIELD (and locking
     a slot) for a read that ends in the next chunk."""
-    try:
-        raw = str(args[list(args).index("--prefill") + 1]).strip()
-    except (ValueError, IndexError):
+    raw = None
+    for flag in ("--prefill", "--chunk"):
+        try:
+            raw = str(args[list(args).index(flag) + 1]).strip()
+            break
+        except (ValueError, IndexError):
+            continue
+    if raw is None:
         return 0
     if raw.isdigit():
         return max(0, int(raw))
