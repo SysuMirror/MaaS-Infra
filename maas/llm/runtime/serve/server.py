@@ -1617,11 +1617,11 @@ def make_handler(svc: Service):
                     if not isinstance(ckpt_path, str) or not ckpt_path:
                         raise ValueError("session checkpoint needs a path")
                     try:
-                        slot = int(req.get("slot", 0))
+                        slot = int(req.get("slot", -1 if save else 0))
                     except (TypeError, ValueError):
                         raise ValueError("session checkpoint slot must be an integer") from None
-                    if slot < 0:
-                        raise ValueError("session checkpoint slot must be >= 0")
+                    if slot < -1:
+                        raise ValueError("session checkpoint slot must be >= -1 (-1: current session)")
                     svc.ensure_loaded()
                     line = fn(slot, ckpt_path) if save else fn(ckpt_path, slot)
                     self._json(200, {"status": "saved" if save else "loaded", "slot": slot,

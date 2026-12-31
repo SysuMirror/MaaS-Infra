@@ -562,3 +562,42 @@
 - KV 量化实现的是 **FP16 KV**（`--kv-fp16`），未做 int8/Q8 KV；paged KV 目前仅覆盖 attention KV，GDN 循环状态仍每会话常驻显存（checkpoint/offload 随会话状态单独搬运）。
 - `--offload-idle` 只 offload 空闲会话的私有页（共享页保留），且默认 profile 未开启。
 - 生产 `strata-a` 恢复被共享 MPS fault 与权限门禁阻塞（见 §15.8），需用户确认恢复方式；当前 `releases/current` 仍指向 release f，release g 已创建待切换。
+
+
+## 16. 2026-12-31 下午续：INT8 KV + GDN 状态 host offload + 3-GPU LM-head 切分（release h）
+
+### 16.1 INT8 KV（`--kv-q8` / `--kv-int8`）
+- paged KV 新增第三种存储模式：K/V 存 int8，按 **(head, cell)** 存 float scale（每个 (kvh, cell) 的 K/V 各 1 个 scale，对称量化 max/127）；kernel 模板 `KV_F32/KV_F16/KV_I8`：`k_attn_prep` 用 block_max 求每 token 每头 max 并量化写入，`k_attn_part` / `k_kv_f16` 读取时反量化；`--kv-q8` 与 `--kv-fp16` 互斥，要求 `head_dim == 256`（启动校验）。
+- 页大小：每 attention 层 K/V int8 2×256×2×256B=256KiB + scales 2×2×256×4=4KiB -> 全部 10 层 **2.54 MiB/页**（FP16 5 MiB / FP32 10 MiB）；batch16 512 页池仅 1.27 GiB（FP16 2.5 GiB / FP32 5.0 GiB）；初始化后 GPU0 余量 15.07–15.24 GiB（含 head split）。
+- 精度验证（同 held-out 140 prompt + 120 target NLL）：**INT8 PPL 5.620 / bits 2.491 / top-1 60.0%** vs FP32 5.600 / 2.486 / 60.0%（PPL +0.36%）；14 条 greedy 诊断用例 13/14 与 FP32 逐字一致（1 条同义改写）；14 条评测 hash 与 FP16 INT8 配置一致（`b5d250e5...`）。最终 profile 启用 `--kv-q8`。
+
+### 16.2 GDN conv/S 状态 host offload（`--offload-idle`）
+- 之前 `--offload-idle` 只 offload attention KV 私有页；现在同一路径把会话的 **GDN conv/S 循环状态**（30 层，约 60MB/会话）也 D2H 到 pinned host 内存并 `cudaFree` 设备副本，同时在 `d_conv_tab/d_S_tab` 中写入空指针；`ensure_session_pages/ensure_session_state` 在任何 forward/复制/checkpoint 前自动 H2D 恢复并刷新设备表；`reset/copy_session/save/load` 都会先确保状态驻留。
+- 实测（INT8 + `--offload-idle`）：长 prompt 请求完成后 GPU0 显存下降 **80 MiB**（attention pages ~13MiB + GDN state ~60MiB + 对齐），随后续写请求自动恢复并 `cache_n=1229`、0.071s 返回 APPLE；0 errors。注意：`--offload-idle` 默认 profile 未开（batch16 突发并发下每会话收尾拷贝略降吞吐：16CONC 1.25s vs 0.98s、short 1.49s vs 1.19s），可按需开启。
+
+### 16.3 dense 多卡切分：LM head 按词表行 3 卡并行（`--head-split`）
+- 最大单张 dense 矩阵 `output.weight`（Q8_0，248168×2048，515MiB）不再整张放 GPU0：按词表行切为 3 片（GPU0/1/2 各 **82723 / 82723 / 82722** 行），每片单独上传并生成 packed Q8 副本；`head_rows_split` 在 GPU0 量化激活、复制 q8 输入到 GPU1/2，3 卡并行 `native_mmvq`，每卡本地 `k_head_max` 求 (max, idx)，只回传 2×rows 标量到主机合并全局 pick（greedy 不搬完整 logits）；采样需要完整 logits 时 `host_logits/host_logits_row` 按片聚合成完整词表向量。head split 模式下关闭 graph capture（推理路径本已因 hybrid experts 关图）。
+- 验证：14/14 评测文本与非切分 **逐字完全一致**（greedy 输出 bitwise 等价，sha 相同）；受控单流 128-token（3 次）：`--head-split` **147.0 / 147.5 / 150.2 tok/s** vs 无 head split INT8 **135.6 / 140.4 / 143.0 tok/s**（约 **+7–9%**）；GPU0 显存约 **-816 MiB**（15050→14234 MiB）；batch16 无 offload 最终配置：16 路并发 0.98s 聚合 212 tok/s，continuous short 1.19s / long 5.94s 402 tok/s，24 并发 1.19s 全成。
+- **边界（明确）**：这是对最大 dense 矩阵（LM head，约 25% dense 活跃字节）的 tensor-row 多卡切分；每层 attention/GDN/shared-expert 的 dense 权重仍在 GPU0，**未实现**层间 dense 切分或真正跨卡 layer pipeline；要做需要重写 `forward/layer` 的多设备缓冲区/每层状态与 MoE 跨卡编排。
+
+### 16.4 最终配置回归（Q8，3 卡，batch16 + `--kv-q8` + `--head-split`，无 offload-idle）
+| 测试 | 结果 |
+| --- | --- |
+| 全栈 harness | **22/22 PASS** |
+| 质量评测 14 用例 | 14/14 文本正常，输出 hash 与 INT8 基线一致 |
+| batch16 / continuous / 24 并发 | 16/16 0.98s 212 tok/s；short 1.19s，long 5.94s 402 tok/s；24/24 1.19s |
+| priority bench | FC 4.08s，voice 0.290/0.233/0.207s，FC committed，0 err |
+| 协议压测 (45s/6 workers) | **462 ok / 0 fail / 0 timeout**，7 protocol checks pass |
+| 长稳 (duplex100+FC40 TTS/video+long prompts) | **0 errors**；duplex p50 0.42s max 0.52s；FC 40 units 0 err；long 5419/200、over 400；context_trims 0 |
+| stream audio / FC preempt / global priority | 3/3 PASS / ok=true / ok=true |
+| 会话 checkpoint（INT8 v2） | save(slot=-1)/load(slot=0) 本进程 + **跨引擎重启** 均 `cache_n=1229`、0.057s 返回 APPLE |
+| GDN offload | 显存 -80MiB，续写恢复 cache_n=1229/0.071s APPLE |
+| NLL（120 tok） | INT8 PPL 5.620 vs FP32 5.600（+0.36%）；top1 60% 持平 |
+
+### 16.5 release h 与提交
+- 新不可变 release：`/home/cloud/maas/llm/releases/qwen4-minicpmo-20261230h`
+  - `strata` `b3e48ab4...`（Qwen4 不变）；`strata-q36` **`ed17805ed88a444eb8d493a0671598e7e31ab00ebcddab32af10e361f34c2acf`**（16-wide，含 INT8 KV/GDN offload/head split/checkpoint v2）；`strata-omni-plugin` `f667b640...`；`strata-vision` `acae4a1d...`；tokenizer 同前；
+  - `profiles/minicpmo-o55.json` sha `6b4d6961...`：Q8_0 + `--max-context 8192 --chunk 512 --vision --peer-devices 1,2 --peer-slots 130,95 --hybrid-rows 512 --batch 16 --expert-slots 31 --cpu-assist-pct 2 --cpu-assist-min-rows 8 --kv-q8 --head-split`，`gpu:[0,1,2]`，`STRATA_Q36_PEER_THREADS=1`。
+- 回滚：release g（`qwen4-minicpmo-20261230g`）/ 生产原 f。
+- 提交：outer `99ab5561`（feat/minicpmo55-prod）、inner `5684e91f7`（feat/minicpmo55-adapt）、main（feat/minicpmo55-plugins）见下一条 commit。
+- 生产状态不变：`current` 仍指向 f，`strata-a`/`health-watchdog` 仍 STOPPED（共享 MPS fault + 权限门禁，需用户确认恢复方式）。
