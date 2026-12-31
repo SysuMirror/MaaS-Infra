@@ -5,6 +5,7 @@ import base64
 import hashlib
 import json
 import struct
+import threading
 
 _WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 
@@ -14,6 +15,7 @@ class WSConn:
         self.handler = handler
         self.rfile = handler.rfile
         self.wfile = handler.wfile
+        self._send_lock = threading.Lock()
 
     @classmethod
     def upgrade(cls, handler) -> "WSConn | None":
@@ -63,6 +65,10 @@ class WSConn:
         return opcode, data
 
     def send(self, opcode: int, payload: bytes):
+        with self._send_lock:
+            self._send_unlocked(opcode, payload)
+
+    def _send_unlocked(self, opcode: int, payload: bytes):
         b1 = 0x80 | (opcode & 0x0F)
         ln = len(payload)
         if ln < 126:

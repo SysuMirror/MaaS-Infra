@@ -444,3 +444,39 @@
 ### 13.6 边界说明
 - 单流 Q8 仍受 GPU0 dense 权重带宽约束（dense 2.65GiB/token）；三卡分摊后 GPU1/GPU2 已承担 225/256 专家，dense 仍在 GPU0，单流约 133–140 tok/s；3 卡收益主要体现在并发（8 路 409 tok/s）与 prefill（986 tok/s）。要进一步提高单流只能降低 dense 精度（混合量化实验 Q4 dense + Q8 experts 实测 ~167 tok/s，但 FC harness 一项行为变化，未作为默认发布）或引入草稿模型投机解码（模型无 MTP）。
 - P0 目前是跨会话/时间片语音优先；同一 FC 会话内部仍按 O5 unit 顺序（spoken 先于 non-spoken），同一会话的下一 unit 需等待当前 unit committed。
+
+
+## 14. 2026-12-31 上午：流式 PCM 音频输入 + 服务端 VAD / 连续语音（runtime）
+
+### 14.1 新模块 `plugins/protocols/audio_stream.py`
+- 纯标准库实现（无 webrtcvad 依赖）：
+  - `StreamingVad`：20ms 帧、RMS 计算、绝对阈值（`threshold_dbfs` 默认 -45）+ 自适应噪声底（EMA）、`min_speech_ms`（默认 120ms）连续语音才起说、`pre_roll_ms`（默认 200ms）保留起始音频、`silence_ms`（默认 500ms）静音端点、`min_utterance_ms`（默认 200ms）丢弃短脉冲、`max_utterance_ms`（默认 10s）强制切片；事件 `speech_started / utterance / speech_stopped / silence_dropped`。
+  - `StreamingAudioInput`：VAD 模式或固定切片模式（`vad:false, chunk_ms`），`commit()` 手动冲刷；任意采样率（编码 worker 的 miniaudio 会重采样到 16k）。
+  - `pcm16_to_wav / wav_to_pcm16` WAV 封装/解析。
+
+### 14.2 原生 `/backend` 流式 PCM
+- 新消息：
+  - `input.audio.start`：`sample_rate`（默认 16000）、`vad`（dict 参数或 false）、`chunk_ms`（固定模式）→ `input.audio.started`；
+  - `input.audio.append`：base64 PCM16 单声道片段（乱序/任意长度，内部按帧拼接；也接受 WAV 片段，自动取头部采样率）；
+  - `input.audio.commit`：手动冲刷当前缓冲为一个 unit（push-to-talk）；
+  - `input.audio.stop`：冲刷/停止 → `input.audio.stopped`。
+- VAD 端点后自动生成 unit：先发 `input.audio.speech_started`（检测到说话）与 `input.audio.speech_stopped`（端点，含 duration_ms/reason），再把该段 PCM 包成 WAV 作为 `audio_base64` 送入现有 `ConversationSession` 全双工/FC 管线。
+- **异步读/工作线程分离**：`input.audio.start` 启动 session worker 线程（`minicpmo-ws-worker`），WS 读线程持续接收 PCM 帧并做 VAD，worker 串行执行 unit 推理并发送响应；推理期间不阻塞后续音频接收；`WSConn` 增加发送锁保证多线程事件不交错；session.close 停 worker。
+- 支持 `turn_based` / `full_duplex` / `fc_duplex`（与普通 `input.append`、FC tool_result 事件可混用；unit 顺序由 worker 队列保持）。
+- 实测（Q8 3-GPU，`out.wav` 24kHz 前 2s 语音 + 0.9s 静音按 20ms 帧连续发送）：
+  - native VAD：`input.audio.started/speech_started/speech_stopped` + `response.unit.started/delta/committed`，耗时 **0.324s**，模型文本回复「在的在的，」；0 errors；
+  - 固定切片（`vad:false, chunk_ms:300`，0.45s 语音 + commit）：`input.audio.started` → 2 个 unit 均 committed；
+  - OpenAI `/v1/realtime` 服务端 VAD（`turn_detection: server_vad`）：`speech_started → speech_stopped → committed → conversation.item.created → response.created ... response.done`，0.659s 完成，0 errors。
+
+### 14.3 OpenAI `/v1/realtime` 服务端 VAD
+- `session.update.turn_detection` 支持 `{"type":"server_vad"|"semantic_vad", "threshold":0.5, "silence_duration_ms":500, "prefix_padding_ms":200, "sample_rate":24000}`（OpenAI `threshold` 0..1 映射到 dBFS；默认参数）：
+  - `input_audio_buffer.append` 的 base64 PCM16（默认 24kHz，也接受 WAV 片段）喂入 `StreamingAudioInput`；
+  - 自动发 `input_audio_buffer.speech_started / speech_stopped / committed`、`conversation.item.created`，并调用 `respond(pcm, sample_rate)` 走既有 OpenAI Realtime 响应事件；
+  - `input_audio_buffer.clear` 重置 VAD；`turn_detection:null` 保持原手动 commit/response.create 流程不变（harness 原 Realtime 22/22 回归通过）。
+- 重构 `_loop_custom` 的 unit 分发为 `_dispatch_custom_input`，新增 `_emit_openai` VAD 事件处理；`WSConn.send` 加锁。
+
+### 14.4 验证
+- 新增 CPU 单测 `plugins/tests/test_minicpmo_stream_audio.py`：**7/7 PASS**（VAD 端点、预卷、短脉冲丢弃、max_utterance 切片、噪声底、固定 chunk、手动 commit、WAV 往返）。
+- 新增集成测试 `plugins/tests/minicpmo_stream_audio_test.py`：**3/3 PASS**（原生 VAD / 原生固定切片 / OpenAI server_vad），结果 `docs/reports/evidence-20261230/maas-plugins-q8-final/stream-audio-report.json`。
+- 原全栈 harness 在流式改动后重跑：**22/22 PASS**（`maas_harness_q8_streaming_report.json`）。
+- 本次为 runtime/Python 改动，引擎 release f 二进制不变；生产已恢复 `strata-a` Qwen4 + watchdog 并复验 20/20。
