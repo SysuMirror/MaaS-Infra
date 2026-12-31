@@ -37,11 +37,17 @@ const slices = computed(() => {
   });
   return { total, segs };
 });
+
+const chartSummary = computed(() => {
+  if (!slices.value.segs.length) return `${props.centerLabel}：暂无数据`;
+  const parts = slices.value.segs.slice(0, 6).map((s) => `${s.label} ${s.pct}% (${fmtNum(s.val)}${props.unit})`);
+  return `${props.centerLabel} 总计 ${props.centerValue ?? fmtNum(slices.value.total)}：${parts.join("，")}`;
+});
 </script>
 
 <template>
-  <div class="donut-box">
-    <svg :width="size" :height="size" viewBox="0 0 120 120" style="flex-shrink:0">
+  <div class="donut-box" :data-chart-summary="chartSummary">
+    <svg :width="size" :height="size" viewBox="0 0 120 120" style="flex-shrink:0" role="img" :aria-label="chartSummary">
       <circle cx="60" cy="60" :r="R" fill="none" stroke="var(--surface-2)" stroke-width="14" />
       <g transform="rotate(-90 60 60)">
         <circle

@@ -146,11 +146,9 @@ defineProps({
       <path d="M21 11.5a8.38 8.38 0 0 1-.9 3.8 8.5 8.5 0 0 1-7.6 4.7 8.38 8.38 0 0 1-3.8-.9L3 21l1.9-5.7a8.38 8.38 0 0 1-.9-3.8 8.5 8.5 0 0 1 4.7-7.6 8.38 8.38 0 0 1 3.8-.9h.5a8.48 8.48 0 0 1 8 8v.5z" />
     </template>
     <template v-else-if="name === 'bot'">
-      <path d="M12 4V2.5M9.5 2.5h5" />
-      <rect x="4" y="6.5" width="16" height="12.5" rx="4" />
-      <circle cx="9.2" cy="12.5" r="1.2" fill="currentColor" stroke="none" />
-      <circle cx="14.8" cy="12.5" r="1.2" fill="currentColor" stroke="none" />
-      <path d="M9.5 16h5" />
+      <path d="M12 2.8c.55 4.45 2.75 6.65 7.2 7.2-4.45.55-6.65 2.75-7.2 7.2-.55-4.45-2.75-6.65-7.2-7.2 4.45-.55 6.65-2.75 7.2-7.2Z" fill="currentColor" fill-opacity="0.16" />
+      <path d="M18.6 15.8c.24 1.56 1.04 2.36 2.6 2.6-1.56.24-2.36 1.04-2.6 2.6-.24-1.56-1.04-2.36-2.6-2.6 1.56-.24 2.36-1.04 2.6-2.6Z" fill="currentColor" stroke="none" />
+      <circle cx="5.8" cy="5.6" r="1.15" fill="currentColor" stroke="none" />
     </template>
     <template v-else-if="name === 'lock'">
       <rect x="5" y="11" width="14" height="10" rx="2.5" />
@@ -181,6 +179,51 @@ defineProps({
     <template v-else-if="name === 'brain'">
       <path d="M9.5 4.5a3 3 0 0 0-5.2 2A3.2 3.2 0 0 0 3 9.2a3.2 3.2 0 0 0 1.4 2.7 3.2 3.2 0 0 0 .5 4.2 3 3 0 0 0 4.6 2.4V4.5z" />
       <path d="M14.5 4.5a3 3 0 0 1 5.2 2A3.2 3.2 0 0 1 21 9.2a3.2 3.2 0 0 1-1.4 2.7 3.2 3.2 0 0 1-.5 4.2 3 3 0 0 1-4.6 2.4V4.5z" />
+    </template>
+    <template v-else-if="name === 'sliders'">
+      <path d="M4 6h9M17 6h3M4 12h3M11 12h9M4 18h9M17 18h3" />
+      <circle cx="15" cy="6" r="2" />
+      <circle cx="9" cy="12" r="2" />
+      <circle cx="15" cy="18" r="2" />
+    </template>
+    <template v-else-if="name === 'image'">
+      <rect x="3" y="4" width="18" height="16" rx="2.5" />
+      <circle cx="8.5" cy="9.5" r="1.5" />
+      <path d="M21 15l-5-5L5 20" />
+    </template>
+    <template v-else-if="name === 'mic'">
+      <rect x="9" y="2.5" width="6" height="12" rx="3" />
+      <path d="M5 11a7 7 0 0 0 14 0M12 18v3.5M8 21.5h8" />
+    </template>
+    <template v-else-if="name === 'video'">
+      <rect x="2" y="5" width="14" height="14" rx="2.5" />
+      <path d="M16 10l5-3v10l-5-3" />
+    </template>
+    <template v-else-if="name === 'volume'">
+      <path d="M11 5L6 9H2v6h4l5 4V5z" />
+      <path d="M15.5 8.5a5 5 0 0 1 0 7M18.5 5.5a9 9 0 0 1 0 13" />
+    </template>
+    <template v-else-if="name === 'info'">
+      <circle cx="12" cy="12" r="9" />
+      <path d="M12 16v-4.5M12 8h.01" />
+    </template>
+    <template v-else-if="name === 'download'">
+      <path d="M12 4v11M7.5 11l4.5 4.5 4.5-4.5" />
+      <path d="M4 20h16" />
+    </template>
+    <template v-else-if="name === 'upload'">
+      <path d="M12 16V5M7.5 9L12 4.5 16.5 9" />
+      <path d="M4 20h16" />
+    </template>
+    <template v-else-if="name === 'settings'">
+      <circle cx="12" cy="12" r="3" />
+      <path d="M19.4 15a1.7 1.7 0 0 0 .34 1.87l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.7 1.7 0 0 0-1.87-.34 1.7 1.7 0 0 0-1 1.55V21a2 2 0 1 1-4 0v-.09a1.7 1.7 0 0 0-1.11-1.55 1.7 1.7 0 0 0-1.87.34l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.7 1.7 0 0 0 .34-1.87 1.7 1.7 0 0 0-1.55-1H3a2 2 0 1 1 0-4h.09a1.7 1.7 0 0 0 1.55-1.11 1.7 1.7 0 0 0-.34-1.87l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.7 1.7 0 0 0 1.87.34h.01a1.7 1.7 0 0 0 1-1.55V3a2 2 0 1 1 4 0v.09a1.7 1.7 0 0 0 1 1.55 1.7 1.7 0 0 0 1.87-.34l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.7 1.7 0 0 0-.34 1.87v.01a1.7 1.7 0 0 0 1.55 1H21a2 2 0 1 1 0 4h-.09a1.7 1.7 0 0 0-1.55 1Z" />
+    </template>
+    <template v-else-if="name === 'play'">
+      <path d="M7 4.5v15l12-7.5-12-7.5z" fill="currentColor" stroke="none" />
+    </template>
+    <template v-else>
+      <circle cx="12" cy="12" r="4" fill="currentColor" stroke="none" />
     </template>
   </svg>
 </template>

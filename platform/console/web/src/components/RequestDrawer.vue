@@ -8,7 +8,7 @@ const d = computed(() => dr.value.data || {});
 const cachePct = computed(() => {
   const p = Number(d.value.prompt_tokens || 0);
   const c = Number(d.value.cached_tokens || 0);
-  return p > 0 ? ((c * 100) / p).toFixed(1) : "0.0";
+  return p > 0 ? Math.min(100, (c * 100) / p).toFixed(1) : "0.0";
 });
 
 const hasRag = computed(() => d.value.mode && d.value.mode !== "no_rag");

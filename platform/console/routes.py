@@ -107,6 +107,24 @@ def _proxy_agent(
 
 DIST_DIR = Path(__file__).resolve().parent / "dist"
 ASSETS_DIR = DIST_DIR / "assets"
+OMNI_DIST_DIR = DIST_DIR / "omni"
+OMNI_ASSETS_DIR = OMNI_DIST_DIR / "assets"
+
+_OMNI_CSP = (
+    "default-src 'self'; "
+    "script-src 'self'; "
+    "style-src 'self' 'unsafe-inline'; "
+    "img-src 'self' data: blob:; "
+    "media-src 'self' blob: data:; "
+    "font-src 'self' data:; "
+    "connect-src 'self' ws: wss:; "
+    "worker-src 'self' blob:; "
+    "object-src 'none'; "
+    "frame-src 'none'; "
+    "base-uri 'self'; "
+    "form-action 'self'; "
+    "frame-ancestors 'none'"
+)
 _ASSET_MIME = {
     ".js": "application/javascript; charset=utf-8",
     ".mjs": "application/javascript; charset=utf-8",
@@ -197,6 +215,7 @@ _PUBLIC_READONLY_GET_PATHS = {
     "/api/infra/overview",
     "/api/infra/timeseries",
     "/api/infra/infer/analytics",
+    "/api/infra/tokens",
     "/api/infra/infer/requests",
     "/api/infra/routing",
     "/api/infra/benchmarks",
@@ -337,7 +356,62 @@ def _sanitize_routing_public(d: dict) -> dict:
 
 def is_infra_path(path: str) -> bool:
     p = path.split("?", 1)[0]
-    return p == "/infra" or p.startswith("/infra/") or p.startswith("/api/infra/")
+    return (
+        p == "/infra"
+        or p.startswith("/infra/")
+        or p.startswith("/api/infra/")
+        or p == "/omni"
+        or p.startswith("/omni/")
+    )
+
+
+def _serve_omni(handler, method: str, path: str) -> bool:
+    """Serve the MiniCPM-o Omni Lab SPA (dist/omni) with its own relaxed-media CSP."""
+    if path in ("/omni", "/omni/"):
+        if method not in ("GET", "HEAD"):
+            _send_json(handler, 405, {"ok": False, "error": "Method not allowed"})
+            return True
+        index_html = OMNI_DIST_DIR / "index.html"
+        if not index_html.is_file():
+            _send_json(handler, 500, {"ok": False, "error": "dist/omni/index.html missing; run npm run build in platform/console/web"})
+            return True
+        _send_bytes(
+            handler,
+            200,
+            "text/html; charset=utf-8",
+            index_html.read_bytes(),
+            extra_headers={
+                "Content-Security-Policy": _OMNI_CSP,
+                "Referrer-Policy": "no-referrer",
+            },
+            cache_control="no-store",
+        )
+        return True
+
+    if path.startswith("/omni/assets/"):
+        if method not in ("GET", "HEAD"):
+            _send_json(handler, 405, {"ok": False, "error": "Method not allowed"})
+            return True
+        rel = urllib.parse.unquote(path[len("/omni/assets/"):])
+        if not rel or "/" in rel or "\\" in rel or ".." in rel or "\x00" in rel:
+            _send_json(handler, 400, {"ok": False, "error": "Invalid asset path"})
+            return True
+        assets_root = OMNI_ASSETS_DIR.resolve()
+        target = (assets_root / rel).resolve()
+        if target.parent != assets_root:
+            _send_json(handler, 400, {"ok": False, "error": "Invalid asset path"})
+            return True
+        if not target.is_file():
+            _send_json(handler, 404, {"ok": False, "error": "Asset not found"})
+            return True
+        mime = _ASSET_MIME.get(target.suffix.lower(), "application/octet-stream")
+        _send_bytes(handler, 200, mime, target.read_bytes(), cache_control="public, max-age=31536000, immutable")
+        return True
+
+    if path.startswith("/omni/"):
+        _send_json(handler, 404, {"ok": False, "error": "Not found"})
+        return True
+    return False
 
 
 def handle_infra_request(
@@ -356,6 +430,9 @@ def handle_infra_request(
     path = parsed.path
     if not is_infra_path(path):
         return False
+
+    if path == "/omni" or path.startswith("/omni/"):
+        return _serve_omni(handler, method, path)
 
     if auth is None or ops is None:
         a0, o0 = get_console_singletons()
@@ -542,9 +619,18 @@ def handle_infra_request(
                 )
                 return True
             if path == "/api/infra/search/stats" and method == "GET":
-                _send_json(handler, 200, {"ok": True, "data": eng.get_stats(public=not is_admin)})
+                if not is_admin:
+                    _send_json(handler, 403, {"ok": False, "error": "Admin permission required"})
+                    return True
+                _send_json(handler, 200, {"ok": True, "data": eng.get_stats(public=False)})
                 return True
             if path == "/api/infra/search/query" and method == "POST":
+                _remote_ip = (getattr(handler, "client_address", ("",))[0] or "").strip()
+                _has_xff = bool((handler.headers.get("X-Forwarded-For") or "").strip())
+                _is_loopback = _remote_ip in ("127.0.0.1", "::1") and not _has_xff
+                if not is_admin and not _is_loopback:
+                    _send_json(handler, 401, {"ok": False, "code": "AUTH_REQUIRED", "error": "Authentication required"})
+                    return True
                 body = _read_json_body(handler)
                 mode = str(body.get("mode") or "hybrid")
                 cnt = int(body.get("count") or 5)
@@ -574,6 +660,12 @@ def handle_infra_request(
                 _send_json(handler, 200, {"ok": True, "data": data})
                 return True
             if path == "/api/infra/search/fetch" and method == "POST":
+                _remote_ip = (getattr(handler, "client_address", ("",))[0] or "").strip()
+                _has_xff = bool((handler.headers.get("X-Forwarded-For") or "").strip())
+                _is_loopback = _remote_ip in ("127.0.0.1", "::1") and not _has_xff
+                if not is_admin and not _is_loopback:
+                    _send_json(handler, 401, {"ok": False, "code": "AUTH_REQUIRED", "error": "Authentication required"})
+                    return True
                 body = _read_json_body(handler)
                 max_c = int(body.get("max_chars") or 6000)
                 urls = body.get("urls")
@@ -653,6 +745,16 @@ def handle_infra_request(
                 _send_json(handler, 200, {"ok": True, "data": ops.get_infer_analytics(rng)})
                 return True
 
+            if path == "/api/infra/tokens":
+                data = ops.get_token_ledger(
+                    period=(qs.get("period") or [""])[0],
+                    date_from=(qs.get("from") or [""])[0],
+                    date_to=(qs.get("to") or [""])[0],
+                    model=(qs.get("model") or [""])[0],
+                )
+                _send_json(handler, 200, {"ok": True, "data": data})
+                return True
+
             if path == "/api/infra/infer/requests":
                 q_s = (qs.get("q") or [""])[0]
                 mdl = (qs.get("model") or [""])[0]
@@ -719,6 +821,21 @@ def handle_infra_request(
                 return True
             if path == "/api/infra/benchmarks":
                 _send_json(handler, 200, {"ok": True, "data": ops.list_benchmarks()})
+                return True
+            if path == "/api/infra/test/presets":
+                _send_json(handler, 200, {"ok": True, "data": ops.test_runner.presets()})
+                return True
+            if path == "/api/infra/test/runs":
+                lim = int((qs.get("limit") or ["20"])[0])
+                _send_json(handler, 200, {"ok": True, "data": ops.test_runner.list_runs(limit=lim)})
+                return True
+            if path.startswith("/api/infra/test/runs/"):
+                rid = urllib.parse.unquote(path[len("/api/infra/test/runs/"):]).strip("/")
+                rec = ops.test_runner.get(rid) if rid else None
+                if not rec:
+                    _send_json(handler, 404, {"ok": False, "error": "Test run not found"})
+                else:
+                    _send_json(handler, 200, {"ok": True, "data": rec})
                 return True
             if path.startswith("/api/infra/benchmarks/"):
                 name = path[len("/api/infra/benchmarks/"):]
@@ -812,6 +929,26 @@ def handle_infra_request(
             if path == "/api/infra/diag":
                 res = ops.submit_diagnostic(str(body.get("kind", "")), actor)
                 _send_json(handler, 200, {"ok": True, "data": res})
+                return True
+            if path == "/api/infra/test/runs":
+                preset_id = str(body.get("preset_id") or body.get("preset") or "").strip()
+                cfg_in = body.get("config") if isinstance(body.get("config"), dict) else body
+                rec = ops.test_runner.start(preset_id, cfg_in, actor=actor)
+                ops.write_audit(
+                    "test.run_start",
+                    {"preset_id": preset_id, "config": rec.get("config"), "run_id": rec.get("id")},
+                    True, "", actor=actor,
+                )
+                _send_json(handler, 200, {"ok": True, "data": rec})
+                return True
+            if path.startswith("/api/infra/test/runs/") and path.endswith("/cancel"):
+                rid = urllib.parse.unquote(path[len("/api/infra/test/runs/"):-len("/cancel")]).strip("/")
+                rec = ops.test_runner.cancel(rid) if rid else None
+                if not rec:
+                    _send_json(handler, 404, {"ok": False, "error": "Test run not found"})
+                else:
+                    ops.write_audit("test.run_cancel", {"run_id": rid}, True, "", actor=actor)
+                    _send_json(handler, 200, {"ok": True, "data": rec})
                 return True
 
         _send_json(handler, 404, {"ok": False, "error": f"Unknown /api/infra route: {method} {path}"})

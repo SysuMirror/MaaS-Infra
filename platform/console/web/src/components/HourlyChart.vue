@@ -48,13 +48,21 @@ const hovered = computed(() => {
   if (!chart.value || hoverIdx.value < 0) return null;
   return chart.value.bars[hoverIdx.value] || null;
 });
+
+const chartSummary = computed(() => {
+  const c = chart.value;
+  if (!c) return "时段趋势：暂无数据";
+  const totalReqs = c.bars.reduce((s, b) => s + Number(b.raw.requests || 0), 0);
+  const totalErrs = c.bars.reduce((s, b) => s + Number(b.raw.errors || 0), 0);
+  return `共 ${c.bars.length} 个时段，累计请求 ${fmtNum(totalReqs)}，错误 ${fmtNum(totalErrs)}，单时段峰值 ${fmtNum(c.maxR)}`;
+});
 </script>
 
 <template>
-  <div class="chart-wrap">
-    <div v-if="!chart" class="chart-empty">暂无数据</div>
+  <div class="chart-wrap" :data-chart-summary="chartSummary">
+    <div v-if="!chart" class="chart-empty" role="status">暂无数据</div>
     <div v-else class="svg-host" @mouseleave="hoverIdx = -1">
-      <svg :viewBox="`0 0 ${W} ${height}`" width="100%" :height="height" style="display:block;overflow:visible">
+      <svg :viewBox="`0 0 ${W} ${height}`" width="100%" :height="height" style="display:block;overflow:visible" role="img" :aria-label="chartSummary">
         <line :x1="pL" :x2="W - pR" :y1="pT" :y2="pT" stroke="var(--border)" stroke-dasharray="2,3" />
         <line :x1="pL" :x2="W - pR" :y1="pT + chart.cH / 2" :y2="pT + chart.cH / 2" stroke="var(--border)" stroke-dasharray="2,3" />
         <line :x1="pL" :x2="W - pR" :y1="pT + chart.cH" :y2="pT + chart.cH" stroke="var(--border)" />

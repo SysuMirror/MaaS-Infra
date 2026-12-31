@@ -177,6 +177,9 @@ onUnmounted(() => {
         <button
           type="button"
           data-topo="gateway"
+          data-testid="topo-gateway"
+          :data-status="info.maint ? 'maintenance' : 'ok'"
+          :aria-label="`API 网关 rag-proxy，状态 ${info.maint ? '维护' : '放行'}，并发连接 ${info.gwConns}/${info.gwMax}`"
           class="topo-card tone-teal"
           @click="store.isAdmin ? navigate('governance') : navigate('services')"
         >
@@ -184,7 +187,7 @@ onUnmounted(() => {
             <span class="tc-ico teal"><Icon name="shield" :size="15" /></span>
             <div class="tc-titles">
               <strong>API 网关</strong>
-              <span class="mono muted">rag-proxy :8080</span>
+              <span class="mono muted">{{ store.isAdmin ? "rag-proxy :8080" : "rag-proxy" }}</span>
             </div>
             <span class="pill" :class="info.maint ? 'warn' : 'ok'">
               {{ info.maint ? "维护" : "放行" }}
@@ -205,12 +208,12 @@ onUnmounted(() => {
       <!-- Column 3: Inference Engines -->
       <div class="topo-col">
         <div class="topo-col-lbl">推理引擎</div>
-        <button type="button" data-topo="strata" class="topo-card" :class="info.llmUp ? 'tone-teal' : 'tone-err'" @click="navigate('infer')">
+        <button type="button" data-topo="strata" data-testid="topo-strata" :data-status="info.llmUp ? 'ok' : 'err'" :aria-label="`LLM 主引擎 strata-a，状态 ${info.llmUp ? '运行' : '离线'}，解码 ${info.tps.toFixed(0)} t/s，槽位 ${info.busySlots}/${info.totalSlots}`" class="topo-card" :class="info.llmUp ? 'tone-teal' : 'tone-err'" @click="navigate('infer')">
           <div class="tc-head">
             <span class="tc-ico" :class="info.llmUp ? 'teal' : 'err'"><Icon name="spark" :size="15" /></span>
             <div class="tc-titles">
               <strong>LLM 主引擎</strong>
-              <span class="mono muted">strata-a :8093</span>
+              <span class="mono muted">{{ store.isAdmin ? "strata-a :8093" : "strata-a" }}</span>
             </div>
             <span class="pill" :class="info.llmUp ? 'ok' : 'err'">{{ info.llmUp ? "运行" : "离线" }}</span>
           </div>
@@ -220,12 +223,12 @@ onUnmounted(() => {
           </div>
         </button>
 
-        <button type="button" data-topo="face" class="topo-card" :class="info.faceUp ? 'tone-cyan' : 'tone-err'" @click="navigate('services')">
+        <button type="button" data-topo="face" data-testid="topo-face" :data-status="info.faceUp ? 'ok' : 'err'" :aria-label="`人脸服务 face，状态 ${info.faceUp ? '正常' : '异常'}`" class="topo-card" :class="info.faceUp ? 'tone-cyan' : 'tone-err'" @click="navigate('services')">
           <div class="tc-head">
             <span class="tc-ico" :class="info.faceUp ? 'cyan' : 'err'"><Icon name="scan" :size="15" /></span>
             <div class="tc-titles">
               <strong>人脸服务</strong>
-              <span class="mono muted">face :8095</span>
+              <span class="mono muted">{{ store.isAdmin ? "face :8095" : "face" }}</span>
             </div>
             <span class="pill" :class="info.faceUp ? 'info' : 'err'">{{ info.faceUp ? "正常" : "异常" }}</span>
           </div>
@@ -243,6 +246,8 @@ onUnmounted(() => {
           :key="g.index"
           type="button"
           :data-topo="`gpu-${g.index}`"
+          :data-testid="`topo-gpu-${g.index}`"
+          :aria-label="`GPU ${g.index} 4090D，算力 ${g.util_pct ?? 0}%，温度 ${g.temp_c ?? '-'}°C，显存 ${((g.mem_used_mib || 0) / 1024).toFixed(1)}/${((g.mem_total_mib || 0) / 1024).toFixed(0)}G`"
           class="topo-card topo-hw"
           :class="`tone-${gpuTone(g)}`"
           @click="navigate('gpu')"

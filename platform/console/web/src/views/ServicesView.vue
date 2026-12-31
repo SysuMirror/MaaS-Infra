@@ -6,90 +6,41 @@ import { confirmAction, jumpToLog, showToast, store, watchJob } from "../stores/
 const releases = ref(null);
 const routing = ref(null);
 const loadingRoute = ref(false);
-const searchStats = ref(null);
-const loadingSearch = ref(false);
-const searchAudit = ref(null);
-const searchHotlist = ref(null);
-const refreshingHotlist = ref(false);
-const auditChannel = ref('all');
-const auditFilter = ref('');
-const seedUrl = ref("");
-const seeding = ref(false);
-
-async function loadSearchStats() {
-  loadingSearch.value = true;
-  const r = await infraApi.searchStats();
-  loadingSearch.value = false;
-  if (r.ok) searchStats.value = r.data;
-  if (store.isAdmin) { loadSearchAudit(); loadSearchHotlist(); }
-}
-
-async function loadSearchHotlist() {
-  if (!store.isAdmin) return;
-  const r = await infraApi.searchHotlist();
-  if (r.ok) searchHotlist.value = r.data;
-}
-
-async function doRefreshHotlist() {
-  refreshingHotlist.value = true;
-  const r = await infraApi.searchHotlistRefresh();
-  refreshingHotlist.value = false;
-  if (!r.ok) return showToast("热榜审查刷新失败: " + r.error);
-  searchHotlist.value = r.data;
-  showToast(`热榜已完成 AI 审查重排：通过 ${r.data?.approved_count ?? 0} 条，拦截 ${r.data?.rejected_count ?? 0} 条`);
-}
-
-async function loadSearchAudit() {
-  if (!store.isAdmin) return;
-  const r = await infraApi.searchAudit(auditChannel.value, auditFilter.value.trim(), 50);
-  if (r.ok) searchAudit.value = r.data;
-}
-
-function fmtAuditTs(ts) {
-  if (!ts) return "-";
-  const d = new Date(ts * 1000);
-  const p = (n) => String(n).padStart(2, "0");
-  return `${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}`;
-}
-
-async function doIndexDocs() {
-  seeding.value = true;
-  const r = await infraApi.searchIndexDocs();
-  seeding.value = false;
-  if (!r.ok) return showToast("索引失败: " + r.error);
-  showToast(`已索引本地文档 ${r.data?.indexed ?? 0} 篇`);
-  loadSearchStats();
-}
-
-async function doSeedUrl() {
-  const u = seedUrl.value.trim();
-  if (!u) return;
-  seeding.value = true;
-  const r = await infraApi.searchIngestUrl(u);
-  seeding.value = false;
-  if (!r.ok) return showToast("抓取失败: " + r.error);
-  seedUrl.value = "";
-  showToast(`已入库: ${r.data?.title || r.data?.url}`);
-  loadSearchStats();
-}
-
-async function doClearSearchCache() {
-  const r = await infraApi.searchClearCache();
-  if (!r.ok) return showToast("清理失败: " + r.error);
-  showToast(`已清空 L1 查询缓存 (${r.data?.cleared ?? 0} 条)`);
-  loadSearchStats();
-}
+const showAllReleases = ref(false);
 
 const procs = computed(() => {
   const sup = store.overview?.supervisor;
   if (!sup) return [];
-  if (Array.isArray(sup.processes)) return sup.processes;
-  return Object.entries(sup)
-    .filter(([, v]) => v && typeof v === "object" && "state" in v)
-    .map(([name, v]) => ({ name, state: v.state, detail: v.info || v.detail || "-" }));
+  const raw = Array.isArray(sup.processes)
+    ? sup.processes
+    : Object.entries(sup)
+        .filter(([, v]) => v && typeof v === "object" && "state" in v)
+        .map(([name, v]) => ({ name, state: v.state, detail: v.info || v.detail || "-" }));
+  const rank = (s) => (s === "RUNNING" ? 0 : s === "FATAL" || s === "BACKOFF" ? 1 : 2);
+  return [...raw].sort((a, b) => rank(a.state) - rank(b.state) || a.name.localeCompare(b.name));
 });
 
+const runningCount = computed(() => procs.value.filter((p) => p.state === "RUNNING").length);
+const inactiveCount = computed(() => procs.value.length - runningCount.value);
+
 const releaseList = computed(() => releases.value?.releases || releases.value?.versions || []);
+const currentRelease = computed(() =>
+  releaseList.value.find((v) => v.is_current || v.active) || releaseList.value[0] || null
+);
+const standbyReleases = computed(() =>
+  releaseList.value.filter((v) => v !== currentRelease.value)
+);
+
+const groupedRoutes = computed(() => {
+  const routes = routing.value?.model_routes || {};
+  const map = new Map();
+  for (const [model, upstream] of Object.entries(routes)) {
+    const key = String(upstream || "默认上游");
+    if (!map.has(key)) map.set(key, []);
+    map.get(key).push(model);
+  }
+  return Array.from(map.entries()).map(([upstream, models]) => ({ upstream, models }));
+});
 
 const svcLogMap = {
   "strata-a": "strata-llm",
@@ -100,6 +51,26 @@ const svcLogMap = {
   "infra-agent": "infra-agent-out",
   "tts-tunnel": "tts-tunnel-err",
 };
+
+function fmtProcDetail(detail) {
+  const s = String(detail || "-").trim();
+  if (store.isAdmin) return s;
+  // Strip raw PID for non-admin guests while keeping clean uptime info
+  const cleaned = s.replace(/^pid\s+\d+\s*,\s*/i, "");
+  if (/^uptime\s+/i.test(cleaned)) {
+    return "运行 " + cleaned.replace(/^uptime\s+/i, "").replace("days,", "天").replace("day,", "天");
+  }
+  if (/^not started$/i.test(cleaned)) return "未启动";
+  return cleaned || "-";
+}
+
+function stateLabel(st) {
+  if (st === "RUNNING") return "运行中";
+  if (st === "STOPPED") return "已停止";
+  if (st === "EXITED") return "已退出";
+  if (st === "FATAL") return "异常";
+  return st || "-";
+}
 
 async function loadReleases() {
   const r = await infraApi.releases();
@@ -152,118 +123,144 @@ async function runDiag(kind) {
 onMounted(() => {
   loadReleases();
   loadRouting();
-  loadSearchStats();
 });
 </script>
 
 <template>
-  <div>
-    <!-- Process Control Table -->
-    <div class="card">
+  <div class="sv-page" data-view="services">
+    <h1 class="sr-only">服务与节点状态</h1>
+    <!-- Bento Fleet Grid -->
+    <section class="card" aria-label="核心服务" data-testid="services-fleet">
       <div class="card-h">
-        <h2>进程管理 (Supervisord)</h2>
+        <div class="sv-head-l">
+          <h2>核心服务</h2>
+          <span class="pill ok mono">{{ runningCount }} 运行</span>
+          <span v-if="inactiveCount" class="pill mono">{{ inactiveCount }} 待机</span>
+        </div>
         <div v-if="store.isAdmin" class="btn-row">
           <button class="btn sm warn" @click="doLlmPower('unload')">Unload 显存</button>
           <button class="btn sm ok" @click="doLlmPower('load')">Load 模型</button>
         </div>
-        <span v-else class="pill">只读监控</span>
       </div>
-      <div class="table-wrap">
-        <table>
-          <thead>
-            <tr><th>进程</th><th>状态</th><th>详情</th><th v-if="store.isAdmin">操作</th></tr>
-          </thead>
-          <tbody>
-            <tr v-if="!procs.length"><td colspan="4" class="muted">暂无进程信息</td></tr>
-            <tr v-for="p in procs" :key="p.name">
-              <td class="mono"><strong>{{ p.name }}</strong></td>
-              <td>
-                <span class="pill" :class="p.state === 'RUNNING' ? 'ok' : p.state === 'FATAL' ? 'err' : 'warn'">
-                  {{ p.state }}
-                </span>
-              </td>
-              <td class="mono muted">{{ p.detail || "-" }}</td>
-              <td v-if="store.isAdmin">
-                <div class="btn-row">
-                  <button class="btn sm" @click="doSvc(p.name, 'restart')">重启</button>
-                  <button class="btn sm" @click="doSvc(p.name, 'start')">启动</button>
-                  <button class="btn sm danger" @click="doSvc(p.name, 'stop')">停止</button>
-                  <button
-                    v-if="svcLogMap[p.name]"
-                    class="btn sm"
-                    @click="jumpToLog(svcLogMap[p.name])"
-                  >
-                    日志
-                  </button>
-                </div>
-              </td>
-            </tr>
-          </tbody>
-        </table>
-      </div>
-    </div>
 
-    <!-- Gateway Routing & Downstream Endpoints -->
-    <div class="grid g-2 sec-gap">
-      <div class="card">
+      <div v-if="!procs.length" class="muted" style="font-size:12.5px;padding:16px 0">暂无服务信息</div>
+      <div v-else class="sv-grid" role="list">
+        <div
+          v-for="p in procs"
+          :key="p.name"
+          role="listitem"
+          :data-service="p.name"
+          :data-status="p.state"
+          class="sv-tile"
+          :class="{
+            running: p.state === 'RUNNING',
+            fatal: p.state === 'FATAL',
+            idle: p.state !== 'RUNNING' && p.state !== 'FATAL',
+          }"
+        >
+          <div class="sv-tile-top">
+            <span class="sv-dot" :class="p.state === 'RUNNING' ? 'ok' : p.state === 'FATAL' ? 'err' : 'muted'"></span>
+            <strong class="sv-name mono">{{ p.name }}</strong>
+            <span class="sv-st">{{ stateLabel(p.state) }}</span>
+          </div>
+          <div class="sv-detail mono">{{ fmtProcDetail(p.detail) }}</div>
+          <div v-if="store.isAdmin" class="sv-acts">
+            <button type="button" class="btn sm" :aria-label="`重启 ${p.name}`" :data-testid="`svc-restart-${p.name}`" @click="doSvc(p.name, 'restart')">重启</button>
+            <button type="button" class="btn sm" :aria-label="`启动 ${p.name}`" :data-testid="`svc-start-${p.name}`" @click="doSvc(p.name, 'start')">启动</button>
+            <button type="button" class="btn sm danger" :aria-label="`停止 ${p.name}`" :data-testid="`svc-stop-${p.name}`" @click="doSvc(p.name, 'stop')">停止</button>
+            <button v-if="svcLogMap[p.name]" type="button" class="btn sm" :aria-label="`查看 ${p.name} 日志`" @click="jumpToLog(svcLogMap[p.name])">日志</button>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Bento Row 2: Downstream Probes (7fr) + Routing & Active Release Stack (5fr) -->
+    <div class="sv-bento sec-gap">
+      <section class="card">
         <div class="card-h">
-          <h2>下游与跨节点探测</h2>
+          <h2>下游与跨节点探活</h2>
           <button class="btn sm" :disabled="loadingRoute" @click="loadRouting">
             {{ loadingRoute ? "探测中…" : "重新探测" }}
           </button>
         </div>
-        <div class="table-wrap">
-          <table>
-            <thead>
-              <tr><th>服务节点</th><th>类型</th><th>状态</th><th>延迟</th></tr>
-            </thead>
-            <tbody>
-              <tr v-if="!(routing?.endpoints || []).length"><td colspan="4" class="muted">加载中…</td></tr>
-              <tr v-for="ep in routing?.endpoints || []" :key="ep.id">
-                <td><strong>{{ ep.name }}</strong></td>
-                <td><span class="pill">{{ ep.kind }}</span></td>
-                <td>
-                  <span class="pill" :class="ep.ok ? 'ok' : 'err'">
-                    {{ ep.ok ? `HTTP ${ep.code}` : (ep.code ? `HTTP ${ep.code}` : "离线") }}
-                  </span>
-                </td>
-                <td class="mono">{{ ep.ms != null ? ep.ms + "ms" : "-" }}</td>
-              </tr>
-            </tbody>
-          </table>
-        </div>
-      </div>
-
-      <div class="card">
-        <div class="card-h">
-          <h2>网关模型路由表</h2>
-          <div class="btn-row">
-            <span class="pill" :class="routing?.flags?.least_load_routing ? 'ok' : ''">
-              {{ routing?.flags?.least_load_routing ? "最小负载路由" : "静态路由" }}
-            </span>
-            <span class="pill" :class="routing?.flags?.thinking_budget_guard ? 'info' : ''">
-              {{ routing?.flags?.thinking_budget_guard ? "思考预算守卫" : "无守卫" }}
-            </span>
+        <div v-if="!(routing?.endpoints || []).length" class="muted" style="font-size:12.5px;padding:16px 0">加载中…</div>
+        <div v-else class="sv-ep-grid">
+          <div v-for="ep in routing?.endpoints || []" :key="ep.id" class="sv-ep-tile">
+            <div class="sv-ep-top">
+              <span class="sv-dot" :class="ep.ok ? 'ok' : 'err'"></span>
+              <strong class="sv-ep-name">{{ ep.name }}</strong>
+              <span class="sv-kind mono">{{ ep.kind }}</span>
+            </div>
+            <div class="sv-ep-foot mono">
+              <span class="pill" :class="ep.ok ? 'ok' : 'err'">
+                {{ ep.ok ? `HTTP ${ep.code}` : (ep.code ? `HTTP ${ep.code}` : "离线") }}
+              </span>
+              <span class="muted">{{ ep.ms != null ? ep.ms + "ms" : "-" }}</span>
+            </div>
           </div>
         </div>
-        <div class="table-wrap">
-          <table>
-            <thead>
-              <tr><th>对外模型名</th><th>上游地址</th></tr>
-            </thead>
-            <tbody>
-              <tr v-for="(up, m) in routing?.model_routes || {}" :key="m">
-                <td class="mono"><strong>{{ m }}</strong></td>
-                <td class="mono muted">{{ up }}</td>
-              </tr>
-            </tbody>
-          </table>
-        </div>
+      </section>
+
+      <div class="sv-side-stack">
+        <!-- Grouped Model Routes -->
+        <section class="card">
+          <div class="card-h">
+            <h2>网关模型路由</h2>
+            <div class="btn-row">
+              <span class="pill" :class="routing?.flags?.least_load_routing ? 'ok' : ''">
+                {{ routing?.flags?.least_load_routing ? "最小负载" : "静态路由" }}
+              </span>
+              <span v-if="routing?.flags?.thinking_budget_guard" class="pill info">思考守卫</span>
+            </div>
+          </div>
+          <div v-if="!groupedRoutes.length" class="muted" style="font-size:12.5px">暂无路由</div>
+          <div v-else class="sv-route-groups">
+            <div v-for="g in groupedRoutes" :key="g.upstream" class="sv-rg">
+              <div class="sv-rg-up muted">{{ g.upstream }}</div>
+              <div class="sv-rg-chips">
+                <span v-for="m in g.models" :key="m" class="sv-model-chip mono">{{ m }}</span>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <!-- Active Engine Release Card (Historical builds folded cleanly!) -->
+        <section class="card">
+          <div class="card-h">
+            <h2>引擎运行版本</h2>
+            <button
+              v-if="standbyReleases.length"
+              type="button"
+              class="btn sm"
+              :aria-expanded="showAllReleases"
+              data-testid="toggle-releases"
+              @click="showAllReleases = !showAllReleases"
+            >
+              {{ showAllReleases ? "收起历史" : `历史版本 (${standbyReleases.length})` }}
+            </button>
+          </div>
+          <div v-if="currentRelease" class="sv-rel-active">
+            <div class="sv-rel-row">
+              <span class="sv-dot ok"></span>
+              <strong class="mono sv-rel-name">{{ currentRelease.name || currentRelease.version }}</strong>
+              <span class="pill ok">当前</span>
+            </div>
+            <div class="sv-rel-meta mono">
+              <span v-if="currentRelease.build?.version">{{ currentRelease.build.version }}</span>
+              <span v-if="currentRelease.build?.built_at">· {{ String(currentRelease.build.built_at).slice(0, 16).replace("T", " ") }}</span>
+            </div>
+            <div class="sv-rel-tags">
+              <span v-if="currentRelease.has_strata" class="pill ok">strata</span>
+              <span v-if="currentRelease.has_vision" class="pill info">vision</span>
+            </div>
+          </div>
+          <div v-else class="muted" style="font-size:12.5px">暂无版本信息</div>
+        </section>
       </div>
     </div>
 
     <!-- One-Click Ops Diagnostics (Admin Only) -->
-    <div v-if="store.isAdmin" class="card sec-gap">
+    <section v-if="store.isAdmin" class="card sec-gap">
       <div class="card-h">
         <h2>一键运维巡检</h2>
         <div class="btn-row">
@@ -274,199 +271,31 @@ onMounted(() => {
           <button class="btn sm warn" @click="runDiag('quick_bench')">并发压测 (N=1/4)</button>
         </div>
       </div>
-    </div>
+    </section>
 
-
-    <!-- Standalone Hybrid Search Engine Mid-Platform -->
-    <div class="card sec-gap">
+    <!-- Collapsible Standby Release List -->
+    <section v-if="showAllReleases && standbyReleases.length" class="card sec-gap">
       <div class="card-h">
-        <h2>自建混合搜索中台</h2>
-        <div class="btn-row">
-          <span v-if="searchStats" class="pill info mono">
-            本地索引 {{ searchStats.index?.total_indexed_docs ?? 0 }} 篇 · 插件 {{ (searchStats.plugins || []).filter((x) => x.ok).length }}
-          </span>
-          <span v-if="searchStats" class="pill ok mono">
-            缓存命中 {{ searchStats.runtime?.query_cache_hit_pct ?? 0 }}%
-          </span>
-          <button class="btn sm" :disabled="loadingSearch" @click="loadSearchStats">
-            {{ loadingSearch ? "刷新中…" : "刷新" }}
-          </button>
-          <button v-if="store.isAdmin" class="btn sm" @click="doClearSearchCache">清 L1 缓存</button>
-        </div>
-      </div>
-
-      <div v-if="searchStats" class="search-kpi-grid" style="margin-bottom:12px">
-        <div class="sk-card">
-          <div class="sk-l">本地 FTS5 文档库</div>
-          <div class="sk-v mono">{{ searchStats.index?.total_indexed_docs ?? 0 }}</div>
-          <div class="sk-s">完整网页 {{ searchStats.index?.full_pages_cached ?? 0 }} · MCP 调用 {{ searchStats.index?.mcp_calls_total ?? 0 }}</div>
-        </div>
-        <div class="sk-card">
-          <div class="sk-l">L1 查询缓存</div>
-          <div class="sk-v mono">{{ searchStats.index?.active_query_cache ?? 0 }}</div>
-          <div class="sk-s">累计命中 {{ searchStats.index?.query_cache_hits ?? 0 }} 次</div>
-        </div>
-        <div class="sk-card">
-          <div class="sk-l">网页正文命中</div>
-          <div class="sk-v mono">{{ searchStats.runtime?.page_cache_hit_pct ?? 0 }}%</div>
-          <div class="sk-s">总抓取 {{ searchStats.runtime?.total_fetches ?? 0 }} · 省出网 {{ searchStats.runtime?.l2_page_hits ?? 0 }} 次</div>
-        </div>
-        <div class="sk-card">
-          <div class="sk-l">302 外链点击统计</div>
-          <div class="sk-v mono">{{ searchStats.index?.total_outbound_clicks ?? 0 }}</div>
-          <div class="sk-s">在途合并 {{ searchStats.runtime?.coalesced_hits ?? 0 }} · 本地直出 {{ searchStats.runtime?.local_fastpath_hits ?? 0 }}</div>
-        </div>
-      </div>
-
-      <div v-if="store.isAdmin" class="search-seed-row">
-        <input
-          v-model="seedUrl"
-          type="url"
-          class="input mono"
-          placeholder="投喂公网技术文档 URL 抓取入库（自动去脚本并写入 FTS5 索引），如 https://www.sglang.io/"
-          @keydown.enter.prevent="doSeedUrl"
-        />
-        <button class="btn sm primary" :disabled="seeding || !seedUrl.trim()" @click="doSeedUrl">
-          {{ seeding ? "抓取中…" : "抓入本地库" }}
-        </button>
-      </div>
-
-      <div class="table-wrap" style="margin-top:10px">
-        <table>
-          <thead>
-            <tr><th>搜索源</th><th>路由分类</th><th>熔断状态</th><th>请求 / 成功 / 失败</th><th>平均耗时</th></tr>
-          </thead>
-          <tbody>
-            <tr v-if="!searchStats?.providers?.length"><td colspan="5" class="muted">加载中…</td></tr>
-            <tr v-for="p in searchStats?.providers || []" :key="p.name">
-              <td><strong>{{ p.label }}</strong> <span class="mono muted" style="font-size:11px">({{ p.name }})</span></td>
-              <td><span class="pill">{{ p.category }}</span></td>
-              <td>
-                <span class="pill" :class="p.circuit === 'closed' ? 'ok' : p.circuit === 'open' ? 'err' : 'warn'">
-                  {{ p.circuit === "closed" ? "正常" : p.circuit === "open" ? `熔断 (${p.cooldown_rem_s}s)` : "半开探测" }}
-                </span>
-              </td>
-              <td class="mono">{{ p.requests }} / {{ p.successes }} / {{ p.failures }}</td>
-              <td class="mono muted">{{ p.ewma_ms ? `${p.ewma_ms}ms` : "-" }}</td>
-            </tr>
-          </tbody>
-        </table>
-      </div>
-
-      <div v-if="searchStats?.index?.top_clicked_docs?.length" style="margin-top:12px">
-        <div class="muted" style="font-size:11.5px;margin-bottom:6px">热门外链点击排行（经由受控 302 跳转统计）</div>
-        <div class="table-wrap">
-          <table>
-            <thead>
-              <tr><th>标题</th><th>目标域名</th><th>跳转 ID</th><th>点击次数</th></tr>
-            </thead>
-            <tbody>
-              <tr v-for="c in searchStats.index.top_clicked_docs" :key="c.doc_id">
-                <td>
-                  <a :href="c.redirect_url" target="_blank" rel="noopener noreferrer nofollow ugc" class="md-link">{{ c.title }}</a>
-                </td>
-                <td class="mono muted">{{ c.host }}</td>
-                <td class="mono muted">{{ c.doc_id }}</td>
-                <td class="mono"><strong>{{ c.clicks }}</strong></td>
-              </tr>
-            </tbody>
-          </table>
-        </div>
-      </div>
-
-      <div v-if="store.isAdmin" style="margin-top:16px;padding-top:14px;border-top:1px solid var(--line-soft, #e5e7eb)">
-        <div class="card-h" style="margin-bottom:8px;padding:0">
-          <h3 style="font-size:13.5px;margin:0">首页推荐热榜（AI 安全审查 & 排序）</h3>
-          <div class="btn-row">
-            <span v-if="searchHotlist" class="pill info mono">
-              存储 {{ searchHotlist.backend || "-" }} · 通过 {{ (searchHotlist.items || []).length }} · 拦截 {{ (searchHotlist.rejected || []).length }}
-            </span>
-            <button class="btn sm primary" :disabled="refreshingHotlist" @click="doRefreshHotlist">
-              {{ refreshingHotlist ? "AI 审查中…" : "立即审查刷新" }}
-            </button>
-          </div>
-        </div>
-        <div v-if="searchHotlist?.items?.length" class="btn-row" style="flex-wrap:wrap;gap:6px;margin-bottom:8px">
-          <span v-for="(it, idx) in searchHotlist.items" :key="it.query" class="pill ok">
-            #{{ idx + 1 }} [{{ it.tag }}] {{ it.query }} ({{ it.score }})
-          </span>
-        </div>
-        <div v-if="searchHotlist?.rejected?.length" class="muted" style="font-size:11.5px">
-          最近拦截：{{ searchHotlist.rejected.slice(0, 4).map((x) => `${x.title}（${x.reason}）`).join("；") }}
-        </div>
-      </div>
-
-      <div v-if="store.isAdmin" style="margin-top:16px;padding-top:14px;border-top:1px solid var(--line-soft, #e5e7eb)">
-        <div class="card-h" style="margin-bottom:8px;padding:0">
-          <h3 style="font-size:13.5px;margin:0">MCP & 外部检索留痕审计</h3>
-          <div class="btn-row">
-            <span v-if="searchAudit?.summary" class="pill info mono">
-              MCP {{ searchAudit.summary.mcp_calls }} 次 · 独立客户端 {{ searchAudit.summary.unique_clients }} · 总留痕 {{ searchAudit.summary.total_calls }}
-            </span>
-            <select v-model="auditChannel" class="input" style="height:28px;padding:0 8px;width:auto;font-size:12px" @change="loadSearchAudit">
-              <option value="all">全部通道</option>
-              <option value="mcp">仅 MCP</option>
-              <option value="web">仅 Web</option>
-              <option value="infra_agent">仅运维Agent</option>
-            </select>
-            <input
-              v-model="auditFilter"
-              class="input"
-              style="height:28px;width:170px;font-size:12px"
-              placeholder="筛选关键词 / 客户端 / IP"
-              @keydown.enter.prevent="loadSearchAudit"
-            />
-            <button class="btn sm" @click="loadSearchAudit">查询</button>
-          </div>
-        </div>
-        <div class="table-wrap">
-          <table>
-            <thead>
-              <tr><th>时间</th><th>通道</th><th>客户端 / IP</th><th>工具</th><th>检索词 / 目标 URL</th><th>命中</th><th>耗时</th><th>状态</th></tr>
-            </thead>
-            <tbody>
-              <tr v-if="!searchAudit?.items?.length"><td colspan="8" class="muted">暂无留痕记录</td></tr>
-              <tr v-for="row in (searchAudit?.items || []).slice(0, 25)" :key="row.id">
-                <td class="mono muted" style="white-space:nowrap">{{ fmtAuditTs(row.ts) }}</td>
-                <td><span class="pill" :class="row.channel === 'mcp' ? 'info' : ''">{{ row.channel }}</span></td>
-                <td class="mono" style="font-size:11.5px">
-                  <div>{{ row.client_name || "-" }}</div>
-                  <div class="muted">{{ row.caller_ip || "-" }}</div>
-                </td>
-                <td class="mono">{{ row.tool_name || row.method }}</td>
-                <td style="max-width:260px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap" :title="row.query_text">
-                  {{ row.query_text || "-" }}
-                </td>
-                <td class="mono">{{ row.result_count }}</td>
-                <td class="mono muted">{{ row.latency_ms ? `${row.latency_ms}ms` : "-" }}</td>
-                <td>
-                  <span class="pill" :class="row.status === 'ok' ? 'ok' : row.status === 'blocked' ? 'warn' : 'err'">{{ row.status }}</span>
-                </td>
-              </tr>
-            </tbody>
-          </table>
-        </div>
-      </div>
-    </div>
-
-    <!-- Immutable Release Switcher -->
-    <div class="card sec-gap">
-      <div class="card-h">
-        <h2>引擎版本切换</h2>
-        <span class="pill info mono">当前 {{ releases?.current || "-" }}</span>
+        <h2>历史待机版本</h2>
+        <span class="muted mono" style="font-size:12px">{{ standbyReleases.length }} 个版本</span>
       </div>
       <div class="table-wrap">
         <table>
           <thead>
-            <tr><th>版本目录</th><th>构建版本 / SHA</th><th>组件</th><th>构建时间</th><th>状态</th><th v-if="store.isAdmin">操作</th></tr>
+            <tr>
+              <th>版本目录</th>
+              <th>构建版本</th>
+              <th>组件</th>
+              <th>构建时间</th>
+              <th v-if="store.isAdmin">操作</th>
+            </tr>
           </thead>
           <tbody>
-            <tr v-if="!releaseList.length"><td colspan="6" class="muted">暂无可用版本</td></tr>
-            <tr v-for="v in releaseList" :key="v.name || v.version">
+            <tr v-for="v in standbyReleases" :key="v.name || v.version">
               <td class="mono"><strong>{{ v.name || v.version }}</strong></td>
               <td class="mono muted">
                 {{ v.build?.version || "-" }}
-                <span v-if="v.build?.git_sha">({{ v.build.git_sha.slice(0, 8) }})</span>
+                <span v-if="store.isAdmin && v.build?.git_sha">({{ v.build.git_sha.slice(0, 8) }})</span>
               </td>
               <td>
                 <div class="btn-row">
@@ -474,16 +303,111 @@ onMounted(() => {
                   <span v-if="v.has_vision" class="pill info">vision</span>
                 </div>
               </td>
-              <td class="mono muted">{{ (v.build?.built_at || "").slice(0, 19).replace("T", " ") || "-" }}</td>
-              <td><span class="pill" :class="(v.is_current || v.active) ? 'ok' : ''">{{ (v.is_current || v.active) ? "当前" : "待机" }}</span></td>
+              <td class="mono muted">{{ (v.build?.built_at || "").slice(0, 16).replace("T", " ") || "-" }}</td>
               <td v-if="store.isAdmin">
-                <button v-if="!(v.is_current || v.active)" class="btn sm primary" @click="doSwitchRel(v.name || v.version)">切换</button>
-                <span v-else class="muted">-</span>
+                <button class="btn sm primary" @click="doSwitchRel(v.name || v.version)">切换</button>
               </td>
             </tr>
           </tbody>
         </table>
       </div>
-    </div>
+    </section>
   </div>
 </template>
+
+<style scoped>
+.sv-page { display: flex; flex-direction: column; }
+.sv-head-l { display: flex; align-items: center; gap: 8px; }
+.sv-head-l h2 { margin: 0; }
+
+/* Fleet Status Bento Grid */
+.sv-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(230px, 1fr));
+  gap: 10px;
+}
+.sv-tile {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 12px 14px;
+  border-radius: 13px;
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  transition: border-color .15s ease, transform .15s ease;
+}
+.sv-tile:hover { border-color: var(--border-strong, var(--border)); transform: translateY(-1px); }
+.sv-tile.idle { opacity: 0.68; }
+.sv-tile-top { display: flex; align-items: center; gap: 8px; }
+.sv-name { font-size: 13px; color: var(--text); flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.sv-st { font-size: 11px; color: var(--text-muted); flex-shrink: 0; }
+.sv-detail { font-size: 11.5px; color: var(--text-subtle); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.sv-acts { display: flex; flex-wrap: wrap; gap: 5px; margin-top: 4px; padding-top: 7px; border-top: 1px solid var(--border); }
+
+.sv-dot { width: 7px; height: 7px; border-radius: 50%; flex-shrink: 0; }
+.sv-dot.ok { background: #0e9f6e; box-shadow: 0 0 0 3px rgba(14, 159, 110, 0.16); }
+.sv-dot.err { background: #dc2626; box-shadow: 0 0 0 3px rgba(220, 38, 38, 0.14); }
+.sv-dot.muted { background: var(--text-subtle); opacity: 0.55; }
+
+/* Row 2 Bento */
+.sv-bento {
+  display: grid;
+  grid-template-columns: minmax(0, 7fr) minmax(0, 5fr);
+  gap: 16px;
+  align-items: start;
+}
+.sv-side-stack { display: flex; flex-direction: column; gap: 16px; }
+
+/* Downstream Probe Tiles */
+.sv-ep-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+}
+.sv-ep-tile {
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 12px 14px;
+  border-radius: 13px;
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+}
+.sv-ep-top { display: flex; align-items: center; gap: 7px; }
+.sv-ep-name { font-size: 13px; color: var(--text); flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.sv-kind { font-size: 10.5px; color: var(--text-subtle); background: var(--surface); padding: 1px 6px; border-radius: 6px; border: 1px solid var(--border); }
+.sv-ep-foot { display: flex; align-items: center; justify-content: space-between; font-size: 11.5px; }
+
+/* Grouped Routes */
+.sv-route-groups { display: flex; flex-direction: column; gap: 10px; }
+.sv-rg { display: flex; flex-direction: column; gap: 7px; }
+.sv-rg-up { font-size: 11.5px; font-weight: 600; }
+.sv-rg-chips { display: flex; flex-wrap: wrap; gap: 6px; }
+.sv-model-chip {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text);
+  padding: 4px 10px;
+  border-radius: 999px;
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+}
+
+/* Active Release Card */
+.sv-rel-active { display: flex; flex-direction: column; gap: 7px; }
+.sv-rel-row { display: flex; align-items: center; gap: 8px; }
+.sv-rel-name { font-size: 13.5px; color: var(--text); flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.sv-rel-meta { font-size: 11.5px; color: var(--text-muted); }
+.sv-rel-tags { display: flex; gap: 6px; margin-top: 2px; }
+
+@media (max-width: 960px) {
+  .sv-bento { grid-template-columns: 1fr; }
+}
+@media (max-width: 640px) {
+  .sv-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
+  .sv-tile { padding: 10px 11px; }
+  .sv-name { font-size: 12px; }
+  .sv-ep-grid { grid-template-columns: 1fr; }
+}
+</style>

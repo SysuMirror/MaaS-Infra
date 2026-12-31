@@ -50,6 +50,8 @@ const sessionMetrics = ref({
   cacheReadTokens: 0,
   cacheHitPct: null,
   outputTokens: 0,
+  tokenSource: "idle",
+  estimated: false,
   messageCount: 0,
   activeMessageCount: 0,
   windowLimit: 32,
@@ -75,6 +77,28 @@ function fmtTokCompact(n) {
   if (v >= 1000) return `${(v / 1000).toFixed(v >= 10000 ? 0 : 1)}K`;
   return String(Math.round(v));
 }
+
+/** Context occupancy is "当前上下文占用（含系统提示与工具定义）", not cumulative usage. */
+const ctxEstimate = computed(() => {
+  const src = sessionMetrics.value.tokenSource;
+  return src ? src !== "usage" : !!sessionMetrics.value.estimated;
+});
+const ctxSourceLabel = computed(() => {
+  const src = sessionMetrics.value.tokenSource;
+  if (src === "usage") return "服务端 usage 实测";
+  if (src === "usage_plus_estimate") return "最近一次 usage + 新增消息估算";
+  if (src === "estimate") return "按字符估算（尚未收到服务端 usage）";
+  return "无对话";
+});
+const ctxUnderbarTitle = computed(() => {
+  const m = sessionMetrics.value;
+  if (!(m.contextTokens > 0)) return "上下文窗口 131K（当前无对话；点击查看说明）";
+  const usage =
+    m.inputTokens || m.cacheReadTokens || m.outputTokens
+      ? `输入 ${m.inputTokens || 0} + 缓存命中 ${m.cacheReadTokens || 0} + 输出 ${m.outputTokens || 0}`
+      : "尚未收到服务端 usage";
+  return `当前上下文占用（含系统提示与工具定义，非累计消耗）\n约占 ${m.contextPct || 0}% · ${ctxSourceLabel.value}\n${usage} / 窗口上限 ${fmtTokCompact(m.contextWindow)}`;
+});
 const pendingAttachments = ref([]);
 const pendingMentions = ref([]);
 const mentionOpen = ref(false);
@@ -482,6 +506,11 @@ const routePrompts = {
     "查一下最近失败/超时的异常推理请求并定位原因",
     "触发一次文本 3 题在线探活检查服务质量",
   ],
+  test: [
+    "在测试页运行一次并发 Prompt（4 路短 prompt），解读 TTFT 与 decode 速度",
+    "测试页同时启动 2 个 Claude 进程，查看进程级 TTFT 和速度",
+    "帮我看最近一次并发 Tool 测试的 TTFT、速度与工具调用成功率",
+  ],
   services: [
     "检查所有 Supervisord 托管进程和 6 个下游节点的健康状态",
     "运行一次 20/20 接口契约门禁巡检",
@@ -503,7 +532,7 @@ const guestQuickPrompts = [
   "看看当前集群 GPU 显存、温度与在线状态",
   "分析近 24h 推理速度、TTFT 延迟与 KV 缓存命中率",
   "检查各模型路由与下游推理节点的在线延迟",
-  "介绍一下 SysuMirror Strata 引擎的推理加速架构",
+  "介绍一下 Mirror Strata 引擎的推理加速架构",
 ];
 const quickPrompts = computed(() =>
   store.isAdmin ? (routePrompts[store.route] || routePrompts.overview) : guestQuickPrompts
@@ -909,10 +938,12 @@ async function consumeSseStream(res, sid) {
 
     if (evt === "error") {
       receivedTerminal = true;
+      setTakeoverState(false);
       const target = findOrCreateActiveAssistant();
       closeOpenBlocks(target);
       target.error = data.message || "执行出错";
       target.streaming = false;
+      streaming.value = false;
       return;
     }
 
@@ -1478,7 +1509,7 @@ onUnmounted(() => {
       <section
         v-if="store.agentOpen"
         class="agent-panel"
-        :class="{ wide, 'drag-over': dragOver }"
+        :class="{ wide, 'drag-over': dragOver, 'ba-dodged': browserAgent.active && browserAgent.dockDodge && browserAgent.mood !== 'confirm', 'ba-confirm-left': browserAgent.active && browserAgent.mood === 'confirm' && browserAgent.confirmLeft }"
         aria-label="运维 Agent"
         @dragenter="onPanelDragEnter"
         @dragover="onPanelDragOver"
@@ -1502,7 +1533,6 @@ onUnmounted(() => {
               <Icon name="loader" :size="11" class="ico-spin" />
               <span>运行中</span>
             </span>
-            <span v-else class="ap-model-pill">Qwen4</span>
             <span v-if="!store.isAdmin" class="ap-role-pill" title="公开只读体验模式：仅可查公开脱敏指标，无写入权限">只读</span>
           </div>
           <div class="btn-row">
@@ -1587,11 +1617,11 @@ onUnmounted(() => {
             <div class="ap-wel-orb">
               <Icon name="bot" :size="24" />
             </div>
-            <h3>SysuMirror 运维助手</h3>
+            <h3>Mirror 运维助手</h3>
             <p class="muted">
               {{ store.isAdmin
-                ? "直连自部署多模态 Qwen4，支持截图与附件分析，实时读取集群指标与 13 路日志，高危变更弹窗确认。"
-                : "直连自部署多模态 Qwen4（访客只读模式），可实时查询脱敏集群指标、GPU 状态与推理性能。" }}
+                ? "支持多模态截图与附件分析，实时读取集群指标与日志并可联动页面可视化巡检，高危变更弹窗确认。"
+                : "访客只读模式，支持实时查询公开集群指标、GPU 状态、推理性能与页面可视化导览。" }}
             </p>
             <div class="ap-quick">
               <button
@@ -1860,8 +1890,8 @@ onUnmounted(() => {
           <Transition name="pop-spring">
             <div v-if="showContextPop" class="ap-ctx-pop" role="dialog" aria-label="上下文占用构成">
               <div class="ap-mp-head">
-                <span>上下文占用构成</span>
-                <span class="mono">{{ sessionMetrics.contextPct || 0 }}% · {{ fmtTokCompact(sessionMetrics.contextTokens) }} / {{ fmtTokCompact(sessionMetrics.contextWindow) }}</span>
+                <span>当前上下文占用（非累计）</span>
+                <span class="mono">{{ ctxEstimate ? "≈ " : "" }}{{ sessionMetrics.contextPct || 0 }}% · {{ fmtTokCompact(sessionMetrics.contextTokens) }} / {{ fmtTokCompact(sessionMetrics.contextWindow) }}</span>
               </div>
               <div class="ap-ctx-pop-body">
                 <!-- Segmented Token Bar -->
@@ -1890,11 +1920,18 @@ onUnmounted(() => {
                 <div class="ap-ctx-meta mono">
                   <span>
                     KV 缓存命中:
-                    <strong>{{ sessionMetrics.cacheHitPct != null ? `${sessionMetrics.cacheHitPct}% (${fmtTokCompact(sessionMetrics.cacheReadTokens)})` : "-" }}</strong>
+                    <strong v-if="sessionMetrics.inputTokens || sessionMetrics.cacheReadTokens">{{ sessionMetrics.cacheHitPct != null ? `${sessionMetrics.cacheHitPct}% (${fmtTokCompact(sessionMetrics.cacheReadTokens)})` : "-" }}</strong>
+                    <strong v-else>等待服务端 usage</strong>
                   </span>
                   <span>
                     滑窗: {{ sessionMetrics.activeMessageCount || 0 }}/{{ sessionMetrics.windowLimit || 32 }} 条
                   </span>
+                </div>
+                <div class="ap-ctx-meta mono">
+                  <span>数据来源：{{ ctxSourceLabel }}</span>
+                </div>
+                <div class="ap-ctx-note">
+                  上下文占用 = 系统提示与工具定义 + 对话历史（最近一次请求输入 + 输出），表示“下一轮还剩多少窗口”，不是累计消耗；全站累计消耗见 Token 账本页。
                 </div>
                 <div class="ap-ctx-foot">
                   <button
@@ -2062,18 +2099,13 @@ onUnmounted(() => {
                 v-if="!store.isAdmin"
                 type="button"
                 class="ap-ub-readonly"
-                title="点击登录管理员账号解锁完整运维工具"
+                title="登录"
                 @click="store.loginModalOpen = true"
               >
-                只读模式 · 登录解锁运维
+                只读模式
               </button>
             </div>
-            <div
-              class="ap-ub-right"
-              :title="sessionMetrics.contextTokens > 0
-                ? `输入 ${sessionMetrics.inputTokens || 0} + 缓存命中 ${sessionMetrics.cacheReadTokens || 0} + 输出 ${sessionMetrics.outputTokens || 0} / 上限 ${fmtTokCompact(sessionMetrics.contextWindow)}`
-                : '上下文窗口 131K'"
-            >
+            <div class="ap-ub-right" :title="ctxUnderbarTitle">
               <span v-if="sessionMetrics.tps" class="ap-ub-tps" :class="{ live: streaming }">
                 {{ sessionMetrics.tps.toFixed(0) }} t/s
               </span>
@@ -2095,7 +2127,7 @@ onUnmounted(() => {
                     transform="rotate(-90 7 7)"
                   />
                 </svg>
-                <span>{{ sessionMetrics.contextTokens > 0 ? `${fmtTokCompact(sessionMetrics.contextTokens)}/${fmtTokCompact(sessionMetrics.contextWindow)}` : "0/131K" }}</span>
+                <span>{{ sessionMetrics.contextTokens > 0 ? `${ctxEstimate ? "≈ " : ""}上下文 ${fmtTokCompact(sessionMetrics.contextTokens)}/${fmtTokCompact(sessionMetrics.contextWindow)}` : "上下文 0/131K" }}</span>
               </button>
             </div>
           </div>
@@ -2108,7 +2140,7 @@ onUnmounted(() => {
       type="button"
       class="agent-orb"
       :class="{ open: store.agentOpen, busy: anyRunning || totalPendingConfirms > 0 }"
-      title="Pi 运维 Agent (⌘J)"
+      title="运维助手 (⌘J)"
       @click="toggleAgentCenter()"
     >
       <svg v-if="anyRunning" class="orb-spin" viewBox="0 0 44 44" width="44" height="44" fill="none">

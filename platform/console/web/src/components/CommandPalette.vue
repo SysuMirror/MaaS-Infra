@@ -8,9 +8,12 @@ const inputRef = ref(null);
 const activeIdx = ref(0);
 
 const actions = [
+  { group: "导航", label: "全模态体验 · MiniCPM-o 5.5 对话/视频/语音/Computer Use", run: () => { window.location.href = "/omni"; } },
   { group: "导航", label: "总览 · 集群状态与告警", run: () => navigate("overview") },
   { group: "导航", label: "显卡 · GPU 监控、进程与切卡", run: () => navigate("gpu") },
   { group: "导航", label: "推理 · 延迟分位与 57 万请求浏览器", run: () => navigate("infer") },
+  { group: "导航", label: "Token · 全站 Token 账本与各时期模型统计", run: () => navigate("tokens") },
+  { group: "导航", label: "测试 · 并发 Prompt/Tool 与多 Claude 进程压测", admin: true, run: () => navigate("test") },
   { group: "导航", label: "服务 · 进程控制、路由表与巡检", run: () => navigate("services") },
   { group: "导航", label: "治理 · 流控维护、清理、告警与白名单", admin: true, run: () => navigate("governance") },
   { group: "导航", label: "日志 · 13 路实时日志与审计", admin: true, run: () => navigate("logs") },

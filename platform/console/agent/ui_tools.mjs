@@ -15,8 +15,8 @@ export const UI_TOOL_NAMES = [
   "ui_scroll",
 ];
 
-const PUBLIC_UI_ROUTES = new Set(["overview", "gpu", "infer", "services"]);
-const ALL_UI_ROUTES = new Set(["overview", "gpu", "infer", "services", "governance", "logs"]);
+const PUBLIC_UI_ROUTES = new Set(["overview", "gpu", "infer", "tokens", "services"]);
+const ALL_UI_ROUTES = new Set(["overview", "gpu", "infer", "tokens", "test", "services", "governance", "logs"]);
 
 function textResult(obj) {
   const txt = typeof obj === "string" ? obj : JSON.stringify(obj, null, 2);
@@ -56,8 +56,8 @@ export function createBrowserUiTools(role = "admin", uiBridge = null) {
       name: "ui_navigate",
       label: "切换控制台页面",
       description: isAdmin
-        ? "控制模拟光标飞向导航栏/磁贴并切换到 /infra 指定子页面（overview=总览、gpu=显卡、infer=推理、services=服务、governance=治理、logs=日志），切换完成后返回新页面语义快照。"
-        : "控制模拟光标飞向导航栏/磁贴并切换到公开只读子页面（overview=总览、gpu=显卡、infer=推理、services=服务），切换完成后返回新页面语义快照。",
+        ? "控制模拟光标飞向导航栏/磁贴并切换到 /infra 指定子页面（overview=总览、gpu=显卡、infer=推理、tokens=Token账本、test=测试、services=服务、governance=治理、logs=日志），切换完成后返回新页面语义快照。"
+        : "控制模拟光标飞向导航栏/磁贴并切换到公开只读子页面（overview=总览、gpu=显卡、infer=推理、tokens=Token账本、services=服务），切换完成后返回新页面语义快照。",
       parameters: Type.Object({
         route: Type.Union(
           isAdmin
@@ -65,6 +65,8 @@ export function createBrowserUiTools(role = "admin", uiBridge = null) {
                 Type.Literal("overview"),
                 Type.Literal("gpu"),
                 Type.Literal("infer"),
+                Type.Literal("tokens"),
+                Type.Literal("test"),
                 Type.Literal("services"),
                 Type.Literal("governance"),
                 Type.Literal("logs"),
@@ -73,6 +75,7 @@ export function createBrowserUiTools(role = "admin", uiBridge = null) {
                 Type.Literal("overview"),
                 Type.Literal("gpu"),
                 Type.Literal("infer"),
+                Type.Literal("tokens"),
                 Type.Literal("services"),
               ],
           { description: "目标页面路由 ID" }
@@ -83,7 +86,7 @@ export function createBrowserUiTools(role = "admin", uiBridge = null) {
         const target = String(params.route || "overview");
         if (!ALL_UI_ROUTES.has(target)) throw new Error(`未知页面路由: ${target}`);
         if (!isAdmin && !PUBLIC_UI_ROUTES.has(target)) {
-          throw new Error("访客模式仅可浏览总览(overview)、显卡(gpu)、推理(infer)、服务(services)页面。");
+          throw new Error("访客模式仅可浏览总览(overview)、显卡(gpu)、推理(infer)、Token账本(tokens)、服务(services)页面。");
         }
         const res = await dispatch("navigate", { route: target, reason: params.reason || "" }, signal);
         if (!res.ok) throw new Error(res.error || `切换到 ${target} 失败`);
