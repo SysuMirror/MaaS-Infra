@@ -47,6 +47,7 @@ export async function refreshAuth() {
     if (r.ok) {
       const j = await r.json().catch(() => ({}));
       auth.ssoUser = j.user || null;
+      if (auth.ssoUser) auth.reason = "";
     } else {
       auth.ssoUser = null;
     }

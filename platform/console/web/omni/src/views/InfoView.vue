@@ -117,8 +117,8 @@ onMounted(refresh);
             <strong class="mono" :class="authSignedIn() ? 'c-ok' : 'c-warn'">{{ authSummary() }}</strong>
           </div>
           <div class="gm">
-            <span>当前浏览器存储</span>
-            <strong class="mono" style="font-size:11.5px">{{ auth.token ? "strata.apikey 已设置" : "无 API Token" }}</strong>
+            <span>浏览器 Token 存储</span>
+            <strong class="mono" style="font-size:11.5px">{{ auth.token ? "strata.apikey 已设置" : (auth.ssoUser ? "未设置（登录无需 Token）" : "无 API Token") }}</strong>
           </div>
         </div>
 
@@ -130,7 +130,7 @@ onMounted(refresh);
         <div v-if="data.error" class="omni-error-box" style="margin-top:10px">{{ data.error }}</div>
         <p class="omni-hint muted">
           鉴权：未登录访问 <code>/v1/chat/completions</code> 会返回 401 <code>NOT_LOGGED_IN</code>。
-          登录（同源 Cookie）后由网关代持服务端 API Key，页面代码不接触密钥；也可以使用与主站设置共用的浏览器本地 <code>strata.apikey</code>。
+          已通过软工集市登录时<strong>无需填写 Token</strong>：同源请求自动携带 <code>ssecho_session</code> Cookie，由网关校验并代持服务端 API Key，页面代码不接触密钥；浏览器本地 <code>strata.apikey</code> 仅作脚本/高级备用。
         </p>
       </div>
 

@@ -268,6 +268,46 @@ class TestGatewayRoutes(unittest.TestCase):
     def test_rag_http_server_open_fds(self):
         self.assertGreater(RagHTTPServer._open_fds(), 0)
 
+    def test_upstream_origin_and_referer_stripped(self):
+        """Same-origin browser posts (Origin/Referer) must not reach the engine's origin guard."""
+        runtime_dir = "/home/cloud/platform/gateway/runtime"
+        if runtime_dir not in sys.path:
+            sys.path.insert(0, runtime_dir)
+        import rag_proxy
+
+        headers = {
+            "Host": "ai.ssemarket.cn",
+            "Connection": "keep-alive",
+            "Cookie": "ssecho_session=abc",
+            "Origin": "https://ai.ssemarket.cn",
+            "Referer": "https://ai.ssemarket.cn/omni",
+            "Content-Type": "application/json",
+            "Authorization": "Bearer caller-key",
+            "X-Strata-Session": "sess-1",
+            "X-Custom": "keep-me",
+        }
+        # Logged-in session: gateway injects engine key -> caller key dropped, origin/referer dropped
+        injected = {k.lower(): v for k, v in rag_proxy.filter_upstream_headers(headers, inject_key="engine-key")}
+        self.assertNotIn("origin", injected)
+        self.assertNotIn("referer", injected)
+        self.assertNotIn("host", injected)
+        self.assertNotIn("cookie", injected)
+        self.assertNotIn("x-strata-session", injected)
+        self.assertNotIn("authorization", injected)
+        self.assertEqual(injected.get("content-type"), "application/json")
+        self.assertEqual(injected.get("x-custom"), "keep-me")
+
+        # API-token path (no injected key): caller Authorization preserved, origin/referer still dropped
+        passthrough = {k.lower(): v for k, v in rag_proxy.filter_upstream_headers(headers)}
+        self.assertEqual(passthrough.get("authorization"), "Bearer caller-key")
+        self.assertNotIn("origin", passthrough)
+        self.assertNotIn("referer", passthrough)
+
+        # Backend-specific api_key behaves like session injection
+        backend = {k.lower(): v for k, v in rag_proxy.filter_upstream_headers(headers, backend_has_key=True)}
+        self.assertNotIn("authorization", backend)
+        self.assertNotIn("origin", backend)
+
 
 if __name__ == "__main__":
     unittest.main()

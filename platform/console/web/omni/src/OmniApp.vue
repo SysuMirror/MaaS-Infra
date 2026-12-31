@@ -71,6 +71,7 @@ function toggleTheme() {
 
 function saveToken() {
   writeStoredToken(tokenInput.value);
+  auth.reason = "";
   closeAuthModal();
   showToast(tokenInput.value.trim() ? "API Token 已保存到本浏览器（localStorage）" : "已清除 API Token", "ok");
 }
@@ -176,22 +177,22 @@ onUnmounted(() => window.removeEventListener("hashchange", onHashChange));
         </div>
         <p v-if="auth.reason" class="omni-auth-reason">{{ auth.reason }}</p>
         <p class="muted" style="font-size:12.5px;margin:0 0 12px">
-          `/v1/chat/completions` 需要同源登录 Cookie 或 API Token。登录后网关会代持服务端密钥，页面代码不会接触服务端 key。
+          已通过软工集市登录时<strong>无需填写 Token</strong>：同源请求会自动携带 HttpOnly 会话 Cookie，由网关校验并代持服务端密钥，页面代码不接触 key。
         </p>
         <div class="omni-auth-actions">
           <a class="btn primary" href="/auth/login?next=/omni">
             <Icon name="globe" :size="14" />
-            <span>使用软工集市账号登录（OAuth）</span>
+            <span>{{ auth.ssoUser ? "切换软工集市账号" : "使用软工集市账号登录（OAuth）" }}</span>
           </a>
           <button type="button" class="btn sm" @click="recheckAuth">刷新登录状态</button>
         </div>
-        <div class="omni-auth-sep"><span>或使用 API Token（与主站设置页共用 localStorage `strata.apikey`）</span></div>
+        <div class="omni-auth-sep"><span>高级备用 · API Token（仅脚本/未登录时使用，登录用户无需填写）</span></div>
         <div class="field">
-          <label>API Token</label>
+          <label>API Token（可选，与主站设置页共用 localStorage `strata.apikey`）</label>
           <GlassInput
             v-model="tokenInput"
             type="password"
-            placeholder="粘贴 API token（留空表示不使用）"
+            placeholder="登录用户留空即可；仅未登录脚本/调试时填写"
             mono
             @enter="saveToken"
           />
@@ -204,7 +205,7 @@ onUnmounted(() => window.removeEventListener("hashchange", onHashChange));
           </div>
         </div>
         <p class="muted" style="font-size:11.5px;margin:12px 0 0">
-          也可以在主站首页「关于 → 设置 → API key」填写，两边共用同一份浏览器本地存储。当前状态：<strong>{{ authSummary() }}</strong>
+          当前状态：<strong>{{ authSummary() }}</strong>。也可以在主站首页「关于 → 设置 → API key」填写，两边共用同一份浏览器本地存储。
         </p>
       </div>
     </div>
