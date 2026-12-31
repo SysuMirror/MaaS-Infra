@@ -308,6 +308,91 @@ class TestGatewayRoutes(unittest.TestCase):
         self.assertNotIn("authorization", backend)
         self.assertNotIn("origin", backend)
 
+    def test_ws_upgrade_proxy_helpers_and_auth_gate(self):
+        runtime_dir = "/home/cloud/platform/gateway/runtime"
+        if runtime_dir not in sys.path:
+            sys.path.insert(0, runtime_dir)
+        import rag_proxy
+
+        ws_headers = {
+            "Host": "ai.ssemarket.cn",
+            "Connection": "Upgrade",
+            "Upgrade": "websocket",
+            "Sec-WebSocket-Key": "dGhlIHNhbXBsZSBub25jZQ==",
+            "Sec-WebSocket-Version": "13",
+            "Sec-WebSocket-Protocol": "chat",
+            "Origin": "https://ai.ssemarket.cn",
+            "Referer": "https://ai.ssemarket.cn/omni",
+            "Cookie": "ssecho_session=abc",
+            "Authorization": "Bearer caller-key",
+            "X-Strata-Session": "sess-1",
+        }
+        self.assertTrue(rag_proxy.is_ws_upgrade_request("GET", "/backend", ws_headers))
+        self.assertTrue(rag_proxy.is_ws_upgrade_request("GET", "/v1/realtime?x=1", ws_headers))
+        self.assertFalse(rag_proxy.is_ws_upgrade_request("GET", "/v1/chat/completions", ws_headers))
+        self.assertFalse(rag_proxy.is_ws_upgrade_request("POST", "/backend", ws_headers))
+        self.assertFalse(rag_proxy.is_ws_upgrade_request("GET", "/backend", {**ws_headers, "Connection": "keep-alive"}))
+
+        # Build raw upstream Upgrade request (session path: gateway injects engine key)
+        req = rag_proxy.build_ws_upstream_request(
+            "/backend?x=1", ws_headers, "http://127.0.0.1:8093",
+            inject_key="engine-key",
+        ).decode("latin-1")
+        self.assertTrue(req.startswith("GET /backend?x=1 HTTP/1.1\r\n"))
+        self.assertIn("Host: 127.0.0.1:8093\r\n", req)
+        self.assertIn("Connection: Upgrade\r\n", req)
+        self.assertIn("Upgrade: websocket\r\n", req)
+        self.assertIn("Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n", req)
+        self.assertIn("Sec-WebSocket-Version: 13\r\n", req)
+        self.assertIn("Sec-WebSocket-Protocol: chat\r\n", req)
+        self.assertIn("X-Api-Key: engine-key\r\n", req)
+        for forbidden in ("Origin:", "Referer:", "Cookie:", "Authorization:", "ai.ssemarket.cn"):
+            self.assertNotIn(forbidden, req)
+
+        # API-token path: client's own credential is preserved, browser origins still stripped
+        req_tok = rag_proxy.build_ws_upstream_request(
+            "/v1/realtime", ws_headers, "http://127.0.0.1:8093",
+        ).decode("latin-1")
+        self.assertIn("Authorization: Bearer caller-key\r\n", req_tok)
+        self.assertNotIn("Origin:", req_tok)
+        self.assertNotIn("Referer:", req_tok)
+
+        # Auth gate: session or valid API key only; unauthenticated always rejected
+        class _FakeWS:
+            def __init__(self, headers, sess=None):
+                self.headers = headers
+                self._sess = sess
+
+            def _session(self):
+                return self._sess
+
+        old_key = rag_proxy.API_KEY
+        try:
+            rag_proxy.API_KEY = "unit-key"
+            self.assertFalse(rag_proxy.Handler._ws_allowed(_FakeWS({})))
+            self.assertFalse(rag_proxy.Handler._ws_allowed(_FakeWS({"Authorization": "Bearer wrong"})))
+            self.assertTrue(rag_proxy.Handler._ws_allowed(_FakeWS({"x-api-key": "unit-key"})))
+            self.assertTrue(rag_proxy.Handler._ws_allowed(_FakeWS({}, sess={"sub": "u1"})))
+            rag_proxy.API_KEY = ""
+            self.assertFalse(rag_proxy.Handler._ws_allowed(_FakeWS({})))
+            self.assertTrue(rag_proxy.Handler._ws_allowed(_FakeWS({}, sess={"sub": "u1"})))
+        finally:
+            rag_proxy.API_KEY = old_key
+
+        # Validate 101 handshake helpers: exact accept passes, missing Upgrade/accept fails
+        key = "dGhlIHNhbXBsZSBub25jZQ=="
+        accept = rag_proxy.ws_accept_value(key)
+        good = (f"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\n"
+                f"Connection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n").encode()
+        ok, code, why, _ = rag_proxy.validate_ws_upstream_response(good, key)
+        self.assertTrue(ok, why)
+        self.assertEqual(code, 101)
+        bad = b"HTTP/1.1 101 Switching Protocols\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n"
+        ok2, code2, why2, _ = rag_proxy.validate_ws_upstream_response(bad, key)
+        self.assertFalse(ok2)
+        self.assertEqual(code2, 101)
+        self.assertTrue(why2)
+
 
 if __name__ == "__main__":
     unittest.main()
