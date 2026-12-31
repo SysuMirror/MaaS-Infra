@@ -11,7 +11,7 @@
 | SysuMirror/MaaS-Infra (`origin`) | `feat/minicpmo55-plugins` | `master` `ee358e08`（与 `origin/main` **无共同祖先**） | MaaS Python：模型/协议插件、`server.py`/`frontend.py`/`engine_ipc.py` 钩子、profile、测试、文档、skill | **不要直接 merge 到 `main`**；在 `origin/main` 新分支上 cherry-pick/移植 |
 | Sakjijdidji55/Strata (`sakjijdidji55`) | `feat/minicpmo55-adapt` | 内部基线 `c9db8e20e`（不是 `upstream/main`） | Strata 引擎树 `src/`/`include/`/`tests/`：MiniCPM 主干/插件/worker/q36 改造（6 个提交） | **不要整分支 merge 到 Niko1221/Strata `upstream/main`**；按 §2 移植到 `engine/` 布局 |
 
-已推送的提交范围（本次 skill/文档提交之后再追加 1 个 docs 提交）：
+核心功能提交范围（本指南 / skill 的 docs 提交见各分支末尾）：
 - 外层 `feat/minicpmo55-prod`：`c6d57423` → `179c01c5` → `e0d89af4` → `1898ef96` → `ec1f550f`（另有 `e6648db4` docs）
 - 主树 `feat/minicpmo55-plugins`：`5c7ec933` → `e21b72e5` → `6da3b249` → `8dc9bb75` → `3c69449e` → `24e88be4`
 - 内层 `feat/minicpmo55-adapt`：`73c427e8f` → `c721902b8` → `1b6353135` → `914958bec` → `1efd79edd` → `363b19a03`
