@@ -685,6 +685,38 @@ def chats_save(uid: str, data) -> str:
     return _CHAT_STORE.save(uid, data)
 
 
+_SKILL_MD_FILE = Path("/home/cloud/maas/llm/plugins/skills/minicpmo-computer-use/SKILL.md")
+_SKILL_MD_PATHS = {"/skills/minicpmo-computer-use.md", "/skills/minicpmo-computer-use",
+                   "/skill/minicpmo-computer-use.md", "/skill/minicpmo-computer-use"}
+
+
+def _serve_skill_md(handler, method: str = "GET") -> bool:
+    """Raw Markdown for agent integration (public, hot-read from the repo skill file)."""
+    if handler.path.split("?", 1)[0] not in _SKILL_MD_PATHS:
+        return False
+    if method not in ("GET", "HEAD"):
+        handler.send_json(405, {"error": {"message": "method not allowed"}})
+        return True
+    try:
+        body = _SKILL_MD_FILE.read_bytes()
+    except OSError:
+        handler.send_response(404)
+        handler.send_header("Content-Type", "application/json; charset=utf-8")
+        handler.send_header("Content-Length", "0")
+        handler.end_headers()
+        return True
+    handler.send_response(200)
+    handler.send_header("Content-Type", "text/markdown; charset=utf-8")
+    handler.send_header("Cache-Control", "no-cache")
+    handler.send_header("Content-Disposition", 'inline; filename="minicpmo-computer-use.SKILL.md"')
+    handler.send_header("Access-Control-Allow-Origin", "*")
+    handler.send_header("Content-Length", str(len(body)))
+    handler.end_headers()
+    if method == "GET":
+        handler.wfile.write(body)
+    return True
+
+
 class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     server_version = "strata-rag-proxy/0.1"
@@ -848,17 +880,20 @@ class Handler(BaseHTTPRequestHandler):
     def _proxy(self, method: str, path: str, body: bytes | None, extra_headers: dict | None = None,
                stream_back: bool = True, new_body: bytes | None = None, up: str | None = None,
                fitted: bool = False, model: str | None = None, entry: dict | None = None,
-               failover: bool = True):
+               failover: bool = True, est_tokens: int | None = None):
         # [SSE long-context admission] cap concurrent LONG prompts so their KV fits VRAM residency
         # (--kv-resident). Uncapped concurrent long contexts exceed residency -> PCIe KV streaming thrash ->
         # decode stalls (0 rows/s) and everyone queues ("long time no response"). Short prompts bypass the gate.
         if method == "POST" and path.split("?")[0] in _INFER_PATHS and LONG_SEM is not None:
-            b = new_body if new_body is not None else body
-            est = 0
-            try:
-                est = est_prompt_tokens((json.loads(b) or {}).get("messages") or [])
-            except Exception:
+            if est_tokens is not None:
+                est = int(est_tokens)
+            else:
+                b = new_body if new_body is not None else body
                 est = 0
+                try:
+                    est = est_prompt_tokens((json.loads(b) or {}).get("messages") or [])
+                except Exception:
+                    est = 0
             if est > LONG_CTX_TOKENS:
                 global _LONG_QUEUED
                 acquired = LONG_SEM.acquire(blocking=False)
@@ -1307,6 +1342,8 @@ class Handler(BaseHTTPRequestHandler):
             _handle_infra_request(self, "HEAD", self.path, gw_snapshot_fn=health, oauth_session_fn=self._session, concurrency_fn=concurrency, gov_control={"get": _infra_gov_get, "update": _infra_gov_update})
             return
         path0 = self.path.split("?")[0]
+        if _serve_skill_md(self, "HEAD"):
+            return
         if path0 == "/face/health":
             up = str(CFG.get("face_upstream") or "http://127.0.0.1:8095").rstrip("/")
             code = 502
@@ -1366,6 +1403,8 @@ class Handler(BaseHTTPRequestHandler):
             self._face_proxy("GET")
             return
         path0 = self.path.split("?")[0]
+        if _serve_skill_md(self, "GET"):
+            return
         if self._is_auth_path(path0):
             self._auth_get(path0, self._query())
             return
@@ -1590,6 +1629,10 @@ class Handler(BaseHTTPRequestHandler):
                     up=pick_upstream(self.headers.get("X-Strata-Session") or self.path))
 
     def do_DELETE(self):
+        if _is_search_web_path(self.path):
+            self._rec = None
+            _handle_search_web_request(self, "DELETE", self.path)
+            return
         if _is_infra_path(self.path):
             _handle_infra_request(self, "DELETE", self.path, gw_snapshot_fn=health, oauth_session_fn=self._session, concurrency_fn=concurrency, gov_control={"get": _infra_gov_get, "update": _infra_gov_update})
             return
@@ -1613,6 +1656,9 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_PATCH(self):
         self._rec = None
+        if _is_search_web_path(self.path):
+            _handle_search_web_request(self, "PATCH", self.path)
+            return
         if self._is_face_path():
             self._face_proxy("PATCH")
             return
@@ -1621,6 +1667,9 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_OPTIONS(self):
         self._rec = None
+        if _is_search_web_path(self.path):
+            _handle_search_web_request(self, "OPTIONS", self.path)
+            return
         if self._is_face_path():
             self._face_proxy("OPTIONS")
             return
@@ -1720,11 +1769,14 @@ class Handler(BaseHTTPRequestHandler):
             COUNTERS["no_rag"] += 1
             infer_store.note_route(rec, mode=(doc_info or {}).get("mode", "no_rag"))
             send_body = json.dumps(req, ensure_ascii=False).encode("utf-8") if body_changed else None
+            est_for_proxy: int | None = None
             if is_strata_backend:
                 window, slack = lane_window(up), CFG["ctx_slack"]
-                extra = {"system": req.get("system"), "tools": req.get("tools")}
-                extra_text = str(req.get("system") or "") + json.dumps(req.get("tools") or [], ensure_ascii=False)
+                tools_v = req.get("tools")
+                extra = {"system": req.get("system"), "tools": tools_v}
+                extra_text = str(req.get("system") or "") + (json.dumps(tools_v, ensure_ascii=False) if tools_v else "")
                 est = est_prompt_tokens(messages, extra_text)
+                est_for_proxy = est
                 if est + count_margin(est) > window - slack:
                     dialect = "openai" if self.path.split("?")[0].startswith("/v1/chat/completions") else "anthropic"
                     n = count_tokens(messages, extra, up, dialect)
@@ -1746,7 +1798,8 @@ class Handler(BaseHTTPRequestHandler):
                     else:
                         log("窗口预检(no_rag): 精确计数不可用，按原样透传（残差由引擎 400 改写网兜底）")
             self._proxy("POST", self.path, body, new_body=send_body, up=up,
-                        model=req_model or req.get("model"), failover=is_strata_backend)
+                        model=req_model or req.get("model"), failover=is_strata_backend,
+                        est_tokens=est_for_proxy)
             return
         gen_reserve = min(int(req.get("max_tokens") or CFG["gen_reserve_default"]), CFG["gen_reserve_max"])
         window = lane_window(up)                              # [SSE 2026-11-23] 按道取窗口（RAG 组装路径同口径）

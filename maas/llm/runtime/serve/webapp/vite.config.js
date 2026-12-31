@@ -1,7 +1,6 @@
 import { defineConfig } from "vite";
 import vue from "@vitejs/plugin-vue";
 import { fileURLToPath } from "node:url";
-import { readFileSync } from "node:fs";
 
 // 产物直接落到引擎的静态目录 serve/web/：
 //  * 引擎只服务 **扁平** 的 /web/<name>（名字里不能有 "/"，见 serve/server.py:2420-2435），
@@ -9,12 +8,8 @@ import { readFileSync } from "node:fs";
 //  * 只认 .css/.js/.svg 三种后缀 → public/ 里只放这三类（外加字体走 /fonts/ 路由）；
 //  * 字体引用是 CSS 里的 url("../fonts/…")：CSS 落在 /web/x.css 时正好解析到 /fonts/…，
 //    与引擎的 /fonts/ 路由对齐，因此 tokens.css 可以原样保留、不做任何改写。
-const skillMinicpmo = readFileSync(
-  fileURLToPath(new URL("../../../plugins/skills/minicpmo-computer-use/SKILL.md", import.meta.url)), "utf8");
-
 export default defineConfig({
   base: "/web/",
-  define: { __SKILL_MINICPMO_MD__: JSON.stringify(skillMinicpmo) },
   plugins: [vue()],
   publicDir: "public",
   build: {

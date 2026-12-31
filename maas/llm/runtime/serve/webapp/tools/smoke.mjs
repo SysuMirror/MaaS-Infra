@@ -412,7 +412,7 @@ try {
   ck("站点图标指向 logo.svg", icon === "/web/logo.svg", String(icon));
   const tabs = await page.$$eval(".st-tab", (els) => els.map((e) => e.textContent.trim()));
   // 现在的信息架构：打开就是对话页，LLM Lab 并进训练页，没有单独首页
-  ck("标签页中文化", JSON.stringify(tabs) === JSON.stringify(["对话", "监控", "记录", "推理可视化", "训练", "接入", "关于"]), JSON.stringify(tabs));
+  ck("标签页中文化", JSON.stringify(tabs) === JSON.stringify(["对话", "监控", "记录", "推理可视化", "训练", "关于"]), JSON.stringify(tabs));
   ck("默认页是对话页", await page.$(".st-composer textarea") !== null, "");
   // 训练页 = LLM Lab（文件树 + agent）+ 监控
   await page.goto(`http://127.0.0.1:${PORT}/#train`, { waitUntil: "networkidle2" });

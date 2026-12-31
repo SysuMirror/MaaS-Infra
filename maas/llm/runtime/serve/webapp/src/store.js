@@ -32,7 +32,7 @@ export function setEngine(id) {
 
 // 标签页白名单：地址栏 #xxx 只认这几个，别的都退回对话页。
 // `lab` 保留在名单里只为兼容旧深链 —— LLM Lab 已经并进训练页，路由时统一折算成 train。
-const TABS = ["chat", "lab", "train", "monitor", "records", "viz", "skill", "about"];
+const TABS = ["chat", "lab", "train", "monitor", "records", "viz", "about"];
 const normTab = (n) => (n === "lab" ? "train" : n);
 
 /** 页头导航只放「公共页」。打开服务就是对话页（没有单独的首页）。 */
@@ -42,7 +42,6 @@ export const VIEWS = [
   { id: "records", icon: "disk" },
   { id: "viz", icon: "cube" },
   { id: "train", icon: "chart" },
-  { id: "skill", icon: "link" },
   { id: "about", icon: "info" },
 ];
 

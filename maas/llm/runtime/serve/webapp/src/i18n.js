@@ -5,7 +5,7 @@ import { store } from "./api.js";
 
 const zh = {
   // ---- 页头与标签页
-  "tab.chat": "对话", "tab.hub": "模型广场", "tab.monitor": "监控", "tab.records": "记录", "tab.viz": "推理可视化", "tab.train": "训练", "tab.skill": "接入", "tab.about": "关于",
+  "tab.chat": "对话", "tab.hub": "模型广场", "tab.monitor": "监控", "tab.records": "记录", "tab.viz": "推理可视化", "tab.train": "训练", "tab.about": "关于",
 
   // ---- 训练监控（~/llm-chat-train 的 minillm 微调；数据源 /web/train-data.js）
   "train.title": "训练监控", "train.auto": "自动刷新", "train.refresh": "立即刷新",
@@ -160,13 +160,6 @@ const zh = {
   "mcp.state.stopped": "已停止", "mcp.state.idle": "待命", "mcp.tools": "{n} 个工具",
 
   // ---- 关于
-  "skill.title": "MiniCPM-o 5.5 全模态接入", "skill.sub": "模型能力、协议入口、Computer Use Skill 与验收命令；可复制、下载或安装到工作空间。",
-  "skill.copy": "复制 Skill Markdown", "skill.download": "下载 SKILL.md", "skill.install": "安装到我的工作空间",
-  "skill.installed": "已安装到工作空间", "skill.install.fail": "安装失败（需要登录或 API token）", "skill.need.login": "安装 Skill 需要先登录或设置 API token",
-  "skill.source": "文档源：maas/llm/plugins/skills/minicpmo-computer-use/SKILL.md（构建时内嵌）",
-  "skill.api.title": "接入地址", "skill.api.openai": "OpenAI / Anthropic / TTS", "skill.api.ws": "原生全双工 / FC / Realtime（WebSocket）",
-  "skill.link": "打开完整接入页", "skill.hint": "接入页 API 以当前浏览器地址为基准；实际端口/模型名以服务 profile 为准。",
-  "skill.deploy.note": "注意：当前 8093 生产实例运行的是 Qwen4。MiniCPM-o 5.5 需使用 release i 的 minicpmo-o55 profile 单独部署或切换后，下列 /backend、/v1/realtime 与音频输出能力才由 MiniCPM 服务提供；接入时请以实际 MiniCPM 实例的地址/端口为准。",
   "about.engine": "模型与引擎", "about.pc": "本机", "about.connect": "接入你的工具",
   "about.connect.sub": "任何兼容 OpenAI 或 Anthropic 的客户端都可以用这些地址。",
   "about.settings": "设置", "about.apikey": "API key",
@@ -394,7 +387,7 @@ const zh = {
 };
 
 const en = {
-  "tab.chat": "Chat", "tab.hub": "Models", "tab.monitor": "Monitor", "tab.records": "Records", "tab.viz": "Inference", "tab.train": "Training", "tab.skill": "Access", "tab.about": "About",
+  "tab.chat": "Chat", "tab.hub": "Models", "tab.monitor": "Monitor", "tab.records": "Records", "tab.viz": "Inference", "tab.train": "Training", "tab.about": "About",
 
   "train.title": "Training", "train.auto": "Auto refresh", "train.refresh": "Refresh now",
   "train.workbench": "Training workbench", "train.mode": "View mode",
@@ -542,13 +535,6 @@ const en = {
   "mcp.state.ready": "Connected", "mcp.state.starting": "Starting", "mcp.state.failed": "Failed",
   "mcp.state.stopped": "Stopped", "mcp.state.idle": "Waiting", "mcp.tools": "{n} tools",
 
-  "skill.title": "MiniCPM-o 5.5 Multimodal Access", "skill.sub": "Model capabilities, protocol endpoints, Computer Use Skill and verification commands; copy, download or install to workspace.",
-  "skill.copy": "Copy Skill Markdown", "skill.download": "Download SKILL.md", "skill.install": "Install to my workspace",
-  "skill.installed": "Installed to workspace", "skill.install.fail": "Install failed (login or API token required)", "skill.need.login": "Install requires login or an API token",
-  "skill.source": "Source: maas/llm/plugins/skills/minicpmo-computer-use/SKILL.md (inlined at build time)",
-  "skill.api.title": "Endpoints", "skill.api.openai": "OpenAI / Anthropic / TTS", "skill.api.ws": "Native full-duplex / FC / Realtime (WebSocket)",
-  "skill.link": "Open full access page", "skill.hint": "The page uses this browser origin as the base; actual port/model follow the service profile.",
-  "skill.deploy.note": "Note: the current port-8093 production instance runs Qwen4. MiniCPM-o 5.5 capabilities (/backend, /v1/realtime, audio output) require deploying release i with the minicpmo-o55 profile (or switching to it); use the actual MiniCPM instance base URL/port for integration.",
   "about.engine": "Model and engine", "about.pc": "This PC", "about.connect": "Connect your tools",
   "about.connect.sub": "Any OpenAI- or Anthropic-compatible client works with these addresses.",
   "about.settings": "Settings", "about.apikey": "API key",
