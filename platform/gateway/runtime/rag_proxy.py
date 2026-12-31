@@ -685,6 +685,38 @@ def chats_save(uid: str, data) -> str:
     return _CHAT_STORE.save(uid, data)
 
 
+_SKILL_MD_FILE = Path("/home/cloud/maas/llm/plugins/skills/minicpmo-computer-use/SKILL.md")
+_SKILL_MD_PATHS = {"/skills/minicpmo-computer-use.md", "/skills/minicpmo-computer-use",
+                   "/skill/minicpmo-computer-use.md", "/skill/minicpmo-computer-use"}
+
+
+def _serve_skill_md(handler, method: str = "GET") -> bool:
+    """Raw Markdown for agent integration (public, hot-read from the repo skill file)."""
+    if handler.path.split("?", 1)[0] not in _SKILL_MD_PATHS:
+        return False
+    if method not in ("GET", "HEAD"):
+        handler.send_json(405, {"error": {"message": "method not allowed"}})
+        return True
+    try:
+        body = _SKILL_MD_FILE.read_bytes()
+    except OSError:
+        handler.send_response(404)
+        handler.send_header("Content-Type", "application/json; charset=utf-8")
+        handler.send_header("Content-Length", "0")
+        handler.end_headers()
+        return True
+    handler.send_response(200)
+    handler.send_header("Content-Type", "text/markdown; charset=utf-8")
+    handler.send_header("Cache-Control", "no-cache")
+    handler.send_header("Content-Disposition", 'inline; filename="minicpmo-computer-use.SKILL.md"')
+    handler.send_header("Access-Control-Allow-Origin", "*")
+    handler.send_header("Content-Length", str(len(body)))
+    handler.end_headers()
+    if method == "GET":
+        handler.wfile.write(body)
+    return True
+
+
 class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     server_version = "strata-rag-proxy/0.1"
@@ -1310,6 +1342,8 @@ class Handler(BaseHTTPRequestHandler):
             _handle_infra_request(self, "HEAD", self.path, gw_snapshot_fn=health, oauth_session_fn=self._session, concurrency_fn=concurrency, gov_control={"get": _infra_gov_get, "update": _infra_gov_update})
             return
         path0 = self.path.split("?")[0]
+        if _serve_skill_md(self, "HEAD"):
+            return
         if path0 == "/face/health":
             up = str(CFG.get("face_upstream") or "http://127.0.0.1:8095").rstrip("/")
             code = 502
@@ -1369,6 +1403,8 @@ class Handler(BaseHTTPRequestHandler):
             self._face_proxy("GET")
             return
         path0 = self.path.split("?")[0]
+        if _serve_skill_md(self, "GET"):
+            return
         if self._is_auth_path(path0):
             self._auth_get(path0, self._query())
             return
@@ -1593,6 +1629,10 @@ class Handler(BaseHTTPRequestHandler):
                     up=pick_upstream(self.headers.get("X-Strata-Session") or self.path))
 
     def do_DELETE(self):
+        if _is_search_web_path(self.path):
+            self._rec = None
+            _handle_search_web_request(self, "DELETE", self.path)
+            return
         if _is_infra_path(self.path):
             _handle_infra_request(self, "DELETE", self.path, gw_snapshot_fn=health, oauth_session_fn=self._session, concurrency_fn=concurrency, gov_control={"get": _infra_gov_get, "update": _infra_gov_update})
             return
@@ -1616,6 +1656,9 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_PATCH(self):
         self._rec = None
+        if _is_search_web_path(self.path):
+            _handle_search_web_request(self, "PATCH", self.path)
+            return
         if self._is_face_path():
             self._face_proxy("PATCH")
             return
@@ -1624,6 +1667,9 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_OPTIONS(self):
         self._rec = None
+        if _is_search_web_path(self.path):
+            _handle_search_web_request(self, "OPTIONS", self.path)
+            return
         if self._is_face_path():
             self._face_proxy("OPTIONS")
             return

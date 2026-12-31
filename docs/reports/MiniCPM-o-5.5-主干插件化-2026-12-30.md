@@ -691,3 +691,12 @@
   - 按钮：复制 Skill Markdown、下载 `minicpmo-computer-use.SKILL.md`、安装到「我的工作空间」Skill（复用 `/workspace/skill`，未登录/无 token 时跳登录）；
   - `store.js` 注册 `skill` tab（中文「接入」/英文 Access），更新 `smoke.mjs`/`verify-live.mjs` 标签页断言；构建产物已发布到 `serve/web`（前端静态文件热加载，无需重启引擎）。
 - **部署/验证**：`vite build` 成功、构建 JS 全量 `node --check` 通过、新旧静态资源差异仅为哈希 chunk 更新（tokens/components/app.css/logo/sprite 不变）、`infra-guide.js` 保留引用；本地 8093 与公网 `https://ai.ssemarket.cn/` 均返回新 `index.html` 与新 `app-CGuhbBxu.js`；`verify_contract.py` **20/20 PASS**。Puppeteer smoke 因容器缺 `libglib-2.0.so.0` 无法在当前环境启动浏览器（构建/语法/HTTP 已验证）。
+
+## 20. 修正：Skill 改为纯 Markdown 链接（2026-12-31 20:39 北京时间）
+
+- 按用户要求，Skill 是给 agent 读的，不需要 Web UI 页面和站点弹窗：已**撤回主站「接入」tab / SkillView 页面**（`webapp` 与 `serve/web` 恢复原前端产物，不再有额外页面、按钮或 infra 引导弹窗影响）；`SKILL.md` 内容保留 release i 版本。
+- 提供纯 Markdown 公开链接（无需登录，动态读取 `maas/llm/plugins/skills/minicpmo-computer-use/SKILL.md`）：
+  - `https://ai.ssemarket.cn/skills/minicpmo-computer-use.md`
+  - 兼容 `/skill/minicpmo-computer-use.md` 与无 `.md` 别名；`Content-Type: text/markdown; charset=utf-8`、`Content-Disposition: inline`、`Access-Control-Allow-Origin: *`。
+  - 实现：`platform/gateway/runtime/rag_proxy.py` 的 `_serve_skill_md()`（GET/HEAD），热读文件，不缓存旧内容。
+- 验证：经用户同意短暂重启 `rag-proxy`（不改模型 `strata-a`），`curl https://ai.ssemarket.cn/skills/minicpmo-computer-use.md` 返回 **200 / 19,941 bytes / text/markdown**，本地 `/tmp/skill_public.md` 与仓库 `SKILL.md` 逐字节一致；主站恢复旧 `app-Cd39q_jt.js`（无 skill tab）；`verify_contract.py` **20/20 PASS**。

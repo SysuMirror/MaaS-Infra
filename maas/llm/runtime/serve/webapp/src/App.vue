@@ -17,7 +17,6 @@ import ChatView from "./views/ChatView.vue";
 import MonitorView from "./views/MonitorView.vue";
 import RecordsView from "./views/RecordsView.vue";
 import AboutView from "./views/AboutView.vue";
-import SkillView from "./views/SkillView.vue";
 import SamplingDrawer from "./components/SamplingDrawer.vue";
 import VizLoading from "./viz/VizLoading.vue";
 
@@ -172,7 +171,6 @@ onBeforeUnmount(() => {
         <VizView v-if="!auth.showLogin && app.tab === 'viz'" />
         <!-- 训练页：离开就卸载（轮询定时器跟着停，不在后台空转拉文件） -->
         <TrainView v-if="!auth.showLogin && app.tab === 'train'" />
-        <SkillView v-if="!auth.showLogin && app.tab === 'skill'" />
         <AboutView v-if="!auth.showLogin && app.tab === 'about'" />
         <!-- 登录页：应用内的一页，页头还在，随时能切走 -->
         <LoginView v-if="auth.showLogin" @back="backToApp" />

@@ -33,7 +33,7 @@ await page.goto(BASE + "/", { waitUntil: "networkidle2", timeout: 30000 });
 console.log("== 对真实服务 " + BASE + " 的验证 ==");
 const tabs = await page.$$eval(".st-tab", (e) => e.map((x) => x.textContent.trim()));
 // 标签页清单跟着 VIEWS 走（2026-10-28 加了「训练」）；顺序变了要同时改这里
-ck("中文标签页", JSON.stringify(tabs) === JSON.stringify(["对话", "监控", "记录", "推理可视化", "训练", "接入", "关于"]), JSON.stringify(tabs));
+ck("中文标签页", JSON.stringify(tabs) === JSON.stringify(["对话", "监控", "记录", "推理可视化", "训练", "关于"]), JSON.stringify(tabs));
 const logo = await page.$eval(".st-logo", (e) => ({ src: e.getAttribute("src"), w: e.naturalWidth }));
 ck("页头 logo 真实加载", logo.w > 0, JSON.stringify(logo));
 
