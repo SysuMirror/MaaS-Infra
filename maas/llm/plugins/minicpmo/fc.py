@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import base64
 import json
+import time
 import uuid
 from pathlib import Path
 
@@ -138,6 +139,12 @@ class MiniCPMFCState:
         speak_b = gen.get("non_spoken_budgets_while_speaking") or self.payload.get(
             "non_spoken_budgets_while_speaking") or [25]
         self.listen_budgets, self.speak_budgets = listen_b, speak_b
+        # OmniAgent-Flow style time slicing: non-spoken (think/tool) decode yields the engine lane to
+        # waiting voice units after this many tokens / milliseconds; the same unit resumes afterwards.
+        self.non_spoken_slice_tokens = max(1, int(gen.get("non_spoken_slice_tokens")
+                                               or self.payload.get("non_spoken_slice_tokens") or 8))
+        self.non_spoken_slice_ms = max(1.0, float(gen.get("non_spoken_slice_ms")
+                                                   or self.payload.get("non_spoken_slice_ms") or 40.0))
         self.tts_seed = int(gen.get("tts_seed") or 42)
         self.hidden_n_embd = 2048
 
@@ -255,7 +262,7 @@ class MiniCPMFCState:
             print(f"[minicpmo] FC context trim: dropped={dropped} kept_units={len(units)} "
                   f"tokens={len(self.prefix_ids)} budget={budget} ctx={ctx}", flush=True)
 
-    def _step_token(self, svc, opts: StepOptions, *, want_hidden: bool = False):
+    def _step_token(self, svc, opts: StepOptions, *, want_hidden: bool = False, priority="normal"):
         ctx = int(getattr(getattr(svc, "engine", None), "max_context", 0) or 0)
         if ctx > 0 and len(self.prefix_ids) + 1 + 8 > ctx:
             raise ValueError(f"FC context window exceeded ({len(self.prefix_ids)} prompt tokens, ctx={ctx})")
@@ -273,7 +280,7 @@ class MiniCPMFCState:
             hid = str(self.workers.dir / f"fc-{uuid.uuid4().hex[:12]}.hid")
         tokens, _finish = svc.generate_raw(self.prefix_ids, 1, sampling=sampling,
                                            embeddings=self.unit_emb_path, hidden_out=hid,
-                                           stop_ids=set())
+                                           stop_ids=set(), priority=priority)
         tok = int(tokens[0]) if tokens else -1
         if hid:
             try:
@@ -393,8 +400,11 @@ class MiniCPMFCState:
         tokens += self._encode_events(events)
         tokens.append(K_AI_SPOKEN_START)
 
+        # In --batch mode the engine has separate session slots: do NOT hold the engine lane for the whole
+        # unit (that would block voice priority).  Each _step_token acquires the lane at its own priority.
         lock = getattr(svc, "fifo", None)
-        if lock is not None:
+        use_outer_lock = lock is not None and not int(getattr(getattr(svc, "engine", None), "batch", 0) or 0)
+        if use_outer_lock:
             lock.acquire()
         try:
             self._trim_for_unit(svc, tokens)
@@ -457,7 +467,7 @@ class MiniCPMFCState:
                               finish="stop", unit_index=self.unit_index, listen=bool(spk["listen"]),
                               native_events=True)
         finally:
-            if lock is not None:
+            if use_outer_lock:
                 lock.release()
 
 
@@ -471,7 +481,7 @@ class MiniCPMFCState:
         self.emitted_tts_text = ""
         for j in range(max_new):
             opts = self.fsm.options()
-            tok = self._step_token(svc, opts, want_hidden=want_audio)
+            tok = self._step_token(svc, opts, want_hidden=want_audio, priority="voice")
             if tok < 0:
                 raise ValueError("FC engine produced no token in spoken slot")
             sym = self._symbol(tok)
@@ -525,7 +535,7 @@ class MiniCPMFCState:
         tid = int(self.table[sym])
         opts = StepOptions(track="spoken")
         opts.add_model(sym)
-        tok = self._step_token(svc, opts, want_hidden=want_audio)
+        tok = self._step_token(svc, opts, want_hidden=want_audio, priority="voice")
         if tok != tid:
             raise ValueError(f"FC constrained decode returned {tok}, expected {FC.NAME.get(sym, sym)}={tid}")
         if not self.fsm.advance(sym, "model"):
@@ -566,14 +576,26 @@ class MiniCPMFCState:
         tool_ids: list[int] = []
         tool_wire = ""
         tool_call_id = ""
+        slice_tokens = 0
+        slice_t0 = time.monotonic()
         while True:
+            if slice_tokens >= self.non_spoken_slice_tokens or (time.monotonic() - slice_t0) * 1000.0 >= self.non_spoken_slice_ms:
+                # End of a time slice: if a voice/full-duplex unit is waiting, let it take the engine lane.
+                # The lock itself is released between _step_token calls, so this only parks the low-priority
+                # loop while the voice unit runs (bounded, and the same unit continues right afterwards).
+                gate = getattr(svc, "fifo", None)
+                if gate is not None and hasattr(gate, "yield_turn"):
+                    gate.yield_turn(2, timeout=min(0.5, self.non_spoken_slice_ms / 1000.0 * 4))
+                slice_tokens = 0
+                slice_t0 = time.monotonic()
             if used >= 4096 or (budget >= 0 and used >= budget):
                 self._append_framework(int(self.table[Sym.NonSpokenBudgetReached]),
                                        Sym.NonSpokenBudgetReached, "any")
                 close_reason = "budget_reached"
                 break
             opts = self.fsm.options()
-            tok = self._step_token(svc, opts, want_hidden=False)
+            tok = self._step_token(svc, opts, want_hidden=False, priority="low")
+            slice_tokens += 1
             if tok < 0:
                 raise ValueError("FC engine produced no token in non-spoken slot")
             sym = self._symbol(tok)

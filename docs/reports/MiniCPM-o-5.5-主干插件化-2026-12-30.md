@@ -386,3 +386,61 @@
 - Q8 单流已基本触达单卡显存带宽屋顶（与 llama-omni Q8 持平）；要显著超过 ~145 tok/s 需降量化（Q4_K_M 实测 243 tok/s，可另建 profile）或引入可用草稿模型的投机解码（MiniCPM-o 5.5 GGUF 无 MTP 头）。
 - 并发从 4 槽 216 tok/s 提升到 8 槽 343–375 tok/s 聚合（单流 48–59 tok/s/路）；适合多路批量/后台，超低延迟实时对话建议控制并发 ≤2。
 - CPU/RAM 作为冷专家第三层（20/256 专家/层）与 pinned 全专家池；占比再提高会让 CPU 成为 T=1/并发瓶颈（实测 peer-slots 100/80 时单流降到 ~120/113 tok/s），当前 80+156+20 为延迟/内存/吞吐平衡点。
+
+
+## 13. 2026-12-31 凌晨：P0 语音优先调度 + 三卡权重分摊 + P1 Prefill 专家预取（release f）
+
+### 13.1 P0：OmniAgent-Flow 式语音优先/时间片调度
+- 新增 `runtime/serve/priority_lock.py`：`PriorityRLock` 保持 `RLock` 的 `with/acquire/release` 兼容 API，按优先级排序（`voice/full_duplex=0`、`normal=1`、`think/tool/fc_non_spoken=2`），同优先级 FIFO；提供 `yield_turn(priority, timeout)` 让低优先级时间片主动等待高优先级 waiter，并暴露统计（voice_waits / voice_wait_max_ms / low_yields / preemptions）到 `/v1/status.concurrency.scheduler`。
+- `Service.generate_raw(..., priority=)`：全双工/duplex/FC spoken 走 `voice` 优先级；FC non-spoken（think/tool）走 `low`。`--batch` 模式下 FC `step()` 不再持整 unit 的引擎 FIFO（原会把语音 unit 堵到整个 think/tool 完成），每个 `_step_token` 独立按优先级获取；FC non-spoken 默认按 `non_spoken_slice_tokens=8` / `non_spoken_slice_ms=40` 切片，在片间 `yield_turn` 让出引擎给等待的语音 unit，同一 unit 随后继续完成（可跨时间片）。
+- 验证（`minicpmo_priority_bench.py`，最终 Q8 3-GPU 服务）：
+  - 长 FC think unit（`non_spoken_budgets_while_listening=300`）：**5.18s、289 个 think delta、305 events，完整 committed**；
+  - 同时另一 WS 会话全双工 3 个 voice unit：**0.292s / 0.208s / 0.204s**，均正常返回文本；0 errors；
+  - `scheduler`: `voice_waits=3`、`voice_wait_max_ms=12.7ms`、`low_waits=3`、`low_yields=112`、`preemptions=3`。
+  - 旧行为下 FC 整 unit 持锁会让语音 unit 等到 5.2s 的 FC 完成；现在语音延迟保持在 ~0.2–0.3s。
+- 单元测试：`plugins/tests/test_minicpmo_priority.py` 6 项（优先级排序、重入、非阻塞 busy、yield_turn、取消）全过。
+
+### 13.2 三卡权重分摊（Q8 专家层分布到 GPU0/GPU1/GPU2）
+- q36 `--peer-device` 扩展为多 peer tier：
+  - `--peer-device 1,2`（或 `--peer-devices`）与 `--peer-slots 130,95` 按顺序分配专家；本配置：
+    - **GPU0**：稠密 Q8（~4.32GiB）+ **31/256 专家/层** + 8 会话 KV（2.97GiB）+ 引擎缓冲 → ~15.1GiB
+    - **GPU1**：**130/256 专家/层**（peer[0]，16.19GiB）→ ~17.4GiB
+    - **GPU2**：**95/256 专家/层**（peer[1]，11.83GiB）+ vision/audio/TTS worker（GPU2 共 ~17–22GiB，仍有余量）
+    - 三卡合计 31+130+95 = **256/256 专家层全覆盖**；全量 31.88GiB 仍在 pinned host RAM 备用。
+  - 每个 peer 独立 arena/scratch/table/stream/event；`peer_owner` 按层记录了专家归属；`moe_hybrid_gpu/cpu` 统一分类 0=GPU0、1=CPU、2+pidx=peer；`k_merge_cpu` 合并所有非 GPU0 行。
+  - 新增 **peer host dispatch runner threads**（配置 env `STRATA_Q36_PEER_THREADS=1`）：每个 peer 一个常驻宿主线程，启动时 `cudaSetDevice(peer)` 一次，按层构建表 + H2D + 启动 kernel，避免主线程每层多次 `cudaSetDevice`；主线程继续 GPU0 + CPU 池工作并行。长时间测试退出统计 GPU0 881,940 entries、GPU1 4,140,833、GPU2 3,244,287、CPU 助算 125,972，三卡均实际参与计算。
+  - **CPU/RAM 助算**：`--cpu-assist-pct 2 --cpu-assist-min-rows 8`：T>=8（prefill/8 路 batch）时把 2% 的 peer-owned entries 交给 CPU 池（读 31.88GiB pinned host 副本），T=1 解码不走 CPU 助算，保证单流不退化；长测 CPU 池 125,972 entries / 4.9s，真正用上 CPU+内存。CPU 占满率可调。
+
+### 13.3 P1：Prefill 专家输入预取/重叠与共享暂存
+- **共享 xq staging**：所有 peer 共用一次 GPU0→host pinned 的 xq D2H 拷贝（`xq_cpy` 流 + `ev_xq_ready/ev_xq_staged`），避免每个 peer 各拷贝一遍；在 GPU0 专家 kernel 之前启动，`peer_build_table` 在 host 构建完表后才等待事件（重叠拷贝与建表）。
+- **h_h 异步 D2H**：`h_h`（CPU 池输入）走独立 `h_cpy` 流，`ev_route` 只等极小的 `h_ids`；host 先构建 peer 表/启动 peer kernel，只有存在 CPU entries 时才等 `ev_h_staged`，把 512-row prefill 中 4MB×40 层的 h_h 拷贝隐藏到 GPU 工作后面。
+- **peer 表构建与启动拆分**：`peer_build_table`（主机）与 `peer_kernel_launch`（设备切换内 H2D+launch）分离，两 peer 共用一个 staged xq 事件；peer 表构建不阻塞另一个 peer。
+- 实测 `pp512`（Q8，3 卡，含 CPU assist 2%）：**985.5 / 986.3 tok/s**（release e 2 卡 883.5 / 886.9）→ **+11.1%**；`STRATA_Q36_PROFILE` 显示 peer_build_ms 从 267ms 降到 3.4ms（7800 layers 规模对比）。
+
+### 13.4 性能与回归汇总（release f，Q8，3 卡，batch 8）
+| 场景 | release e（2 卡，batch8） | release f（3 卡 + P0/P1/runner） |
+| --- | --- | --- |
+| 单流 OpenAI 64 tok | 133–140 tok/s | **133.8 / 132.7 tok/s**（server decode） |
+| 2 路并发聚合 | 179–184 tok/s | **172–190 tok/s** |
+| 4 路并发聚合 | 270–272 tok/s | **304–309 tok/s**（+12–14%） |
+| 8 路并发聚合 | 343–375 tok/s | **395–409 tok/s**（+8–10%） |
+| pp512 prefill | 887 tok/s | **986 tok/s**（+11%） |
+| Q8 专家分布 | GPU0 80 + GPU1 156 | **GPU0 31 + GPU1 130 + GPU2 95 = 256**；GPU0 15.1 / GPU1 17.4 / GPU2 17.0 GiB |
+| P0 长 FC think + 语音并发 | FC 整 unit 持锁，语音等待 ~5s | FC 5.18s 完成 305 events；语音 0.292/0.208/0.204s；voice_wait_max 12.7ms |
+| 全栈 harness | 22/22 | **22/22 PASS** |
+| 协议并发压测 10s/6 workers | 205 ok（20s） | **106 ok / 0 fail / 0 timeout**（10s） |
+| 长 prompt | 5419 tok 200 / 12000 tok 400 | **5419 200 / 12000 400；Anthropic 200；omni 200/400** |
+| P0/P1 单测 | – | priority 6/6；插件 27/27；sampling 282 checks |
+| GPU 使用 | GPU2 仅 worker | **三卡均实际加载专家并参与计算**（长测 GPU1 4.14M / GPU2 3.24M / GPU0 0.88M entries，CPU 0.13M entries） |
+
+### 13.5 发布 f 与生产恢复
+- 新不可变 release：`/home/cloud/maas/llm/releases/qwen4-minicpmo-20261230f`
+  - `strata` `b3e48ab4...`（Qwen4 主干）；`strata-q36` **`db009112ff34b07ce7d72009274e7bc759152d13f1c20a66994bb2b124ac32a1`**；`strata-omni-plugin` `f667b640...`；`strata-vision` `acae4a1d...`
+  - `profiles/minicpmo-o55.json`：Q8_0 + `--max-context 8192 --chunk 512 --vision --peer-devices 1,2 --peer-slots 130,95 --hybrid-rows 512 --batch 8 --expert-slots 31 --cpu-assist-pct 2 --cpu-assist-min-rows 8`，`env: {"STRATA_Q36_PEER_THREADS":"1"}`
+- 回滚 e：`ln -sfn /home/cloud/maas/llm/releases/qwen4-minicpmo-20261230e /home/cloud/maas/llm/releases/current && supervisorctl -c /home/cloud/deploy/supervisord.conf restart strata-a`
+- 生产恢复：测试 server/workers 全停；`current -> f`；`strata-a`（Qwen4 3-GPU profile）健康；`verify_contract.py` **20/20 PASS**；`health-watchdog` 运行。
+- 证据：`docs/reports/evidence-20261230/maas-plugins-q8-final/` 新增 `priority-bench-3gpu.json`、`bench-batch-concurrency-3gpu-final.json`、`maas_harness_q8_final3_report.json`、`protocol_stress_final3.log`、`long_prompts_final3.log`、`config-q8-final3.json`、`profile-release-f.json`、`p0-p1-3gpu-summary.md`。
+
+### 13.6 边界说明
+- 单流 Q8 仍受 GPU0 dense 权重带宽约束（dense 2.65GiB/token）；三卡分摊后 GPU1/GPU2 已承担 225/256 专家，dense 仍在 GPU0，单流约 133–140 tok/s；3 卡收益主要体现在并发（8 路 409 tok/s）与 prefill（986 tok/s）。要进一步提高单流只能降低 dense 精度（混合量化实验 Q4 dense + Q8 experts 实测 ~167 tok/s，但 FC harness 一项行为变化，未作为默认发布）或引入草稿模型投机解码（模型无 MTP）。
+- P0 目前是跨会话/时间片语音优先；同一 FC 会话内部仍按 O5 unit 顺序（spoken 先于 non-spoken），同一会话的下一 unit 需等待当前 unit committed。
