@@ -3,6 +3,7 @@ import { computed, onMounted, ref } from "vue";
 import Icon from "../../../src/components/ui/Icon.vue";
 import { auth, authSummary, authSignedIn, openAuthModal } from "../auth";
 import { fetchEngineStatus } from "../api";
+import { showToast } from "../ui";
 
 const loading = ref(false);
 const data = ref({ health: null, status: null, models: null, error: "" });
@@ -30,6 +31,21 @@ async function refresh() {
   loading.value = false;
 }
 
+const wsUrls = computed(() => {
+  const proto = typeof location !== "undefined" && location.protocol === "https:" ? "wss:" : "ws:";
+  const host = typeof location !== "undefined" ? location.host : "ai.ssemarket.cn";
+  return { realtime: `${proto}//${host}/v1/realtime`, backend: `${proto}//${host}/backend` };
+});
+
+async function copyText(text, label = "已复制") {
+  try {
+    await navigator.clipboard.writeText(text);
+    showToast(`${label}：${text}`, "ok");
+  } catch {
+    showToast(text, "info", 5000);
+  }
+}
+
 function probeOne(path) {
   return new Promise((resolve) => {
     const proto = location.protocol === "https:" ? "wss:" : "ws:";
@@ -54,8 +70,14 @@ function probeOne(path) {
       finish({ ok: false, reason: String(e?.message || e) });
       return;
     }
-    ws.onopen = () => finish({ ok: true, reason: "握手成功（101 Upgrade）" });
-    ws.onerror = () => finish({ ok: false, reason: "WebSocket 握手失败（公网入口 Upgrade 可能不完整，常见为 101 缺少 Upgrade / Sec-WebSocket-Accept）" });
+    ws.onopen = () => finish({ ok: true, reason: "握手成功（101 Upgrade + Sec-WebSocket-Accept）" });
+    ws.onerror = () =>
+      finish({
+        ok: false,
+        reason: authSignedIn()
+          ? "WebSocket 握手失败（请查看网关日志或网络/代理 Upgrade 转发）"
+          : "未登录或未携带同源 Cookie：浏览器 WebSocket 不能自定义 Authorization，仅 API Token 时请用 HTTP 音频回合",
+      });
     ws.onclose = (ev) => finish({ ok: false, reason: `连接关闭（code=${ev.code}）` });
   });
 }
@@ -75,7 +97,8 @@ const caps = [
   ["视频理解（服务端抽帧 + 音轨）", "支持", "{\"type\":\"video_url\",\"video_url\":{\"url\":\"data:video/webm;base64,...\"}} + 顶层 video_options"],
   ["24kHz 语音输出 / TTS", "支持", "modalities:[\"text\",\"audio\"] + audio:{format,speed,voice}"],
   ["工具调用 / Computer Use", "支持", "OpenAI tools + tool_calls（computer_action / task_complete）"],
-  ["WebSocket 全双工（/backend、/v1/realtime）", "公网入口受限", "当前公网 101 Upgrade 不完整；页面语音走 HTTP 音频回合"],
+  ["WebSocket 全双工（/backend、/v1/realtime）", "支持", "网关真 WS 反向代理：同源 Cookie/API key 鉴权 + 代持 key + 原始帧双向透传"],
+  ["HTTP 音频回合（回退）", "支持", "16kHz WAV → input_audio → 24kHz WAV；WS 不可用时自动回退"],
 ];
 
 onMounted(refresh);
@@ -154,20 +177,25 @@ onMounted(refresh);
 
       <div class="card">
         <div class="card-h">
-          <h2>HTTP 音频回合 vs WebSocket</h2>
-          <span class="pill info">语音对话</span>
+          <h2>全双工 WebSocket 与 HTTP 回退</h2>
+          <span class="pill ok">语音对话</span>
         </div>
         <ul class="omni-info-list">
-          <li><strong>当前可用（HTTP 音频回合）</strong>：浏览器录音 → 16kHz 单声道 WAV → <code>input_audio</code> + <code>modalities:["text","audio"]</code> → 返回文本与 24kHz WAV；支持停止/中断请求和打断播放。</li>
-          <li><strong>WebSocket 限制</strong>：公网入口 <code>wss://ai.ssemarket.cn/backend</code> 与 <code>/v1/realtime</code> 的 Upgrade 不完整（返回 101 但缺少 <code>Upgrade</code> / <code>Sec-WebSocket-Accept</code>），因此本页不使用原生全双工 WS。</li>
-          <li>引擎本身支持原生 <code>/backend</code> 全双工 / FC 与 <code>/v1/realtime</code>（server_vad 异步 barge-in）；入口转发修复后可直接接入。</li>
+          <li><strong>全双工 WebSocket（首选）</strong>：网关已实现真 WS 反向代理（<code>/v1/realtime</code> 与 <code>/backend</code>），与普通 HTTP 共用鉴权门禁（OAuth Cookie 或 API key），升级后剥离 <code>Origin</code>/<code>Referer</code>/<code>Cookie</code> 并注入引擎 key，原始 WebSocket 帧双向透传。</li>
+          <li><strong>浏览器语音路径</strong>：24kHz PCM16 分片 → <code>input_audio_buffer.append</code>，<code>session.update.turn_detection=server_vad</code> 自动断句；<code>response.audio_transcript.delta</code> 文本 + <code>response.audio.delta</code> base64 PCM16@24kHz 边收边播；新语音 <code>speech_started</code> 触发服务端取消并立即打断本地播放（barge-in）。</li>
+          <li><strong>鉴权说明</strong>：浏览器 WebSocket API 不能自定义 <code>Authorization</code> 头，因此 WS 依赖同源 OAuth 登录 Cookie；如果浏览器只设置了 API Token（未登录），WS 握手会被 401 拒绝，页面自动回退 HTTP 音频回合（可带 Authorization）。</li>
+          <li><strong>HTTP 音频回合（自动回退）</strong>：16kHz 单声道 WAV → <code>input_audio</code> + <code>modalities:["text","audio"]</code> → 24kHz WAV 播放，支持停止/打断。</li>
         </ul>
+        <div class="omni-ws-result mono">
+          <div>/v1/realtime：<code>{{ wsUrls.realtime }}</code> <button type="button" class="chip" style="height:22px;font-size:10.5px;margin-left:4px" @click="copyText(wsUrls.realtime, '已复制 URL')">复制</button></div>
+          <div>/backend：<code>{{ wsUrls.backend }}</code> <button type="button" class="chip" style="height:22px;font-size:10.5px;margin-left:4px" @click="copyText(wsUrls.backend, '已复制 URL')">复制</button></div>
+        </div>
         <div class="btn-row" style="margin-top:10px">
           <button type="button" class="btn sm" :disabled="wsResult.probing" @click="probeWs">
             <Icon :name="wsResult.probing ? 'loader' : 'network'" :size="13" :class="{ 'ico-spin': wsResult.probing }" />
             {{ wsResult.probing ? "探测中…" : "探测 WebSocket Upgrade" }}
           </button>
-          <span class="muted" style="font-size:11.5px">仅做握手探测（4 秒超时），不会发送数据</span>
+          <span class="muted" style="font-size:11.5px">浏览器握手探测（4 秒超时，自动携带同源 Cookie；未登录/仅 Token 时预期失败）</span>
         </div>
         <div v-if="wsResult.backend || wsResult.realtime" class="omni-ws-result mono">
           <div>/backend：<span :class="wsResult.backend?.ok ? 'c-ok' : 'c-err'">{{ wsResult.backend?.ok ? "可用" : "不可用" }}</span> — {{ wsResult.backend?.reason }}</div>

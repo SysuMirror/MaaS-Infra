@@ -297,6 +297,7 @@ COUNTERS = {
     "documents_images": 0, "documents_errors": 0,
     "client_disconnects": 0, "body_413_rejects": 0,
     "rate_limited_429": 0, "inflight_503_rejects": 0, "long_queue_rejects": 0,
+    "ws_upgrades": 0, "ws_upgrade_failures": 0, "ws_auth_rejected": 0, "ws_tunnel_errors": 0,
 }
 
 
@@ -748,6 +749,148 @@ def filter_upstream_headers(headers, *, inject_key: str = "", backend_has_key: b
     return out
 
 
+# ============================================================================ WebSocket reverse proxy (/backend, /v1/realtime)
+#
+# BaseHTTPRequestHandler is a plain HTTP handler: forwarding Upgrade via urllib/http.client
+# treats a 101 as an ordinary (error) response and drops Upgrade/Sec-WebSocket-Accept,
+# leaving clients with a broken 101.  For the two MiniCPM-o WS endpoints we therefore
+# take over the raw client socket after authenticating (same OAuth cookie / API-token gate
+# as HTTP), open a raw TCP connection to the engine, forward a properly filtered Upgrade
+# request (Origin/Referer/Cookie stripped, gateway key injected), then transparently copy
+# raw bytes both ways.  Frames are never parsed here.
+_WS_PATHS = frozenset({"/backend", "/v1/realtime"})
+_WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+_WS_HANDSHAKE_MAX = 64 * 1024
+_WS_TUNNEL_MAX_BUF = 1 << 20
+
+
+def _header_get(headers, name: str):
+    """Case-insensitive header lookup for both HTTPMessage and plain dicts."""
+    try:
+        v = headers.get(name)
+    except Exception:
+        v = None
+    if v is not None:
+        return v
+    nl = name.lower()
+    try:
+        for k, val in headers.items():
+            if str(k).lower() == nl:
+                return val
+    except Exception:
+        pass
+    return None
+
+
+def is_ws_upgrade_request(method: str, path: str, headers) -> bool:
+    if str(method or "").upper() != "GET":
+        return False
+    if str(path or "").split("?", 1)[0] not in _WS_PATHS:
+        return False
+    upgrade = str(_header_get(headers, "Upgrade") or "").strip().lower()
+    conn = str(_header_get(headers, "Connection") or "").lower()
+    tokens = {t.strip() for t in conn.split(",") if t.strip()}
+    return upgrade == "websocket" and "upgrade" in tokens
+
+
+def ws_accept_value(key: str) -> str:
+    raw = (str(key or "") + _WS_GUID).encode("ascii", "ignore")
+    return base64.b64encode(hashlib.sha1(raw).digest()).decode("ascii")
+
+
+def _upstream_host_port(upstream_url: str) -> tuple[str, int, str, str]:
+    p = urllib.parse.urlsplit(str(upstream_url or ""))
+    scheme = (p.scheme or "http").lower()
+    host = p.hostname or "127.0.0.1"
+    port = p.port or (443 if scheme == "https" else 80)
+    netloc = f"{host}:{port}" if p.port else host
+    base_path = (p.path or "").rstrip("/")
+    return host, port, scheme, base_path
+
+
+def build_ws_upstream_request(path: str, client_headers, upstream_url: str, *,
+                              inject_key: str = "", backend_api_key: str = "") -> bytes:
+    """Build the raw Upgrade request sent to the engine (pure helper, unit-testable)."""
+    host, port, _scheme, base_path = _upstream_host_port(upstream_url)
+    netloc = f"{host}:{port}" if (port not in (80, 443) or ":" in host) else host
+    target = (base_path + str(path or "/")) if base_path else str(path or "/")
+    if not target.startswith("/"):
+        target = "/" + target
+    lines = [f"GET {target} HTTP/1.1", f"Host: {netloc}", "Connection: Upgrade"]
+    has_upgrade = False
+    filtered = filter_upstream_headers(
+        client_headers,
+        inject_key=inject_key,
+        backend_has_key=bool(backend_api_key),
+    )
+    for k, v in filtered:
+        lk = str(k).lower()
+        if lk in ("connection", "host", "content-length"):
+            continue
+        if lk == "upgrade":
+            has_upgrade = True
+        sv = str(v).replace("\r", "").replace("\n", "")
+        lines.append(f"{k}: {sv}")
+    if not has_upgrade:
+        lines.append("Upgrade: websocket")
+    if backend_api_key:
+        lines.append(f"Authorization: Bearer {backend_api_key}")
+    elif inject_key:
+        lines.append(f"X-Api-Key: {inject_key}")
+    return ("\r\n".join(lines) + "\r\n\r\n").encode("latin-1", "replace")
+
+
+def read_ws_response_headers(sock, timeout: float = 15.0, max_bytes: int = _WS_HANDSHAKE_MAX) -> tuple[bytes | None, bytes]:
+    """Read the upstream HTTP response head until CRLFCRLF; return (head, trailing_bytes)."""
+    sock.settimeout(timeout)
+    buf = b""
+    while b"\r\n\r\n" not in buf and len(buf) < max_bytes:
+        try:
+            chunk = sock.recv(4096)
+        except (socket.timeout, TimeoutError):
+            break
+        except OSError:
+            break
+        if not chunk:
+            break
+        buf += chunk
+    idx = buf.find(b"\r\n\r\n")
+    if idx < 0:
+        return None, b""
+    return buf[: idx + 4], buf[idx + 4:]
+
+
+def validate_ws_upstream_response(head: bytes, client_key: str) -> tuple[bool, int, str, dict[str, str]]:
+    """Validate a 101 Switching Protocols response (must carry Upgrade/Connection/Accept)."""
+    text = (head or b"").decode("latin-1", "replace")
+    lines = text.split("\r\n")
+    parts = lines[0].split(" ", 2) if lines else []
+    try:
+        code = int(parts[1])
+    except Exception:
+        code = 0
+    hdrs: dict[str, str] = {}
+    for line in lines[1:]:
+        if ":" in line:
+            k, v = line.split(":", 1)
+            hdrs[k.strip().lower()] = v.strip()
+    if code != 101:
+        return False, code, f"status={code}", hdrs
+    if "websocket" not in (hdrs.get("upgrade") or "").lower():
+        return False, code, "missing Upgrade: websocket", hdrs
+    conn_tokens = {t.strip().lower() for t in (hdrs.get("connection") or "").split(",") if t.strip()}
+    if "upgrade" not in conn_tokens:
+        return False, code, "missing Connection: Upgrade", hdrs
+    accept = hdrs.get("sec-websocket-accept") or ""
+    if not accept:
+        return False, code, "missing Sec-WebSocket-Accept", hdrs
+    if client_key:
+        expect = ws_accept_value(client_key)
+        if not hmac.compare_digest(accept, expect):
+            return False, code, "Sec-WebSocket-Accept mismatch", hdrs
+    return True, code, "", hdrs
+
+
 class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     server_version = "strata-rag-proxy/0.1"
@@ -876,6 +1019,193 @@ class Handler(BaseHTTPRequestHandler):
             return None
         raw = ssecho_auth.session_cookie_value(self.headers.get("Cookie"))
         return OAUTH.session.verify(raw) if raw else None
+
+    # ---- WebSocket reverse proxy (/backend, /v1/realtime)
+    def _ws_allowed(self) -> bool:
+        """WebSocket upgrade uses the same credential gate as HTTP chat: OAuth session or API key.
+
+        Never allow an unauthenticated upgrade even if the gateway API key is unset.
+        """
+        if self._session() is not None:
+            return True
+        return bool(API_KEY) and _authorized(self.headers)
+
+    def _ws_tunnel(self, cs: socket.socket, us: socket.socket, initial_upstream: bytes = b"") -> None:
+        """Copy raw bytes bidirectionally (no WebSocket framing/parsing)."""
+        cs.setblocking(False)
+        us.setblocking(False)
+        c2u = bytearray()
+        u2c = bytearray(initial_upstream or b"")
+        client_eof = False
+        upstream_eof = False
+        client_eof_at = 0.0
+        last_activity = time.monotonic()
+        while True:
+            now = time.monotonic()
+            rlist = []
+            wlist = []
+            if not client_eof and len(c2u) < _WS_TUNNEL_MAX_BUF:
+                rlist.append(cs)
+            if not upstream_eof and len(u2c) < _WS_TUNNEL_MAX_BUF:
+                rlist.append(us)
+            if u2c:
+                wlist.append(cs)
+            if c2u:
+                wlist.append(us)
+            if not rlist and not wlist:
+                break
+            try:
+                r, w, _ = select.select(rlist, wlist, [], 1.0)
+            except (OSError, ValueError):
+                break
+            if not r and not w:
+                if client_eof and (upstream_eof or now - client_eof_at > 5.0):
+                    break
+                if now - last_activity > 3600.0:   # idle hard cap (1h)
+                    break
+                continue
+            if cs in r:
+                try:
+                    chunk = cs.recv(65536)
+                except BlockingIOError:
+                    chunk = None
+                except OSError:
+                    chunk = b""
+                if chunk is None:
+                    pass
+                elif chunk == b"":
+                    client_eof = True
+                    client_eof_at = time.monotonic()
+                    try:
+                        us.shutdown(socket.SHUT_WR)
+                    except OSError:
+                        pass
+                else:
+                    c2u.extend(chunk)
+                    last_activity = time.monotonic()
+            if us in r:
+                try:
+                    chunk = us.recv(65536)
+                except BlockingIOError:
+                    chunk = None
+                except OSError:
+                    chunk = b""
+                if chunk is None:
+                    pass
+                elif chunk == b"":
+                    upstream_eof = True
+                    try:
+                        cs.shutdown(socket.SHUT_WR)
+                    except OSError:
+                        pass
+                else:
+                    u2c.extend(chunk)
+                    last_activity = time.monotonic()
+            if cs in w and u2c:
+                try:
+                    n = cs.send(u2c)
+                except BlockingIOError:
+                    n = 0
+                except OSError:
+                    break
+                if n:
+                    del u2c[:n]
+                    last_activity = time.monotonic()
+            if us in w and c2u:
+                try:
+                    n = us.send(c2u)
+                except BlockingIOError:
+                    n = 0
+                except OSError:
+                    break
+                if n:
+                    del c2u[:n]
+                    last_activity = time.monotonic()
+            if upstream_eof and not u2c:
+                break
+            if client_eof and not c2u and (upstream_eof or time.monotonic() - client_eof_at > 5.0):
+                break
+
+    def _ws_proxy(self) -> None:
+        """Authenticate + raw-socket WebSocket upgrade proxying to the engine."""
+        self.close_connection = True
+        path_base = self.path.split("?", 1)[0]
+        if not self._ws_allowed():
+            COUNTERS["ws_auth_rejected"] = COUNTERS.get("ws_auth_rejected", 0) + 1
+            log(f"ws upgrade rejected (auth required): path={path_base}")
+            self._send_json(401, {"error": {"type": "not_logged_in", "code": "NOT_LOGGED_IN",
+                                            "message": "对话需要先登录（或用 API token）"}})
+            return
+        up = pick_upstream(self.headers.get("X-Strata-Session") or self.path)
+        host, port, scheme, _base = _upstream_host_port(up)
+        try:
+            us = socket.create_connection((host, port), timeout=10.0)
+        except Exception as e:
+            COUNTERS["ws_upgrade_failures"] = COUNTERS.get("ws_upgrade_failures", 0) + 1
+            log(f"ws upgrade failed: path={path_base} upstream {host}:{port} unreachable ({type(e).__name__})")
+            self._send_json(502, {"error": {"type": "upstream_unreachable", "message": "WebSocket 上游引擎不可达"}})
+            return
+        try:
+            try:
+                us.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            except OSError:
+                pass
+            if scheme == "https":
+                import ssl
+                us = ssl.create_default_context().wrap_socket(us, server_hostname=host)
+            backend_spec = backend_registry().by_url(up)
+            backend_api_key = backend_spec.api_key if backend_spec else ""
+            inject_key = self._upstream_key(self.path)
+            req = build_ws_upstream_request(
+                self.path, self.headers, up,
+                inject_key=inject_key, backend_api_key=backend_api_key,
+            )
+            try:
+                us.sendall(req)
+            except OSError as e:
+                COUNTERS["ws_upgrade_failures"] = COUNTERS.get("ws_upgrade_failures", 0) + 1
+                log(f"ws upgrade failed: path={path_base} send request error ({type(e).__name__})")
+                self._send_json(502, {"error": {"type": "upstream_error", "message": "WebSocket 升级请求发送失败"}})
+                return
+            head, extra = read_ws_response_headers(us, timeout=15.0)
+            if head is None:
+                COUNTERS["ws_upgrade_failures"] = COUNTERS.get("ws_upgrade_failures", 0) + 1
+                log(f"ws upgrade failed: path={path_base} no response header from upstream")
+                self._send_json(502, {"error": {"type": "upstream_error", "message": "WebSocket 上游未返回握手响应"}})
+                return
+            client_key = str(_header_get(self.headers, "Sec-WebSocket-Key") or "").strip()
+            ok, code, why, _hdrs = validate_ws_upstream_response(head, client_key)
+            if not ok and code != 101:
+                # Forward upstream's non-101 HTTP error response as-is.
+                try:
+                    self.connection.sendall(head + extra)
+                except OSError:
+                    pass
+                COUNTERS["ws_upgrade_failures"] = COUNTERS.get("ws_upgrade_failures", 0) + 1
+                log(f"ws upgrade failed: path={path_base} upstream status={code}")
+                return
+            if not ok:
+                COUNTERS["ws_upgrade_failures"] = COUNTERS.get("ws_upgrade_failures", 0) + 1
+                log(f"ws upgrade failed: path={path_base} invalid 101 ({why})")
+                self._send_json(502, {"error": {"type": "upstream_error", "message": "WebSocket 上游握手无效"}})
+                return
+            try:
+                self.connection.sendall(head)
+            except OSError:
+                COUNTERS["ws_upgrade_failures"] = COUNTERS.get("ws_upgrade_failures", 0) + 1
+                return
+            COUNTERS["ws_upgrades"] = COUNTERS.get("ws_upgrades", 0) + 1
+            log(f"ws upgrade ok: path={path_base} upstream={host}:{port}")
+            try:
+                self._ws_tunnel(self.connection, us, initial_upstream=extra)
+            except Exception as e:
+                COUNTERS["ws_tunnel_errors"] = COUNTERS.get("ws_tunnel_errors", 0) + 1
+                log(f"ws tunnel error: path={path_base} err={type(e).__name__}")
+        finally:
+            try:
+                us.close()
+            except OSError:
+                pass
 
     def _gate(self, path: str) -> bool:
         """放行返回 True；不放行就回 401 并返回 False，调用方必须直接 return。"""
@@ -1423,6 +1753,9 @@ class Handler(BaseHTTPRequestHandler):
         # 不在这里清掉，上一条对话的记录会被后面的（比如 /metrics）继续写进去。必须按请求复位。
         self._rec = None
         self._inflight_held = False
+        if is_ws_upgrade_request("GET", self.path, self.headers):
+            self._ws_proxy()
+            return
         if _is_search_web_path(self.path):
             _handle_search_web_request(self, "GET", self.path)
             return
