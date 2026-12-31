@@ -257,7 +257,7 @@ class MiniCPMDuplexSession:
 
         tokens, finish = svc.generate_raw(prefix, max_new, sampling=self._sampling(svc), embeddings=emb,
                                           hidden_out=hid, stop_ids=set(DUPLEX_STOPS), stop_box=stop_box,
-                                          on_token=on_token if emit is not None else None)
+                                          on_token=on_token if emit is not None else None, priority="voice")
         # llama-omni feeds the stop token (listen / chunk_eos / chunk_tts_eos; chunk_eos at max_new), then the
         # closing slot/unit markers; the next unit's prefix extends this exact sequence (KV prefix reuse).
         stop_tok = stop_box[0] if stop_box else K_CHUNK_EOS

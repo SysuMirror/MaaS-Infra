@@ -62,6 +62,7 @@ from serve.frontend import (ChatTemplate, Event, OutputParser, SPECIAL_MARKER,  
 from serve.mcp import McpCancelled, hub_from_config  # noqa: E402
 from serve.winjob import contain  # noqa: E402
 from serve.structured import StructuredOutputError, prepare_format, validated_json  # noqa: E402
+from serve.priority_lock import PriorityRLock, priority_of  # noqa: E402
 
 IM_END = "<|im_end|>"
 IMAGE_PAD = "<|image_pad|>"
@@ -186,7 +187,9 @@ class Service:
         # and the reasoning_effort words; the Qwen lanes' behavior is unchanged when it is None
         self.family = None
         self.parser_cls = None
-        self.fifo = threading.RLock()   # re-entrant: multi-step plugin units hold it around nested generate_raw calls
+        # Priority-aware re-entrant lock: voice/full-duplex (priority 0) > normal (1) > FC non-spoken/think/tool (2).
+        # See serve/priority_lock.py; keeps RLock's context-manager / acquire / release API.
+        self.fifo = PriorityRLock()
         self.embeddings = threading.local()           # the current request's image embeddings file (GENI)
         self.api_key = ""                              # when set, /v1/* needs it (Bearer or x-api-key)
         # #321: browser pages of these origins may call /v1/* (CORS; "*" = any page - only with an api_key that
@@ -655,7 +658,8 @@ class Service:
                             "kv_inflight_tokens": slot_view.get("kv_inflight_tokens"),
                             "kv_queued": slot_view.get("kv_queued"),
                             "slots": slot_view.get("slots") or [],
-                            "ctl_holder": slot_view.get("ctl_holder")},
+                            "ctl_holder": slot_view.get("ctl_holder"),
+                            "scheduler": self.fifo.stats() if hasattr(self.fifo, "stats") else None},
             "dialects": ["/v1/chat/completions", "/v1/messages"],
             "vision": {"enabled": images, "available": images, "error": None},
             "activity": {"requests": totals["requests"] + int(busy),
@@ -885,17 +889,20 @@ class Service:
         return now
 
     def generate_raw(self, ids, max_new, sampling=None, embeddings=None, hidden_out=None, cancel=None,
-                     stop_ids=None, stop_box=None, on_token=None):
+                     stop_ids=None, stop_box=None, on_token=None, priority="normal"):
         """Run one generation for protocol plugins -> (generated ids without stop tokens, finish).
-        Serialized through the same FIFO as the OpenAI/Anthropic paths; respects EOS/stop ids.
+        Serialized through the priority-aware FIFO; respects EOS/stop ids.
         ``stop_ids`` overrides the default stop set; when ``stop_box`` is a list the matched stop id is appended.
-        ``on_token(token, index)`` is called for every accepted (non-stop) token as it arrives (streaming protocols)."""
+        ``on_token(token, index)`` is called for every accepted (non-stop) token as it arrives (streaming protocols).
+        ``priority``: "voice"/0 for full-duplex/FC spoken slots, "normal"/1 default, "low"/2 for think/tool work."""
         cancel = cancel or threading.Event()
         stops = self.stop_ids if stop_ids is None else set(stop_ids)
         self.ensure_loaded()
         tokens: list[int] = []
         finish = "length"
-        with self.fifo:
+        with self.fifo.at(priority, cancel=cancel) as got:
+            if not got:
+                return [], "cancel"
             kw = {}
             if embeddings:
                 kw["embeddings"] = embeddings

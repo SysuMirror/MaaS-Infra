@@ -152,7 +152,8 @@ class ConversationSession:
 
             try:
                 tokens, finish = svc.generate_raw(ids, max_new, sampling=sampling, embeddings=emb,
-                                                  hidden_out=hid, on_token=on_token)
+                                                  hidden_out=hid, on_token=on_token,
+                                                  priority="voice" if self.mode == "full_duplex" else "normal")
             except Exception:
                 if tts is not None:
                     tts.abort()
@@ -185,7 +186,8 @@ class ConversationSession:
             self.unit_index += 1
             return res
         tokens, finish = svc.generate_raw(ids, max_new, sampling=sampling, embeddings=emb,
-                                          hidden_out=hid)
+                                          hidden_out=hid,
+                                          priority="voice" if self.mode == "full_duplex" else "normal")
         text = decode_text(svc, tokens)
         self.messages.append({"role": "assistant", "content": text})
         audio_b64 = ""

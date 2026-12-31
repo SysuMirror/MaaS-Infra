@@ -397,7 +397,7 @@ def engine_args(cfg: dict) -> list[str]:
     config: "auto" by default, or the first layer of each later GPU's share, e.g. "18" or "16,32")."""
     args = list(cfg["args"])
     # qwen35/q36 peer-expert mode exposes two cards to the engine itself (--peer-device) and does not use layer split
-    if len(gpu_list(cfg)) > 1 and "--layer-split" not in args and "--peer-device" not in args:
+    if len(gpu_list(cfg)) > 1 and "--layer-split" not in args and "--peer-device" not in args and "--peer-devices" not in args:
         args += ["--layer-split", str(cfg.get("layer_split") or "auto")]
     # opt-in: an auto split runs on the first card alone when it holds every profiled expert and the KV
     if len(gpu_list(cfg)) > 1 and cfg.get("split_skip_if_fits") and "--split-skip-if-fits" not in args:
