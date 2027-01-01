@@ -45,6 +45,7 @@ import shutil
 import select
 import signal
 import socket
+import struct
 import subprocess
 import sys
 import threading
@@ -840,6 +841,126 @@ def build_ws_upstream_request(path: str, client_headers, upstream_url: str, *,
     return ("\r\n".join(lines) + "\r\n\r\n").encode("latin-1", "replace")
 
 
+def _ws_unmask(payload: bytes, mask: bytes) -> bytes:
+    if not mask:
+        return payload
+    n = len(payload)
+    if not n:
+        return b""
+    m = mask
+    return bytes(payload[i] ^ m[i & 3] for i in range(n))
+
+
+def _encode_ws_frame(opcode: int, payload: bytes, fin: bool = True) -> bytes:
+    """Encode an unmasked server->client style frame (gateway acts as WS client to engine)."""
+    b1 = (0x80 if fin else 0) | (int(opcode) & 0x0F)
+    n = len(payload)
+    if n < 126:
+        hdr = struct.pack("!BB", b1, n)
+    elif n < 65536:
+        hdr = struct.pack("!BBH", b1, 126, n)
+    else:
+        hdr = struct.pack("!BBQ", b1, 127, n)
+    return hdr + payload
+
+
+class WsClientDeframer:
+    """Reassemble fragmented client->engine WebSocket messages into single frames.
+
+    Chrome/Blink fragments any outgoing message > ~131,000 bytes into a leading data frame
+    (fin=0) + continuation frames (opcode=0).  The engine's minimal WSConn.recv() mis-reads
+    continuation frames (it treats the opcode as a fin flag), so an unfragmenting proxy is
+    required at the gateway: unfragmented data frames pass through byte-identical; fragmented
+    messages are unmasked, reassembled and emitted as one unfragmented frame; control frames
+    (ping/pong/close) pass through immediately even when interleaved between fragments.
+    """
+
+    def __init__(self, max_message: int = 64 * 1024 * 1024):
+        self.buf = bytearray()
+        self.msg_op: int | None = None
+        self.msg_buf = bytearray()
+        self.max_message = max_message
+        self.reassembled = 0
+
+    def _next_frame(self):
+        buf = self.buf
+        if len(buf) < 2:
+            return None
+        b1, b2 = buf[0], buf[1]
+        fin = bool(b1 & 0x80)
+        opcode = b1 & 0x0F
+        masked = bool(b2 & 0x80)
+        ln = b2 & 0x7F
+        pos = 2
+        if ln == 126:
+            if len(buf) < pos + 2:
+                return None
+            ln = struct.unpack("!H", bytes(buf[pos:pos + 2]))[0]
+            pos += 2
+        elif ln == 127:
+            if len(buf) < pos + 8:
+                return None
+            ln = struct.unpack("!Q", bytes(buf[pos:pos + 8]))[0]
+            pos += 8
+        if ln > self.max_message:
+            raise ValueError(f"ws frame too large: {ln}")
+        mask = b""
+        if masked:
+            if len(buf) < pos + 4:
+                return None
+            mask = bytes(buf[pos:pos + 4])
+            pos += 4
+        total = pos + ln
+        if len(buf) < total:
+            return None
+        raw = bytes(buf[:total])
+        payload_bytes = bytes(buf[pos:total])
+        del buf[:total]
+        payload = _ws_unmask(payload_bytes, mask) if masked else payload_bytes
+        return raw, opcode, fin, payload
+
+    def feed(self, data: bytes) -> list[bytes]:
+        self.buf.extend(data)
+        out: list[bytes] = []
+        while True:
+            frame = self._next_frame()
+            if frame is None:
+                break
+            raw, opcode, fin, payload = frame
+            if opcode >= 8:
+                out.append(raw)             # ping/pong/close: transparent
+                continue
+            if opcode in (1, 2):
+                if self.msg_op is not None:
+                    self.msg_buf.clear()
+                    self.msg_op = None
+                if fin:
+                    out.append(raw)         # fast path: unfragmented data frame unchanged
+                    continue
+                self.msg_op = opcode
+                self.msg_buf = bytearray(payload)
+                if len(self.msg_buf) > self.max_message:
+                    raise ValueError("ws fragmented message too large")
+                continue
+            if opcode == 0:
+                if self.msg_op is None:
+                    continue                # stray continuation
+                self.msg_buf.extend(payload)
+                if len(self.msg_buf) > self.max_message:
+                    raise ValueError("ws fragmented message too large")
+                if not fin:
+                    continue
+                op = self.msg_op
+                body = bytes(self.msg_buf)
+                self.msg_op = None
+                self.msg_buf = bytearray()
+                out.append(_encode_ws_frame(op, body, fin=True))
+                self.reassembled += 1
+                continue
+            out.append(raw)                 # unknown opcode: pass through
+        return out
+
+
 def read_ws_response_headers(sock, timeout: float = 15.0, max_bytes: int = _WS_HANDSHAKE_MAX) -> tuple[bytes | None, bytes]:
     """Read the upstream HTTP response head until CRLFCRLF; return (head, trailing_bytes)."""
     sock.settimeout(timeout)
@@ -1030,16 +1151,22 @@ class Handler(BaseHTTPRequestHandler):
             return True
         return bool(API_KEY) and _authorized(self.headers)
 
-    def _ws_tunnel(self, cs: socket.socket, us: socket.socket, initial_upstream: bytes = b"") -> None:
-        """Copy raw bytes bidirectionally (no WebSocket framing/parsing)."""
+    def _ws_tunnel(self, cs: socket.socket, us: socket.socket, initial_upstream: bytes = b"",
+                   path: str = "") -> None:
+        """Copy raw bytes bidirectionally; client->engine side reassembles WS fragments."""
         cs.setblocking(False)
         us.setblocking(False)
+        deframer = WsClientDeframer()
         c2u = bytearray()
         u2c = bytearray(initial_upstream or b"")
         client_eof = False
         upstream_eof = False
         client_eof_at = 0.0
         last_activity = time.monotonic()
+        started = time.monotonic()
+        bytes_up = 0
+        bytes_down = 0
+        close_why = "idle_timeout"
         while True:
             now = time.monotonic()
             rlist = []
@@ -1053,15 +1180,19 @@ class Handler(BaseHTTPRequestHandler):
             if c2u:
                 wlist.append(us)
             if not rlist and not wlist:
+                close_why = "no_sockets"
                 break
             try:
                 r, w, _ = select.select(rlist, wlist, [], 1.0)
-            except (OSError, ValueError):
+            except (OSError, ValueError) as e:
+                close_why = f"select_error:{type(e).__name__}"
                 break
             if not r and not w:
                 if client_eof and (upstream_eof or now - client_eof_at > 5.0):
+                    close_why = "client_eof" if not upstream_eof else "both_eof"
                     break
                 if now - last_activity > 3600.0:   # idle hard cap (1h)
+                    close_why = "idle_timeout"
                     break
                 continue
             if cs in r:
@@ -1069,44 +1200,56 @@ class Handler(BaseHTTPRequestHandler):
                     chunk = cs.recv(65536)
                 except BlockingIOError:
                     chunk = None
-                except OSError:
+                except OSError as e:
                     chunk = b""
+                    close_why = f"client_recv_error:{type(e).__name__}"
                 if chunk is None:
                     pass
                 elif chunk == b"":
                     client_eof = True
                     client_eof_at = time.monotonic()
+                    close_why = "client_eof"
                     try:
                         us.shutdown(socket.SHUT_WR)
                     except OSError:
                         pass
                 else:
-                    c2u.extend(chunk)
+                    bytes_up += len(chunk)
+                    try:
+                        for frame_bytes in deframer.feed(chunk):
+                            c2u.extend(frame_bytes)
+                    except ValueError as e:
+                        close_why = f"ws_deframe_error:{e}"
+                        break
                     last_activity = time.monotonic()
             if us in r:
                 try:
                     chunk = us.recv(65536)
                 except BlockingIOError:
                     chunk = None
-                except OSError:
+                except OSError as e:
                     chunk = b""
+                    close_why = f"upstream_recv_error:{type(e).__name__}"
                 if chunk is None:
                     pass
                 elif chunk == b"":
                     upstream_eof = True
+                    close_why = "upstream_eof" if not client_eof else "both_eof"
                     try:
                         cs.shutdown(socket.SHUT_WR)
                     except OSError:
                         pass
                 else:
                     u2c.extend(chunk)
+                    bytes_down += len(chunk)
                     last_activity = time.monotonic()
             if cs in w and u2c:
                 try:
                     n = cs.send(u2c)
                 except BlockingIOError:
                     n = 0
-                except OSError:
+                except OSError as e:
+                    close_why = f"client_send_error:{type(e).__name__}"
                     break
                 if n:
                     del u2c[:n]
@@ -1116,15 +1259,22 @@ class Handler(BaseHTTPRequestHandler):
                     n = us.send(c2u)
                 except BlockingIOError:
                     n = 0
-                except OSError:
+                except OSError as e:
+                    close_why = f"upstream_send_error:{type(e).__name__}"
                     break
                 if n:
                     del c2u[:n]
                     last_activity = time.monotonic()
             if upstream_eof and not u2c:
+                close_why = "upstream_eof" if not client_eof else "both_eof"
                 break
             if client_eof and not c2u and (upstream_eof or time.monotonic() - client_eof_at > 5.0):
+                close_why = "client_eof" if not upstream_eof else "both_eof"
                 break
+        # Concise, secret-free close diagnostics (which side ended / duration / bytes).
+        log(f"ws close: path={path or '?'} dur={time.monotonic() - started:.2f}s "
+            f"up={bytes_up}B down={bytes_down}B why={close_why} reframed={deframer.reassembled} "
+            f"c_eof={int(client_eof)} u_eof={int(upstream_eof)} pending={len(c2u)}/{len(u2c)}")
 
     def _ws_proxy(self) -> None:
         """Authenticate + raw-socket WebSocket upgrade proxying to the engine."""
@@ -1197,7 +1347,7 @@ class Handler(BaseHTTPRequestHandler):
             COUNTERS["ws_upgrades"] = COUNTERS.get("ws_upgrades", 0) + 1
             log(f"ws upgrade ok: path={path_base} upstream={host}:{port}")
             try:
-                self._ws_tunnel(self.connection, us, initial_upstream=extra)
+                self._ws_tunnel(self.connection, us, initial_upstream=extra, path=path_base)
             except Exception as e:
                 COUNTERS["ws_tunnel_errors"] = COUNTERS.get("ws_tunnel_errors", 0) + 1
                 log(f"ws tunnel error: path={path_base} err={type(e).__name__}")
