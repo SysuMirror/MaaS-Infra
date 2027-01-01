@@ -24,6 +24,9 @@ const vadSilence = ref(500);
 const speed = ref(1);
 const engineInfo = ref("");
 const httpElapsed = ref(0);
+const wsCloseDiag = ref(null);
+const wsSessionCloseDiag = ref(null);
+const wsLastError = ref("");
 
 const seedOptions = [
   { value: "42", label: "默认音色 · seed 42" },
@@ -107,6 +110,10 @@ let suppressRid = null;
 let currentRidTurn = null;
 let pendingUserTurn = null;
 let turnSeq = 0;
+let wsStartedAt = 0;
+let wsReadyAt = 0;
+let wsEventCount = 0;
+let wsLastEventType = "";
 
 // ── HTTP audio-turn fallback state ─────────────────────────────────
 let httpRecorder = null;
@@ -272,6 +279,8 @@ function scheduleSessionUpdate() {
 function handleWsEvent(ev) {
   const t = ev?.type;
   if (!t) return;
+  wsEventCount += 1;
+  wsLastEventType = t;
   if (t === "session.created") {
     wsSessionCreated = true;
     sendSessionUpdate();
@@ -283,6 +292,7 @@ function handleWsEvent(ev) {
   }
   if (t === "session.updated") {
     sessionReady.value = true;
+    wsReadyAt = Date.now();
     wsState.value = "ready";
     clearTimeout(connectTimer);
     connectTimer = null;
@@ -376,7 +386,15 @@ function handleWsEvent(ev) {
   }
   if (t === "session.closed") {
     if (ev.reason && ev.reason !== "client_close") {
-      showToast(`会话关闭：${ev.reason}`, "info", 3200);
+      wsSessionCloseDiag.value = { reason: ev.reason || "", message: ev.message || "", session_id: ev.session_id || "" };
+      wsLastError.value = `session.closed ${ev.reason}${ev.message ? ": " + ev.message : ""}`;
+      console.warn("[voice] session.closed", wsSessionCloseDiag.value);
+      showToast(`会话关闭：${ev.reason}${ev.message ? " · " + ev.message : ""}`, "err", 5200);
+      try {
+        ws?.close();
+      } catch {
+        /* ignore */
+      }
     }
   }
 }
@@ -529,6 +547,8 @@ function enterHttpFallback(reason = "") {
 
 function handleWsFailure(reason) {
   if (wsManualClose) return;
+  wsLastError.value = String(reason || "WebSocket 不可用");
+  console.warn("[voice] ws failure:", wsLastError.value);
   cleanupWs();
   showToast(`${reason || "WebSocket 不可用"}，已自动切换到 HTTP 音频回合`, "info", 4600);
   mode.value = "http";
@@ -550,6 +570,13 @@ async function startWs() {
   sessionReady.value = false;
   wsSessionCreated = false;
   muted.value = false;
+  wsStartedAt = Date.now();
+  wsReadyAt = 0;
+  wsEventCount = 0;
+  wsLastEventType = "";
+  wsCloseDiag.value = null;
+  wsSessionCloseDiag.value = null;
+  wsLastError.value = "";
   try {
     await startMic();
   } catch (e) {
@@ -582,24 +609,45 @@ async function startWs() {
     } catch {
       return;
     }
-    if (msg) handleWsEvent(msg);
+    if (msg) {
+      try {
+        handleWsEvent(msg);
+      } catch (err) {
+        wsLastError.value = `event handler error (${msg.type || "?"}): ${err?.message || err}`;
+        console.error("[voice] event handler error", err);
+      }
+    }
   };
   sock.onerror = () => {
     if (ws !== sock) return;
     if (!sessionReady.value) {
       // 401/403 or network error; onclose will trigger fallback
       wsState.value = "error";
+      wsLastError.value = "WebSocket onerror (握手/鉴权/网络)";
     }
   };
   sock.onclose = (ev) => {
     if (ws !== sock) return;
     const wasReady = sessionReady.value;
+    const info = {
+      code: ev.code,
+      reason: ev.reason || "",
+      wasClean: !!ev.wasClean,
+      durationMs: wsStartedAt ? Date.now() - wsStartedAt : 0,
+      events: wsEventCount,
+      lastEvent: wsLastEventType,
+      sessionClose: wsSessionCloseDiag.value,
+      manual: wsManualClose,
+    };
     if (!wsManualClose) {
+      wsCloseDiag.value = info;
+      console.warn("[voice] websocket closed", info);
       if (!wasReady) {
-        handleWsFailure("WebSocket 握手/鉴权失败");
+        handleWsFailure(`WebSocket 握手/鉴权失败（close ${ev.code}${ev.reason ? " " + ev.reason : ""}）`);
       } else {
+        wsLastError.value = `连接已断开 close=${ev.code}${ev.reason ? " " + ev.reason : ""} · 持续 ${(info.durationMs / 1000).toFixed(1)}s`;
         cleanupWs(false);
-        showToast("实时语音连接已断开，已切换 HTTP 音频回合", "info", 4200);
+        showToast(`实时语音连接已断开（close ${ev.code}${ev.reason ? " " + ev.reason : ""}），已切换 HTTP 音频回合`, "info", 5200);
         mode.value = "http";
         httpState.value = "idle";
         wsState.value = "fallback";
@@ -609,12 +657,37 @@ async function startWs() {
 }
 
 function stopWs() {
+  if (wsReadyAt && Date.now() - wsReadyAt < 1200) {
+    showToast("会话刚刚建立，如需结束请稍后再点一次", "info", 1600);
+    return;
+  }
   wsManualClose = true;
   wsSend({ type: "session.close" });
   cleanupWs();
   mode.value = "idle";
   wsState.value = "disconnected";
   muted.value = false;
+  wsCloseDiag.value = null;
+  wsSessionCloseDiag.value = null;
+  wsLastError.value = "";
+}
+
+function copyWsDiag() {
+  const info = {
+    wsUrl: wsUrl.value,
+    mode: mode.value,
+    wsState: wsState.value,
+    closeDiag: wsCloseDiag.value,
+    sessionClose: wsSessionCloseDiag.value,
+    lastError: wsLastError.value,
+    at: new Date().toISOString(),
+  };
+  const text = JSON.stringify(info, null, 2);
+  if (navigator.clipboard?.writeText) {
+    navigator.clipboard.writeText(text).then(() => showToast("已复制连接诊断信息", "ok")).catch(() => showToast(text, "info", 6000));
+  } else {
+    showToast(text, "info", 6000);
+  }
 }
 
 function toggleMute() {
@@ -883,6 +956,14 @@ onBeforeUnmount(() => {
               <Icon name="chat" :size="14" /> HTTP 音频回合
             </button>
           </template>
+          <template v-else-if="mode === 'ws' && wsState === 'connecting'">
+            <button type="button" class="btn primary omni-talk-btn" disabled data-testid="omni-voice-connecting">
+              <Icon name="loader" :size="15" class="ico-spin" /> 正在连接…
+            </button>
+            <button type="button" class="btn" :class="{ 'active-seg': muted }" @click="toggleMute" :disabled="true">
+              <Icon name="mic" :size="14" /> 静音麦克风
+            </button>
+          </template>
           <template v-else-if="mode === 'ws'">
             <button type="button" class="btn danger omni-talk-btn" data-testid="omni-voice-stop-ws" @click="stopWs">
               <Icon name="stop" :size="15" /> 结束全双工对话
@@ -910,6 +991,19 @@ onBeforeUnmount(() => {
             </button>
           </template>
           <button type="button" class="btn" :disabled="!transcript.length" @click="clearAll">清空记录</button>
+        </div>
+
+        <div v-if="wsCloseDiag || wsSessionCloseDiag || wsLastError" class="omni-error-box" style="margin-top:10px;flex-direction:column;align-items:stretch;gap:6px" data-testid="omni-voice-diag">
+          <div style="display:flex;gap:6px;align-items:center"><Icon name="close" :size="14" /><strong>WebSocket 语音连接诊断</strong></div>
+          <div class="mono" style="font-size:11px;line-height:1.55;word-break:break-word">
+            <div v-if="wsCloseDiag">close code={{ wsCloseDiag.code }} · reason={{ wsCloseDiag.reason || "(empty)" }} · clean={{ wsCloseDiag.wasClean }} · 持续 {{ ((wsCloseDiag.durationMs || 0) / 1000).toFixed(1) }}s · 收到 {{ wsCloseDiag.events }} 个事件（最后 {{ wsCloseDiag.lastEvent || "-" }}）</div>
+            <div v-if="wsSessionCloseDiag">session.closed：reason={{ wsSessionCloseDiag.reason || "-" }} · message={{ wsSessionCloseDiag.message || "-" }}</div>
+            <div v-if="wsLastError">{{ wsLastError }}</div>
+          </div>
+          <div class="btn-row">
+            <button type="button" class="btn sm" @click="copyWsDiag"><Icon name="copy" :size="12" /> 复制诊断</button>
+            <button type="button" class="btn sm primary" @click="startWs"><Icon name="refresh" :size="12" /> 重试 WS</button>
+          </div>
         </div>
 
         <div class="omni-hint muted">

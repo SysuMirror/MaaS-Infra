@@ -86,6 +86,9 @@ const recordedSteps = ref([]);
 const turns = ref([]);
 const turnEl = ref(null);
 
+const closeDiag = ref(null);
+const sessionCloseDiag = ref(null);
+const lastDiagError = ref("");
 const maxStepOptions = [10, 20, 40].map((n) => ({ value: n, label: `最多 ${n} 步` }));
 const silenceOptions = [
   { value: 300, label: "300 ms" },
@@ -127,6 +130,10 @@ let seenCalls = new Set();
 let turnByGid = new Map();
 let pendingUserTurn = null;
 let actionChain = Promise.resolve();
+let sessionStartedAt = 0;
+let readyAt = 0;
+let eventCount = 0;
+let lastEventType = "";
 
 function nextTurnId() {
   turnSeq += 1;
@@ -406,12 +413,23 @@ function cleanupWs(closeSocket = true) {
 }
 
 // ── desktop screenshot units ───────────────────────────────────────
+function desktopShotDataUrl() {
+  if (!desktop?.canvas) return "";
+  try {
+    // JPEG keeps WS payload small (typically tens of KB vs ~800KB PNG) and avoids browser
+    // WebSocket fragmentation; engine vision accepts JPEG RGB pass-through.
+    return desktop.canvas.toDataURL("image/jpeg", 0.86);
+  } catch {
+    return desktop.screenshot();
+  }
+}
+
 function sendScreenshotUnit({ taskText = "", reason = "step" } = {}) {
   if (!desktop || !sessionReady.value || status.value !== "ready") return null;
   stepSeq += 1;
   const myId = `step_${stepSeq}`;
   const eventId = `evt_${stepSeq}`;
-  const shot = desktop.screenshot();
+  const shot = desktopShotDataUrl();
   const raw = shot.slice(shot.indexOf(",") + 1);
   const content =
     taskText ||
@@ -423,16 +441,9 @@ function sendScreenshotUnit({ taskText = "", reason = "step" } = {}) {
     type: "input.append",
     input: {
       input_id: myId,
+      // FC step() reads video_frames as the media slot; avoid duplicating the image in messages.
       video_frames: [raw],
-      messages: [
-        {
-          role: "user",
-          content: [
-            { type: "text", text: content },
-            { type: "image", data: shot },
-          ],
-        },
-      ],
+      messages: [{ role: "user", content: [{ type: "text", text: content }] }],
     },
   });
   sentUnits.set(myId, { stepNo: stepSeq, eventId, reason, taskText: content });
@@ -461,8 +472,11 @@ function startTaskFromInput() {
 function handleWsEvent(ev) {
   const t = ev?.type;
   if (!t) return;
+  eventCount += 1;
+  lastEventType = t;
   if (t === "session.created") {
     sessionReady.value = true;
+    readyAt = Date.now();
     status.value = "ready";
     clearTimeout(connectTimer);
     connectTimer = null;
@@ -601,8 +615,19 @@ function handleWsEvent(ev) {
   }
   if (t === "session.closed") {
     if (ev.reason && ev.reason !== "client_close") {
-      showToast(`会话关闭：${ev.reason}${ev.message ? " · " + ev.message : ""}`, "err", 5000);
+      sessionCloseDiag.value = {
+        reason: ev.reason || "",
+        message: ev.message || "",
+        session_id: ev.session_id || "",
+        input_id: ev.input_id || "",
+      };
+      lastDiagError.value = `session.closed ${ev.reason}${ev.message ? ": " + ev.message : ""}`;
+      console.warn("[duplexcu] session.closed", sessionCloseDiag.value);
+      showToast(`会话关闭：${ev.reason}${ev.message ? " · " + ev.message : ""}`, "err", 6000);
       status.value = "error";
+      // Engine told us the session is dead: close the socket/mic and keep diagnostics visible.
+      wsManualClose = true;
+      cleanupWs();
     }
     return;
   }
@@ -638,7 +663,7 @@ function handleToolCallDone(gid, ev) {
 }
 
 async function executeToolCall(gid, toolCallId, name, args, st) {
-  const before = desktop.screenshot();
+  const before = desktopShotDataUrl();
   const stale = staleIds.has(baseId(gid)) || st.stale;
   const desc = describeCall(name, args);
   if (stale) {
@@ -677,7 +702,7 @@ async function executeToolCall(gid, toolCallId, name, args, st) {
     exec = { ok: false, error: String(e?.message || e) };
   }
   await sleep(140);
-  const after = desktop.screenshot();
+  const after = desktopShotDataUrl();
   const result = {
     ok: !!exec.ok,
     message: exec.ok ? exec.message : undefined,
@@ -762,6 +787,13 @@ async function startSession(initialTask = "") {
   recordedSteps.value = [];
   turns.value = [];
   stepSeq = 0;
+  sessionStartedAt = Date.now();
+  readyAt = 0;
+  eventCount = 0;
+  lastEventType = "";
+  closeDiag.value = null;
+  sessionCloseDiag.value = null;
+  lastDiagError.value = "";
   try {
     await startMic();
   } catch (e) {
@@ -809,26 +841,59 @@ async function startSession(initialTask = "") {
     } catch {
       return;
     }
-    if (msg) handleWsEvent(msg);
+    if (msg) {
+      try {
+        handleWsEvent(msg);
+      } catch (err) {
+        lastDiagError.value = `event handler error (${msg.type || "?"}): ${err?.message || err}`;
+        console.error("[duplexcu] event handler error", err);
+      }
+    }
   };
   sock.onerror = () => {
     if (ws !== sock) return;
     if (status.value === "connecting") handleConnectFailure("WebSocket 握手/鉴权失败");
   };
   sock.onclose = (ev) => {
-    if (ws !== sock || wsManualClose) return;
+    if (ws !== sock) return;
+    const info = {
+      code: ev.code,
+      reason: ev.reason || "",
+      wasClean: !!ev.wasClean,
+      durationMs: sessionStartedAt ? Date.now() - sessionStartedAt : 0,
+      events: eventCount,
+      lastEvent: lastEventType,
+      sessionClose: sessionCloseDiag.value,
+      manual: wsManualClose,
+    };
+    if (!wsManualClose) {
+      closeDiag.value = info;
+      console.warn("[duplexcu] websocket closed", info);
+    }
+    if (wsManualClose) return;
     if (status.value === "connecting") {
-      handleConnectFailure("WebSocket 握手/鉴权失败");
+      handleConnectFailure(`WebSocket 握手/鉴权失败（close ${ev.code}${ev.reason ? " " + ev.reason : ""}）`);
     } else if (status.value === "ready") {
+      lastDiagError.value = `连接断开 close=${ev.code}${ev.reason ? " " + ev.reason : ""} clean=${ev.wasClean} · 持续 ${(info.durationMs / 1000).toFixed(1)}s`;
       cleanupWs(false);
       status.value = "error";
-      showToast("全双工会话连接已断开", "err", 4200);
+      showToast(`全双工会话连接已断开（close ${ev.code}${ev.reason ? " " + ev.reason : ""}，持续 ${(info.durationMs / 1000).toFixed(1)}s）`, "err", 5200);
     }
   };
 }
 
 function handleConnectFailure(reason) {
   if (wsManualClose) return;
+  if (!closeDiag.value) {
+    closeDiag.value = {
+      code: null, reason: "", wasClean: null,
+      durationMs: sessionStartedAt ? Date.now() - sessionStartedAt : 0,
+      events: eventCount, lastEvent: lastEventType,
+      sessionClose: sessionCloseDiag.value, manual: false,
+    };
+  }
+  lastDiagError.value = reason;
+  console.warn("[duplexcu] connect failure:", reason, closeDiag.value);
   cleanupWs();
   status.value = "error";
   if (auth.ssoUser) {
@@ -840,12 +905,37 @@ function handleConnectFailure(reason) {
 }
 
 function stopSession() {
+  if (readyAt && Date.now() - readyAt < 1200) {
+    showToast("会话刚刚建立，如需结束请稍后再点一次", "info", 1600);
+    return;
+  }
   wsManualClose = true;
   wsSend({ type: "session.close" });
   cleanupWs();
   status.value = "idle";
   muted.value = false;
   autoPaused.value = false;
+  closeDiag.value = null;
+  sessionCloseDiag.value = null;
+  lastDiagError.value = "";
+}
+
+function copyDiag() {
+  const info = {
+    wsUrl: wsUrl.value,
+    status: status.value,
+    closeDiag: closeDiag.value,
+    sessionClose: sessionCloseDiag.value,
+    lastError: lastDiagError.value,
+    auth: { sso: !!auth.ssoUser, tokenSet: !!auth.token },
+    at: new Date().toISOString(),
+  };
+  const text = JSON.stringify(info, null, 2);
+  if (navigator.clipboard?.writeText) {
+    navigator.clipboard.writeText(text).then(() => showToast("已复制连接诊断信息", "ok")).catch(() => showToast(text, "info", 6000));
+  } else {
+    showToast(text, "info", 6000);
+  }
 }
 
 function toggleMute() {
@@ -941,6 +1031,24 @@ onBeforeUnmount(() => {
           <span class="pill" :class="statusPillClass">{{ badgeText }}</span>
         </div>
 
+        <div v-if="status === 'error' || closeDiag || sessionCloseDiag" class="omni-error-box" style="margin-bottom:10px;flex-direction:column;align-items:stretch;gap:6px" data-testid="omni-duplex-diag">
+          <div style="display:flex;gap:6px;align-items:center"><Icon name="close" :size="14" /><strong>全双工会话已断开 / 未建立</strong></div>
+          <div class="mono" style="font-size:11px;line-height:1.55;word-break:break-word">
+            <div v-if="closeDiag">
+              close code={{ closeDiag.code ?? "-" }} · reason={{ closeDiag.reason || "(empty)" }} · clean={{ closeDiag.wasClean ?? "-" }}
+              · 持续 {{ ((closeDiag.durationMs || 0) / 1000).toFixed(1) }}s · 收到 {{ closeDiag.events ?? 0 }} 个事件（最后 {{ closeDiag.lastEvent || "-" }}）
+            </div>
+            <div v-if="sessionCloseDiag">
+              session.closed：reason={{ sessionCloseDiag.reason || "-" }} · message={{ sessionCloseDiag.message || "-" }}
+            </div>
+            <div v-if="lastDiagError">{{ lastDiagError }}</div>
+          </div>
+          <div class="btn-row">
+            <button type="button" class="btn sm" @click="copyDiag"><Icon name="copy" :size="12" /> 复制诊断</button>
+            <button v-if="status === 'error'" type="button" class="btn sm primary" data-testid="omni-duplex-retry" @click="startSession()"><Icon name="refresh" :size="12" /> 重试连接</button>
+          </div>
+        </div>
+
         <div v-if="!auth.ssoUser" class="omni-error-box" style="margin-bottom:10px">
           <Icon name="lock" :size="14" />
           <span>
@@ -965,11 +1073,16 @@ onBeforeUnmount(() => {
               <Icon name="mic" :size="14" /> 开始全双工会话
             </button>
           </template>
+          <template v-else-if="status === 'connecting'">
+            <button type="button" class="btn primary" disabled data-testid="omni-duplex-connecting">
+              <Icon name="loader" :size="14" class="ico-spin" /> 正在连接…
+            </button>
+          </template>
           <template v-else>
             <button type="button" class="btn danger" data-testid="omni-duplex-stop" @click="stopSession">
               <Icon name="stop" :size="13" /> 结束会话
             </button>
-            <button v-if="status === 'ready'" type="button" class="btn" @click="startTaskFromInput">
+            <button type="button" class="btn" @click="startTaskFromInput">
               <Icon name="send" :size="13" /> 发送当前任务
             </button>
           </template>

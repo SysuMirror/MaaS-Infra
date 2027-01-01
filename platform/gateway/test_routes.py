@@ -394,5 +394,56 @@ class TestGatewayRoutes(unittest.TestCase):
         self.assertTrue(why2)
 
 
+    def test_ws_client_deframer_reassembles_chrome_fragments(self):
+        """Chrome fragments messages > ~131KB into continuation frames; gateway must reassemble them."""
+        runtime_dir = "/home/cloud/platform/gateway/runtime"
+        if runtime_dir not in sys.path:
+            sys.path.insert(0, runtime_dir)
+        import rag_proxy
+
+        def mframe(opcode, payload, fin=True, mask=b"\x01\x02\x03\x04"):
+            b1 = (0x80 if fin else 0) | (opcode & 0x0f)
+            n = len(payload)
+            if n < 126:
+                hdr = bytes([b1, 0x80 | n])
+            elif n < 65536:
+                hdr = bytes([b1, 0x80 | 126]) + n.to_bytes(2, "big")
+            else:
+                hdr = bytes([b1, 0x80 | 127]) + n.to_bytes(8, "big")
+            return hdr + mask + bytes(c ^ mask[i & 3] for i, c in enumerate(payload))
+
+        d = rag_proxy.WsClientDeframer()
+        full = b'{"type":"input.append","input":{"x":"' + b"A" * 300000 + b'"}}'
+        f1 = mframe(1, full[:131000], fin=False)
+        f2 = mframe(0, full[131000:262000], fin=False)
+        f3 = mframe(0, full[262000:], fin=True)
+        # split feeds arbitrarily (partial frames)
+        out = []
+        for chunk in (f1[:777], f1[777:], f2[:5], f2[5:], f3):
+            out += d.feed(chunk)
+        self.assertEqual(len(out), 1, "fragmented message must become exactly one frame")
+        self.assertEqual(d.reassembled, 1)
+        frame = out[0]
+        self.assertEqual(frame[0], 0x81, "single FIN text frame")
+        n = frame[1] & 0x7F
+        pos = 2
+        if n == 126:
+            n = int.from_bytes(frame[2:4], "big"); pos = 4
+        elif n == 127:
+            n = int.from_bytes(frame[2:10], "big"); pos = 10
+        self.assertEqual(n, len(full))
+        self.assertEqual(frame[pos:], full)
+
+        # Unfragmented frame passes through byte-identical; ping passes through during fragmentation
+        d2 = rag_proxy.WsClientDeframer()
+        one = mframe(1, b'{"type":"session.init"}', fin=True)
+        self.assertEqual(d2.feed(one), [one])
+        ping = mframe(9, b"hi", fin=True)
+        out2 = d2.feed(mframe(1, b"ab", fin=False)) + d2.feed(ping) + d2.feed(mframe(0, b"cd", fin=True))
+        self.assertEqual(len(out2), 2)
+        self.assertEqual(out2[0], ping)
+        self.assertEqual(out2[1], rag_proxy._encode_ws_frame(1, b"abcd"))
+
+
 if __name__ == "__main__":
     unittest.main()
