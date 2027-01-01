@@ -307,7 +307,12 @@ onBeforeUnmount(() => {
             <h2>Computer Use 沙盒</h2>
             <p class="omni-sub">模型只看得到这张 960×600 桌面截图，并通过 <code>computer_action</code> 工具点击、输入、按键；完成后调用 <code>task_complete</code>。</p>
           </div>
-          <span class="pill" :class="statusCls">{{ statusText }}</span>
+          <div class="btn-row">
+            <a class="btn sm primary" href="#/duplexcu" title="边说边操作：全双工语音 + Computer Use">
+              <Icon name="spark" :size="13" /> 试试全双工（边说边操作）
+            </a>
+            <span class="pill" :class="statusCls">{{ statusText }}</span>
+          </div>
         </div>
 
         <div class="omni-chips">
