@@ -276,3 +276,14 @@ body { overflow-x: hidden; }
   .omni-seed-wrap.desktop-only { display: none; }
   .attach-audio { width: 120px; }
 }
+
+/* ── duplex computer use ── */
+.omni-duplex-grid { grid-template-columns: minmax(0, 1.55fr) minmax(0, 1fr); align-items: start; }
+.omni-duplex-side { display: flex; flex-direction: column; gap: 16px; min-width: 0; }
+.omni-duplex-turns { display: flex; flex-direction: column; gap: 8px; max-height: 360px; overflow-y: auto; padding-right: 2px; }
+.omni-think-detail { margin-top: 4px; font-size: 11px; color: var(--text-muted); }
+.omni-think-detail summary { cursor: pointer; user-select: none; }
+.omni-think-detail pre { margin: 5px 0 0; padding: 8px 9px; border-radius: 9px; background: var(--surface-2); border: 1px solid var(--border-subtle-line); white-space: pre-wrap; word-break: break-word; font: 11px/1.5 var(--mono); max-height: 150px; overflow: auto; }
+.omni-step-card.cancelled { border-color: rgba(217, 138, 43, 0.35); }
+.pill.mini { font-size: 10.5px; padding: 1px 7px; }
+@media (max-width: 1080px) { .omni-duplex-grid { grid-template-columns: 1fr; } }

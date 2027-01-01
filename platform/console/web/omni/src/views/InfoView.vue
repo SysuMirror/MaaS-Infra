@@ -99,6 +99,7 @@ const caps = [
   ["工具调用 / Computer Use", "支持", "OpenAI tools + tool_calls（computer_action / task_complete）"],
   ["WebSocket 全双工（/backend、/v1/realtime）", "支持", "网关真 WS 反向代理：同源 Cookie/API key 鉴权 + 代持 key + 原始帧双向透传"],
   ["HTTP 音频回合（回退）", "支持", "16kHz WAV → input_audio → 24kHz WAV；WS 不可用时自动回退"],
+  ["全双工 Computer Use（边说边操作）", "支持", "/backend FC full_duplex：16kHz PCM + server_vad + 24kHz 语音 + computer_action 工具循环 + 语音插话 preempt（类 SkyDive）"],
 ];
 
 onMounted(refresh);
@@ -185,6 +186,7 @@ onMounted(refresh);
           <li><strong>浏览器语音路径</strong>：24kHz PCM16 分片 → <code>input_audio_buffer.append</code>，<code>session.update.turn_detection=server_vad</code> 自动断句；<code>response.audio_transcript.delta</code> 文本 + <code>response.audio.delta</code> base64 PCM16@24kHz 边收边播；新语音 <code>speech_started</code> 触发服务端取消并立即打断本地播放（barge-in）。</li>
           <li><strong>鉴权说明</strong>：浏览器 WebSocket API 不能自定义 <code>Authorization</code> 头，因此 WS 依赖同源 OAuth 登录 Cookie；如果浏览器只设置了 API Token（未登录），WS 握手会被 401 拒绝，页面自动回退 HTTP 音频回合（可带 Authorization）。</li>
           <li><strong>HTTP 音频回合（自动回退）</strong>：16kHz 单声道 WAV → <code>input_audio</code> + <code>modalities:["text","audio"]</code> → 24kHz WAV 播放，支持停止/打断。</li>
+          <li><strong>全双工 Computer Use（类似 SkyDive，边听边说边操作）</strong>：同一 <code>/backend</code> FC full_duplex 会话中，16kHz PCM 持续输入 + <code>server_vad</code> 自动断句，桌面截图通过 <code>input.append</code> 送入并循环执行 <code>computer_action</code> → <code>tool_result</code>；24kHz 语音回复边收边播；用户随时说话触发引擎 <code>preempt</code> 子会话，可插话打断/改任务。入口：<a href="#/duplexcu">「全双工 Computer Use」标签页</a>。</li>
         </ul>
         <div class="omni-ws-result mono">
           <div>/v1/realtime：<code>{{ wsUrls.realtime }}</code> <button type="button" class="chip" style="height:22px;font-size:10.5px;margin-left:4px" @click="copyText(wsUrls.realtime, '已复制 URL')">复制</button></div>

@@ -18,6 +18,7 @@ import VideoView from "./views/VideoView.vue";
 import VoiceView from "./views/VoiceView.vue";
 import TtsView from "./views/TtsView.vue";
 import ComputerUseView from "./views/ComputerUseView.vue";
+import DuplexComputerView from "./views/DuplexComputerView.vue";
 import InfoView from "./views/InfoView.vue";
 
 const TABS = [
@@ -26,10 +27,11 @@ const TABS = [
   { id: "voice", label: "语音对话", icon: "mic" },
   { id: "tts", label: "语音工坊", icon: "volume" },
   { id: "computer", label: "Computer Use", icon: "scan" },
+  { id: "duplexcu", label: "全双工 Computer Use", icon: "spark" },
   { id: "info", label: "能力与说明", icon: "info" },
 ];
 const VALID = new Set(TABS.map((t) => t.id));
-const VIEWS = { chat: ChatView, video: VideoView, voice: VoiceView, tts: TtsView, computer: ComputerUseView, info: InfoView };
+const VIEWS = { chat: ChatView, video: VideoView, voice: VoiceView, tts: TtsView, computer: ComputerUseView, duplexcu: DuplexComputerView, info: InfoView };
 
 function parseHash() {
   const h = (window.location.hash || "").replace(/^#\/?/, "").split("?")[0];

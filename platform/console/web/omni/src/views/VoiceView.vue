@@ -980,6 +980,9 @@ onBeforeUnmount(() => {
           <a class="btn sm" href="https://ai.ssemarket.cn/skills/minicpmo-computer-use.md" target="_blank" rel="noopener">
             <Icon name="file" :size="13" /> 参考技能文档
           </a>
+          <a class="btn sm primary" href="#/duplexcu">
+            <Icon name="spark" :size="13" /> 边说边操作（全双工 CU）
+          </a>
           <a class="btn sm" href="#/info">
             <Icon name="info" :size="13" /> 能力与说明
           </a>
