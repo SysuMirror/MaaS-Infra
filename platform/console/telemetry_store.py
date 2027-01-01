@@ -503,7 +503,7 @@ class TelemetryStore:
                           SUM(CASE WHEN http_status >= 200 AND http_status < 300 THEN 1 ELSE 0 END),
                           SUM(CASE WHEN http_status >= 400 OR error IS NOT NULL THEN 1 ELSE 0 END),
                           SUM(COALESCE(prompt_tokens, 0)),
-                          SUM(COALESCE(cached_tokens, 0)),
+                          SUM(MIN(COALESCE(cached_tokens, 0), COALESCE(prompt_tokens, 0))),
                           SUM(COALESCE(completion_tokens, 0)),
                           AVG(CASE WHEN ttft_ms > 0 AND ttft_ms < 600000 THEN ttft_ms END),
                           AVG(CASE WHEN decode_tok_s > 0 AND decode_tok_s < 2000 THEN decode_tok_s END)
@@ -572,7 +572,7 @@ class TelemetryStore:
                     "success_rate_pct": round(ok_cnt * 100.0 / reqs, 2) if reqs > 0 else 100.0,
                     "prompt_tokens": ptok,
                     "cached_tokens": ctok,
-                    "prefix_hit_pct": round(ctok * 100.0 / ptok, 1) if ptok > 0 else 0.0,
+                    "prefix_hit_pct": round(min(100.0, ctok * 100.0 / ptok), 1) if ptok > 0 else 0.0,
                     "completion_tokens": gtok,
                     "total_tokens": ptok + gtok,
                     "avg_ttft_ms": round(float(tot[6]), 1) if tot[6] is not None else 0.0,
@@ -917,7 +917,7 @@ class TelemetryStore:
                 tool_cnt += 1
 
             p_i = int(ptok or 0)
-            c_i = int(ctok or 0)
+            c_i = min(int(ctok or 0), p_i)
             o_i = int(cmp_tok or 0)
             ptok_sum += p_i
             ctok_sum += c_i
@@ -992,7 +992,7 @@ class TelemetryStore:
             "cached_tokens": ctok_sum,
             "completion_tokens": cmp_sum,
             "total_tokens": ptok_sum + cmp_sum,
-            "prefix_hit_pct": round(ctok_sum * 100.0 / ptok_sum, 1) if ptok_sum else 0.0,
+            "prefix_hit_pct": round(min(100.0, ctok_sum * 100.0 / ptok_sum), 1) if ptok_sum else 0.0,
             "avg_ttft_ms": round(sum(ttfts) / len(ttfts), 1) if ttfts else None,
             "p50_ttft_ms": _pct(ttfts, 0.50),
             "p90_ttft_ms": _pct(ttfts, 0.90),

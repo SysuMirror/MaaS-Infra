@@ -31,9 +31,9 @@ const rows = computed(() => {
 </script>
 
 <template>
-  <div class="bar-bd">
+  <div class="bar-bd" role="list">
     <div v-if="!rows.length" class="muted" style="font-size:12px;padding:12px 0;text-align:center">暂无数据</div>
-    <div v-for="(r, i) in rows" :key="i" class="bd-row">
+    <div v-for="(r, i) in rows" :key="i" class="bd-row" role="listitem" :data-label="r.label" :data-value="r.val" :data-pct="r.pct">
       <div class="bd-top">
         <span class="bd-label mono">{{ r.label }}</span>
         <span class="bd-meta mono">

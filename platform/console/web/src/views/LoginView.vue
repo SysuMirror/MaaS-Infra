@@ -48,7 +48,7 @@ onUnmounted(() => window.removeEventListener("keydown", onKey));
           </span>
           <div>
             <h2 class="lm-title">管理员登录</h2>
-            <p class="lm-sub">解锁显卡调度、实时日志与运维Agent</p>
+            <p class="lm-sub">请完成身份验证</p>
           </div>
         </div>
         <button
@@ -69,14 +69,14 @@ onUnmounted(() => window.removeEventListener("keydown", onKey));
             <span>当前主站账号：<strong>{{ store.me.sso_user.name }}</strong></span>
             <span class="mono muted">ID {{ store.me.sso_user.id }}</span>
           </div>
-          <p class="lm-hint">该账号暂未加入管理员白名单，验证一次 Token 即可永久绑定免密登录。</p>
+          <p class="lm-hint">当前账号无管理权限，请使用授权凭据验证。</p>
         </template>
         <template v-else>
           <a class="btn primary lm-btn-main" href="/auth/login?next=/infra">
             <Icon name="lock" :size="15" />
             <span>使用 ssemarket.cn 账号登录</span>
           </a>
-          <p class="lm-hint">白名单管理员可直接免密进入完整运维模式</p>
+          <p class="lm-hint">使用已授权账号登录</p>
         </template>
       </div>
 
@@ -91,12 +91,12 @@ onUnmounted(() => window.removeEventListener("keydown", onKey));
           v-model="token"
           type="password"
           mono
-          placeholder="输入管理员 Token（首次绑定或应急登录）"
+          placeholder="输入访问凭据"
           @enter="onSubmit"
         />
 
         <div v-if="store.me?.sso_user" style="margin-top:2px">
-          <GlassSwitch v-model="bindSso" label="绑定当前主站账号为管理员（后续免密）" />
+          <GlassSwitch v-model="bindSso" label="绑定当前账号" />
         </div>
 
         <button

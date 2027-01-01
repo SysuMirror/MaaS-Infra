@@ -5,13 +5,15 @@ export const ROUTES = [
   { id: "overview", label: "总览" },
   { id: "gpu", label: "显卡" },
   { id: "infer", label: "推理" },
+  { id: "tokens", label: "Token" },
+  { id: "test", label: "测试" },
   { id: "services", label: "服务" },
   { id: "governance", label: "治理" },
   { id: "logs", label: "日志" },
 ];
 
 const VALID_ROUTES = new Set(ROUTES.map((r) => r.id));
-export const PUBLIC_ROUTES = new Set(["overview", "gpu", "infer", "services"]);
+export const PUBLIC_ROUTES = new Set(["overview", "gpu", "infer", "tokens", "services"]);
 
 function parseHash() {
   const h = (window.location.hash || "").replace(/^#\/?/, "").split("?")[0];

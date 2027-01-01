@@ -3,6 +3,7 @@ defineProps({
   modelValue: { type: Boolean, default: false },
   label: { type: String, default: "" },
   danger: { type: Boolean, default: false },
+  ariaLabel: { type: String, default: "" },
 });
 
 const emit = defineEmits(["update:modelValue", "change"]);
@@ -18,6 +19,7 @@ function toggle(cur) {
     type="button"
     role="switch"
     :aria-checked="modelValue"
+    :aria-label="label || ariaLabel || '开关'"
     class="g-switch-wrap"
     @click="toggle(modelValue)"
   >

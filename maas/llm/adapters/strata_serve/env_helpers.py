@@ -293,20 +293,33 @@ class Vision:
 
     @staticmethod
     def normalize(data: bytes) -> bytes:
-        """The formats strata-vision's decoder (stb_image) reads pass through; anything else is converted to PNG."""
-        if data[:3] == b"\xff\xd8\xff" or data[:8] == b"\x89PNG\r\n\x1a\n" or data[:2] == b"BM" or \
-                data[:6] in (b"GIF87a", b"GIF89a"):
-            return data
+        """The formats strata-vision's decoder (stb_image) reads pass through; anything else is converted to PNG.
+        A picture whose longest side is over 1024 px is scaled down proportionally to fit 1024 px first (a 4K photo
+        becomes 1024 on its long side; smaller pictures are untouched), so the CPU encoder's cost stays bounded."""
+        stbi = (data[:3] == b"\xff\xd8\xff" or data[:8] == b"\x89PNG\r\n\x1a\n" or data[:2] == b"BM" or
+                data[:6] in (b"GIF87a", b"GIF89a"))
         try:
             import io
             from PIL import Image
         except ImportError:
+            if stbi:
+                return data
             raise ValueError("this image format needs Pillow (python -m pip install pillow); JPEG, PNG, BMP and "
                              "GIF work without it") from None
         try:
             im = Image.open(io.BytesIO(data))
+            w, h = im.size
+        except Exception as e:
+            if stbi:
+                return data
+            raise ValueError(f"the image could not be read ({e})") from None
+        if stbi and max(w, h) <= 1024:
+            return data
+        try:
             im.load()
         except Exception as e:
+            if stbi:
+                return data
             raise ValueError(f"the image could not be read ({e})") from None
         if im.mode in ("RGBA", "LA", "P") and "transparency" in im.info or im.mode in ("RGBA", "LA"):
             im = im.convert("RGBA")
@@ -315,8 +328,14 @@ class Vision:
             im = bg
         elif im.mode != "RGB":
             im = im.convert("RGB")
+        if max(w, h) > 1024:
+            scale = 1024.0 / max(w, h)
+            im = im.resize((max(1, round(w * scale)), max(1, round(h * scale))), Image.Resampling.LANCZOS)
         out = io.BytesIO()
-        im.save(out, format="PNG")
+        if stbi and data[:3] == b"\xff\xd8\xff":
+            im.save(out, format="JPEG", quality=92)
+        else:
+            im.save(out, format="PNG")
         return out.getvalue()
 
     def encode(self, source: str) -> tuple[Path, int]:
@@ -377,7 +396,8 @@ def engine_args(cfg: dict) -> list[str]:
     """The engine's arguments: the config's, and with several GPUs the layer split across them ("layer_split" in the
     config: "auto" by default, or the first layer of each later GPU's share, e.g. "18" or "16,32")."""
     args = list(cfg["args"])
-    if len(gpu_list(cfg)) > 1 and "--layer-split" not in args:
+    # qwen35/q36 peer-expert mode exposes two cards to the engine itself (--peer-device) and does not use layer split
+    if len(gpu_list(cfg)) > 1 and "--layer-split" not in args and "--peer-device" not in args and "--peer-devices" not in args:
         args += ["--layer-split", str(cfg.get("layer_split") or "auto")]
     # opt-in: an auto split runs on the first card alone when it holds every profiled expert and the KV
     if len(gpu_list(cfg)) > 1 and cfg.get("split_skip_if_fits") and "--split-skip-if-fits" not in args:

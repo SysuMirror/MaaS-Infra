@@ -213,6 +213,8 @@ def _text_of(content) -> str:
 
 
 IMAGE_PARTS = ("image_url", "input_image", "image")
+AUDIO_PARTS = ("input_audio", "audio", "audio_url")
+VIDEO_PARTS = ("video", "video_url", "input_video")
 
 # Thinking levels.  The model's template knows low, medium and xhigh (its default; "high" means xhigh), and
 # enable_thinking=false for none.  Clients spell these many ways; everything maps onto those four.
@@ -262,10 +264,61 @@ def _image_source(part: dict) -> str:
     return url or ""
 
 
+def _has_audio(content) -> bool:
+    return isinstance(content, list) and any(isinstance(p, dict) and p.get("type") in AUDIO_PARTS for p in content)
+
+
+def _audio_source(part: dict) -> str:
+    """An audio part's source as a data: URL, local path or base64 string (OpenAI input_audio /
+    Anthropic audio block / the WS protocol's bare {type: audio, data: ...})."""
+    t = part.get("type")
+    if t == "input_audio":
+        ia = part.get("input_audio") or {}
+        data = ia.get("data") or ""
+        fmt = ia.get("format") or "wav"
+        return data if str(data).startswith("data:") else f"data:audio/{fmt};base64,{data}"
+    if t == "audio_url":
+        u = part.get("audio_url")
+        return (u.get("url") if isinstance(u, dict) else u) or ""
+    if t == "audio":
+        if part.get("data"):
+            data = str(part["data"])
+            return data if data.startswith("data:") else "data:audio/wav;base64," + data
+        src = part.get("source") or {}
+        if isinstance(src, dict):
+            if src.get("type") == "base64":
+                return f"data:{src.get('media_type', 'audio/wav')};base64,{src.get('data', '')}"
+            return src.get("url") or src.get("path") or ""
+        return src or part.get("url") or ""
+    return ""
+
+
+def _video_source(part: dict) -> str:
+    t = part.get("type")
+    if t == "video":
+        src = part.get("source") or {}
+        if isinstance(src, dict):
+            if src.get("type") == "base64":
+                return f"data:{src.get('media_type', 'video/mp4')};base64,{src.get('data', '')}"
+            return src.get("url") or src.get("path") or ""
+        if part.get("data"):
+            data = str(part["data"])
+            return data if data.startswith("data:") else "data:video/mp4;base64," + data
+        return src or part.get("url") or part.get("path") or ""
+    v = part.get("video_url") or part.get("input_video") or part.get("video")
+    if isinstance(v, dict):
+        v = v.get("url") or v.get("data") or v.get("path")
+    return v or ""
+
+
+def _has_video(content) -> bool:
+    return isinstance(content, list) and any(isinstance(p, dict) and p.get("type") in VIDEO_PARTS for p in content)
+
+
 def _parts_of(content):
-    """Message content for the template: a string when there is no image (unchanged behaviour), otherwise the
-    template's list form - text items and image items, in order - whose image items carry their source."""
-    if not _has_image(content):
+    """Message content for the template: a string when there is no media (unchanged behaviour), otherwise the
+    template's list form - text, image, audio and video items in order, each media item carrying its source."""
+    if not _has_image(content) and not _has_audio(content) and not _has_video(content):
         return _text_of(content)
     items = []
     for part in content:
@@ -273,9 +326,26 @@ def _parts_of(content):
             continue
         if part.get("type") in IMAGE_PARTS:
             items.append({"type": "image", "source": _image_source(part)})
+        elif part.get("type") in AUDIO_PARTS:
+            items.append({"type": "audio", "source": _audio_source(part)})
+        elif part.get("type") in VIDEO_PARTS:
+            items.append({"type": "video", "source": _video_source(part)})
         elif part.get("type") in ("text", "input_text", None) and "text" in part:
             items.append({"type": "text", "text": part.get("text", "")})
     return items
+
+
+def strip_audio_parts(messages: list[dict]) -> list[dict]:
+    """Drop audio content parts for models without an audio model plugin (legacy behaviour: audio parts were
+    ignored by the text/image template).  Plugin models receive the original messages."""
+    out = []
+    for m in messages:
+        content = m.get("content")
+        if isinstance(content, list) and any(isinstance(p, dict) and p.get("type") in AUDIO_PARTS for p in content):
+            m = dict(m)
+            m["content"] = [p for p in content if not (isinstance(p, dict) and p.get("type") in AUDIO_PARTS)]
+        out.append(m)
+    return out
 
 
 def images_of(messages: list[dict]) -> list[str]:

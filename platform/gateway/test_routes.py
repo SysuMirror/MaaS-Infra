@@ -268,6 +268,182 @@ class TestGatewayRoutes(unittest.TestCase):
     def test_rag_http_server_open_fds(self):
         self.assertGreater(RagHTTPServer._open_fds(), 0)
 
+    def test_upstream_origin_and_referer_stripped(self):
+        """Same-origin browser posts (Origin/Referer) must not reach the engine's origin guard."""
+        runtime_dir = "/home/cloud/platform/gateway/runtime"
+        if runtime_dir not in sys.path:
+            sys.path.insert(0, runtime_dir)
+        import rag_proxy
+
+        headers = {
+            "Host": "ai.ssemarket.cn",
+            "Connection": "keep-alive",
+            "Cookie": "ssecho_session=abc",
+            "Origin": "https://ai.ssemarket.cn",
+            "Referer": "https://ai.ssemarket.cn/omni",
+            "Content-Type": "application/json",
+            "Authorization": "Bearer caller-key",
+            "X-Strata-Session": "sess-1",
+            "X-Custom": "keep-me",
+        }
+        # Logged-in session: gateway injects engine key -> caller key dropped, origin/referer dropped
+        injected = {k.lower(): v for k, v in rag_proxy.filter_upstream_headers(headers, inject_key="engine-key")}
+        self.assertNotIn("origin", injected)
+        self.assertNotIn("referer", injected)
+        self.assertNotIn("host", injected)
+        self.assertNotIn("cookie", injected)
+        self.assertNotIn("x-strata-session", injected)
+        self.assertNotIn("authorization", injected)
+        self.assertEqual(injected.get("content-type"), "application/json")
+        self.assertEqual(injected.get("x-custom"), "keep-me")
+
+        # API-token path (no injected key): caller Authorization preserved, origin/referer still dropped
+        passthrough = {k.lower(): v for k, v in rag_proxy.filter_upstream_headers(headers)}
+        self.assertEqual(passthrough.get("authorization"), "Bearer caller-key")
+        self.assertNotIn("origin", passthrough)
+        self.assertNotIn("referer", passthrough)
+
+        # Backend-specific api_key behaves like session injection
+        backend = {k.lower(): v for k, v in rag_proxy.filter_upstream_headers(headers, backend_has_key=True)}
+        self.assertNotIn("authorization", backend)
+        self.assertNotIn("origin", backend)
+
+    def test_ws_upgrade_proxy_helpers_and_auth_gate(self):
+        runtime_dir = "/home/cloud/platform/gateway/runtime"
+        if runtime_dir not in sys.path:
+            sys.path.insert(0, runtime_dir)
+        import rag_proxy
+
+        ws_headers = {
+            "Host": "ai.ssemarket.cn",
+            "Connection": "Upgrade",
+            "Upgrade": "websocket",
+            "Sec-WebSocket-Key": "dGhlIHNhbXBsZSBub25jZQ==",
+            "Sec-WebSocket-Version": "13",
+            "Sec-WebSocket-Protocol": "chat",
+            "Origin": "https://ai.ssemarket.cn",
+            "Referer": "https://ai.ssemarket.cn/omni",
+            "Cookie": "ssecho_session=abc",
+            "Authorization": "Bearer caller-key",
+            "X-Strata-Session": "sess-1",
+        }
+        self.assertTrue(rag_proxy.is_ws_upgrade_request("GET", "/backend", ws_headers))
+        self.assertTrue(rag_proxy.is_ws_upgrade_request("GET", "/v1/realtime?x=1", ws_headers))
+        self.assertFalse(rag_proxy.is_ws_upgrade_request("GET", "/v1/chat/completions", ws_headers))
+        self.assertFalse(rag_proxy.is_ws_upgrade_request("POST", "/backend", ws_headers))
+        self.assertFalse(rag_proxy.is_ws_upgrade_request("GET", "/backend", {**ws_headers, "Connection": "keep-alive"}))
+
+        # Build raw upstream Upgrade request (session path: gateway injects engine key)
+        req = rag_proxy.build_ws_upstream_request(
+            "/backend?x=1", ws_headers, "http://127.0.0.1:8093",
+            inject_key="engine-key",
+        ).decode("latin-1")
+        self.assertTrue(req.startswith("GET /backend?x=1 HTTP/1.1\r\n"))
+        self.assertIn("Host: 127.0.0.1:8093\r\n", req)
+        self.assertIn("Connection: Upgrade\r\n", req)
+        self.assertIn("Upgrade: websocket\r\n", req)
+        self.assertIn("Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n", req)
+        self.assertIn("Sec-WebSocket-Version: 13\r\n", req)
+        self.assertIn("Sec-WebSocket-Protocol: chat\r\n", req)
+        self.assertIn("X-Api-Key: engine-key\r\n", req)
+        for forbidden in ("Origin:", "Referer:", "Cookie:", "Authorization:", "ai.ssemarket.cn"):
+            self.assertNotIn(forbidden, req)
+
+        # API-token path: client's own credential is preserved, browser origins still stripped
+        req_tok = rag_proxy.build_ws_upstream_request(
+            "/v1/realtime", ws_headers, "http://127.0.0.1:8093",
+        ).decode("latin-1")
+        self.assertIn("Authorization: Bearer caller-key\r\n", req_tok)
+        self.assertNotIn("Origin:", req_tok)
+        self.assertNotIn("Referer:", req_tok)
+
+        # Auth gate: session or valid API key only; unauthenticated always rejected
+        class _FakeWS:
+            def __init__(self, headers, sess=None):
+                self.headers = headers
+                self._sess = sess
+
+            def _session(self):
+                return self._sess
+
+        old_key = rag_proxy.API_KEY
+        try:
+            rag_proxy.API_KEY = "unit-key"
+            self.assertFalse(rag_proxy.Handler._ws_allowed(_FakeWS({})))
+            self.assertFalse(rag_proxy.Handler._ws_allowed(_FakeWS({"Authorization": "Bearer wrong"})))
+            self.assertTrue(rag_proxy.Handler._ws_allowed(_FakeWS({"x-api-key": "unit-key"})))
+            self.assertTrue(rag_proxy.Handler._ws_allowed(_FakeWS({}, sess={"sub": "u1"})))
+            rag_proxy.API_KEY = ""
+            self.assertFalse(rag_proxy.Handler._ws_allowed(_FakeWS({})))
+            self.assertTrue(rag_proxy.Handler._ws_allowed(_FakeWS({}, sess={"sub": "u1"})))
+        finally:
+            rag_proxy.API_KEY = old_key
+
+        # Validate 101 handshake helpers: exact accept passes, missing Upgrade/accept fails
+        key = "dGhlIHNhbXBsZSBub25jZQ=="
+        accept = rag_proxy.ws_accept_value(key)
+        good = (f"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\n"
+                f"Connection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n").encode()
+        ok, code, why, _ = rag_proxy.validate_ws_upstream_response(good, key)
+        self.assertTrue(ok, why)
+        self.assertEqual(code, 101)
+        bad = b"HTTP/1.1 101 Switching Protocols\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n"
+        ok2, code2, why2, _ = rag_proxy.validate_ws_upstream_response(bad, key)
+        self.assertFalse(ok2)
+        self.assertEqual(code2, 101)
+        self.assertTrue(why2)
+
+
+    def test_ws_client_deframer_reassembles_chrome_fragments(self):
+        """Chrome fragments messages > ~131KB into continuation frames; gateway must reassemble them."""
+        runtime_dir = "/home/cloud/platform/gateway/runtime"
+        if runtime_dir not in sys.path:
+            sys.path.insert(0, runtime_dir)
+        import rag_proxy
+
+        def mframe(opcode, payload, fin=True, mask=b"\x01\x02\x03\x04"):
+            b1 = (0x80 if fin else 0) | (opcode & 0x0f)
+            n = len(payload)
+            if n < 126:
+                hdr = bytes([b1, 0x80 | n])
+            elif n < 65536:
+                hdr = bytes([b1, 0x80 | 126]) + n.to_bytes(2, "big")
+            else:
+                hdr = bytes([b1, 0x80 | 127]) + n.to_bytes(8, "big")
+            return hdr + mask + bytes(c ^ mask[i & 3] for i, c in enumerate(payload))
+
+        d = rag_proxy.WsClientDeframer()
+        full = b'{"type":"input.append","input":{"x":"' + b"A" * 300000 + b'"}}'
+        f1 = mframe(1, full[:131000], fin=False)
+        f2 = mframe(0, full[131000:262000], fin=False)
+        f3 = mframe(0, full[262000:], fin=True)
+        # split feeds arbitrarily (partial frames)
+        out = []
+        for chunk in (f1[:777], f1[777:], f2[:5], f2[5:], f3):
+            out += d.feed(chunk)
+        self.assertEqual(len(out), 1, "fragmented message must become exactly one frame")
+        self.assertEqual(d.reassembled, 1)
+        frame = out[0]
+        self.assertEqual(frame[0], 0x81, "single FIN text frame")
+        n = frame[1] & 0x7F
+        pos = 2
+        if n == 126:
+            n = int.from_bytes(frame[2:4], "big"); pos = 4
+        elif n == 127:
+            n = int.from_bytes(frame[2:10], "big"); pos = 10
+        self.assertEqual(n, len(full))
+        self.assertEqual(frame[pos:], full)
+
+        # Unfragmented frame passes through byte-identical; ping passes through during fragmentation
+        d2 = rag_proxy.WsClientDeframer()
+        one = mframe(1, b'{"type":"session.init"}', fin=True)
+        self.assertEqual(d2.feed(one), [one])
+        ping = mframe(9, b"hi", fin=True)
+        out2 = d2.feed(mframe(1, b"ab", fin=False)) + d2.feed(ping) + d2.feed(mframe(0, b"cd", fin=True))
+        self.assertEqual(len(out2), 2)
+        self.assertEqual(out2[0], ping)
+        self.assertEqual(out2[1], rag_proxy._encode_ws_frame(1, b"abcd"))
+
 
 if __name__ == "__main__":
     unittest.main()

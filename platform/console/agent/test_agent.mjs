@@ -152,6 +152,34 @@ try {
   assert.ok(bd.breakdown.assistant > 0);
   assert.equal(bd.breakdown.system + bd.breakdown.user + bd.breakdown.tools + bd.breakdown.assistant, bd.contextTokens);
 
+  // 8b. Calibrated estimator (was ~1.6K underestimate; real guest prompt is ~3K tokens)
+  const bdGuestBase = computeContextBreakdown([{ role: "user", content: "你好", timestamp: 1 }], null, "guest");
+  assert.equal(bdGuestBase.tokenSource, "estimate");
+  assert.ok(
+    bdGuestBase.contextTokens >= 2500 && bdGuestBase.contextTokens <= 3800,
+    `guest system+tools estimate should be ~3K, got ${bdGuestBase.contextTokens}`
+  );
+  // Exact usage + trailing message must estimate only the tail (not drop it or reuse stale count)
+  const bdTail = computeContextBreakdown(
+    [
+      { role: "assistant", content: [{ type: "text", text: "ok" }], usage: { input: 300, cacheRead: 1000, output: 50 }, timestamp: 1 },
+      { role: "user", content: "后续问题", timestamp: 2 },
+    ],
+    { tps: 10, live: false },
+    "guest"
+  );
+  assert.equal(bdTail.tokenSource, "usage_plus_estimate");
+  assert.ok(bdTail.contextTokens > 1350, "tail estimate should extend exact usage");
+  assert.equal(bdTail.breakdown.system + bdTail.breakdown.user + bdTail.breakdown.tools + bdTail.breakdown.assistant, bdTail.contextTokens);
+  const bdExact = computeContextBreakdown(
+    [{ role: "assistant", content: [{ type: "text", text: "ok" }], usage: { input: 300, cacheRead: 1000, output: 50 }, timestamp: 1 }],
+    null,
+    "guest"
+  );
+  assert.equal(bdExact.tokenSource, "usage");
+  assert.equal(bdExact.contextTokens, 1350);
+  assert.equal(bdExact.breakdown.system + bdExact.breakdown.user + bdExact.breakdown.tools + bdExact.breakdown.assistant, 1350);
+
   // 9. Guest tool whitelist: ONLY 6 public read-only tools, zero mutating/log/file/cmd/probe tools
   const guestTools = createOpsTools("guest", { dispatchUi: async () => ({ ok: true }), requestConfirm: async () => false });
   const guestNames = guestTools.map((t) => t.name);

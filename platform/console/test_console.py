@@ -174,8 +174,28 @@ class TestConsoleRoutesAndSafety(unittest.TestCase):
             self.assertTrue(handle_infra_request(h_ui, "GET", "/infra", auth=auth, ops=ops))
             self.assertEqual(h_ui.status, 200)
             body_html = h_ui.wfile.getvalue()
-            self.assertIn(b"SysuMirror", body_html)
+            self.assertIn(b"Mirror", body_html)
             self.assertIn(b"/infra/assets/", body_html)
+
+            # Omni Lab page: /omni HTML (own CSP allows blob/media), assets, traversal guard, 404
+            h_omni = _MockHandler("GET")
+            self.assertTrue(handle_infra_request(h_omni, "GET", "/omni", auth=auth, ops=ops))
+            self.assertEqual(h_omni.status, 200)
+            omni_html = h_omni.wfile.getvalue()
+            self.assertIn(b"/omni/assets/", omni_html)
+            omni_csp = h_omni.resp_headers.get("Content-Security-Policy", "")
+            self.assertIn("media-src 'self' blob: data:", omni_csp)
+            omni_assets = list(Path("/home/cloud/platform/console/dist/omni/assets").glob("*.js"))
+            self.assertTrue(omni_assets, "expected built Omni JS asset in dist/omni/assets")
+            h_oa = _MockHandler("GET")
+            self.assertTrue(handle_infra_request(h_oa, "GET", f"/omni/assets/{omni_assets[0].name}", auth=auth, ops=ops))
+            self.assertEqual(h_oa.status, 200)
+            h_ot = _MockHandler("GET")
+            self.assertTrue(handle_infra_request(h_ot, "GET", "/omni/assets/../index.html", auth=auth, ops=ops))
+            self.assertEqual(h_ot.status, 400)
+            h_o404 = _MockHandler("GET")
+            self.assertTrue(handle_infra_request(h_o404, "GET", "/omni/nope", auth=auth, ops=ops))
+            self.assertEqual(h_o404.status, 404)
 
             assets_dir = Path("/home/cloud/platform/console/dist/assets")
             js_files = list(assets_dir.glob("*.js"))
@@ -204,6 +224,21 @@ class TestConsoleRoutesAndSafety(unittest.TestCase):
             handle_infra_request(h_an, "GET", "/api/infra/infer/analytics?range=1h", auth=auth, ops=ops)
             self.assertEqual(h_an.status, 200)
             self.assertIn("summary", h_an.json()["data"])
+
+            # Token ledger query endpoint (public read-only GET; filter passthrough)
+            from unittest import mock as _mock
+            with _mock.patch.object(ops, "get_token_ledger", return_value={"available": True, "summary": {}, "grand_total": {}}) as _m_tl:
+                h_tok = _MockHandler("GET")
+                handle_infra_request(
+                    h_tok, "GET",
+                    "/api/infra/tokens?period=qwen4_unc_q8&from=2026-12-25&to=2026-12-27&model=qwen4-35ba3b",
+                    oauth_session_fn=lambda: sso_claims, auth=auth, ops=ops,
+                )
+                self.assertEqual(h_tok.status, 200)
+                self.assertEqual(h_tok.json()["data"]["available"], True)
+                _m_tl.assert_called_once_with(
+                    period="qwen4_unc_q8", date_from="2026-12-25", date_to="2026-12-27", model="qwen4-35ba3b"
+                )
 
             h_rq = _MockHandler("GET", headers={"Authorization": "Bearer tok-xyz"})
             handle_infra_request(h_rq, "GET", "/api/infra/infer/requests?limit=2", auth=auth, ops=ops)
@@ -297,6 +332,206 @@ class TestConsoleRoutesAndSafety(unittest.TestCase):
                 self.assertEqual(h3.status, 200)
                 self.assertEqual(captured["role"], "admin")
                 self.assertEqual(captured["owner"], "admin")
+
+
+class TestActionPresetsAndRunner(unittest.TestCase):
+    def test_validate_config_and_summary(self):
+        from console.test_runner import TestRunner, validate_config, summarize_items
+        with tempfile.TemporaryDirectory() as td:
+            r = TestRunner(runs_dir=Path(td) / "runs")
+            ids = [p["id"] for p in r.presets()["presets"]]
+            self.assertEqual(ids, ["concurrent_prompt", "concurrent_tool", "concurrent_mixed", "concurrent_long", "claude_procs"])
+            self.assertEqual(validate_config("concurrent_prompt", {"concurrency": 3, "max_tokens": 64})["concurrency"], 3)
+            self.assertEqual(validate_config("concurrent_tool", {"concurrency": 2})["prompt_size"], "short")
+            self.assertEqual(validate_config("claude_procs", {"processes": 2, "tools": "none"})["processes"], 2)
+            for preset, bad in (
+                ("concurrent_prompt", {"concurrency": 0}),
+                ("concurrent_prompt", {"concurrency": 99}),
+                ("concurrent_long", {"concurrency": 9}),
+                ("claude_procs", {"processes": 9}),
+                ("claude_procs", {"prompt_preset": "custom", "custom_prompt": ""}),
+                ("unknown", {}),
+            ):
+                with self.assertRaises(ValueError, msg=f"{preset} {bad}"):
+                    validate_config(preset, bad)
+        summary = summarize_items(
+            [
+                {"ok": True, "kind": "prompt", "ttft_s": 0.2, "speed_tok_s": 100.0, "completion_tokens": 100, "prompt_tokens": 50, "wall_s": 1.2},
+                {"ok": True, "kind": "tool", "ttft_s": 0.4, "speed_tok_s": 80.0, "completion_tokens": 80, "prompt_tokens": 60, "wall_s": 1.5},
+                {"ok": False, "kind": "prompt", "error": "boom", "ttft_s": 0.0, "speed_tok_s": 0.0, "completion_tokens": 0, "prompt_tokens": 0, "wall_s": 0.1},
+            ],
+            wall_s=2.0,
+        )
+        self.assertEqual(summary["total"], 3)
+        self.assertEqual(summary["ok"], 2)
+        self.assertEqual(summary["errors"], 1)
+        self.assertEqual(summary["aggregate_tok_s"], 90.0)
+        self.assertEqual(summary["ttft_s"]["p50"], 0.3)
+
+    def test_test_routes_admin_only_and_validation(self):
+        from unittest import mock
+        from console.test_runner import TestRunner
+        with tempfile.TemporaryDirectory() as td:
+            auth = ConsoleAuth(token_file=Path(td) / "t.txt", admins_file=Path(td) / "a.json", env_token="tok-xyz")
+            ops = ConsoleOps(audit_log=Path(td) / "audit.jsonl")
+            ops.test_runner = TestRunner(runs_dir=Path(td) / "runs")
+            h_guest = _MockHandler("GET")
+            handle_infra_request(h_guest, "GET", "/api/infra/test/presets", auth=auth, ops=ops)
+            self.assertEqual(h_guest.status, 403)
+            h_gpost = _MockHandler("POST", body=b'{"preset_id":"concurrent_prompt"}')
+            handle_infra_request(h_gpost, "POST", "/api/infra/test/runs", auth=auth, ops=ops)
+            self.assertEqual(h_gpost.status, 403)
+
+            h_ok = _MockHandler("GET", headers={"Authorization": "Bearer tok-xyz"})
+            handle_infra_request(h_ok, "GET", "/api/infra/test/presets", auth=auth, ops=ops)
+            self.assertEqual(h_ok.status, 200)
+            self.assertTrue(h_ok.json()["ok"])
+            self.assertTrue(h_ok.json()["data"]["presets"])
+
+            h_bad = _MockHandler("POST", headers={"Authorization": "Bearer tok-xyz"},
+                                 body=json.dumps({"preset_id": "nope", "config": {}}).encode())
+            handle_infra_request(h_bad, "POST", "/api/infra/test/runs", auth=auth, ops=ops)
+            self.assertEqual(h_bad.status, 400)
+
+            h_bad2 = _MockHandler("POST", headers={"Authorization": "Bearer tok-xyz"},
+                                  body=json.dumps({"preset_id": "concurrent_prompt", "config": {"concurrency": 99}}).encode())
+            handle_infra_request(h_bad2, "POST", "/api/infra/test/runs", auth=auth, ops=ops)
+            self.assertEqual(h_bad2.status, 400)
+
+            fake_rec = {"id": "test-fake", "preset_id": "concurrent_prompt", "preset_name": "并发 Prompt", "config": {}, "state": "queued", "summary": None}
+            with mock.patch.object(ops.test_runner, "start", return_value=fake_rec) as fake_start:
+                h_start = _MockHandler("POST", headers={"Authorization": "Bearer tok-xyz"},
+                                       body=json.dumps({"preset_id": "concurrent_prompt", "config": {"concurrency": 2}}).encode())
+                handle_infra_request(h_start, "POST", "/api/infra/test/runs", auth=auth, ops=ops)
+                self.assertEqual(h_start.status, 200)
+                self.assertEqual(h_start.json()["data"]["id"], "test-fake")
+                self.assertTrue(fake_start.called)
+
+            h_miss = _MockHandler("GET", headers={"Authorization": "Bearer tok-xyz"})
+            handle_infra_request(h_miss, "GET", "/api/infra/test/runs/nope", auth=auth, ops=ops)
+            self.assertEqual(h_miss.status, 404)
+
+            h_cancel = _MockHandler("POST", headers={"Authorization": "Bearer tok-xyz"}, body=b"{}")
+            handle_infra_request(h_cancel, "POST", "/api/infra/test/runs/nope/cancel", auth=auth, ops=ops)
+            self.assertEqual(h_cancel.status, 404)
+
+
+class TestTokenLedger(unittest.TestCase):
+    def _make_db(self, td: Path) -> Path:
+        import sqlite3
+        from console import token_ledger as tl
+
+        db = td / "infer.db"
+        con = sqlite3.connect(str(db))
+        con.execute(
+            """CREATE TABLE infer(
+                 id TEXT, ts REAL, iso TEXT, model TEXT, lane_label TEXT, state TEXT, http_status INTEGER,
+                 prompt_tokens INTEGER, cached_tokens INTEGER, completion_tokens INTEGER,
+                 ttft_ms REAL, decode_tok_s REAL, total_ms REAL)"""
+        )
+        rows = [
+            # ts, lane_label, model, state, http_status, p, c, o, ttft, dec, id
+            (tl.B1 - 100, "普道", "strata-b", "completed", 200, 100, 20, 10, 200.0, 90.0, "r-q38-1"),
+            (tl.B1 - 50, "快道", "strata-a", "completed", 200, 50, 0, 5, 100.0, 80.0, "r-q38-2"),
+            (tl.B1 - 1000, "xiaoqiu", "xiaoqiu", "completed", 200, 40, 0, 4, 50.0, 60.0, "r-xq"),
+            (tl.B1 - 500, "strata", "strata", "completed", 200, 70, 0, 0, None, None, "r-other"),
+            (tl.HY4_START + 10, "快道", "strata-a", "completed", 200, 30, 0, 7, 70.0, 50.0, "r-hy4"),
+            (tl.B1 + 10, "Qwen4 池", "qwen4-35ba3b", "completed", 200, 1000, 500, 100, 300.0, 150.0, "r-q4iq3"),
+            (tl.B1 + 20, "Qwen4 池", "qwen4-35ba3b", "error", None, None, None, None, None, None, "r-err"),
+            (tl.B2 + 10, "Qwen4 池", "qwen4-35ba3b", "completed", 200, 2000, 1500, 200, 400.0, 170.0, "r-q4"),
+            (tl.B3 + 10, "Qwen4 池", "qwen4-35ba3b", "completed", 200, 3000, 2000, 300, 500.0, 180.0, "r-q8"),
+        ]
+        for i, (ts, ll, model, state, http, p, c, o, ttft, dec, rid) in enumerate(rows):
+            con.execute(
+                "INSERT INTO infer(id, ts, iso, model, lane_label, state, http_status, prompt_tokens, "
+                "cached_tokens, completion_tokens, ttft_ms, decode_tok_s, total_ms) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                (rid, ts, "2026-12-27 00:00:00", model, ll, state, http, p, c, o, ttft, dec, 1000.0),
+            )
+        con.commit()
+        con.close()
+        return db
+
+    def test_periods_totals_and_filters(self):
+        from console.token_ledger import get_token_ledger
+        with tempfile.TemporaryDirectory() as td:
+            db = self._make_db(Path(td))
+            d = get_token_ledger(db_path=db)
+            self.assertTrue(d["available"])
+            g = d["grand_total"]
+            self.assertEqual(g["requests"], 9)
+            self.assertEqual(g["completion_tokens"], 10 + 5 + 4 + 0 + 7 + 100 + 200 + 300)
+            self.assertEqual(g["prompt_tokens"], 100 + 50 + 40 + 70 + 30 + 1000 + 2000 + 3000)
+            self.assertEqual(g["cached_tokens"], 20 + 500 + 1500 + 2000)
+            self.assertEqual(g["total_tokens"], g["prompt_tokens"] + g["completion_tokens"])
+            self.assertEqual(g["errors"], 1)
+            self.assertEqual(g["missing_token_rows"], 1)
+            pm = {p["id"]: p["stats"] for p in d["periods"]}
+            self.assertEqual(pm["qwen38"]["requests"], 2)
+            self.assertEqual(pm["qwen38"]["completion_tokens"], 15)
+            self.assertEqual(pm["xiaoqiu"]["completion_tokens"], 4)
+            self.assertEqual(pm["hy4"]["completion_tokens"], 7)
+            self.assertEqual(pm["other"]["prompt_tokens"], 70)
+            self.assertEqual(pm["qwen4_iq3"]["requests"], 2)
+            self.assertEqual(pm["qwen4_iq3"]["completion_tokens"], 100)
+            self.assertEqual(pm["qwen4_unc_q4"]["completion_tokens"], 200)
+            self.assertEqual(pm["qwen4_unc_q8"]["completion_tokens"], 300)
+            self.assertTrue(d["coverage"]["note"])
+            self.assertEqual(d["filters"]["models"][:1], ["qwen4-35ba3b"])
+
+            # Filter by period
+            f = get_token_ledger(period="qwen4_unc_q8", db_path=db)
+            self.assertTrue(f["filters"]["active"])
+            self.assertEqual(f["summary"]["requests"], 1)
+            self.assertEqual(f["summary"]["completion_tokens"], 300)
+            self.assertEqual(len(f["daily"]), 1)
+
+            # Filter by requested model alias
+            f2 = get_token_ledger(model="qwen4-35ba3b", db_path=db)
+            self.assertEqual(f2["summary"]["requests"], 4)
+            self.assertEqual(f2["summary"]["completion_tokens"], 600)
+            self.assertEqual(len(f2["by_model"]), 1)
+
+            # Date range filter (Beijing day 2026-12-12 contains B2 row)
+            d2 = "2026-12-12"
+            f3 = get_token_ledger(date_from=d2, date_to=d2, db_path=db)
+            self.assertEqual(f3["summary"]["requests"], 1)
+            self.assertEqual(f3["summary"]["completion_tokens"], 200)
+            self.assertEqual(f3["daily"][0]["date"], d2)
+
+            with self.assertRaises(ValueError):
+                get_token_ledger(period="nope", db_path=db)
+            with self.assertRaises(ValueError):
+                get_token_ledger(date_from="bad-date", db_path=db)
+
+    def test_cached_tokens_clamped_to_prompt(self):
+        """cached_tokens is a strict subset of prompt_tokens; engine over-reports must not exceed 100%."""
+        import sqlite3
+        from console.token_ledger import get_token_ledger
+
+        with tempfile.TemporaryDirectory() as td:
+            db = Path(td) / "infer.db"
+            con = sqlite3.connect(str(db))
+            con.execute(
+                """CREATE TABLE infer(
+                     id TEXT, ts REAL, iso TEXT, model TEXT, lane_label TEXT, state TEXT, http_status INTEGER,
+                     prompt_tokens INTEGER, cached_tokens INTEGER, completion_tokens INTEGER,
+                     ttft_ms REAL, decode_tok_s REAL, total_ms REAL)"""
+            )
+            con.execute(
+                "INSERT INTO infer(id, ts, iso, model, lane_label, state, http_status, prompt_tokens, "
+                "cached_tokens, completion_tokens, ttft_ms, decode_tok_s, total_ms) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                ("r-over", 1798728000.0, "2026-12-31 00:00:00", "qwen4-35ba3b", "Qwen4 池", "completed", 200,
+                 100, 180, 25, 100.0, 80.0, 500.0),
+            )
+            con.commit()
+            con.close()
+            d = get_token_ledger(db_path=db)
+            g = d["grand_total"]
+            self.assertEqual(g["prompt_tokens"], 100)
+            self.assertEqual(g["cached_tokens"], 100)
+            self.assertLessEqual(g["prefix_hit_pct"], 100.0)
+            self.assertEqual(g["total_tokens"], 125)
+            self.assertTrue(any("累计消耗" in n for n in d["notes"]))
 
 
 if __name__ == "__main__":

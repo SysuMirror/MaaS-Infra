@@ -17,6 +17,7 @@ import {
   watchJob,
 } from "../stores/console";
 import TopologyMap from "../components/TopologyMap.vue";
+import { routeIconPath } from "../utils/icons";
 
 const visibleRoutes = computed(() => (store.isAdmin ? ROUTES : ROUTES.filter((r) => PUBLIC_ROUTES.has(r.id))));
 const ov = computed(() => store.overview || {});
@@ -26,15 +27,6 @@ const hasCrit = computed(() => alerts.value.some((a) => a.severity === "critical
 const routing = ref(null);
 
 const tabMap = { cluster: "services", gov: "governance" };
-
-const iconPaths = {
-  overview: "M3 13h8V3H3v10zm0 8h8v-6H3v6zm10 0h8V11h-8v10zm0-18v6h8V3h-8z",
-  gpu: "M4 6h16v12H4V6zm3 3v6h10V9H7zm2 2h2v2H9v-2zm4 0h2v2h-2v-2z",
-  infer: "M3 17l6-6 4 4 8-8v5h2V3h-9v2h5l-6 6-4-4-7 7 1 3z",
-  services: "M4 6h16v4H4V6zm0 8h16v4H4v-4zm2 1.5v1h2v-1H6zm0-8v1h2v-1H6z",
-  governance: "M12 2L4 5v6.09c0 5.05 3.41 9.76 8 10.91 4.59-1.15 8-5.86 8-10.91V5l-8-3z",
-  logs: "M4 5h16v2H4V5zm0 4h16v2H4V9zm0 4h12v2H4v-2zm0 4h9v2H4v-2z",
-};
 
 const gpus = computed(() => ov.value.gpus || []);
 const sparkCard = computed(() => (ov.value.cluster?.spark?.cards || [])[0] || null);
@@ -120,7 +112,7 @@ onMounted(async () => {
     </div>
 
     <!-- Organic 3-Column Floating Squircle Spatial Hub -->
-    <section class="spatial-hub">
+    <section class="spatial-hub" aria-label="系统总览面板" data-view="overview" data-testid="overview-hub">
       <!-- LEFT COLUMN: Floating Vertical Nav Card + Latest Requests -->
       <div class="sp-col sp-col-left">
         <aside class="squircle">
@@ -129,26 +121,38 @@ onMounted(async () => {
               <img :src="'/web/logo.svg'" alt="" @error="$event.target.style.display = 'none'" />
             </div>
             <div>
-              <span class="nav-card-title">SysuMirror</span>
+              <span class="nav-card-title">Mirror</span>
               <span class="nav-card-sub">Infra</span>
             </div>
           </div>
 
           <div class="nav-group-label">CONSOLE</div>
-          <nav class="vnav-list">
+          <nav class="vnav-list" aria-label="总览侧边导航">
             <button
               v-for="r in visibleRoutes"
               :key="r.id"
+              type="button"
               class="vnav-item"
               :class="{ active: store.route === r.id }"
+              :aria-current="store.route === r.id ? 'page' : undefined"
+              :data-testid="`hub-nav-${r.id}`"
               @click="navigate(r.id)"
             >
               <svg viewBox="0 0 24 24" width="17" height="17" fill="currentColor" aria-hidden="true">
-                <path :d="iconPaths[r.id]" />
+                <path :d="routeIconPath(r.id)" />
               </svg>
               <span>{{ r.label }}</span>
             </button>
           </nav>
+
+          <div class="vnav-list" style="margin-top:10px">
+            <a href="/omni" class="vnav-item" title="MiniCPM-o 5.5 全模态体验页" data-testid="hub-nav-omni">
+              <svg viewBox="0 0 24 24" width="17" height="17" fill="currentColor" aria-hidden="true">
+                <path :d="routeIconPath('omni')" />
+              </svg>
+              <span>全模态体验</span>
+            </a>
+          </div>
 
           <div class="vnav-foot">
             <button
@@ -204,7 +208,7 @@ onMounted(async () => {
       <!-- CENTER COLUMN: GPU Cluster + ★ Center Logo Hero ★ + Floating Icon Dock + 24h Traffic -->
       <div class="sp-col sp-col-center">
         <!-- Top Center: GPU Cluster Glass Card -->
-        <article class="squircle clickable-card" @click="navigate('gpu')">
+        <article class="squircle clickable-card" role="button" tabindex="0" aria-label="查看显卡集群详情" data-testid="hub-gpu-card" @click="navigate('gpu')" @keydown.enter.prevent="navigate('gpu')">
           <div class="sp-title-row">
             <h3>显卡集群</h3>
             <span class="pill info mono">3×4090D{{ sparkCard ? " + GB10" : "" }}</span>
@@ -237,10 +241,10 @@ onMounted(async () => {
         <!-- ★ CENTER HERO IDENTITY SQUIRCLE ★ -->
         <article class="squircle hero-squircle">
           <div class="hero-medallion">
-            <img :src="'/web/logo.svg'" alt="SysuMirror" @error="$event.target.style.display = 'none'" />
+            <img :src="'/web/logo.svg'" alt="Mirror" @error="$event.target.style.display = 'none'" />
           </div>
           <h1 class="hero-greeting">
-            SysuMirror <span>Infra</span>
+            Mirror <span>Infra</span>
           </h1>
           <div class="hero-sub">
             <span class="dot" :class="!llmUp ? 'err' : hasCrit ? 'err' : alerts.length ? 'warn' : 'ok'"></span>
@@ -278,7 +282,7 @@ onMounted(async () => {
         </div>
 
         <!-- Bottom Center: 24h Traffic & Cache Squircle -->
-        <article class="squircle clickable-card" @click="navigate('infer')">
+        <article class="squircle clickable-card" role="button" tabindex="0" aria-label="查看 24 小时推理与缓存详情" data-testid="hub-infer-card" @click="navigate('infer')" @keydown.enter.prevent="navigate('infer')">
           <div class="sp-title-row">
             <h3>24h 推理与缓存</h3>
             <span class="pill ok mono">{{ a24.success_rate_pct ?? 100 }}%</span>
@@ -318,8 +322,8 @@ onMounted(async () => {
           <span class="muted mono" style="font-size:12px">{{ nowDateStr }}</span>
         </div>
 
-        <!-- Retro-Modern Inset LCD Speed Bezel (like lvyovo-wiki 02:32 clock!) -->
-        <article class="squircle lcd-card clickable-card" @click="navigate('infer')">
+        <!-- Retro-Modern Inset LCD Speed Bezel -->
+        <article class="squircle lcd-card clickable-card" role="button" tabindex="0" aria-label="查看实时解码速度详情" data-testid="hub-speed-card" @click="navigate('infer')" @keydown.enter.prevent="navigate('infer')">
           <div class="lcd-inner">
             <div class="lcd-digits">
               {{ (lt.predicted_per_second || 0).toFixed(1) }}<small>t/s</small>
@@ -332,8 +336,8 @@ onMounted(async () => {
           </div>
         </article>
 
-        <!-- Services & Cross-Node Matrix (like calendar card!) -->
-        <article class="squircle clickable-card" @click="navigate('services')">
+        <!-- Services & Cross-Node Matrix -->
+        <article class="squircle clickable-card" role="button" tabindex="0" aria-label="查看服务与节点详情" data-testid="hub-services-card" @click="navigate('services')" @keydown.enter.prevent="navigate('services')">
           <div class="sp-title-row">
             <h3>服务与节点</h3>
             <span class="pill ok mono">{{ supRunning }}/{{ supList.length }} 运行</span>

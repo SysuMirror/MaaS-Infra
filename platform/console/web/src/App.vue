@@ -16,6 +16,8 @@ import LoginView from "./views/LoginView.vue";
 import OverviewView from "./views/OverviewView.vue";
 import GpuView from "./views/GpuView.vue";
 import InferView from "./views/InferView.vue";
+import TokensView from "./views/TokensView.vue";
+import TestView from "./views/TestView.vue";
 import ServicesView from "./views/ServicesView.vue";
 import GovernanceView from "./views/GovernanceView.vue";
 import LogsView from "./views/LogsView.vue";
@@ -27,6 +29,7 @@ import RequestDrawer from "./components/RequestDrawer.vue";
 import CommandPalette from "./components/CommandPalette.vue";
 import GlassSelect from "./components/ui/GlassSelect.vue";
 import Icon from "./components/ui/Icon.vue";
+import { routeIconPath } from "./utils/icons";
 
 const refreshOptions = [
   { value: 3000, label: "3s 刷新" },
@@ -41,18 +44,11 @@ const viewMap = {
   overview: OverviewView,
   gpu: GpuView,
   infer: InferView,
+  tokens: TokensView,
+  test: TestView,
   services: ServicesView,
   governance: GovernanceView,
   logs: LogsView,
-};
-
-const iconPaths = {
-  overview: "M3 13h8V3H3v10zm0 8h8v-6H3v6zm10 0h8V11h-8v10zm0-18v6h8V3h-8z",
-  gpu: "M4 6h16v12H4V6zm3 3v6h10V9H7zm2 2h2v2H9v-2zm4 0h2v2h-2v-2z",
-  infer: "M3 17l6-6 4 4 8-8v5h2V3h-9v2h5l-6 6-4-4-7 7 1 3z",
-  services: "M4 6h16v4H4V6zm0 8h16v4H4v-4zm2 1.5v1h2v-1H6zm0-8v1h2v-1H6z",
-  governance: "M12 2L4 5v6.09c0 5.05 3.41 9.76 8 10.91 4.59-1.15 8-5.86 8-10.91V5l-8-3z",
-  logs: "M4 5h16v2H4V5zm0 4h16v2H4V9zm0 4h12v2H4v-2zm0 4h9v2H4v-2z",
 };
 
 const visibleRoutes = computed(() => (store.isAdmin ? ROUTES : ROUTES.filter((r) => PUBLIC_ROUTES.has(r.id))));
@@ -97,18 +93,21 @@ onMounted(() => {
     <!-- Floating Capsule Topbar: hidden on Desktop Hub (left floating glass card takes over), visible on sub-pages & mobile -->
     <div class="topbar-wrap" :class="{ 'mobile-only': isHub }">
       <header class="topbar">
-        <div class="brand" @click="navigate('overview')">
+        <button type="button" class="brand" aria-label="返回 Mirror Infra 总览" data-testid="nav-brand" @click="navigate('overview')">
           <img :src="'/web/logo.svg'" alt="" @error="$event.target.style.display = 'none'" />
-          <span class="brand-full">SysuMirror</span>
+          <span class="brand-full">Mirror</span>
           <span class="brand-short">Infra</span>
-        </div>
+        </button>
 
-        <nav class="nav desktop-only">
+        <nav class="nav desktop-only" aria-label="主导航">
           <button
             v-for="r in visibleRoutes"
             :key="r.id"
+            type="button"
             class="nav-btn"
             :class="{ active: store.route === r.id }"
+            :aria-current="store.route === r.id ? 'page' : undefined"
+            :data-testid="`nav-${r.id}`"
             @click="navigate(r.id)"
           >
             {{ r.label }}
@@ -122,14 +121,16 @@ onMounted(() => {
             <Icon name="search" :size="14" />
             <kbd>⌘K</kbd>
           </button>
-          <div class="status-chip">
-            <span class="dot" :class="statusInfo.cls"></span>
+          <div class="status-chip" role="status" aria-live="polite" data-testid="cluster-status" :data-status="statusInfo.cls">
+            <span class="dot" :class="statusInfo.cls" aria-hidden="true"></span>
             <span>{{ statusInfo.text }}</span>
           </div>
           <GlassSelect
             class="desktop-only"
             size="sm"
             min-width="88px"
+            aria-label="自动刷新频率"
+            data-testid="refresh-interval"
             :model-value="store.refreshMs"
             :options="refreshOptions"
             @change="onIntervalChange"
@@ -145,17 +146,30 @@ onMounted(() => {
           >
             <Icon :name="store.theme === 'dark' ? 'sun' : 'moon'" :size="15" />
           </button>
+          <a class="btn sm desktop-only" href="/omni" title="MiniCPM-o 全模态体验页" aria-label="打开 MiniCPM-o 全模态体验页" data-testid="nav-omni">
+            <Icon name="spark" :size="13" />
+            <span>全模态</span>
+          </a>
           <a class="btn icon-btn desktop-only" href="/#chat" title="返回主站" aria-label="返回主站">
             <Icon name="home" :size="15" />
           </a>
           <button v-if="store.isAdmin" class="btn icon-btn desktop-only" title="退出管理员" aria-label="退出管理员" @click="logout">
             <Icon name="logout" :size="15" />
           </button>
-          <button v-else class="btn sm primary desktop-only" title="登录管理员解锁运维控制" @click="store.loginModalOpen = true">
+          <button v-else class="btn sm primary desktop-only" title="管理员登录" @click="store.loginModalOpen = true">
             <Icon name="lock" :size="13" />
             <span>管理员</span>
           </button>
-          <button class="btn icon-btn mobile-only" title="更多" aria-label="更多" @click="mobileMenuOpen = !mobileMenuOpen">
+          <button
+            type="button"
+            class="btn icon-btn mobile-only"
+            title="更多"
+            aria-label="打开快捷菜单"
+            aria-haspopup="menu"
+            :aria-expanded="mobileMenuOpen"
+            data-testid="mobile-menu-trigger"
+            @click="mobileMenuOpen = !mobileMenuOpen"
+          >
             <Icon name="more" :size="16" />
           </button>
         </div>
@@ -164,7 +178,7 @@ onMounted(() => {
 
     <!-- Mobile utility popover -->
     <div v-if="mobileMenuOpen" class="mobile-menu-mask" @click="mobileMenuOpen = false">
-      <div class="mobile-menu" @click.stop>
+      <div class="mobile-menu" role="dialog" aria-label="快捷菜单" @click.stop>
         <div v-if="actorLabel" class="mm-user">当前账号：<strong>{{ actorLabel }}</strong></div>
         <div class="mm-row">
           <span>刷新频率</span>
@@ -181,6 +195,7 @@ onMounted(() => {
             切换{{ store.theme === "dark" ? "浅色" : "深色" }}
           </button>
           <button class="btn sm" @click="store.cmdOpen = true; mobileMenuOpen = false">快捷命令</button>
+          <a class="btn sm" href="/omni">MiniCPM-o 全模态体验</a>
           <a class="btn sm" href="/#chat">返回主站</a>
           <button v-if="store.isAdmin" class="btn sm danger" @click="mobileMenuOpen = false; logout()">退出管理员</button>
           <button v-else class="btn sm primary" @click="mobileMenuOpen = false; store.loginModalOpen = true">管理员登录</button>
@@ -188,7 +203,7 @@ onMounted(() => {
       </div>
     </div>
 
-    <main class="shell" :class="{ 'hub-mode': isHub }">
+    <main class="shell" :class="{ 'hub-mode': isHub }" :data-route="store.route" :data-auth="store.isAdmin ? 'admin' : 'guest'">
       <Transition name="view-spring" mode="out-in">
         <component :is="activeComponent" :key="store.route" />
       </Transition>
@@ -199,12 +214,15 @@ onMounted(() => {
       <button
         v-for="r in visibleRoutes"
         :key="r.id"
+        type="button"
         class="mtab"
         :class="{ active: store.route === r.id }"
+        :aria-current="store.route === r.id ? 'page' : undefined"
+        :data-testid="`mob-nav-${r.id}`"
         @click="navigate(r.id)"
       >
         <svg viewBox="0 0 24 24" width="18" height="18" fill="currentColor" aria-hidden="true">
-          <path :d="iconPaths[r.id]" />
+          <path :d="routeIconPath(r.id)" />
         </svg>
         <span>{{ r.label }}</span>
       </button>

@@ -26,6 +26,15 @@ export const infraApi = {
   overview: () => request("/api/infra/overview"),
   timeseries: () => request("/api/infra/timeseries"),
   inferAnalytics: (range = "24h") => request(`/api/infra/infer/analytics?range=${encodeURIComponent(range)}`),
+  tokens: ({ period = "", from = "", to = "", model = "" } = {}) => {
+    const qs = new URLSearchParams();
+    if (period) qs.set("period", period);
+    if (from) qs.set("from", from);
+    if (to) qs.set("to", to);
+    if (model) qs.set("model", model);
+    const q = qs.toString();
+    return request(`/api/infra/tokens${q ? "?" + q : ""}`);
+  },
   inferRequests: ({ q = "", model = "", errors_only = false, limit = 40, offset = 0 } = {}) =>
     request(
       `/api/infra/infer/requests?q=${encodeURIComponent(q)}&model=${encodeURIComponent(model)}&errors_only=${
@@ -34,16 +43,6 @@ export const infraApi = {
     ),
   inferRequestDetail: (id) => request(`/api/infra/infer/requests/${encodeURIComponent(id)}`),
   routing: () => request("/api/infra/routing"),
-  searchHotlist: () => apiFetch("/api/infra/search/hotlist"),
-  searchHotlistRefresh: () => apiFetch("/api/infra/search/hotlist/refresh", { method: "POST" }),
-  searchAudit: (channel = "", q = "", limit = 50) => apiFetch(`/api/infra/search/audit?channel=${encodeURIComponent(channel)}&q=${encodeURIComponent(q)}&limit=${limit}`),
-  searchStats: () => request("/api/infra/search/stats"),
-  searchIngestUrl: (url) =>
-    request("/api/infra/search/ingest", { method: "POST", body: JSON.stringify({ url }) }),
-  searchIndexDocs: () =>
-    request("/api/infra/search/ingest", { method: "POST", body: JSON.stringify({ action: "index_docs" }) }),
-  searchClearCache: () =>
-    request("/api/infra/search/cache/clear", { method: "POST", body: "{}" }),
   storage: (force = false) => request(`/api/infra/storage?force=${force ? "1" : "0"}`),
   releases: () => request("/api/infra/releases"),
   config: () => request("/api/infra/config"),
@@ -81,6 +80,12 @@ export const infraApi = {
   saveAlertThresholds: (thresholds) =>
     request("/api/infra/alerts/thresholds", { method: "POST", body: JSON.stringify({ thresholds }) }),
   runDiag: (kind) => request("/api/infra/diag", { method: "POST", body: JSON.stringify({ kind }) }),
+  testPresets: () => request("/api/infra/test/presets"),
+  testRuns: (limit = 20) => request(`/api/infra/test/runs?limit=${limit}`),
+  testRun: (id) => request(`/api/infra/test/runs/${encodeURIComponent(id)}`),
+  testStart: (payload) => request("/api/infra/test/runs", { method: "POST", body: JSON.stringify(payload) }),
+  testCancel: (id) =>
+    request(`/api/infra/test/runs/${encodeURIComponent(id)}/cancel`, { method: "POST", body: "{}" }),
   agentHealth: () => request("/api/infra/agent/health"),
   agentSessions: () => request("/api/infra/agent/sessions"),
   agentCreateSession: (payload = {}) =>

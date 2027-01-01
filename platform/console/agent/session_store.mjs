@@ -24,16 +24,51 @@ import { createOpsTools, describeConfirmation, requiresConfirmation } from "./to
 
 export const CONTEXT_WINDOW_TOKENS = 131072;
 
-// Rough hybrid CJK/ASCII token estimator (~1.8 chars/token for mixed Chinese + JSON/code)
+// Token estimator calibrated to the gateway's window_guard config
+// (platform/gateway/runtime/config.json: tok_per_char_cjk=1.05, tok_per_char_digit=1.05,
+//  tok_per_char_other=0.7). The previous 0.72/0.28 heuristic under-counted mixed
+// Chinese + JSON/tool-schema prompts by ~1.9x (guest system+tools read 1.6K instead of ~3K).
 function estimateStrTokens(s) {
   if (!s) return 0;
   const str = String(s);
   let cjk = 0;
+  let digit = 0;
   for (let i = 0; i < str.length; i++) {
-    if (str.charCodeAt(i) > 0x2e7f) cjk += 1;
+    const code = str.charCodeAt(i);
+    if (code > 0x2e7f) cjk += 1;
+    else if (code >= 48 && code <= 57) digit += 1;
   }
-  const ascii = str.length - cjk;
-  return Math.ceil(cjk * 0.72 + ascii * 0.28);
+  const other = str.length - cjk - digit;
+  return Math.ceil(cjk * 1.05 + digit * 1.05 + other * 0.7);
+}
+
+function estimateMessageTokens(m) {
+  const out = { user: 0, tools: 0, assistant: 0 };
+  if (!m || typeof m !== "object") return out;
+  if (m.role === "user") {
+    if (typeof m.content === "string") {
+      out.user += estimateStrTokens(m.content) + 4;
+    } else if (Array.isArray(m.content)) {
+      for (const b of m.content) {
+        if (!b) continue;
+        if (b.type === "text") out.user += estimateStrTokens(b.text);
+        else if (b.type === "image") out.user += 768;
+      }
+      out.user += 4;
+    }
+  } else if (m.role === "toolResult") {
+    const txt = (m.content || []).map((c) => c.text || "").join("\n");
+    out.tools += estimateStrTokens(txt) + 8;
+  } else if (m.role === "assistant") {
+    const blocks = Array.isArray(m.content) ? m.content : [];
+    for (const b of blocks) {
+      if (!b) continue;
+      if (b.type === "thinking") out.assistant += estimateStrTokens(b.thinking);
+      else if (b.type === "text") out.assistant += estimateStrTokens(b.text);
+      else if (b.type === "toolCall") out.tools += estimateStrTokens(b.name + JSON.stringify(b.arguments || {})) + 12;
+    }
+  }
+  return out;
 }
 
 function staticPromptToolsTokens(role = "admin") {
@@ -58,59 +93,54 @@ export function computeContextBreakdown(rawMessages, lastMetrics = null, role = 
   const msgs = Array.isArray(rawMessages) ? rawMessages : [];
   const activeMsgs = sanitizeContextMessages(msgs, CONTEXT_WINDOW_MSGS);
 
-  let estUser = 0;
-  let estTools = 0;
-  let estAssistant = 0;
   let latestUsage = null;
-
-  for (const m of activeMsgs) {
-    if (m.role === "user") {
-      if (typeof m.content === "string") {
-        estUser += estimateStrTokens(m.content) + 4;
-      } else if (Array.isArray(m.content)) {
-        for (const b of m.content) {
-          if (b.type === "text") estUser += estimateStrTokens(b.text);
-          else if (b.type === "image") estUser += 768;
-        }
-        estUser += 4;
-      }
-    } else if (m.role === "toolResult") {
-      const txt = (m.content || []).map((c) => c.text || "").join("\n");
-      estTools += estimateStrTokens(txt) + 8;
-    } else if (m.role === "assistant") {
-      if (m.usage && (m.usage.input || 0) + (m.usage.cacheRead || 0) + (m.usage.output || 0) > 0) {
-        latestUsage = m.usage;
-      }
-      const blocks = Array.isArray(m.content) ? m.content : [];
-      for (const b of blocks) {
-        if (b.type === "thinking") estAssistant += estimateStrTokens(b.thinking);
-        else if (b.type === "text") estAssistant += estimateStrTokens(b.text);
-        else if (b.type === "toolCall") estTools += estimateStrTokens(b.name + JSON.stringify(b.arguments || {})) + 12;
-      }
+  let usageIdx = -1;
+  for (let i = 0; i < activeMsgs.length; i++) {
+    const m = activeMsgs[i];
+    if (m?.role !== "assistant" || !m.usage) continue;
+    const u = m.usage;
+    if ((u.input || 0) + (u.cacheRead || 0) + (u.output || 0) + (u.cacheWrite || 0) > 0) {
+      latestUsage = u;
+      usageIdx = i;
     }
+  }
+
+  // Messages covered by the latest exact usage vs. trailing messages added afterwards
+  // (a new user turn, a tool result, or the in-flight assistant placeholder).
+  let before = { user: 0, tools: 0, assistant: 0 };
+  let tail = { user: 0, tools: 0, assistant: 0 };
+  for (let i = 0; i < activeMsgs.length; i++) {
+    const e = estimateMessageTokens(activeMsgs[i]);
+    const dst = usageIdx >= 0 && i > usageIdx ? tail : before;
+    dst.user += e.user;
+    dst.tools += e.tools;
+    dst.assistant += e.assistant;
   }
 
   const staticBase = role === "guest" ? STATIC_SYSTEM_TOOLS_TOKENS.guest : STATIC_SYSTEM_TOOLS_TOKENS.admin;
   const estSystem = msgs.length > 0 ? staticBase : 0;
-  const estTotal = estSystem + estUser + estTools + estAssistant;
 
   const inputTokens = latestUsage?.input || 0;
   const cacheReadTokens = latestUsage?.cacheRead || 0;
+  const cacheWriteTokens = latestUsage?.cacheWrite || 0;
   const outputTokens = latestUsage?.output || 0;
-  const exactTotal = inputTokens + cacheReadTokens + outputTokens;
+  const exactBase = inputTokens + cacheReadTokens + outputTokens + cacheWriteTokens;
+  const tailTotal = tail.user + tail.tools + tail.assistant;
 
-  // Use exact server token count when available, and proportionally scale category buckets
-  const contextTokens = exactTotal > 0 ? exactTotal : estTotal;
-  const scale = exactTotal > 0 && estTotal > 0 ? exactTotal / estTotal : 1;
+  const estBeforeTotal = estSystem + before.user + before.tools + before.assistant;
+  const estTotal = estSystem + before.user + before.tools + before.assistant + tailTotal;
+  const scale = exactBase > 0 && estBeforeTotal > 0 ? exactBase / estBeforeTotal : 1;
 
+  const contextTokens = exactBase > 0 ? exactBase + tailTotal : estTotal;
   const systemTokens = Math.round(estSystem * scale);
-  const userTokens = Math.round(estUser * scale);
-  const toolTokens = Math.round(estTools * scale);
+  const userTokens = Math.round(before.user * scale) + tail.user;
+  const toolTokens = Math.round(before.tools * scale) + tail.tools;
   const assistantTokens = Math.max(0, contextTokens - systemTokens - userTokens - toolTokens);
 
   const contextPct = Math.min(100, Number(((contextTokens * 100) / CONTEXT_WINDOW_TOKENS).toFixed(1)));
-  const promptTotal = inputTokens + cacheReadTokens;
+  const promptTotal = inputTokens + cacheReadTokens + cacheWriteTokens;
   const cacheHitPct = promptTotal > 0 ? Math.round((cacheReadTokens * 100) / promptTotal) : null;
+  const tokenSource = exactBase <= 0 ? "estimate" : tailTotal > 0 ? "usage_plus_estimate" : "usage";
 
   return {
     tps: lastMetrics?.tps ?? null,
@@ -123,6 +153,8 @@ export function computeContextBreakdown(rawMessages, lastMetrics = null, role = 
     cacheReadTokens,
     cacheHitPct,
     outputTokens: outputTokens || lastMetrics?.outputTokens || 0,
+    tokenSource,
+    estimated: tokenSource !== "usage",
     messageCount: msgs.length,
     activeMessageCount: activeMsgs.length,
     windowLimit: CONTEXT_WINDOW_MSGS,
@@ -800,7 +832,15 @@ export class SessionStore {
         const outTok = usage.output || 0;
         const elapsedSec = Math.max(0.08, (Date.now() - (rec.turnTiming.firstTokAt || rec.turnTiming.startAt || Date.now())) / 1000);
         const exactTps = outTok > 0 ? Number((outTok / elapsedSec).toFixed(1)) : (rec.lastMetrics?.tps ?? null);
-        const m = computeContextBreakdown([...(rec.agent.state.messages || []), ev.message], { tps: exactTps, live: false }, rec.role);
+        const stateMsgs = Array.isArray(rec.agent.state.messages) ? rec.agent.state.messages : [];
+        const lastMsg = stateMsgs[stateMsgs.length - 1];
+        // pi-agent-core already appends the assistant message to state.messages before
+        // emitting message_end; only append when it is missing (avoid double counting).
+        const alreadyIncluded =
+          lastMsg === ev.message ||
+          (lastMsg && lastMsg.role === ev.message?.role && lastMsg.timestamp === ev.message?.timestamp);
+        const msgsForMetrics = alreadyIncluded ? stateMsgs : [...stateMsgs, ev.message];
+        const m = computeContextBreakdown(msgsForMetrics, { tps: exactTps, live: false }, rec.role);
         rec.lastMetrics = m;
         rec.broadcast("metrics", m);
         if (ev.message.stopReason === "aborted") {

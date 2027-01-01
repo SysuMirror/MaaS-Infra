@@ -110,11 +110,18 @@ function onTouch(e) {
   const t = e.touches?.[0];
   if (t) updateFromClientX(t.clientX, e.currentTarget);
 }
+
+const chartSummary = computed(() => {
+  const c = computedChart.value;
+  if (!c) return "时序图表：采集中";
+  const latest = c.paths.map((p) => `${p.label} ${p.lastVal ?? "-"}${p.unit ?? props.unit}`).join("，");
+  return `时序趋势（${c.n} 个采样点），最新值：${latest}`;
+});
 </script>
 
 <template>
-  <div class="chart-wrap">
-    <div v-if="!computedChart" class="chart-empty">采集中…</div>
+  <div class="chart-wrap" :data-chart-summary="chartSummary">
+    <div v-if="!computedChart" class="chart-empty" role="status">采集中…</div>
     <template v-else>
       <div
         class="svg-host"
@@ -124,7 +131,7 @@ function onTouch(e) {
         @touchmove.passive="onTouch"
         @touchend="hoverIdx = -1"
       >
-        <svg :viewBox="`0 0 ${W} ${height}`" width="100%" :height="height" style="display:block;overflow:visible">
+        <svg :viewBox="`0 0 ${W} ${height}`" width="100%" :height="height" style="display:block;overflow:visible" role="img" :aria-label="chartSummary">
           <g v-for="(g, i) in computedChart.grid" :key="i">
             <line :x1="pL" :x2="W - pR" :y1="g.y" :y2="g.y" stroke="var(--border)" stroke-dasharray="2,3" />
             <text :x="pL - 6" :y="g.y + 3" text-anchor="end" font-size="10" fill="var(--text-subtle)">{{ g.valL }}</text>

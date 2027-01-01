@@ -40,6 +40,44 @@ def _ids_csv(ids) -> str:
     return ",".join(map(str, ids))
 
 
+# [SSE 2026-12-27] Slot packing policy (OPT-3 follow-up from the bottleneck audit).
+# A group window reads dense weights + the 540 MB output head once regardless of how many slots are
+# active, but a 3-stage layer split also needs all 3 groups in flight to keep every stage fed (2 groups
+# cap stage occupancy at 2/3; measured p4 stage-busy 50-63%, starved ticks on s1/s2).  Packing two
+# groups to 3 rows first raised rows/window but left the 3rd stage idle for n=3..6, so arrivals are
+# now balanced over min(groups, n) groups: target shapes for 3 groups of 3:
+#   n=1 [1,0,0], n=2 [1,1,0], n=3 [1,1,1], n=4 [2,1,1], n=5 [2,2,1], n=6 [2,2,2],
+#   n=7 [3,2,2], n=8 [3,3,2], n=9 [3,3,3].
+# Long-context isolation is kept: among eligible groups we prefer the lightest by active tokens and
+# avoid adding to a group whose context is >4x the lightest / >8K tokens when another group can take it.
+def _packing_slot_order(groups: int, gs: int) -> list[int]:
+    """Slot order for balanced group packing: one row in every group before any group takes a second.
+
+    With 3 groups of 3: 0,3,6,1,4,7,2,5,8.  Filling two groups to 3 rows first (0,3,1,4,2,5,6,7,8) packed
+    denser windows but left the 3rd pipeline stage idle for n=3..6; a 3-stage layer split needs all groups
+    in flight to keep its stages fed (2 groups cap stage occupancy at 2/3).
+    """
+    if groups <= 0 or gs <= 0:
+        return []
+    out: list[int] = []
+    for t in range(gs):
+        for g in range(groups):
+            out.append(g * gs + t)
+    return out
+
+
+def _packing_group_targets(n: int, groups: int, gs: int) -> list[int]:
+    """Balanced row targets over min(groups, n) groups (every active group feeds a pipeline stage)."""
+    targets = [0] * groups
+    if n <= 0 or groups <= 0 or gs <= 0:
+        return targets
+    k = min(groups, n)
+    base, rem = divmod(n, k)
+    for g in range(k):
+        targets[g] = min(gs, base + (1 if g < rem else 0))
+    return targets
+
+
 class Engine(Protocol):
     max_context: int
     def generate(self, ids: list[int], max_new: int, sampling: dict, cancel: threading.Event) -> Iterator[int]: ...
@@ -130,15 +168,16 @@ class _CtlPriorityLock:
     def _is_best_locked(self, my_seq: int, now: float) -> bool:
         best_seq = None
         best_key = None
-        for seq, ptok, arrived in self._waiters:
+        for seq, ptok, arrived, prio in self._waiters:
             score = float(ptok) - (now - arrived) * self.aging_tok_s
-            key = (score, seq)
+            key = (int(prio), score, seq)
             if best_key is None or key < best_key:
                 best_key = key
                 best_seq = seq
         return best_seq == my_seq
 
-    def acquire(self, blocking: bool = True, timeout: float = -1.0, *, prompt_tokens: int = 0) -> bool:
+    def acquire(self, blocking: bool = True, timeout: float = -1.0, *, prompt_tokens: int = 0,
+                priority: int = 1) -> bool:
         with self._cv:
             if not self._held and not self._waiters:
                 self._held = True
@@ -148,7 +187,7 @@ class _CtlPriorityLock:
             self._seq += 1
             my_seq = self._seq
             now = time.monotonic()
-            entry = [my_seq, max(0, int(prompt_tokens)), now]
+            entry = [my_seq, max(0, int(prompt_tokens)), now, max(0, int(priority))]
             self._waiters.append(entry)
             deadline = None if timeout is None or timeout < 0 else (now + float(timeout))
             try:
@@ -193,14 +232,19 @@ class _CtlPriorityLock:
 
 
 def _prefill_chunk_from_args(args: list[str], env: dict | None = None) -> int:
-    """The engine's prompt chunk size from --prefill (its auto ceiling when --prefill auto).
+    """The engine's prompt chunk size from --prefill / --chunk (its auto ceiling when --prefill auto).
 
     Cooperative BYIELD can only be taken at a prompt-chunk boundary when more than one chunk (and more than
     a short read) remains; deriving the minimum remaining tokens from this avoids sending BYIELD (and locking
     a slot) for a read that ends in the next chunk."""
-    try:
-        raw = str(args[list(args).index("--prefill") + 1]).strip()
-    except (ValueError, IndexError):
+    raw = None
+    for flag in ("--prefill", "--chunk"):
+        try:
+            raw = str(args[list(args).index(flag) + 1]).strip()
+            break
+        except (ValueError, IndexError):
+            continue
+    if raw is None:
         return 0
     if raw.isdigit():
         return max(0, int(raw))
@@ -242,6 +286,7 @@ def _ctl_preempt_cfg() -> tuple[bool, int, int, int]:
 
 
 class StrataEngine:
+    supports_priority = True   # _CtlPriorityLock understands priority (voice 0 > normal 1 > low 2)
     """The resident engine: `strata --serve` reads `GEN <max_new> <ids>` lines and streams `T <id>` lines, then
     `DONE ...`.  Requests are serialized by the service's FIFO, so one pipe is enough.
 
@@ -352,8 +397,9 @@ class StrataEngine:
         self.batch_groups = groups
         self.group_size = self.batch // groups if self.batch else 0
         gs = self.group_size
-        # slots in the order that spreads requests over the pipeline's groups first: 0, gs, 2gs, .., 1, gs+1, ..
-        self.slot_order = [g * gs + t for t in range(gs) for g in range(groups)]
+        # [SSE 2026-12-27] expected selection order for 3 groups of 3: 0,3,6,1,4,7,2,5,8 (balanced across
+        # all groups so the 3-stage pipeline stays fed for n>=3) - see _packing_slot_order/_pick_slot_locked.
+        self.slot_order = _packing_slot_order(groups, gs)
         self.slot_q = [queue.Queue() for _ in range(self.batch)]
         self.slot_busy = [False] * self.batch
         self.kv_queued = 0
@@ -444,7 +490,14 @@ class StrataEngine:
         return used
 
     def _pick_slot_locked(self, skip: set[int], now: float) -> int | None:
-        """Pick a free slot balancing pipeline groups (fewest busy slots, then fewest active tokens)."""
+        """Pick a free slot, balancing rows across all groups needed to keep the layer-split pipeline fed.
+
+        With batch9/groups3 a 3-stage layer split only keeps every stage busy when all 3 groups have a
+        request in flight (2 groups cap stage occupancy at 2/3), so arrivals n>=3 are spread across all
+        groups and rows are balanced within them (n=3: 1/1/1, n=6: 2/2/2, n=8: 3/3/2).  The lightest
+        group by active tokens is preferred (long-context isolation); heavy/over-target groups are only
+        fallbacks when no light group has a free slot.
+        """
         cands = [b for b in self.slot_order if not self.slot_busy[b] and b not in skip
                  and self.slot_retry_after.get(b, 0.0) <= now]
         if not cands:
@@ -464,8 +517,39 @@ class StrataEngine:
                 inf = self.slot_info[b] if b < len(self.slot_info) else None
                 if isinstance(inf, dict):
                     g_toks[g] += int(inf.get("prompt_tokens") or 0) + int(inf.get("generated") or 0)
+        active = sum(g_busy)
+        targets = _packing_group_targets(active + 1, groups, gs)
         order_idx = {b: idx for idx, b in enumerate(self.slot_order)}
-        return min(cands, key=lambda b: (g_busy[b // gs], g_toks[b // gs], order_idx.get(b, b)))
+        by_group: dict[int, list[int]] = {}
+        for b in cands:
+            g = b // gs
+            if 0 <= g < groups:
+                by_group.setdefault(g, []).append(b)
+        for lst in by_group.values():
+            lst.sort(key=lambda b: order_idx.get(b, b))
+        avail = sorted(by_group.keys())
+        if not avail:
+            return cands[0]
+        min_tok = min(g_toks[g] for g in avail)
+        heavy_thresh = max(8192, 4 * min_tok)
+
+        def choose(gs_list: list[int]) -> int | None:
+            allowed = [g for g in gs_list if g in by_group]
+            if not allowed:
+                return None
+            g = min(allowed, key=lambda gg: (g_toks[gg], -max(0, targets[gg] - g_busy[gg]), gg))
+            return by_group[g][0]
+
+        below = [g for g in avail if g_busy[g] < targets[g] and g_busy[g] < gs]
+        nonheavy = [g for g in avail if g_toks[g] <= heavy_thresh]
+        picked = choose([g for g in below if g in nonheavy])
+        if picked is None:
+            picked = choose([g for g in nonheavy])
+        if picked is None:
+            picked = choose(below)
+        if picked is None:
+            picked = choose(avail)
+        return picked if picked is not None else cands[0]
 
     def _kv_budget_allows_locked(self, incoming_tokens: int, *, exclude_ticket: int | None = None) -> bool:
         budget = int(getattr(self, "kv_budget_tokens", 0) or 0)
@@ -644,6 +728,12 @@ class StrataEngine:
         seed = sampling.get("seed")
         if isinstance(seed, int) and seed > 0:
             keys += f" seed={seed}"
+        # generic token constraints (model-agnostic): ban_ids force logits to -inf, allow_ids restrict to a set
+        for name in ("ban_ids", "allow_ids"):
+            ids = sampling.get(name)
+            if isinstance(ids, (list, tuple)) and ids:
+                csv = ",".join(str(int(x)) for x in ids)
+                keys += f" {name}={csv}"
         # setup's calibration (tools/calibrate.py): engine settings for this request only, measured without a restart
         tune = sampling.get("strata_tune")
         if isinstance(tune, dict):
@@ -871,7 +961,7 @@ class StrataEngine:
                 self.slot_cv.notify_all()
         threading.Thread(target=wait, daemon=True).start()
 
-    def generate_batched(self, ids, max_new, sampling, cancel, embeddings=None):
+    def generate_batched(self, ids, max_new, sampling, cancel, embeddings=None, hidden_out=None, priority=1):
         """--batch.  Alone (no slot busy, nobody waiting): the solo path (GEN, with drafts: the fastest stream)
         - and when another request arrives meanwhile, this one is STOPped and continues in a batch slot (BGEN with
         its prompt + what it generated: the engine reuses that prefix).  Otherwise: BGEN into a free slot, then the
@@ -926,7 +1016,7 @@ class StrataEngine:
         t_wait0 = time.time()
         ctl_acquired = False
         try:
-            _ctl_kw = {"prompt_tokens": len(ids)} if isinstance(my_ctl, _CtlPriorityLock) else {}
+            _ctl_kw = {"prompt_tokens": len(ids), "priority": priority} if isinstance(my_ctl, _CtlPriorityLock) else {}
             while not my_ctl.acquire(timeout=10.0, **_ctl_kw):
                 if cancel.is_set():
                     return
@@ -1007,8 +1097,8 @@ class StrataEngine:
                 self.slot_cv.notify_all()
 
         def _make_yield_state(slot_value, total):
-            if not (preempt_on and not embeddings and preempt_max_yields > 0
-                    and yield_count < preempt_max_yields and total >= preempt_min_prompt):
+            if (hidden_out or int(max_new) <= 1 or not (preempt_on and not embeddings and preempt_max_yields > 0
+                    and yield_count < preempt_max_yields and total >= preempt_min_prompt)):
                 return None
             chunk = int(getattr(self, "prefill_chunk", 0) or 0)
             if chunk <= 0:
@@ -1029,7 +1119,7 @@ class StrataEngine:
                 self.waiting += 1
             t0 = time.time()
             try:
-                _kw = ({"prompt_tokens": max(1, total - int(yq))}
+                _kw = ({"prompt_tokens": max(1, total - int(yq)), "priority": priority}
                        if isinstance(my_ctl, _CtlPriorityLock) else {})
                 while not my_ctl.acquire(timeout=10.0, **_kw):
                     if cancel.is_set():
@@ -1057,11 +1147,13 @@ class StrataEngine:
 
         phase = "none"            # solo -> (admit -> slot) ; "done" once the engine has finished with this request
         stop_sent = False
+        extra = f" hidden_out={hidden_out}" if hidden_out else ""
         try:
             with self.slot_cv:
                 alone = not any(self.slot_busy) and self.waiting == 0
-            if alone and left > 1:
-                head = f"GENI {left}{keys} {embeddings}" if embeddings else f"GEN {left}{keys}"
+            if alone and left >= 1:
+                head = (f"GENI {left}{keys}{extra} {embeddings}" if embeddings
+                        else f"GEN {left}{keys}{extra}")
                 self._send(f"{head} {_ids_csv(prompt)}", epoch=epoch0)
                 phase = "solo"
                 self._ctl_mode, self._ctl_result = "solo", None
@@ -1164,7 +1256,8 @@ class StrataEngine:
                 sq = self.slot_q[slot]                   # captured: after a restart its None (old pump) ends us
                 while not sq.empty():
                     sq.get_nowait()
-                head = f"BGENI {slot} {left}{keys} {embeddings}" if embeddings else f"BGEN {slot} {left}{keys}"
+                head = (f"BGENI {slot} {left}{keys}{extra} {embeddings}" if embeddings
+                        else f"BGEN {slot} {left}{keys}{extra}")
                 self._send(f"{head} {_ids_csv(prompt)}", epoch=epoch0)
                 phase = "admit"
                 self._ctl_mode, self._ctl_result = "batch", None
@@ -1334,18 +1427,63 @@ class StrataEngine:
                         self.slot_mtp[slot] = None           # [SSE 2026-12-02] drop the engine's last MTP line too
                         self.slot_cv.notify_all()
 
-    def generate(self, ids, max_new, sampling, cancel, embeddings=None):
+    def _session_admin_cmd(self, cmd: str, expect: str, timeout: float = 300.0) -> str:
+        """Send a control-line session command (SNAP/REST) while holding the ctl lock and read its answer."""
+        if not self.alive():
+            raise EngineDied("the engine is not running")
+        epoch0 = self.epoch
+        got = self.ctl.acquire(timeout=30.0)
+        if not got:
+            raise TimeoutError("control line busy")
+        try:
+            self._send(cmd, epoch=epoch0)
+            deadline = time.monotonic() + float(timeout)
+            while time.monotonic() < deadline:
+                try:
+                    line = self.lines.get(timeout=1.0)
+                except queue.Empty:
+                    if not self.alive():
+                        raise EngineDied("the engine stopped during a session checkpoint command")
+                    continue
+                if line is None:
+                    raise EngineDied("the engine stopped during a session checkpoint command")
+                if line.startswith(expect):
+                    return line.strip()
+                if line.startswith("ERR "):
+                    raise ValueError(line.strip()[4:])
+            raise TimeoutError("session checkpoint command timed out")
+        finally:
+            try:
+                self.ctl.release()
+            except Exception:
+                pass
+
+    def session_checkpoint_save(self, slot: int, path: str, timeout: float = 300.0) -> str:
+        if "\n" in str(path) or "\r" in str(path):
+            raise ValueError("checkpoint path must be a single line")
+        return self._session_admin_cmd(f"SNAP {int(slot)} {path}", "SAVED ", timeout=timeout)
+
+    def session_checkpoint_load(self, path: str, slot: int, timeout: float = 300.0) -> str:
+        if "\n" in str(path) or "\r" in str(path):
+            raise ValueError("checkpoint path must be a single line")
+        return self._session_admin_cmd(f"REST {int(slot)} {path}", "LOADED ", timeout=timeout)
+
+    def generate(self, ids, max_new, sampling, cancel, embeddings=None, hidden_out=None, priority=1):
         """Yields token ids, and None as a heartbeat every 10 s while the engine is quiet (reading a long prompt):
         the HTTP layer turns it into an SSE comment, which keeps clients' watchdogs calm and notices a client that
-        has gone.  A consumer that stops early (or `cancel`) makes the engine STOP, so it does not run to max_new."""
+        has gone.  A consumer that stops early (or `cancel`) makes the engine STOP, so it does not run to max_new.
+        ``hidden_out`` asks the qwen35 single-request path to write every fed prompt/generated token's hidden state
+        to a HID1 stream (model plugins such as MiniCPM-o TTS consume it)."""
         if getattr(self, "batch", 0):
-            yield from self.generate_batched(ids, max_new, sampling, cancel, embeddings)
+            yield from self.generate_batched(ids, max_new, sampling, cancel, embeddings, hidden_out=hidden_out,
+                                             priority=priority)
             return
         self.progress = None
         self.prefill_tok_s_mean = None
+        extra = f" hidden_out={hidden_out}" if hidden_out else ""
         # an image request takes the same sampling keys as text (#75: it used to decode greedily whatever was asked)
-        head = f"GENI {int(max_new)}{self.sampling_keys(sampling or {})} {embeddings}" if embeddings else \
-            f"GEN {int(max_new)}{self.sampling_keys(sampling or {})}"
+        head = f"GENI {int(max_new)}{self.sampling_keys(sampling or {})}{extra} {embeddings}" if embeddings else \
+            f"GEN {int(max_new)}{self.sampling_keys(sampling or {})}{extra}"
         try:
             self.proc.stdin.write(f"{head} {_ids_csv(ids)}\n")
             self.proc.stdin.flush()

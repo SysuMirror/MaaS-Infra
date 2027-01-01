@@ -9,6 +9,7 @@ const props = defineProps({
   suffix: { type: String, default: "" },
   mono: { type: Boolean, default: false },
   width: { type: String, default: "" },
+  ariaLabel: { type: String, default: "" },
 });
 
 const emit = defineEmits(["update:modelValue", "enter", "clear"]);
@@ -39,6 +40,7 @@ function clear() {
       :type="type"
       :value="modelValue"
       :placeholder="placeholder"
+      :aria-label="ariaLabel || placeholder || '输入框'"
       @input="onInput"
       @keydown.enter="$emit('enter')"
     />
@@ -47,6 +49,7 @@ function clear() {
       type="button"
       class="g-input-clear"
       title="清除"
+      aria-label="清除输入"
       @click="clear"
     >
       ×

@@ -26,6 +26,8 @@ from console.telemetry_store import (
     read_cgroup_ram,
     read_process_fds,
 )
+from console.test_runner import TestRunner
+from console.token_ledger import get_token_ledger
 
 HOME = Path("/home/cloud")
 GPU_CTL_PATH = HOME / "tools" / "gpu-ctl.py"
@@ -233,6 +235,7 @@ class JobManager:
 class ConsoleOps:
     def __init__(self, audit_log: Path | str | None = None):
         self.jobs = JobManager()
+        self.test_runner = TestRunner()
         self.telemetry = TelemetryStore(max_points=120, interval_s=3.0)
         self._plugins_cache: tuple[float, dict[str, Any]] = (0.0, {})
         self._gpu_ctl = None
@@ -808,6 +811,11 @@ class ConsoleOps:
 
     def get_infer_analytics(self, range_key: str = "24h") -> dict[str, Any]:
         return self.telemetry.get_infer_analytics(range_key)
+
+    def get_token_ledger(
+        self, period: str = "", date_from: str = "", date_to: str = "", model: str = ""
+    ) -> dict[str, Any]:
+        return get_token_ledger(period=period, date_from=date_from, date_to=date_to, model=model)
 
     def query_infer_requests(
         self, q: str = "", model: str = "", errors_only: bool = False, limit: int = 40, offset: int = 0
