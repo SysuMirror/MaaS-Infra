@@ -223,16 +223,36 @@ class MiniCPMWorkers:
         self.idle_unload_s = float(cfg.get("idle_unload_s", 0) or 0)
         self._stream_seq = 0
 
-    def _base_args(self) -> list[str]:
-        return ["--gpu" if self.gpu else "--cpu", "--threads", str(self.threads)]
+    def _role_override(self, role: str):
+        """Optional per-worker GPU placement: <role>_worker_gpu (e.g. tts_worker_gpu: 0)
+        overrides the shared worker_gpu placement for that modality worker only."""
+        return self.cfg.get(f"{role}_worker_gpu")
+
+    def _role_env(self, role: str) -> dict:
+        env = dict(self.env)
+        v = self._role_override(role)
+        if v is not None and str(v).lower() not in ("cpu", "none", "false", ""):
+            if isinstance(v, (list, tuple)):
+                v = ",".join(str(x) for x in v)
+            env["CUDA_DEVICE_ORDER"] = "PCI_BUS_ID"
+            env["CUDA_VISIBLE_DEVICES"] = str(v)
+        return env
+
+    def _base_args(self, role: str = "vision") -> list[str]:
+        v = self._role_override(role)
+        use_gpu = self.gpu
+        if v is not None and str(v).lower() in ("cpu", "none", "false", ""):
+            use_gpu = False
+        return ["--gpu" if use_gpu else "--cpu", "--threads", str(self.threads)]
 
     def _ensure_vision(self) -> _ResidentWorker:
         if self._vision is None:
             path = self.cfg.get("vision_gguf")
             if not path:
                 raise ValueError("minicpmo plugin config needs vision_gguf")
-            argv = [self.bin, "vision", "--mmproj", str(path), "--max-slices", str(self.max_slices), *self._base_args()]
-            self._vision = _ResidentWorker(argv, self.log_path, dict(self.env))
+            argv = [self.bin, "vision", "--mmproj", str(path), "--max-slices", str(self.max_slices),
+                    *self._base_args("vision")]
+            self._vision = _ResidentWorker(argv, self.log_path, self._role_env("vision"))
         return self._vision
 
     def _ensure_audio(self) -> _ResidentWorker:
@@ -240,8 +260,8 @@ class MiniCPMWorkers:
             path = self.cfg.get("audio_gguf")
             if not path:
                 raise ValueError("minicpmo plugin config needs audio_gguf")
-            argv = [self.bin, "audio", "--audio", str(path), *self._base_args()]
-            self._audio = _ResidentWorker(argv, self.log_path, dict(self.env))
+            argv = [self.bin, "audio", "--audio", str(path), *self._base_args("audio")]
+            self._audio = _ResidentWorker(argv, self.log_path, self._role_env("audio"))
         return self._audio
 
     def _ensure_tts(self) -> _ResidentWorker:
@@ -249,14 +269,14 @@ class MiniCPMWorkers:
             path = self.cfg.get("tts_gguf")
             if not path:
                 raise ValueError("minicpmo plugin config needs tts_gguf")
-            argv = [self.bin, "tts", "--tts", str(path), *self._base_args()]
+            argv = [self.bin, "tts", "--tts", str(path), *self._base_args("tts")]
             if self.cfg.get("projector_gguf"):
                 argv += ["--projector", str(self.cfg["projector_gguf"])]
             if self.cfg.get("token2wav_dir"):
                 argv += ["--token2wav-dir", str(self.cfg["token2wav_dir"])]
             if self.cfg.get("greedy"):
                 argv.append("--greedy")
-            self._tts = _ResidentWorker(argv, self.log_path, dict(self.env), ready_prefix="READY")
+            self._tts = _ResidentWorker(argv, self.log_path, self._role_env("tts"), ready_prefix="READY")
         return self._tts
 
     def encode_image(self, source: str | bytes, max_slices: int | None = None) -> EncodedMedia:
